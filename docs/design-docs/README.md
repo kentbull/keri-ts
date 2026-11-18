@@ -16,7 +16,8 @@ acceptance live in [plans](../plans/README.md); dated evidence lives in [reports
 - [V2 message admission](exchange/MESSAGE_ADMISSION.md), [EXN proofs](exchange/EXCHANGE_PROOFS.md), [multisig](exchange/MULTISIG.md),
   [IPEX](exchange/IPEX.md), [ESSR recipient](essr/RECIPIENT.md).
 - [Disclosure](credentials/GRADUATED_DISCLOSURE.md),
-  [ACDC/TEL verification](credentials/ACDC_TEL_VERIFIER.md).
+  [ACDC/TEL verification](credentials/ACDC_TEL_VERIFIER.md),
+  [did:webs v2 designated aliases](credentials/DID_WEBS_V2_DESIGNATED_ALIASES.md).
 - [Delegation/endpoints](kel/DELEGATION_AND_ENDPOINTS.md),
   [weighted thresholds](kel/WEIGHTED_THRESHOLDS.md).
 

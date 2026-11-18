@@ -10,7 +10,11 @@ import { concatBytes } from "cesr-ts";
 import type { Hab, Habery } from "../../app/identity/habbing.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { type Role, Roles } from "../../core/roles.ts";
-import { type DesignatedAliasSource, pinDesignatedAliasesSchema } from "./designated-aliases.ts";
+import {
+  type DesignatedAliasSource,
+  pinDesignatedAliasesSchema,
+  pinRegistryDesignatedAliasesSchema,
+} from "./designated-aliases.ts";
 import { parseDidWebs } from "./dids.ts";
 import { generateDidDocument } from "./documenting.ts";
 
@@ -82,6 +86,7 @@ function prepareHostedJson(
     );
   }
   pinDesignatedAliasesSchema(hby.db);
+  pinRegistryDesignatedAliasesSchema(hby.db);
   const document = generateDidDocument(hby, aliases, options.did, {
     hosted: true,
     metadata: options.metadata ?? false,

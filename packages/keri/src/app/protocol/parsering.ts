@@ -33,7 +33,11 @@ import {
   type Versionage,
 } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
-import type { RegistryObserver, RegistryObserverDecision } from "../../acdc/observing.ts";
+import type {
+  RegistryCredentialDecision,
+  RegistryObserver,
+  RegistryObserverDecision,
+} from "../../acdc/observing.ts";
 import {
   KeriDispatchEnvelope,
   PathedMaterialGroup,
@@ -136,6 +140,7 @@ export type DispatchDecision =
   | TelProcessDecision
   | VerifierDecision
   | RegistryObserverDecision
+  | RegistryCredentialDecision
   | QueryProcessDecision
   | ReplyProcessDecision
   | ExchangeDecision
@@ -231,6 +236,10 @@ export function* dispatchEnvelope(
         })
           ?? { kind: "drop", reason: "missingProcessor" },
       };
+    }
+    // A v2 ACDC naming a v2 registry (`rd`) is public registry evidence; v1 bodies stay with the legacy verifier.
+    if (serder.pvrsn.major >= 2 && typeof serder.sad?.rd === "string") {
+      return { envelope, decision: registry?.processAcdc(serder) ?? { kind: "drop", reason: "missingProcessor" } };
     }
     return {
       envelope,

@@ -30,6 +30,12 @@ export class RegBaser extends StoreOwner {
   /** Event-SAID -> one deliberately published counted BSQ/BSS opening; never private custody. */
   openings!: BytesSuber;
 
+  /**
+   * keri-ts only. ACDC SAID -> v2 ACDC body disclosed by the accepted public head of its `rd` registry.
+   * Body presence is evidence, not current state: readers re-vet the registry before relying on it.
+   */
+  creds!: SerderSuber<SerderACDC>;
+
   /** keri-ts only. BUP SAID -> public blind-derivation coordinates; never a salt or opening. */
   dvus!: Komer<DerivedUpdateRecord>;
 
@@ -46,6 +52,7 @@ export class RegBaser extends StoreOwner {
     this.tels = new CesrOnSuber(this.store, { subkey: "tels.", ctor: Saider });
     this.heads = new CesrSuber(this.store, { subkey: "heds.", ctor: Saider });
     this.openings = new BytesSuber(this.store, { subkey: "openings." });
+    this.creds = new SerderSuber(this.store, { subkey: "creds.", ctor: SerderACDC });
     this.dvus = new Komer(this.store, { subkey: "dvus.", recordClass: DerivedUpdateRecord });
     this.ancs = new CatCesrSuber(this.store, { subkey: "ancs.", ctor: [NumberPrimitive, Diger] });
     this.maes = new B64OnIoSetSuber(this.store, { subkey: "maes." });

@@ -7,10 +7,12 @@ import type { Baser } from "../db/basing.ts";
 import { type RegistryEventDecision, RegistryEventer } from "./regengine.ts";
 import {
   type RegistryEvent,
+  type RegistryRefusal,
   type RegistrySourceLocators,
   validateRegistrySourceLocators,
   validateRip,
   validateUpdate,
+  vet,
   vetBlind,
 } from "./regeventing.ts";
 import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
@@ -25,6 +27,20 @@ export interface RegistryIntakeEvidence extends RegistrySourceLocators {
 export type RegistryObserverDecision =
   | RegistryEventDecision
   | { kind: "escrow"; reason: "inception"; event: RegistryEvent };
+
+/**
+ * Intake of a bare v2 ACDC body from a public stream.
+ *
+ * `accept` retains the body; `duplicate` means the same body was already retained. A refusal
+ * carries the registry verification reason, or `registry` when `rd` names no accepted registry.
+ */
+export type RegistryCredentialDecision =
+  | { kind: "accept"; said: string }
+  | { kind: "duplicate"; said: string }
+  | { kind: "reject"; reason: RegistryCredentialRefusal; said: string };
+
+/** Why a bare v2 ACDC body was not retained. */
+export type RegistryCredentialRefusal = RegistryRefusal["reason"] | "credential";
 
 /**
  * Borrow accepted public KEL state and one registry store without habitats, aliases or handles.
@@ -82,6 +98,38 @@ export class RegistryObserver {
       if (opening) this.store.retainOpening(serder, opening);
       return { kind: "escrow", reason: "inception", event } as const;
     });
+  }
+
+  /**
+   * Retain a bare v2 ACDC that its registry's accepted public head discloses.
+   *
+   * The body is kept only when the head of its `rd` registry is a `bup` with a retained public
+   * opening whose `td` is this ACDC, the whole accepted TEL vets against the KEL, and the
+   * binding is mutual (`acdc.i` is the registry issuer and `acdc.rd` the registry). The `ts`
+   * state is not judged here: that is the reader's policy. There is no escrow: a public stream
+   * carries the TEL before the body, and a body that arrives first is refused, not held.
+   */
+  processAcdc(acdc: SerderACDC): RegistryCredentialDecision {
+    const said = acdc.said ?? "";
+    if (!acdc.verify() || acdc.pvrsn.major < 2) return { kind: "reject", reason: "credential", said };
+    const regid = acdc.regid;
+    const head = regid ? this.store.headEvent(regid) : null;
+    if (!regid || !head) return { kind: "reject", reason: "registry", said };
+    const [rip, ...updates] = this.store.acceptedTel(regid);
+    const blinder = head.ilk === Ilks.bup ? this.store.publicOpening(head.said!) : null;
+    if (!rip || !blinder || blinder.td.nonce !== said) return { kind: "reject", reason: "disclosure", said };
+    const verified = vet({ rip, updates, db: this.db, acdc, blinder });
+    if (verified.kind !== "verified") return { kind: "reject", reason: verified.reason, said };
+    if (verified.state.binding !== "mutual") return { kind: "reject", reason: "binding", said };
+    const stored = this.store.credential(said);
+    if (stored) {
+      if (!bytesEqual(stored.raw, acdc.raw)) throw new Error("Corrupt retained ACDC body.");
+      return { kind: "duplicate", said };
+    }
+    const baser = this.store.baser;
+    if (baser.readonly) throw new DatabaseOperationError("Cannot write readonly registry storage.");
+    this.store.putCredential(acdc);
+    return { kind: "accept", said };
   }
 
   /** Retry one registry after inception/KEL dependencies arrive; never scan every registry implicitly. */

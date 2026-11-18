@@ -14,7 +14,11 @@ import { abortable } from "../../app/runtime/abortable.ts";
 import { collectBytes } from "../../app/transport/byte-source.ts";
 import { type HttpClient } from "../../app/transport/http-client.ts";
 import { ValidationError } from "../../core/errors.ts";
-import { type DesignatedAliasSource, pinDesignatedAliasesSchema } from "./designated-aliases.ts";
+import {
+  type DesignatedAliasSource,
+  pinDesignatedAliasesSchema,
+  pinRegistryDesignatedAliasesSchema,
+} from "./designated-aliases.ts";
 import { didWebsArtifactUrls, normalizeHostedDidDocument, parseDidWebs } from "./dids.ts";
 import {
   type DidDocument,
@@ -76,6 +80,7 @@ function* resolveArtifacts(
   const urls = didWebsArtifactUrls(parsed, { scheme: "https" });
   const fallbackUrls = didWebsArtifactUrls(parsed, { scheme: "http" });
   pinDesignatedAliasesSchema(hby.db);
+  pinRegistryDesignatedAliasesSchema(hby.db);
   const preferHttp = options.insecureHttp ?? false;
   yield* call(function*() {
     const response = yield* artifactResponse(http, urls.keriCesr, fallbackUrls.keriCesr, preferHttp);

@@ -569,6 +569,8 @@ export {
   type UpdateOptions,
 } from "../acdc/messaging.ts";
 export {
+  type RegistryCredentialDecision,
+  type RegistryCredentialRefusal,
   RegistryObserver,
   type RegistryObserverDecision,
 } from "../acdc/observing.ts";
@@ -577,6 +579,7 @@ export {
   type RegistryBindingEvidence,
   type RegistryDisclosure,
   type RegistryEvidence,
+  registryHeadIsCurrent,
   type RegistryRefusal,
   type RegistryState,
   type RegistryVerification,
@@ -829,6 +832,12 @@ export {
   EMPTY_DESIGNATED_ALIAS_SOURCE,
   LegacyDesignatedAliasSource,
   listActiveDesignatedAliasCredentials,
+  pinRegistryDesignatedAliasesSchema,
+  REGISTRY_DESIGNATED_ALIASES_SCHEMA_SAID,
+  type RegistryDesignatedAliasesResult,
+  RegistryDesignatedAliasSource,
+  revokeRegistryDesignatedAliases,
+  type RevokeRegistryDesignatedAliasesOptions,
 } from "../did/webs/designated-aliases.ts";
 export {
   type DidMethod,

@@ -192,6 +192,32 @@ export function matchesRegistrySeal(candidate: unknown, event: SerderACDC): bool
     && seal.i === (event.ilk === Ilks.rip ? event.said : event.regid);
 }
 
+/**
+ * Whether a verified head is the newest registry event its issuer has sealed.
+ *
+ * `vet` proves every supplied event is anchored but cannot see one the supplier withheld. A
+ * registry seal on the issuer's current KEL branch naming a higher ordinal than the head means a
+ * later event (a revocation, say) exists and the supplied chain is stale. Every seal counts,
+ * witnessed or not: the issuer authored it. A KEL tail the supplier also withheld is the ordinary
+ * stale-KEL limit and is not detectable here. keri-ts only; KERIpy has no equivalent check.
+ *
+ * @param db Accepted KEL state of the registry issuer.
+ * @param state Head returned by a successful `vet`.
+ */
+export function registryHeadIsCurrent(db: Baser, state: RegistryState): boolean {
+  for (const event of currentRegistryBranch(db, state.issuer)) {
+    for (const seal of event.seals) {
+      if (!seal || typeof seal !== "object" || Array.isArray(seal)) continue;
+      const fields = seal as Record<string, unknown>;
+      if (fields.i !== state.regid || typeof fields.s !== "string" || !/^(0|[1-9a-f][0-9a-f]*)$/.test(fields.s)) {
+        continue;
+      }
+      if (BigInt(`0x${fields.s}`) > state.sn) return false;
+    }
+  }
+  return true;
+}
+
 /** Refuse resolvable false locators before publication, without persisting unsigned requirements. */
 export function validateRegistrySourceLocators(
   event: SerderACDC,

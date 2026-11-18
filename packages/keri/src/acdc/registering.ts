@@ -192,6 +192,25 @@ export class RegistryStore {
     }
     return opening;
   }
+  /** Read a retained v2 ACDC body; presence does not establish its registry state. */
+  credential(said: string): SerderACDC | null {
+    return this.baser.creds.get(said);
+  }
+  /** Retain a v2 ACDC body whose registry binding the caller has verified. */
+  putCredential(acdc: SerderACDC): boolean {
+    if (!acdc.verify()) throw new ValidationError("Retained ACDC body does not match its SAID.");
+    return this.baser.creds.pin(acdc.said!, acdc);
+  }
+  /** Accepted registry events from inception through the current head, in ordinal order. */
+  acceptedTel(regk: string): SerderACDC[] {
+    const events: SerderACDC[] = [];
+    for (const [, , said] of this.baser.tels.getAllItemIter(regk, 0)) {
+      const event = this.event(said.qb64);
+      if (!event) throw new DatabaseOperationError("Corrupt accepted registry event.");
+      events.push(event);
+    }
+    return events;
+  }
   /** Read a stored source couple. */
   anchor(said: string): [NumberPrimitive, Diger] | null {
     if (!this.baser.opened) throw new DatabaseNotOpenError("Registry backing store is closed.");

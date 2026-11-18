@@ -52,7 +52,10 @@ supplied introduction before projection, including when the target's key state
 arrives before other requested introductions. Failed introduction cannot create
 accepted key state. Metadata rendering belongs to the CLI/HTTP adapter.
 
-Designated aliases use ordinary registry-backed credentials and a SAID-checked
+v2 designated aliases live in a public ACDC v2 registry under a provisional
+schema; the [v2 alias design](../../docs/design-docs/credentials/DID_WEBS_V2_DESIGNATED_ALIASES.md)
+owns stream order, intake and the eight resolver checks, including head-is-current.
+Legacy designated aliases use ordinary registry-backed credentials and a SAID-checked
 JSON schema. Current binding revokes the issuer/schema's active credentials before
 issuing replacement; read the actual designated-aliases.ts contract before changing
 semantics. Only accepted, unrevoked aliases feed document and artifact generation.
