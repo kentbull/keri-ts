@@ -244,8 +244,11 @@ export interface AgentRuntimeOptions {
   protocolPacing?: Readonly<DoerPacing>;
   /** Tock and sweep interval of the mailbox poller; {@link MAILBOX_POLLER_PACING} when absent: a sweep every five seconds. */
   pollerPacing?: Readonly<DoerPacing>;
-  /** Borrowed legacy registry store; the runtime creates its processors and never closes this store. */
-  reger?: Reger;
+  /**
+   * Borrowed legacy registry store; the runtime creates its processors and never closes this store.
+   * `null` composes no legacy (KERI 1.x VDR) registry, so `vdr` is null; absent opens one for a writable Habery.
+   */
+  reger?: Reger | null;
   /** An injected v2 manager and its backing store remain caller-owned. */
   acdc?: AcdcRegery;
   /** Sender filtering for v2 non-event ingress; denial always wins. */
@@ -385,7 +388,11 @@ export function* createAgentRuntime(
     && noter !== null;
   const notifier = options.notifier
     ?? (hby.signator && noter && signaler ? new Notifier(hby.signator, { noter, signaler }) : null);
-  const reger = options.reger ?? (!hby.readonly ? (yield* openRegerForHabery(hby)) : null);
+  const reger = options.reger !== undefined
+    ? options.reger
+    : !hby.readonly
+    ? (yield* openRegerForHabery(hby))
+    : null;
   const ownsReger = options.reger === undefined && reger !== null;
   const acdc = options.acdc ?? (!hby.readonly ? (yield* openAcdcRegeryForHabery(hby)) : null);
   const ownsAcdcRegery = options.acdc === undefined && acdc !== null;

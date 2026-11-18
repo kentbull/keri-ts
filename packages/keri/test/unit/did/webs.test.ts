@@ -14,6 +14,7 @@ import {
   bindDesignatedAliases,
   DEFAULT_DESIGNATED_ALIASES_REGISTRY_NAME,
   DESIGNATED_ALIASES_SCHEMA_SAID,
+  designatedAliasSource,
   didWebsArtifactUrls,
   generateBareDidDocument,
   generateDidWebsArtifacts,
@@ -188,7 +189,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
     const hab = issuer.makeHab("issuer", undefined, { toad: 0 });
     const did = `did:webs:example.com:dws:${hab.pre}`;
     const aliases = bindDesignatedAliases(source.vdr!, { alias: "issuer", dids: [did, `did:keri:${hab.pre}`] });
-    const artifacts = generateDidWebsArtifacts(source.vdr!, { alias: "issuer", did });
+    const artifacts = generateDidWebsArtifacts(source.hby, designatedAliasSource(source), { alias: "issuer", did });
     const clearSavedCue = () => {
       assertEquals(runtime.cues.toArray().map((cue) => cue.kin === "saved" ? cue.creder.said : cue.kin), [
         aliases.issued,
@@ -208,7 +209,13 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       }, { highWaterMark: 0 });
       let complete = false;
       const task = yield* spawn(function*() {
-        const result = yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        const result = yield* resolveDidWebs(
+          runtime.hby,
+          designatedAliasSource(runtime),
+          runtime.reactor,
+          runtime.http,
+          { did },
+        );
         complete = true;
         return result;
       });
@@ -244,7 +251,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
         },
       }, { highWaterMark: 0 });
       const stopped = yield* spawn(function*() {
-        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        yield* resolveDidWebs(runtime.hby, designatedAliasSource(runtime), runtime.reactor, runtime.http, { did });
       });
       for (let i = 0; i < 100 && !fetches.length; i++) yield* sleep(1);
       yield* sleep(5);
@@ -268,7 +275,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       }, { highWaterMark: 0 });
       const failed = yield* spawn(function*() {
         try {
-          yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+          yield* resolveDidWebs(runtime.hby, designatedAliasSource(runtime), runtime.reactor, runtime.http, { did });
         } catch (error) {
           return error;
         }
@@ -291,7 +298,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
         throw fault;
       };
       try {
-        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        yield* resolveDidWebs(runtime.hby, designatedAliasSource(runtime), runtime.reactor, runtime.http, { did });
         throw new Error("Expected escrow infrastructure failure");
       } catch (error) {
         assertEquals(error, fault);
@@ -310,7 +317,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       });
       let truncated: unknown;
       try {
-        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        yield* resolveDidWebs(runtime.hby, designatedAliasSource(runtime), runtime.reactor, runtime.http, { did });
       } catch (error) {
         truncated = error;
       }
@@ -320,7 +327,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       fetches = [];
       mode = "injected";
       try {
-        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        yield* resolveDidWebs(runtime.hby, designatedAliasSource(runtime), runtime.reactor, runtime.http, { did });
         throw new Error("Expected injected failure");
       } catch (error) {
         assertEquals(error, injected);
@@ -336,7 +343,8 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
           },
         });
         assertEquals(
-          (yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did })).document.id,
+          (yield* resolveDidWebs(runtime.hby, designatedAliasSource(runtime), runtime.reactor, runtime.http, { did }))
+            .document.id,
           did,
         );
         assertEquals(fetches.slice(0, 2).map((url) => new URL(url).protocol), ["https:", "http:"]);
@@ -354,7 +362,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
         });
         let rejected: unknown;
         try {
-          yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+          yield* resolveDidWebs(runtime.hby, designatedAliasSource(runtime), runtime.reactor, runtime.http, { did });
         } catch (error) {
           rejected = error;
         }
@@ -402,7 +410,7 @@ Deno.test("did/webs - keri.cesr replays controller KEL once and appends DA mater
         ],
       });
 
-      const artifacts = generateDidWebsArtifacts(runtime.vdr!, {
+      const artifacts = generateDidWebsArtifacts(runtime.hby, designatedAliasSource(runtime), {
         alias: "issuer",
         did,
       });
@@ -503,7 +511,7 @@ Deno.test("did/webs - numeric thresholds project as conditionThreshold methods",
         nsith: "2",
         toad: 0,
       });
-      const document = generateBareDidDocument(runtime.hby, runtime.vdr!, didFor(hab.pre));
+      const document = generateBareDidDocument(runtime.hby, designatedAliasSource(runtime), didFor(hab.pre));
       const methods = verificationMethodMap(document);
       const keyMethods = hab.kever!.verfers.map((verfer) => `#${verfer.qb64}`);
       const root = requireVerificationMethod(methods, `#${hab.pre}`);
@@ -535,7 +543,7 @@ Deno.test("did/webs - flat weighted thresholds project with scaled integer weigh
         nsith: ["1/2", "1/2"],
         toad: 0,
       });
-      const document = generateBareDidDocument(runtime.hby, runtime.vdr!, didFor(hab.pre));
+      const document = generateBareDidDocument(runtime.hby, designatedAliasSource(runtime), didFor(hab.pre));
       const methods = verificationMethodMap(document);
       const keyMethods = hab.kever!.verfers.map((verfer) => `#${verfer.qb64}`);
       const root = requireVerificationMethod(methods, `#${hab.pre}`);
@@ -570,7 +578,7 @@ Deno.test("did/webs - nested weighted thresholds project recursively without pat
         nsith: [{ "1": ["1/2", "1/2"] }, "1"],
         toad: 0,
       });
-      const document = generateBareDidDocument(runtime.hby, runtime.vdr!, didFor(hab.pre));
+      const document = generateBareDidDocument(runtime.hby, designatedAliasSource(runtime), didFor(hab.pre));
       const methods = verificationMethodMap(document);
       const keyMethods = hab.kever!.verfers.map((verfer) => `#${verfer.qb64}`);
       const root = requireVerificationMethod(methods, `#${hab.pre}`);
@@ -613,7 +621,7 @@ Deno.test("did/webs - multi-clause weighted thresholds project as conditionAnd c
         nsith: [["1/2", "1/2"], ["1/2", "1/2"]],
         toad: 0,
       });
-      const document = generateBareDidDocument(runtime.hby, runtime.vdr!, didFor(hab.pre));
+      const document = generateBareDidDocument(runtime.hby, designatedAliasSource(runtime), didFor(hab.pre));
       const methods = verificationMethodMap(document);
       const keyMethods = hab.kever!.verfers.map((verfer) => `#${verfer.qb64}`);
       const root = requireVerificationMethod(methods, `#${hab.pre}`);

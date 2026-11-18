@@ -10,6 +10,7 @@ import { action, type Operation, run, spawn } from "effection";
 import { assertEquals, assertExists, assertStringIncludes } from "jsr:@std/assert";
 import {
   createAgentRuntime,
+  designatedAliasSource,
   EndpointRoles,
   generateDidWebsArtifacts,
   runAgentRuntime,
@@ -793,7 +794,7 @@ async function writeDidWebsArtifacts(
     });
     const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock);
     try {
-      const artifacts = generateDidWebsArtifacts(runtime.vdr!, {
+      const artifacts = generateDidWebsArtifacts(runtime.hby, designatedAliasSource(runtime), {
         alias: "team",
         did,
       });

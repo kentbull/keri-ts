@@ -814,6 +814,7 @@ export {
   generateDidWebsArtifacts,
   type GenerateDidWebsArtifactsOptions,
   generateDidWebsCesr,
+  type GenerateDidWebsCesrOptions,
   generateDidWebsJson,
 } from "../did/webs/artifacts.ts";
 export {
@@ -822,6 +823,11 @@ export {
   type BindDesignatedAliasesOptions,
   type BindDesignatedAliasesResult,
   DESIGNATED_ALIASES_SCHEMA_SAID,
+  type DesignatedAliasSource,
+  designatedAliasSource,
+  type DesignatedAliasStores,
+  EMPTY_DESIGNATED_ALIAS_SOURCE,
+  LegacyDesignatedAliasSource,
   listActiveDesignatedAliasCredentials,
 } from "../did/webs/designated-aliases.ts";
 export {

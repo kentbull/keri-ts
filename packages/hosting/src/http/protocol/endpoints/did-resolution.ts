@@ -2,6 +2,7 @@
 import { run } from "effection";
 import {
   beginOobi,
+  designatedAliasSource,
   didResolutionError,
   oobiStatus,
   parseDidKeriIdentifier,
@@ -31,7 +32,7 @@ export function classifyDidResolutionRoute(
 /**
  * Handle one Universal Resolver request.
  *
- * @param context Request-owned host context with the configured runtime/registry.
+ * @param context Request-owned host context; its runtime's registries select the DA source.
  * @param did Requested DID to resolve and verify.
  * @returns HTTP resolution response based on accepted KERI/VDR state.
  */
@@ -49,11 +50,11 @@ export async function handleDidResolutionRoute(
   try {
     const oobis = context.url.searchParams.getAll("oobi");
     let result: ResolveDidKeriResult | ResolveDidWebsResult | null = null;
+    const runtime = context.runtime;
+    const aliases = designatedAliasSource(runtime);
     if (did.startsWith("did:webs:") || did.startsWith("did:web:")) {
-      const rgy = context.runtime.vdr;
-      if (!rgy) throw new Error("Legacy credential registry is unavailable in this runtime.");
       result = await run(() =>
-        resolveDidWebs(rgy, context.runtime!.reactor, context.runtime!.http, {
+        resolveDidWebs(runtime.hby, aliases, runtime.reactor, runtime.http, {
           did,
           metadata: meta,
           insecureHttp: context.policy.dwsInsecureHttp ?? false,
@@ -61,18 +62,16 @@ export async function handleDidResolutionRoute(
       );
     } else if (did.startsWith("did:keri:")) {
       const canonical = parseDidKeriIdentifier(did).canonical;
-      const rgy = context.runtime.vdr;
-      if (!rgy) throw new Error("Legacy credential registry is unavailable in this runtime.");
       // The host owns workers. This request only queues introductions and observes state.
-      for (const oobi of oobis) beginOobi({ oobiery: context.runtime.oobiery }, oobi);
+      for (const oobi of oobis) beginOobi({ oobiery: runtime.oobiery }, oobi);
       const deadline = Date.now() + 30_000;
       // Wait on these URLs' own records, not on unrelated pending runtime work.
-      while (!oobis.every((url) => oobiStatus(context.runtime!.hby, url).state !== "pending")) {
+      while (!oobis.every((url) => oobiStatus(runtime.hby, url).state !== "pending")) {
         context.req.signal.throwIfAborted();
         if (Date.now() >= deadline) throw new Error("DID introductions did not resolve within 30000ms.");
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      result = resolveDidKeri(context.runtime.hby, rgy, canonical);
+      result = resolveDidKeri(runtime.hby, aliases, canonical);
     }
     if (!result) {
       return jsonResponse(

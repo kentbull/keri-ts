@@ -4,12 +4,15 @@
  * Responsibilities:
  * - pin the public DA schema before issuing or verifying DA credentials
  * - issue replacement DA credentials for one local AID
- * - expose one active-state query shared by DID documents and CESR artifacts
+ * - expose the `DesignatedAliasSource` seam shared by DID documents, CESR
+ *   artifacts and resolution, with a legacy-registry and an empty source
  */
 import {
   DigDex,
+  Diger,
   Ilks,
   Kinds,
+  Prefixer,
   Saider,
   type SerderACDC,
 } from "cesr-ts";
@@ -17,7 +20,13 @@ import type { Hab, Habery } from "../../app/identity/habbing.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Schemer } from "../../core/scheming.ts";
 import type { Baser } from "../../db/basing.ts";
-import { Credentialer, CredentialWallet, Regery, Registry } from "../../vdr/credentialing.ts";
+import {
+  Credentialer,
+  CredentialWallet,
+  Regery,
+  Registry,
+  serializeCredential,
+} from "../../vdr/credentialing.ts";
 import DESIGNATED_ALIASES_SCHEMA_RESOURCE from "./designated-aliases-public-schema.json" with { type: "json" };
 import { isDidString, parseDid } from "./dids.ts";
 
@@ -25,9 +34,89 @@ export const DESIGNATED_ALIASES_SCHEMA_SAID = "EN6Oh5XSD5_q2Hgu-aqpdfbVepdpYpFlg
 
 export const DEFAULT_DESIGNATED_ALIASES_REGISTRY_NAME = "dws-designated-aliases";
 
+/** One accepted, active DA credential and the aliases it designates. */
 export interface ActiveDesignatedAliasCredential {
   readonly creder: SerderACDC;
   readonly aliases: readonly string[];
+}
+
+/**
+ * The one seam between `did:webs` projection and the registry that holds DA
+ * credentials.
+ *
+ * Document projection reads `active`; `keri.cesr` generation appends `messages`
+ * after the controller KEL and endpoint replies. A source reads accepted state
+ * only: it never starts intake, schedules work or writes. An identifier with no
+ * DA credentials yields an empty list from both, so its document carries no
+ * `alsoKnownAs` and still resolves.
+ */
+export interface DesignatedAliasSource {
+  /** Active DA credentials issued by `aid`, in SAID order. */
+  active(aid: string): ActiveDesignatedAliasCredential[];
+  /** Registry and credential replay a clean resolver needs to rebuild `active(aid)`. */
+  messages(aid: string): Uint8Array[];
+}
+
+/** Registry owners a composition root may offer when selecting a DA source. */
+export interface DesignatedAliasStores {
+  /** Legacy (KERI 1.x VDR) registry owner; null when the runtime composes none. */
+  readonly vdr: Regery | null;
+}
+
+/** Source for a runtime that holds no DA registry: no aliases, no replay. */
+export const EMPTY_DESIGNATED_ALIAS_SOURCE: DesignatedAliasSource = Object.freeze({
+  active: (): ActiveDesignatedAliasCredential[] => [],
+  messages: (): Uint8Array[] => [],
+});
+
+/**
+ * DA credentials held in the legacy VDR registry (`vcp`/`iss`/`rev` TEL).
+ *
+ * Borrows the Regery; selection is by the wallet issuer/schema indexes and
+ * active state is the TEL `iss`/`bis` state, as before the seam existed.
+ */
+export class LegacyDesignatedAliasSource implements DesignatedAliasSource {
+  readonly regery: Regery;
+
+  constructor(regery: Regery) {
+    this.regery = regery;
+  }
+
+  active(aid: string): ActiveDesignatedAliasCredential[] {
+    return listActiveDesignatedAliasCredentials(this.regery, aid);
+  }
+
+  /** Per credential: registry TEL, credential TEL, then the credential with its source seal. */
+  messages(aid: string): Uint8Array[] {
+    const reger = this.regery.reger;
+    const messages: Uint8Array[] = [];
+    for (const item of this.active(aid)) {
+      const creder = item.creder;
+      if (!creder.regid || !creder.said) {
+        continue;
+      }
+      messages.push(...reger.clonePreIter(creder.regid));
+      messages.push(...reger.clonePreIter(creder.said));
+      const [clone, prefixer, number, diger] = reger.cloneCred(creder.said);
+      messages.push(serializeCredential(
+        clone,
+        prefixer as Prefixer,
+        number,
+        diger as Diger,
+      ));
+    }
+    return messages;
+  }
+}
+
+/**
+ * Select the DA source for the registry owners a composition actually has.
+ *
+ * @param stores Registry owners composed by the caller, usually an `AgentRuntime`.
+ * @returns The legacy source when a VDR registry exists, otherwise the empty source.
+ */
+export function designatedAliasSource(stores: DesignatedAliasStores): DesignatedAliasSource {
+  return stores.vdr ? new LegacyDesignatedAliasSource(stores.vdr) : EMPTY_DESIGNATED_ALIAS_SOURCE;
 }
 
 export interface BindDesignatedAliasesOptions {
@@ -125,7 +214,7 @@ export function bindDesignatedAliases(
   };
 }
 
-/** List active, unrevoked DA credentials issued by one AID. */
+/** List active, unrevoked DA credentials issued by one AID in the legacy registry. */
 export function listActiveDesignatedAliasCredentials(
   regery: Regery,
   aid: string,

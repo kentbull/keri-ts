@@ -1,5 +1,6 @@
 /** Static and dynamic `did:webs` artifact routes. */
 import {
+  designatedAliasSource,
   didWebsFromArtifactRequest,
   generateDidWebsArtifacts,
   generateDidWebsJson,
@@ -62,11 +63,11 @@ function dynamicArtifactResponse(
       didPath: didPathSegments(context.policy.dwsDidPath),
       aid: route.aid,
     });
-    const rgy = context.runtime?.vdr;
-    if (!rgy) throw new ValidationError("Legacy credential registry is unavailable in this runtime.");
+    const runtime = context.runtime!;
+    const aliases = designatedAliasSource(runtime);
     const bytes = route.artifact === "did.json"
-      ? generateDidWebsJson(rgy, { did }).didJson
-      : generateDidWebsArtifacts(rgy, { did }).keriCesr;
+      ? generateDidWebsJson(runtime.hby, aliases, { did }).didJson
+      : generateDidWebsArtifacts(runtime.hby, aliases, { did }).keriCesr;
     return new Response(bodyBuffer(bytes), {
       headers: {
         "Content-Type": route.artifact === "did.json" ? "application/did+json" : "application/cesr",

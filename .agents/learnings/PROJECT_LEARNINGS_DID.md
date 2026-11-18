@@ -4,11 +4,15 @@ Static Tufa artifact files are response-owned: open without reading, read on dem
 and join pending file work and close. The request signal owns
 acquisition only; host shutdown closes unconsumed bodies. File extent capture is not a content snapshot.
 
-DID Webs resolution ingests keri.cesr, reconstructs the document from KERI/VDR
-state and compares hosted did.json. Hosted JSON alone is not verification.
-Binding and artifact generation take the concrete legacy Regery and use its Habery.
-Resolution takes Regery, Reactor and the HTTP client explicitly. CLI/HTTP adapters
-check registry availability before schema writes, fetches or OOBI introductions.
+DID Webs resolution ingests keri.cesr, reconstructs the document from KERI and
+registry state and compares hosted did.json. Hosted JSON alone is not verification.
+`DesignatedAliasSource` (designated-aliases.ts) is the one seam to the registry:
+projection reads `active(aid)`, keri.cesr appends `messages(aid)`. Projection,
+artifacts and resolution take Habery plus a source, never a Regery; resolution also
+takes Reactor and the HTTP client. Adapters select the source with
+`designatedAliasSource(runtime)`; no VDR registry selects the empty source, so a
+runtime built with `reger: null` hosts and resolves documents without
+`alsoKnownAs`. Legacy binding still takes the concrete Regery.
 Artifact headers and streaming bytes use HttpClient.open, preserving header-only
 URL fallback decisions. CESR resolution streams through the supplied Reactor;
 only genuine EOF followed by escrow processing permits full-document comparison.
@@ -34,8 +38,9 @@ interception, released ID owners or callback-only credential access. The unused
 capture module and bounded clone helper were removed; active-state selection
 remains in designated-aliases.ts.
 
-Document projection borrows Habery and Regery directly; active-alias queries take
-Regery. Those functions must not receive AgentRuntime or start intake workers.
+Document projection borrows Habery and the alias source directly; the legacy
+active-alias query takes Regery. Those functions must not receive AgentRuntime or
+start intake workers.
 Schema pinning borrows Baser, private alias replay/lookup borrows Regery and
 artifact fetching borrows the HTTP client. None receives a root to discover those
 dependencies. Application resolution/artifact entry points select the actual state owners.
@@ -57,7 +62,9 @@ append stored witness/agent/mailbox location and role replies. Calling replyEndR
 per role repeats controller KEL. Witness recovery and explicit endpoint-role proof
 are separate evidence needs.
 
-Tufa owns dws/dkr CLI and HTTP hosting; runtime exports own resolution/generation.
+Tufa owns dws/dkr CLI; `@keri-ts/hosting` `runDidWebsHost`/`createDidWebsHandler`
+compose the artifact and resolver routes over a borrowed runtime for embedding;
+runtime exports own resolution/generation.
 Embedded Python resolver dependencies are independently pinned and imported. A KLI
 upgrade does not qualify that environment; see the [reference inventory][pins].
 

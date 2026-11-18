@@ -2,7 +2,7 @@
  * `did:keri` projection from accepted local state.
  */
 import type { Habery } from "../../app/identity/habbing.ts";
-import type { Regery } from "../../vdr/credentialing.ts";
+import type { DesignatedAliasSource } from "../webs/designated-aliases.ts";
 import { parseDidKeriIdentifier } from "../webs/dids.ts";
 import {
   type DidDocument,
@@ -20,11 +20,11 @@ export interface ResolveDidKeriResult {
 /** Project one accepted `did:keri`; callers own introductions and worker lifetimes. */
 export function resolveDidKeri(
   hby: Habery,
-  regery: Regery,
+  aliases: DesignatedAliasSource,
   did: string,
 ): ResolveDidKeriResult {
   const parsed = parseDidKeriIdentifier(did);
-  const document = generateBareDidDocument(hby, regery, parsed.canonical);
+  const document = generateBareDidDocument(hby, aliases, parsed.canonical);
   return {
     did: parsed.canonical,
     document,

@@ -8,6 +8,7 @@ import { dkrResolveCommand } from "../../../src/cli/endpoints/did.ts";
 import { ValidationError } from "../../../src/core/errors.ts";
 import { EndpointRoles } from "../../../src/core/roles.ts";
 import { resolveDidKeri } from "../../../src/did/keri/resolving.ts";
+import { designatedAliasSource } from "../../../src/did/webs/designated-aliases.ts";
 import { controllerOobiResponse, startStaticHttpHost } from "../../http-test-support.ts";
 import { testCLICommand } from "../../utils.ts";
 
@@ -41,7 +42,7 @@ Deno.test("did/keri - CLI owns signed HTTP introduction before accepted local pr
       try {
         assertEquals(accepted.db.getKever(hab.pre)?.said, hab.kever!.said);
         assertEquals(accepted.db.roobi.get(oobi)?.state, "resolved");
-        const local = resolveDidKeri(accepted, runtime.vdr!, did);
+        const local = resolveDidKeri(accepted, designatedAliasSource(runtime), did);
         assertEquals(local.document, document);
         assertEquals(local.resolution.didDocument, local.document);
       } finally {

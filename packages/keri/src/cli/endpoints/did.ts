@@ -11,6 +11,7 @@ import { ValidationError } from "../../core/errors.ts";
 import {
   bindDesignatedAliases,
   DEFAULT_DESIGNATED_ALIASES_REGISTRY_NAME,
+  designatedAliasSource,
   generateDidWebsArtifacts,
   parseDidKeriIdentifier,
   parseDidWebs,
@@ -116,10 +117,8 @@ export function* dwsGenerateCommand(args: Record<string, unknown>): Operation<vo
   yield* withAgentRuntime(
     commandArgs,
     runtimeOpenOptions(commandArgs),
-    function*({ runtime }) {
-      const rgy = runtime.vdr;
-      if (!rgy) throw new ValidationError("Legacy credential registry is unavailable in this runtime.");
-      const artifacts = generateDidWebsArtifacts(rgy, {
+    function*({ hby, runtime }) {
+      const artifacts = generateDidWebsArtifacts(hby, designatedAliasSource(runtime), {
         alias,
         did,
         metadata: commandArgs.meta ?? false,
@@ -161,10 +160,8 @@ export function* dwsResolveCommand(args: Record<string, unknown>): Operation<voi
   yield* withAgentRuntime(
     commandArgs,
     runtimeOpenOptions(commandArgs),
-    function*({ runtime }) {
-      const rgy = runtime.vdr;
-      if (!rgy) throw new ValidationError("Legacy credential registry is unavailable in this runtime.");
-      const result = yield* resolveDidWebs(rgy, runtime.reactor, runtime.http, {
+    function*({ hby, runtime }) {
+      const result = yield* resolveDidWebs(hby, designatedAliasSource(runtime), runtime.reactor, runtime.http, {
         did,
         metadata: commandArgs.meta ?? false,
         insecureHttp: commandArgs.insecureHttp ?? false,
@@ -189,8 +186,6 @@ export function* dkrResolveCommand(args: Record<string, unknown>): Operation<voi
     commandArgs,
     runtimeOpenOptions(commandArgs),
     function*({ hby, runtime }) {
-      const rgy = runtime.vdr;
-      if (!rgy) throw new ValidationError("Legacy credential registry is unavailable in this runtime.");
       for (const oobi of commandArgs.oobis) beginOobi({ oobiery: runtime.oobiery }, oobi);
       if (commandArgs.oobis.length > 0) {
         // Each wait observes its own URL's record; the jobs progress together under one set of workers.
@@ -203,7 +198,7 @@ export function* dkrResolveCommand(args: Record<string, unknown>): Operation<voi
           }
         });
       }
-      const result = resolveDidKeri(hby, rgy, did);
+      const result = resolveDidKeri(hby, designatedAliasSource(runtime), did);
       console.log(JSON.stringify(commandArgs.meta ? result.resolution : result.document, null, 2));
     },
   );

@@ -7,6 +7,7 @@ import {
   bindDesignatedAliases,
   createAgentRuntime,
   DESIGNATED_ALIASES_SCHEMA_SAID,
+  designatedAliasSource,
   generateDidWebsArtifacts,
   resolveDidWebs,
   runAgentRuntime,
@@ -106,7 +107,7 @@ Deno.test("tufa/dws - static artifacts resolve through the Tufa HTTP artifact ro
         alias: "issuer",
         dids: [did, `did:keri:${hab.pre}`],
       });
-      const artifacts = generateDidWebsArtifacts(issuerRuntime.vdr!, {
+      const artifacts = generateDidWebsArtifacts(issuerRuntime.hby, designatedAliasSource(issuerRuntime), {
         alias: "issuer",
         did,
       });
@@ -143,7 +144,8 @@ Deno.test("tufa/dws - static artifacts resolve through the Tufa HTTP artifact ro
       yield* waitForServer(port);
 
       const resolved = yield* resolveDidWebs(
-        resolverRuntime.vdr!,
+        resolverRuntime.hby,
+        designatedAliasSource(resolverRuntime),
         resolverRuntime.reactor,
         resolverRuntime.http,
         {
@@ -206,33 +208,28 @@ function* fetchJson(url: string): Operation<unknown> {
   return yield* promiseOp(response.json());
 }
 
-Deno.test("DID adapters reject absent registry before schema writes or introductions", async () => {
+Deno.test("DID adapters project and host without a legacy registry", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true });
-    let fetched = false;
     const runtime = yield* createAgentRuntime(
       hby,
       httpClient(() => {
-        fetched = true;
-        throw new Error("Registry absence must precede fetch");
+        throw new Error("Local projection needs no fetch");
       }),
       systemClock,
     );
     try {
       const hab = hby.makeHab("issuer");
       const handler = createProtocolHandler({ ...runtime, vdr: null }, { dwsDynamic: true, hostedPrefixes: [hab.pre] });
-      for (const did of [`did:keri:${hab.pre}`, `did:webs:example.com:${hab.pre}`]) {
-        const response = yield* call(() =>
-          handler(new Request(`http://example.com/1.0/identifiers/${did}?oobi=https://example.com/oobi/test`))
-        );
-        assertEquals(response.status, 404);
-        assertEquals(hby.db.oobis.cnt(), 0);
-        assertEquals(hby.db.schema.get(DESIGNATED_ALIASES_SCHEMA_SAID), null);
-        assertEquals(fetched, false);
-      }
+      const resolved = yield* call(() =>
+        handler(new Request(`http://example.com/1.0/identifiers/did:keri:${hab.pre}`))
+      );
+      assertEquals(resolved.status, 200);
+      const document = yield* call(() => resolved.json());
+      assertEquals([document.id, document.alsoKnownAs], [`did:keri:${hab.pre}`, undefined]);
       const artifact = yield* call(() => handler(new Request(`http://example.com/${hab.pre}/did.json`)));
-      assertEquals(artifact.status, 400);
-      assertEquals(hby.db.schema.get(DESIGNATED_ALIASES_SCHEMA_SAID), null);
+      assertEquals(artifact.status, 200);
+      assertEquals((yield* call(() => artifact.json())).id, `did:web:example.com:${hab.pre}`);
     } finally {
       yield* runtime.close();
       yield* hby.close(true);

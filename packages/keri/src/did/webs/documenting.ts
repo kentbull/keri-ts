@@ -10,8 +10,7 @@ import type { Habery } from "../../app/identity/habbing.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { Kever } from "../../core/kel/kever.ts";
 import { Roles } from "../../core/roles.ts";
-import type { Regery } from "../../vdr/credentialing.ts";
-import { listActiveDesignatedAliasCredentials } from "./designated-aliases.ts";
+import type { DesignatedAliasSource } from "./designated-aliases.ts";
 import { parseDid, parseDidWebs, toCanonicalDidWebs, toHostedDidWeb } from "./dids.ts";
 
 export interface DidResolutionResult {
@@ -39,11 +38,11 @@ interface Rational {
 /** Project accepted key, endpoint and credential state into a DID document or result. */
 export function generateDidDocument(
   hby: Habery,
-  regery: Regery,
+  aliases: DesignatedAliasSource,
   did: string,
   options: DidDocumentOptions = {},
 ): DidDocument | DidResolutionResult {
-  const document = generateBareDidDocument(hby, regery, did, options);
+  const document = generateBareDidDocument(hby, aliases, did, options);
   if (!options.metadata) {
     return document;
   }
@@ -56,10 +55,15 @@ export function generateDidDocument(
   };
 }
 
-/** Project accepted state into a DID document without owning intake or scheduling. */
+/**
+ * Project accepted state into a DID document without owning intake or scheduling.
+ *
+ * @param hby Borrowed accepted key and endpoint state.
+ * @param aliases DA source selected by composition; its active aliases become `alsoKnownAs`.
+ */
 export function generateBareDidDocument(
   hby: Habery,
-  regery: Regery,
+  aliases: DesignatedAliasSource,
   did: string,
   options: DidDocumentOptions = {},
 ): DidDocument {
@@ -77,14 +81,14 @@ export function generateBareDidDocument(
   const methodEntries = verificationMethods(documentDid, kever);
   methodEntries.push(...thresholdVerificationMethods(documentDid, kever, methodEntries.map((entry) => entry.id)));
   const services = serviceEntries(hby, aid);
-  const aliases = listActiveDesignatedAliasCredentials(regery, aid)
+  const alsoKnownAs = aliases.active(aid)
     .flatMap((item) => item.aliases)
     .sort();
   return pruneEmpty({
     id: documentDid,
     verificationMethod: methodEntries,
     service: services,
-    alsoKnownAs: [...new Set(aliases)],
+    alsoKnownAs: [...new Set(alsoKnownAs)],
   }) as DidDocument;
 }
 

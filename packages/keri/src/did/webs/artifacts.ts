@@ -2,14 +2,15 @@
  * Static/dynamic `did:webs` artifact generation.
  *
  * `did.json` is a hosted projection. `keri.cesr` is the replay stream a clean
- * resolver needs to rebuild the same DID document from KERI/VDR state.
+ * resolver needs to rebuild the same DID document from KERI and registry state.
+ * Designated aliases come from the supplied `DesignatedAliasSource`; neither
+ * entry point reaches into a particular registry.
  */
-import { concatBytes, Diger, Prefixer } from "cesr-ts";
+import { concatBytes } from "cesr-ts";
 import type { Hab, Habery } from "../../app/identity/habbing.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { type Role, Roles } from "../../core/roles.ts";
-import { type Regery, serializeCredential } from "../../vdr/credentialing.ts";
-import { listActiveDesignatedAliasCredentials, pinDesignatedAliasesSchema } from "./designated-aliases.ts";
+import { type DesignatedAliasSource, pinDesignatedAliasesSchema } from "./designated-aliases.ts";
 import { parseDidWebs } from "./dids.ts";
 import { generateDidDocument } from "./documenting.ts";
 
@@ -28,31 +29,50 @@ export interface GenerateDidWebsArtifactsOptions {
   readonly metadata?: boolean;
 }
 
-/** Generate both hosted artifacts for one local AID. */
+/** Options of {@link generateDidWebsCesr}. */
+export interface GenerateDidWebsCesrOptions {
+  /** Already-selected local habitat for `aid`; looked up when absent. */
+  readonly hab?: Hab;
+}
+
+interface PreparedHostedJson extends DidWebsJsonArtifact {
+  readonly hab: Hab;
+}
+
+/**
+ * Generate both hosted artifacts for one local AID.
+ *
+ * @param hby Borrowed local identities and accepted KEL/endpoint state.
+ * @param aliases DA source selected by composition; the empty source yields no `alsoKnownAs`.
+ * @param options DID to host, optional alias selection and metadata choice.
+ */
 export function generateDidWebsArtifacts(
-  rgy: Regery,
+  hby: Habery,
+  aliases: DesignatedAliasSource,
   options: GenerateDidWebsArtifactsOptions,
 ): DidWebsArtifacts {
-  const { aid, hab, didJson } = prepareHostedJson(rgy, options);
-  return { aid, didJson, keriCesr: generateDidWebsCesr(rgy, aid, { hab }) };
+  const { aid, hab, didJson } = prepareHostedJson(hby, aliases, options);
+  return { aid, didJson, keriCesr: generateDidWebsCesr(hby, aliases, aid, { hab }) };
 }
 
 /** Generate only the hosted JSON artifact; never open the CESR replay history. */
 export function generateDidWebsJson(
-  rgy: Regery,
+  hby: Habery,
+  aliases: DesignatedAliasSource,
   options: GenerateDidWebsArtifactsOptions,
 ): DidWebsJsonArtifact {
-  const { aid, didJson } = prepareHostedJson(rgy, options);
+  const { aid, didJson } = prepareHostedJson(hby, aliases, options);
   return { aid, didJson };
 }
 
 /** Preserve local-AID validation and document projection for both artifact entry points. */
 function prepareHostedJson(
-  rgy: Regery,
+  hby: Habery,
+  aliases: DesignatedAliasSource,
   options: GenerateDidWebsArtifactsOptions,
-): DidWebsJsonArtifact & { readonly hab: Hab } {
+): PreparedHostedJson {
   const parsed = parseDidWebs(options.did);
-  const hab = options.alias ? requireHab(rgy.hby, options.alias) : rgy.hby.habs.get(parsed.aid);
+  const hab = options.alias ? requireHab(hby, options.alias) : hby.habs.get(parsed.aid);
   if (!hab?.pre) {
     throw new ValidationError(`No local AID found for did:webs AID ${parsed.aid}.`);
   }
@@ -61,8 +81,8 @@ function prepareHostedJson(
       `DID ${options.did} embeds AID ${parsed.aid}, but alias ${hab.name} is ${hab.pre}.`,
     );
   }
-  pinDesignatedAliasesSchema(rgy.hby.db);
-  const document = generateDidDocument(rgy.hby, rgy, options.did, {
+  pinDesignatedAliasesSchema(hby.db);
+  const document = generateDidDocument(hby, aliases, options.did, {
     hosted: true,
     metadata: options.metadata ?? false,
   });
@@ -73,28 +93,33 @@ function prepareHostedJson(
   };
 }
 
-/** Generate the replay CESR stream for one local AID. */
+/**
+ * Generate the replay CESR stream for one local AID.
+ *
+ * Order: delegation chain, controller KEL with receipts, endpoint replies, then
+ * the DA source's registry and credential replay.
+ */
 export function generateDidWebsCesr(
-  rgy: Regery,
+  hby: Habery,
+  aliases: DesignatedAliasSource,
   aid: string,
-  options: { readonly hab?: Hab } = {},
+  options: GenerateDidWebsCesrOptions = {},
 ): Uint8Array {
-  const hab = options.hab ?? rgy.hby.habs.get(aid);
+  const hab = options.hab ?? hby.habs.get(aid);
   if (!hab?.pre) {
     throw new ValidationError(`No local AID found for ${aid}.`);
   }
-  const kever = rgy.hby.db.getKever(aid, { refresh: true });
+  const kever = hby.db.getKever(aid, { refresh: true });
   if (!kever) {
     throw new ValidationError(`No accepted key state for ${aid}.`);
   }
   const messages: Uint8Array[] = [];
   if (kever.delegated) {
-    messages.push(...rgy.hby.db.cloneDelegation(kever));
+    messages.push(...hby.db.cloneDelegation(kever));
   }
-  messages.push(...rgy.hby.db.clonePreIter(aid));
+  messages.push(...hby.db.clonePreIter(aid));
   messages.push(...endpointMessages(hab, aid));
-  const regery = rgy;
-  messages.push(...designatedAliasMessages(regery, aid));
+  messages.push(...aliases.messages(aid));
   return concatBytes(...messages.filter((message) => message.length > 0));
 }
 
@@ -123,30 +148,6 @@ function storedEndpointMessages(hab: Hab, aid: string, role: Role): Uint8Array[]
     }
     messages.push(hab.loadLocScheme(eid));
     messages.push(hab.loadEndRole(aid, eid, role));
-  }
-  return messages;
-}
-
-function designatedAliasMessages(
-  regery: Regery,
-  aid: string,
-): Uint8Array[] {
-  const reger = regery.reger;
-  const messages: Uint8Array[] = [];
-  for (const item of listActiveDesignatedAliasCredentials(regery, aid)) {
-    const creder = item.creder;
-    if (!creder.regid || !creder.said) {
-      continue;
-    }
-    messages.push(...reger.clonePreIter(creder.regid));
-    messages.push(...reger.clonePreIter(creder.said));
-    const [clone, prefixer, number, diger] = reger.cloneCred(creder.said);
-    messages.push(serializeCredential(
-      clone,
-      prefixer as Prefixer,
-      number,
-      diger as Diger,
-    ));
   }
   return messages;
 }

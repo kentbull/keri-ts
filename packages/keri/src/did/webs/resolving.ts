@@ -8,13 +8,13 @@ import type { HttpStreamResponse } from "../../app/transport/http-client.ts";
 import { TransportError } from "../../app/transport/transport-error.ts";
 
 import { call, type Operation, resource, scoped } from "effection";
+import type { Habery } from "../../app/identity/habbing.ts";
 import type { Reactor } from "../../app/protocol/reactor.ts";
 import { abortable } from "../../app/runtime/abortable.ts";
 import { collectBytes } from "../../app/transport/byte-source.ts";
 import { type HttpClient } from "../../app/transport/http-client.ts";
 import { ValidationError } from "../../core/errors.ts";
-import type { Regery } from "../../vdr/credentialing.ts";
-import { pinDesignatedAliasesSchema } from "./designated-aliases.ts";
+import { type DesignatedAliasSource, pinDesignatedAliasesSchema } from "./designated-aliases.ts";
 import { didWebsArtifactUrls, normalizeHostedDidDocument, parseDidWebs } from "./dids.ts";
 import {
   type DidDocument,
@@ -38,32 +38,36 @@ export interface ResolveDidWebsResult {
 /**
  * Resolve one `did:webs` by fetching and verifying hosted artifacts.
  *
- * @param rgy Borrowed registry owner used to regenerate DID state.
+ * @param hby Borrowed accepted key and endpoint state the stream is processed into.
+ * @param aliases DA source over the registry the stream's credentials are processed into.
  * @param reactor Borrowed ingress owner for fetched KERI/VDR artifacts.
  * @param http Borrowed HTTP implementation selected by composition.
  * @param options DID, resolution metadata and HTTP preference choices.
  * @returns DID document verified against accepted artifact-derived state, plus resolution metadata.
  */
 export function resolveDidWebs(
-  rgy: Regery,
+  hby: Habery,
+  aliases: DesignatedAliasSource,
   reactor: Reactor,
   http: HttpClient,
   options: ResolveDidWebsOptions,
 ): Operation<ResolveDidWebsResult> {
-  return call(() => resolveArtifacts(rgy, reactor, http, options));
+  return call(() => resolveArtifacts(hby, aliases, reactor, http, options));
 }
 
 /**
  * Keep finite JSON ownership local even when a long-lived caller resolves multiple DIDs.
  *
- * @param rgy Borrowed registry owner used to regenerate DID state.
+ * @param hby Borrowed accepted key and endpoint state the stream is processed into.
+ * @param aliases DA source over the registry the stream's credentials are processed into.
  * @param reactor Borrowed ingress owner for fetched KERI/VDR artifacts.
  * @param http Borrowed HTTP implementation selected by composition.
  * @param options DID, resolution metadata and HTTP preference choices.
  * @returns DID document verified against accepted artifact-derived state, plus resolution metadata.
  */
 function* resolveArtifacts(
-  rgy: Regery,
+  hby: Habery,
+  aliases: DesignatedAliasSource,
   reactor: Reactor,
   http: HttpClient,
   options: ResolveDidWebsOptions,
@@ -71,7 +75,7 @@ function* resolveArtifacts(
   const parsed = parseDidWebs(options.did);
   const urls = didWebsArtifactUrls(parsed, { scheme: "https" });
   const fallbackUrls = didWebsArtifactUrls(parsed, { scheme: "http" });
-  pinDesignatedAliasesSchema(rgy.hby.db);
+  pinDesignatedAliasesSchema(hby.db);
   const preferHttp = options.insecureHttp ?? false;
   yield* call(function*() {
     const response = yield* artifactResponse(http, urls.keriCesr, fallbackUrls.keriCesr, preferHttp);
@@ -81,7 +85,7 @@ function* resolveArtifacts(
   yield* reactor.protocol.processEscrowsOnce();
   // Preserve the second convergence turn previously run after settleRuntimeIngress's own pass.
   yield* reactor.protocol.processEscrowsOnce();
-  const expected = generateBareDidDocument(rgy.hby, rgy, parsed.canonical);
+  const expected = generateBareDidDocument(hby, aliases, parsed.canonical);
   const bytes = yield* call(function*() {
     const response = yield* artifactResponse(http, urls.didJson, fallbackUrls.didJson, preferHttp);
     return yield* abortable((signal) => collectBytes(response.body(signal)));
