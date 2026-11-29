@@ -1,6 +1,6 @@
 /**
- * Read a group's completed credential disclosures and presentation threads back out of the runtime's stores, as CESR
- * a fresh store can take.
+ * Read a group's completed credential disclosures, and any AID's Apply threads, back out of the runtime's stores,
+ * as CESR a fresh store can take.
  *
  * A host that serves a group member (for example a custodian holding a weight-0 co-member) answers a wiped
  * co-member's request for the group's credentials and presentation history with these reads, inside its own
@@ -10,16 +10,26 @@
  *
  * KERIpy's late-joiner refill sends KELs, schemas, the registry TEL and then the credential. Here the credential
  * travels inside its Grant, so a disclosure is replayed as KELs, TELs, the Grant and its Admit; workflow wrappers
- * (`/multisig/*`) stay out, as in KERIpy. A presentation thread is the same kind of replay: the accepted exchanges
- * of one conversation, behind the KELs and TELs their nests name.
+ * (`/multisig/*`) stay out, as in KERIpy. An Apply thread is the same kind of replay: the accepted exchanges of one
+ * conversation, behind the KELs and TELs their nests name.
  */
-import { collectPayload, concatBytes, Counter, framePayload, SerderACDC, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
+import {
+  type CesrFrame,
+  collectPayload,
+  concatBytes,
+  Counter,
+  framePayload,
+  SerderACDC,
+  type SerderKERI,
+  Vrsn_2_0,
+} from "cesr-ts";
 import { call, type Operation } from "effection";
 import { ValidationError } from "../../core/errors.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import type { IpexDiscloser } from "./ipex-discloser.ts";
+import { IPEX_APPLY_ROUTE, isIpexRoute } from "./ipexing.ts";
 
 /** Which side of a disclosure the group is on. */
 export type DisclosureRole = "issuer" | "holder";
@@ -133,7 +143,7 @@ export function* exportDisclosureStream(discloser: IpexDiscloser, hab: Hab, gran
   return yield* exchangeStream(discloser, [hab.pre, disclosure.grant.pre!, admit.pre!], [grant, admit.said!]);
 }
 
-/** One accepted exchange of a presentation thread. */
+/** One accepted exchange of an Apply thread. */
 export interface ThreadExchange {
   /** SAID of the accepted exchange. */
   said: string;
@@ -143,70 +153,105 @@ export interface ThreadExchange {
   sender: string;
 }
 
-/** A verifier's request the group answered, with every accepted exchange that followed. */
-export interface PresentationThread {
-  /** SAID of the accepted v2 `/ipex/apply` addressed to the group; also the thread's exchange id. */
+/** A verifier's request an AID answered, with every accepted exchange that followed. */
+export interface ApplyThread {
+  /** SAID of the accepted v2 `/ipex/apply` addressed to the presenter; also the thread's exchange id. */
   apply: string;
   /** The AID that sent the Apply. */
   verifier: string;
   /**
    * The thread's accepted exchanges in conversation order, the Apply first; each later one answers the one before
-   * it. At least two: the Apply and the group's answer.
+   * it. At least two: the Apply and the presenter's answer.
    */
   exchanges: ThreadExchange[];
 }
 
 /**
- * Resolve `apply` to its thread, or null. The body in `exns.` has this SAID, is a v2 `/ipex/apply` with a string
- * `ri`, and is accepted. The walk follows `erpy.` (one answer per prior) while the answer is an accepted v2
- * `/ipex/*` exchange whose prior is the one before it; a seen-set guards against a cycle. A thread counts from the
- * presenter's answer on (an Offer, or a Spurn of the Apply) and needs no Admit, so a presentation the verifier never
- * admitted, a revoked credential's for example, ends at its Grant. An exchange still in escrow is not part of it.
+ * The stored body of `said` when it is an accepted v2 IPEX exchange, or null. The body must be stored under its own
+ * SAID, and an exchange still in escrow does not count.
  */
-function thread(hby: Habery, exc: Exchanger, apply: string): PresentationThread | null {
-  const db = hby.db, head = db.exns.get([apply]);
-  if (
-    !head || head.said !== apply || head.route !== "/ipex/apply" || head.pvrsn.major !== 2
-    || typeof head.sad!.ri !== "string" || !exc.complete(apply)
-  ) return null;
-  const exchanges: ThreadExchange[] = [{ said: apply, route: head.route, sender: head.pre! }];
-  const seen = new Set([apply]);
-  for (let prior = apply;;) {
-    const said = db.erpy.get([prior])?.qb64, next = said ? db.exns.get([said]) : null;
-    if (
-      !said || !next || seen.has(said) || next.said !== said || next.pvrsn.major !== 2
-      || !next.route?.startsWith("/ipex/") || next.sad!.p !== prior || !exc.complete(said)
-    ) break;
-    seen.add(said);
-    exchanges.push({ said, route: next.route, sender: next.pre! });
-    prior = said;
+function acceptedIpexExchange(hby: Habery, exc: Exchanger, said: string): SerderKERI | null {
+  const body = hby.db.exns.get([said]);
+  if (!body) return null;
+  const storedUnderItsSaid = body.said === said;
+  const isVersion2 = body.pvrsn.major === 2;
+  const isIpex = isIpexRoute(body.route);
+  const isAccepted = exc.complete(said);
+  return storedUnderItsSaid && isVersion2 && isIpex && isAccepted ? body : null;
+}
+
+/** The accepted v2 `/ipex/apply` stored under `said`, when it names its recipient (`ri`); otherwise null. */
+function acceptedApply(hby: Habery, exc: Exchanger, said: string): SerderKERI | null {
+  const body = acceptedIpexExchange(hby, exc, said);
+  if (!body) return null;
+  const isApply = body.route === IPEX_APPLY_ROUTE;
+  const namesRecipient = typeof body.sad!.ri === "string";
+  return isApply && namesRecipient ? body : null;
+}
+
+/**
+ * The accepted IPEX exchange that answers `prior`, or null when it has none. `erpy.` records at most one answer per
+ * prior; the answer must also name `prior` as its own prior (`p`).
+ */
+function acceptedAnswer(hby: Habery, exc: Exchanger, prior: string): SerderKERI | null {
+  const answerSaid = hby.db.erpy.get([prior])?.qb64;
+  if (!answerSaid) return null;
+  const answer = acceptedIpexExchange(hby, exc, answerSaid);
+  if (!answer) return null;
+  const answersPrior = answer.sad!.p === prior;
+  return answersPrior ? answer : null;
+}
+
+/** The thread row for one accepted exchange. */
+function threadExchange(body: SerderKERI): ThreadExchange {
+  return { said: body.said!, route: body.route!, sender: body.pre! };
+}
+
+/**
+ * Resolve `apply` to its thread, or null. The thread starts at an accepted v2 Apply (see `acceptedApply`) and follows
+ * each accepted answer in turn (see `acceptedAnswer`). The chain cannot cycle: each answer's SAID covers the prior
+ * it names. A thread counts once the Apply's recipient answered it (an Offer, or a Spurn of the Apply) and needs no
+ * Admit, so a presentation the verifier never admitted, a revoked credential's for example, ends at its Grant.
+ */
+function applyThread(hby: Habery, exc: Exchanger, apply: string): ApplyThread | null {
+  const head = acceptedApply(hby, exc, apply);
+  if (!head) return null;
+  const firstAnswer = acceptedAnswer(hby, exc, apply);
+  if (!firstAnswer) return null;
+  const recipientAnswered = firstAnswer.pre === head.sad!.ri;
+  if (!recipientAnswered) return null;
+  const exchanges = [threadExchange(head)];
+  let answer: SerderKERI | null = firstAnswer;
+  while (answer) {
+    exchanges.push(threadExchange(answer));
+    answer = acceptedAnswer(hby, exc, answer.said!);
   }
-  if (exchanges.length < 2 || exchanges[1].sender !== head.sad!.ri) return null;
   return { apply, verifier: head.pre!, exchanges };
 }
 
 /**
- * The group's presentation threads, in `exns.` key order (by Apply SAID): every accepted v2 `/ipex/apply` addressed
- * to `group` that the group answered, with the exchanges that followed (see `thread`). A plain read over `exns.` and
- * `erpy.`: no writes, no network, no signing. Any member of the group lists the same rows whatever its weight, once
- * it has accepted the messages.
+ * The Apply threads of `aid`, in `exns.` key order (by Apply SAID): every accepted v2 `/ipex/apply` addressed to
+ * `aid` that `aid` answered, with the exchanges that followed (see `applyThread`). `aid` may be a single-signature
+ * AID or a group; for a group, any member lists the same rows whatever its weight, once it has accepted the
+ * messages. A plain read over `exns.` and `erpy.`: no writes, no network, no signing.
  *
- * Not listed: an unanswered Apply (`pendingApplies` lists it), a presentation the group opened itself with no Apply,
+ * Not listed: an unanswered Apply (`pendingApplies` lists it), a presentation `aid` opened itself with no Apply,
  * and anything in {@link listGroupDisclosures}.
  */
-export function listPresentationThreads(hby: Habery, exc: Exchanger, group: string): PresentationThread[] {
-  const found: PresentationThread[] = [];
-  for (const [, body] of hby.db.exns.getTopItemIter()) {
-    if (body.route !== "/ipex/apply" || body.sad?.ri !== group) continue;
-    const read = thread(hby, exc, body.said!);
-    if (read) found.push(read);
+export function listApplyThreads(hby: Habery, exc: Exchanger, aid: string): ApplyThread[] {
+  const found: ApplyThread[] = [];
+  for (const [[said], body] of hby.db.exns.getTopItemIter()) {
+    const addressedToAid = body.sad?.ri === aid;
+    if (!addressedToAid) continue;
+    const thread = applyThread(hby, exc, said);
+    if (thread) found.push(thread);
   }
   return found;
 }
 
 /**
- * One dependency-ordered CESR stream for the presentation thread opened by `apply`, which a receiver with an empty
- * store can process front to back: (1) the KELs of `hab`, the verifier, the presenter and every identifier the
+ * One dependency-ordered CESR stream for the Apply thread opened by `apply`, which a receiver with an empty store
+ * can process front to back: (1) the KELs of `hab`, the verifier, the presenter and every identifier the
  * carried ACDC nodes name, each after its delegation ancestry; (2) the accepted TEL of every registry those nodes
  * name; (3) each exchange of the thread in order, as accepted, with its nests.
  *
@@ -219,11 +264,13 @@ export function listPresentationThreads(hby: Habery, exc: Exchanger, group: stri
  * (keri-ts#1061), and the importer verifies each exchange against its own stores, so a Grant of a credential the
  * issuer has since revoked is accepted only if its proofs still match an accepted registry update there.
  */
-export function* exportPresentationThread(discloser: IpexDiscloser, hab: Hab, apply: string): Operation<Uint8Array> {
-  const read = thread(discloser.hby, discloser.exc, apply);
-  if (!read) throw new ValidationError(`Apply ${apply} is not an accepted Apply that the group answered.`);
-  const parties = [hab.pre!, ...new Set(read.exchanges.map((exchange) => exchange.sender))];
-  return yield* exchangeStream(discloser, parties, read.exchanges.map((exchange) => exchange.said));
+export function* exportApplyThread(discloser: IpexDiscloser, hab: Hab, apply: string): Operation<Uint8Array> {
+  const thread = applyThread(discloser.hby, discloser.exc, apply);
+  if (!thread) throw new ValidationError(`Apply ${apply} is not an accepted Apply that its recipient answered.`);
+  const senders = new Set(thread.exchanges.map((exchange) => exchange.sender));
+  const parties = [hab.pre, ...senders];
+  const saids = thread.exchanges.map((exchange) => exchange.said);
+  return yield* exchangeStream(discloser, parties, saids);
 }
 
 /**
@@ -235,17 +282,28 @@ function* exchangeStream(
   parties: readonly string[],
   saids: readonly string[],
 ): Operation<Uint8Array> {
-  const db = discloser.hby.db, exc = discloser.exc;
-  const nests = saids.flatMap((said) => loadNests(db, said));
-  const raw = concatBytes(
-    Counter.makeGVC(Vrsn_2_0),
-    ...yield* call(() => Promise.all(nests.map((nest) => collectPayload(framePayload(nest))))),
-  );
-  const support = discloser.proofSupportFor(raw, parties);
-  const exchanges = yield* call(async () => {
-    const chunks: Uint8Array[] = [];
-    for (const said of saids) for await (const chunk of exc.replay(said)) chunks.push(chunk);
-    return chunks;
-  });
+  const nests = saids.flatMap((said) => loadNests(discloser.hby.db, said));
+  const nestStream = yield* nestedNodes(nests);
+  const support = discloser.proofSupportFor(nestStream, parties);
+  const exchanges = yield* call(() => replayed(discloser.exc, saids));
   return concatBytes(support, ...exchanges);
+}
+
+/**
+ * The nested ACDC nodes as one v2 CESR stream, for proof-support selection. An exchange set with no nest at all (an
+ * Apply answered with a Spurn) yields an empty stream: a lone genus-version counter does not parse.
+ */
+function* nestedNodes(nests: readonly CesrFrame[]): Operation<Uint8Array> {
+  if (nests.length === 0) return new Uint8Array();
+  const frames = yield* call(() => Promise.all(nests.map((nest) => collectPayload(framePayload(nest)))));
+  return concatBytes(Counter.makeGVC(Vrsn_2_0), ...frames);
+}
+
+/** Each exchange in `saids`, in order, re-encoded from its accepted record by `Exchanger.replay`. */
+async function replayed(exc: Exchanger, saids: readonly string[]): Promise<Uint8Array[]> {
+  const chunks: Uint8Array[] = [];
+  for (const said of saids) {
+    for await (const chunk of exc.replay(said)) chunks.push(chunk);
+  }
+  return chunks;
 }

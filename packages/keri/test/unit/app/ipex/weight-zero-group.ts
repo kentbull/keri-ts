@@ -29,7 +29,7 @@ import type { RegBaser } from "../../../../src/acdc/regbasing.ts";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import { exportDisclosureStream, exportPresentationThread } from "../../../../src/app/ipex/disclosure-replaying.ts";
+import { exportApplyThread, exportDisclosureStream } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   groupIpexProposals,
   groupIpexStatus,
@@ -214,7 +214,7 @@ export function* weightZeroGroup(nonTransferableEdge: boolean): Operation<Weight
   assertEquals(creations[0].serder.ked!.kt, ["1", "0"]);
   assertEquals(creations[0].serder.ked!.n, creations[1].serder.ked!.n, "one next-key commitment, the custodian's");
   assertEquals((creations[0].serder.ked!.n as string[]).length, 1);
-  // The edge member's signature alone incepts the group, everywhere.
+  // The edge member's signature alone incepts the group, untilAllAccept.
   const inception = parseBytes(messagize(creations[0].serder, { sigers: creations[0].sigers, gvrsn: Vrsn_2_0 }))[0];
   for (const side of sides) {
     yield* dispatchEnvelope(envelopeFromFrame(inception, true), side.hby.rvy, side.hby.kevery);
@@ -287,6 +287,28 @@ export function* weightZeroGroup(nonTransferableEdge: boolean): Operation<Weight
   return { sides, issuer, edge, custodian, group, edgeKeys, coordinator, arrivals, hosts };
 }
 
+/** A registry author for the issuer's registries; its witness-free receiptor leaves nothing to wait for. */
+export function issuerAuthor(g: WeightZeroGroup): RegistryAuthor {
+  const noWitnesses = { hby: g.issuer.hby, *receipt(): Operation<void> {} } as unknown as Receiptor;
+  return new RegistryAuthor(g.issuer.runtime.acdc!, noWitnesses);
+}
+
+/** The issuer revokes `granted.credential`; the custodian learns the key event and the registry update. */
+export function* issuerRevokes(g: WeightZeroGroup, granted: Granted): Operation<void> {
+  const { issuer, custodian } = g;
+  const author = issuerAuthor(g);
+  const sn = issuer.hab.kever!.sn + 1;
+  const revoked = yield* author.update(
+    author.registry("issued", issuer.hab.pre!),
+    granted.credential,
+    "revoked",
+    { public: true },
+  );
+  yield* shareKel(issuer.hby, issuer.hab.pre!, [custodian], sn);
+  yield* custodian.runtime.reactor.processBytes(issuer.runtime.acdc!.store.cloneTel(granted.regk));
+  assertEquals(custodian.runtime.acdc!.store.headEvent(granted.regk)?.said, revoked.said);
+}
+
 /**
  * The issuer grants a credential to the group; the edge member alone consents to DH and admits it, and the weight-0
  * custodian's runtime follows the final proof without being asked. Asserts (a) the edge member sends the custodian the
@@ -296,8 +318,7 @@ export function* weightZeroGroup(nonTransferableEdge: boolean): Operation<Weight
  */
 export function* grantToGroup(g: WeightZeroGroup, steps: GrantSteps = {}): Operation<Granted> {
   const { issuer, edge, custodian, group, coordinator, arrivals } = g;
-  const stub = { hby: issuer.hby, *receipt(): Operation<void> {} } as unknown as Receiptor;
-  const author = new RegistryAuthor(issuer.runtime.acdc!, stub);
+  const author = issuerAuthor(g);
   yield* author.incept("issued", issuer.hab.pre!);
   const registry = author.registry("issued", issuer.hab.pre!);
   const credential = author.create(registry, { issuee: group, attribute: { name: "Ada" } });
@@ -475,8 +496,8 @@ export interface Presented {
   grant: string;
 }
 
-/** The deps `side` presents or applies with; `views` is the wallet that holds the group's admission, if any. */
-function presenting(side: Side, views?: Wallet): PresentationDeps {
+/** The deps `side` presents or applies with; `wallet` is the wallet that holds the group's admission, if any. */
+function presentationDeps(side: Side, wallet?: Wallet): PresentationDeps {
   const { runtime } = side;
   return {
     hby: side.hby,
@@ -487,7 +508,7 @@ function presenting(side: Side, views?: Wallet): PresentationDeps {
     protocol: runtime.protocol,
     delivery: posterDelivery(runtime.postman),
     clock: runtime.clock,
-    views,
+    views: wallet,
   };
 }
 
@@ -497,10 +518,12 @@ function presenting(side: Side, views?: Wallet): PresentationDeps {
  */
 export function* issuerApplies(g: WeightZeroGroup, credential: SerderACDC): Operation<string> {
   const { issuer, edge, custodian, group } = g;
-  const prepared = yield* preparePresentation(presenting(issuer), {
+  const schemaDocument = credential.schema as { $id: string };
+  const schemaSaid = schemaDocument.$id;
+  const prepared = yield* preparePresentation(presentationDeps(issuer), {
     verb: "apply",
     hab: issuer.hab,
-    options: { recipient: group, message: "Apply", plan: [[(credential.schema as { $id: string }).$id, "/", []]] },
+    options: { recipient: group, message: "Apply", plan: [[schemaSaid, "/", []]] },
   });
   const apply = prepared.exn.said!;
   for (const side of [edge, custodian]) {
@@ -517,7 +540,8 @@ export function* issuerApplies(g: WeightZeroGroup, credential: SerderACDC): Oper
  * every exchange.
  */
 export function* presentToIssuer(g: WeightZeroGroup, granted: Granted): Operation<Presented> {
-  const { issuer, edge, custodian } = g, sides = [issuer, edge, custodian];
+  const { issuer, edge, custodian } = g;
+  const sides = [issuer, edge, custodian];
   const apply = yield* issuerApplies(g, granted.credential);
   const walletDb = yield* createWalletBaser({ name: crypto.randomUUID(), temp: true });
   yield* ensure(() => walletDb.close(true));
@@ -528,38 +552,41 @@ export function* presentToIssuer(g: WeightZeroGroup, granted: Granted): Operatio
     db: walletDb,
   });
   yield* call(() => wallet.recordAdmission(granted.grant, granted.admit, { consent: true }));
-  const deps = presenting(edge, wallet), ops = edge.runtime.operations!.groupIpex;
+  const deps = presentationDeps(edge, wallet);
+  const ops = edge.runtime.operations!.groupIpex;
   const selection = { fromGrant: granted.grant, presenterAuthorized: true };
-  const everywhere = (said: string, what: string) =>
-    until(() => sides.every((side) => side.runtime.exc.complete(said)), `${what} at every party`);
+  const acceptedByAll = (said: string) => sides.every((side) => side.runtime.exc.complete(said));
+  const untilAllAccept = (said: string, what: string) => until(() => acceptedByAll(said), `${what} at every party`);
 
-  const offer = (yield* proposeGroupNegotiation(deps, ops, {
+  const offered = yield* proposeGroupNegotiation(deps, ops, {
     verb: "offer",
     hab: edge.hab,
     selection,
     options: { recipient: issuer.hab.pre!, message: "Offer", priorSaid: apply },
-  })).said;
-  yield* everywhere(offer, "the Offer");
+  });
+  const offer = offered.said;
+  yield* untilAllAccept(offer, "the Offer");
 
-  const agreed = yield* preparePresentation(presenting(issuer), {
+  const agreed = yield* preparePresentation(presentationDeps(issuer), {
     verb: "agree",
     hab: issuer.hab,
     priorSaid: offer,
   });
   const agree = agreed.exn.said!;
   for (const side of [edge, custodian]) yield* side.runtime.reactor.processBytes(agreed.wire);
-  yield* everywhere(agree, "the Agree");
+  yield* untilAllAccept(agree, "the Agree");
 
-  const grant = (yield* proposeGroupPresentation(deps, ops, {
+  const presented = yield* proposeGroupPresentation(deps, ops, {
     hab: edge.hab,
     selection,
     options: { recipient: issuer.hab.pre!, message: "Presentation", priorSaid: agree },
-  })).said;
-  yield* everywhere(grant, "the presentation Grant");
+  });
+  const grant = presented.said;
+  yield* untilAllAccept(grant, "the presentation Grant");
   return { apply, offer, agree, grant };
 }
 
-/** The exported replay of the presentation thread opened by `apply` from `side`'s store, as `hab`. */
-export function* exportedThread(side: Side, hab: Hab, apply: string): Operation<Uint8Array> {
-  return yield* exportPresentationThread(side.runtime.operations!.issuance.discloser, hab, apply);
+/** The exported replay of the Apply thread opened by `apply` from `side`'s store, as `hab`. */
+export function* exportedApplyThread(side: Side, hab: Hab, apply: string): Operation<Uint8Array> {
+  return yield* exportApplyThread(side.runtime.operations!.issuance.discloser, hab, apply);
 }

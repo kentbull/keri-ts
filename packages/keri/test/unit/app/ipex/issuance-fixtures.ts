@@ -2,8 +2,9 @@
  * Two-party fixtures for issuance operations: independent Haberys and registries joined by an in-process
  * delivery that hands bytes to the destination's reactor. No network, mailbox or witness is involved.
  */
-import type { SerderACDC } from "cesr-ts";
+import { parseBytes, type SerderACDC } from "cesr-ts";
 import { ensure } from "effection";
+import { assert } from "jsr:@std/assert";
 import { type Operation } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { MemoryDerivedUpdateStore } from "../../../../src/acdc/custody.ts";
@@ -20,6 +21,7 @@ import type { RuntimeClock } from "../../../../src/app/runtime/runtime-clock.ts"
 import type { ChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import type { Receiptor } from "../../../../src/app/witness/receipting.ts";
+import { ValidationError } from "../../../../src/core/errors.ts";
 import type { KramConfig } from "../../../../src/core/mailbox/kraming.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { timestampMicros } from "../../../../src/time/mod.ts";
@@ -224,4 +226,20 @@ export function deadlineOf(party: Party, grant: string): string {
 /** A clock skew that has just passed the Grant's original exchange deadline. */
 export function pastDeadline(party: Party, grant: string): number {
   return Number(timestampMicros(deadlineOf(party, grant))! / 1000n) - Date.now() + 1;
+}
+
+/** Assert that an operation refuses with a ValidationError containing `message`. */
+export function* refuses(op: () => Operation<unknown>, message: string): Operation<void> {
+  try {
+    yield* op();
+  } catch (error) {
+    assert(error instanceof ValidationError && error.message.includes(message), String(error));
+    return;
+  }
+  throw new Error(`expected refusal: ${message}`);
+}
+
+/** The SAIDs of the messages in `stream`, in order. */
+export function saidsOf(stream: Uint8Array): (string | null)[] {
+  return parseBytes(stream).map((frame) => frame.body.said);
 }

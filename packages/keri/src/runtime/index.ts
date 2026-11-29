@@ -270,13 +270,13 @@ export {
   Organizer,
 } from "../app/identity/organizing.ts";
 export {
+  type ApplyThread,
   type DisclosureRole,
+  exportApplyThread,
   exportDisclosureStream,
-  exportPresentationThread,
   type GroupDisclosure,
+  listApplyThreads,
   listGroupDisclosures,
-  listPresentationThreads,
-  type PresentationThread,
   type ThreadExchange,
 } from "../app/ipex/disclosure-replaying.ts";
 export { IpexAdmitter, type PreparedAdmit } from "../app/ipex/ipex-admitting.ts";

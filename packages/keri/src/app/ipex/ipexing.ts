@@ -39,6 +39,13 @@ export const IPEX_ROUTES = [
 ] as const;
 
 export type IpexRoute = typeof IPEX_ROUTES[number];
+
+const IPEX_ROUTE_SET: ReadonlySet<string> = new Set(IPEX_ROUTES);
+
+/** Whether `route` is one of the six IPEX routes. */
+export function isIpexRoute(route: string | null | undefined): route is IpexRoute {
+  return route !== null && route !== undefined && IPEX_ROUTE_SET.has(route);
+}
 export type { IpexVerb } from "../../core/exchange/protocol-exchanging.ts";
 
 /** Previous-route policy from KERIpy `PreviousRoutes`. */
