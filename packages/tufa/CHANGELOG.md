@@ -1,5 +1,17 @@
 # @keri-ts/tufa
 
+## 2.2.10
+
+### Patch Changes
+
+- Updated dependencies [608da49]
+  - keri-ts@2.2.10
+  - @keri-ts/hosting@2.2.10
+  - @keri-ts/observer@2.2.8
+  - @keri-ts/registrar@2.2.8
+  - @keri-ts/verifier@2.2.8
+  - @keri-ts/wallet@2.2.10
+
 ## 2.2.9
 
 ### Patch Changes
