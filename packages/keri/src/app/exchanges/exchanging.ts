@@ -730,8 +730,10 @@ export class Exchanger {
       ...(handler?.acceptsSscs && approved?.sscs.length ? { sscs: approved.sscs } : {}),
     };
     if (approved && handler?.verify) {
+      // Retained history is verified as of its own proofs, as `verifyAccepted` does; network intake never sets it.
       const verified = handler.verify({
         ...handling,
+        historical: retained,
         ...(handler.acceptsEvidence ? { evidence: approved.supplemental } : {}),
       });
       if (verified === false) {

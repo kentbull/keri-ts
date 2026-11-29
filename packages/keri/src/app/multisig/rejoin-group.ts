@@ -17,7 +17,8 @@
  * - Remote outcomes are returned (`RejoinResult`); only programmer misuse throws. A result other than
  *   `joined` writes no habitat record; key state the OOBI taught stays, as for any resolution.
  * - Only the record is rebuilt. Credentials, registry state and exchanges the store held come back by
- *   replay from a co-member (`listGroupDisclosures`, `exportDisclosureStream`, `importCredentialStream`); this call
+ *   replay from a co-member (`listGroupDisclosures`, `exportDisclosureStream`, `listPresentationThreads`,
+ *   `exportPresentationThread`, `importCredentialStream`); this call
  *   does not request it. `written: true` on the result says such a refill is due.
  * - Dependencies are declared collaborators (ADR-0013); an `AgentRuntime` fits.
  */

@@ -8,6 +8,8 @@
  * edge store from the custodian.
  */
 import { createProtocolHandler } from "@keri-ts/hosting";
+import { Wallet } from "@keri-ts/wallet";
+import { createWalletBaser } from "@keri-ts/wallet/lmdb";
 import {
   Diger,
   MtrDex,
@@ -27,7 +29,7 @@ import type { RegBaser } from "../../../../src/acdc/regbasing.ts";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import { exportDisclosureStream } from "../../../../src/app/ipex/disclosure-replaying.ts";
+import { exportDisclosureStream, exportPresentationThread } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   groupIpexProposals,
   groupIpexStatus,
@@ -38,14 +40,21 @@ import { approveGroupIssuanceExchange } from "../../../../src/app/ipex/group-iss
 import {
   type IssuanceStatus,
   issuanceStatus,
+  posterDelivery,
   proposeIssuance,
   waitForIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
+import {
+  preparePresentation,
+  type PresentationDeps,
+  proposeGroupNegotiation,
+  proposeGroupPresentation,
+} from "../../../../src/app/ipex/presenting.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { type AgentRuntime, createAgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
-import type { Receiptor } from "../../../../src/app/witness/receipting.ts";
+import { Receiptor } from "../../../../src/app/witness/receipting.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { incept, interact, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
@@ -456,4 +465,101 @@ export function* receives(g: WeightZeroGroup, granted: Granted, stream: Uint8Arr
 /** The exported replay of `grant` from `side`'s store, as `hab`. */
 export function* exported(side: Side, hab: Hab, grant: string): Operation<Uint8Array> {
   return yield* exportDisclosureStream(side.runtime.operations!.issuance.discloser, hab, grant);
+}
+
+/** The four exchanges of a presentation the verifier never admitted. */
+export interface Presented {
+  apply: string;
+  offer: string;
+  agree: string;
+  grant: string;
+}
+
+/** The deps `side` presents or applies with; `views` is the wallet that holds the group's admission, if any. */
+function presenting(side: Side, views?: Wallet): PresentationDeps {
+  const { runtime } = side;
+  return {
+    hby: side.hby,
+    rgy: runtime.acdc!,
+    exc: runtime.exc,
+    receiptor: new Receiptor(side.hby, runtime.protocol, runtime.http, runtime.clock),
+    reactor: runtime.reactor,
+    protocol: runtime.protocol,
+    delivery: posterDelivery(runtime.postman),
+    clock: runtime.clock,
+    views,
+  };
+}
+
+/**
+ * The issuer, acting as verifier, sends the group a v2 Apply naming the schema of `credential`; the edge member and the
+ * custodian accept it.
+ */
+export function* issuerApplies(g: WeightZeroGroup, credential: SerderACDC): Operation<string> {
+  const { issuer, edge, custodian, group } = g;
+  const prepared = yield* preparePresentation(presenting(issuer), {
+    verb: "apply",
+    hab: issuer.hab,
+    options: { recipient: group, message: "Apply", plan: [[(credential.schema as { $id: string }).$id, "/", []]] },
+  });
+  const apply = prepared.exn.said!;
+  for (const side of [edge, custodian]) {
+    yield* side.runtime.reactor.processBytes(prepared.wire);
+    yield* until(() => side.runtime.exc.complete(apply), `${side.name} to accept the Apply`);
+  }
+  return apply;
+}
+
+/**
+ * The issuer applies for the credential it granted; the group offers it on the edge member's signature alone, the
+ * issuer agrees, and the group grants it. Stops at the Grant: there is no Unblind and no Admit, which is the shape of
+ * a presentation the verifier never admitted. Waits until the edge member, the custodian and the issuer each hold
+ * every exchange.
+ */
+export function* presentToIssuer(g: WeightZeroGroup, granted: Granted): Operation<Presented> {
+  const { issuer, edge, custodian } = g, sides = [issuer, edge, custodian];
+  const apply = yield* issuerApplies(g, granted.credential);
+  const walletDb = yield* createWalletBaser({ name: crypto.randomUUID(), temp: true });
+  yield* ensure(() => walletDb.close(true));
+  const wallet = new Wallet({
+    hby: edge.hby,
+    registry: edge.runtime.acdc!.store,
+    exc: edge.runtime.exc,
+    db: walletDb,
+  });
+  yield* call(() => wallet.recordAdmission(granted.grant, granted.admit, { consent: true }));
+  const deps = presenting(edge, wallet), ops = edge.runtime.operations!.groupIpex;
+  const selection = { fromGrant: granted.grant, presenterAuthorized: true };
+  const everywhere = (said: string, what: string) =>
+    until(() => sides.every((side) => side.runtime.exc.complete(said)), `${what} at every party`);
+
+  const offer = (yield* proposeGroupNegotiation(deps, ops, {
+    verb: "offer",
+    hab: edge.hab,
+    selection,
+    options: { recipient: issuer.hab.pre!, message: "Offer", priorSaid: apply },
+  })).said;
+  yield* everywhere(offer, "the Offer");
+
+  const agreed = yield* preparePresentation(presenting(issuer), {
+    verb: "agree",
+    hab: issuer.hab,
+    priorSaid: offer,
+  });
+  const agree = agreed.exn.said!;
+  for (const side of [edge, custodian]) yield* side.runtime.reactor.processBytes(agreed.wire);
+  yield* everywhere(agree, "the Agree");
+
+  const grant = (yield* proposeGroupPresentation(deps, ops, {
+    hab: edge.hab,
+    selection,
+    options: { recipient: issuer.hab.pre!, message: "Presentation", priorSaid: agree },
+  })).said;
+  yield* everywhere(grant, "the presentation Grant");
+  return { apply, offer, agree, grant };
+}
+
+/** The exported replay of the presentation thread opened by `apply` from `side`'s store, as `hab`. */
+export function* exportedThread(side: Side, hab: Hab, apply: string): Operation<Uint8Array> {
+  return yield* exportPresentationThread(side.runtime.operations!.issuance.discloser, hab, apply);
 }

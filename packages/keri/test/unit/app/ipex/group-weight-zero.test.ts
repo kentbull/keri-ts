@@ -21,9 +21,10 @@
  * intake refuses it.
  */
 import { createProtocolHandler } from "@keri-ts/hosting";
-import { parseBytes, type Siger, Vrsn_2_0 } from "cesr-ts";
+import { collectPayload, concatBytes, framePayload, parseBytes, type Siger, Vrsn_2_0 } from "cesr-ts";
 import { call, ensure, type Operation, run, sleep } from "effection";
 import { assert, assertEquals, assertExists, assertFalse, assertThrows } from "jsr:@std/assert";
+import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import {
   type CredentialImportResult,
@@ -31,7 +32,12 @@ import {
 } from "../../../../src/app/credentials/credential-importing.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import { type DisclosureRole, listGroupDisclosures } from "../../../../src/app/ipex/disclosure-replaying.ts";
+import {
+  type DisclosureRole,
+  listGroupDisclosures,
+  listPresentationThreads,
+  type PresentationThread,
+} from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   approveGroupIpex,
   GROUP_IPEX_COLLECT_MS,
@@ -49,6 +55,7 @@ import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protoco
 import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { type RuntimeClock, systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
+import type { Receiptor } from "../../../../src/app/witness/receipting.ts";
 import type { AgentCue } from "../../../../src/core/cues.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
 import { isKramLateReason } from "../../../../src/core/mailbox/kram-time.ts";
@@ -61,10 +68,14 @@ import {
   BUDGET_MS,
   custodianAccepts,
   exported,
+  exportedThread,
   type Granted,
   grantToGroup,
   heldEdge,
+  issuerApplies,
   KRAM,
+  type Presented,
+  presentToIssuer,
   receives,
   shape,
   shareKel,
@@ -539,6 +550,189 @@ Deno.test("a second import of the same stream changes nothing", async () => {
     const again = yield* imports(receiver, stream);
     assertEquals(again, { saved: [], complete: true, unaccepted: [] });
     assertEquals(receiverState(receiver, g, granted.regk), before);
+    for (const task of g.hosts) yield* task.halt();
+  });
+});
+
+/** The thread the group's presentation of `granted` made, as `listPresentationThreads` reports it. */
+function expectedThread(g: WeightZeroGroup, p: Presented): PresentationThread[] {
+  const { issuer, group } = g;
+  return [{
+    apply: p.apply,
+    verifier: issuer.hab.pre!,
+    exchanges: [
+      { said: p.apply, route: "/ipex/apply", sender: issuer.hab.pre! },
+      { said: p.offer, route: "/ipex/offer", sender: group },
+      { said: p.agree, route: "/ipex/agree", sender: issuer.hab.pre! },
+      { said: p.grant, route: "/ipex/grant", sender: group },
+    ],
+  }];
+}
+
+/** One presentation thread exported from the custodian's store and imported into a late receiver. */
+interface ImportedThread {
+  g: WeightZeroGroup;
+  granted: Granted;
+  presented: Presented;
+  stream: Uint8Array;
+  receiver: LateReceiver;
+  result: CredentialImportResult;
+}
+
+function* importedThread(
+  beforeExport?: (g: WeightZeroGroup, granted: Granted) => Operation<void>,
+): Operation<ImportedThread> {
+  const g = yield* weightZeroGroup(false);
+  const granted = yield* grantToGroup(g);
+  yield* custodianAccepts(g, granted.admit);
+  const presented = yield* presentToIssuer(g, granted);
+  if (beforeExport) yield* beforeExport(g, granted);
+  const stream = yield* exportedThread(g.custodian, g.custodian.hab, presented.apply);
+  const receiver = yield* lateReceiver();
+  const result = yield* imports(receiver, stream);
+  return { g, granted, presented, stream, receiver, result };
+}
+
+/** What a late receiver must hold once it took the thread: every exchange accepted, as retained history, unanswered at its end. */
+function assertThreadRestored({ presented, receiver, result }: ImportedThread): void {
+  const { apply, offer, agree, grant } = presented, { hby, runtime } = receiver;
+  assertEquals(result, { saved: [], complete: true, unaccepted: [] });
+  for (const said of [apply, offer, agree, grant]) {
+    assert(runtime.exc.complete(said), `${said} is accepted`);
+    assertEquals(hby.db.exchangeMeta.get([said])?.retained, true, `${said} is retained history`);
+  }
+  assertEquals(hby.db.erpy.get([apply])?.qb64, offer, "the Apply reads as answered by the Offer");
+  assertEquals(hby.db.erpy.get([offer])?.qb64, agree);
+  assertEquals(hby.db.erpy.get([agree])?.qb64, grant);
+  assertEquals(hby.db.erpy.get([grant]), null, "the verifier never answered the Grant");
+  assertEquals(runtime.notifier!.count(), 0, "no notice asks anyone to act on history");
+}
+
+Deno.test("lists the group's presentation thread at every member", async () => {
+  await run(function*() {
+    const g = yield* weightZeroGroup(false);
+    const { edge, custodian, group } = g;
+    const granted = yield* grantToGroup(g);
+    yield* custodianAccepts(g, granted.admit);
+    const presented = yield* presentToIssuer(g, granted);
+    for (const side of [edge, custodian]) {
+      assertEquals(listPresentationThreads(side.hby, side.runtime.exc, group), expectedThread(g, presented), side.name);
+    }
+    assertEquals(listPresentationThreads(custodian.hby, custodian.runtime.exc, custodian.member.pre!), []);
+    assertEquals(
+      listGroupDisclosures(edge.hby, edge.runtime.exc, group).map((row) => [row.grant, row.role]),
+      [[granted.grant, "holder"]],
+      "the presentation is not a disclosure",
+    );
+    for (const task of g.hosts) yield* task.halt();
+  });
+});
+
+Deno.test("an unanswered Apply is not a thread", async () => {
+  await run(function*() {
+    const g = yield* weightZeroGroup(false);
+    const { edge, custodian, group } = g;
+    const granted = yield* grantToGroup(g);
+    const apply = yield* issuerApplies(g, granted.credential);
+    for (const side of [edge, custodian]) assertEquals(listPresentationThreads(side.hby, side.runtime.exc, group), []);
+    let refused: unknown;
+    try {
+      yield* exportedThread(custodian, custodian.hab, apply);
+    } catch (error) {
+      refused = error;
+    }
+    assert(refused instanceof ValidationError, "an Apply nobody answered has no thread to export");
+    for (const task of g.hosts) yield* task.halt();
+  });
+});
+
+Deno.test("a late store imports a thread the verifier never admitted", async () => {
+  await run(function*() {
+    const imported = yield* importedThread();
+    assertThreadRestored(imported);
+    const { receiver } = imported, { hby, runtime } = receiver;
+    // A later escrow pass on the late clock changes nothing either.
+    yield* runtime.protocol.processEscrowsOnce();
+    assertEquals([...hby.db.epse.getTopItemIter()].length, 0, "no partially signed exchange escrow");
+    assertEquals([...hby.db.emse!.getTopItemIter()].length, 0, "no missing-schema exchange escrow");
+    for (const task of imported.g.hosts) yield* task.halt();
+  });
+});
+
+Deno.test("the edge and the custodian export the same thread stream", async () => {
+  await run(function*() {
+    const g = yield* weightZeroGroup(false);
+    const { edge, custodian } = g;
+    const granted = yield* grantToGroup(g);
+    yield* custodianAccepts(g, granted.admit);
+    const { apply } = yield* presentToIssuer(g, granted);
+    const refuse = () => {
+      throw new Error("export must not sign");
+    };
+    const unsigned = Object.assign(Object.create(custodian.hab), { sign: refuse, endorse: refuse }) as Hab;
+    const saids = (wire: Uint8Array) => parseBytes(wire).map((frame) => frame.body.said);
+    assertEquals(
+      saids(yield* exportedThread(custodian, unsigned, apply)),
+      saids(yield* exportedThread(edge, edge.hab, apply)),
+    );
+    for (const task of g.hosts) yield* task.halt();
+  });
+});
+
+Deno.test("a second import of the same thread changes nothing", async () => {
+  await run(function*() {
+    const imported = yield* importedThread();
+    const { g, granted, stream, receiver } = imported;
+    assert(imported.result.complete);
+    const before = receiverState(receiver, g, granted.regk);
+    assertEquals(yield* imports(receiver, stream), { saved: [], complete: true, unaccepted: [] });
+    assertEquals(receiverState(receiver, g, granted.regk), before);
+    for (const task of g.hosts) yield* task.halt();
+  });
+});
+
+Deno.test("a thread imports after the issuer revoked the credential", async () => {
+  await run(function*() {
+    const imported = yield* importedThread(function*(g, granted) {
+      // The issuer revokes the credential after the presentation, and the custodian learns the revocation.
+      const { issuer, custodian } = g;
+      const stub = { hby: issuer.hby, *receipt(): Operation<void> {} } as unknown as Receiptor;
+      const author = new RegistryAuthor(issuer.runtime.acdc!, stub);
+      const sn = issuer.hab.kever!.sn + 1;
+      const revoked = yield* author.update(
+        author.registry("issued", issuer.hab.pre!),
+        granted.credential,
+        "revoked",
+        { public: true },
+      );
+      yield* shareKel(issuer.hby, issuer.hab.pre!, [custodian], sn);
+      yield* custodian.runtime.reactor.processBytes(issuer.runtime.acdc!.store.cloneTel(granted.regk));
+      assertEquals(custodian.runtime.acdc!.store.headEvent(granted.regk)?.said, revoked.said);
+    });
+    assertThreadRestored(imported);
+    for (const task of imported.g.hosts) yield* task.halt();
+  });
+});
+
+Deno.test("a retained Grant whose proofs match no registry update is still refused", async () => {
+  await run(function*() {
+    const g = yield* weightZeroGroup(false);
+    const granted = yield* grantToGroup(g);
+    yield* custodianAccepts(g, granted.admit);
+    const { apply, grant } = yield* presentToIssuer(g, granted);
+    const whole = yield* exportedThread(g.custodian, g.custodian.hab, apply);
+    // The registry's issuance update is the event the Grant's proofs open; without it nothing in the receiver's
+    // store matches them, and replaying the history as of its own proofs must not make up the missing evidence.
+    const frames = parseBytes(whole).filter((frame) => frame.body.ilk !== "bup");
+    assertEquals(frames.length, parseBytes(whole).length - 1, "one registry update was removed");
+    const stream = concatBytes(
+      ...yield* call(() => Promise.all(frames.map((frame) => collectPayload(framePayload(frame))))),
+    );
+    const receiver = yield* lateReceiver();
+    const result = yield* imports(receiver, stream, 50);
+    assertFalse(result.complete);
+    assert(result.unaccepted.includes(grant), "the Grant is not accepted");
+    assertFalse(receiver.runtime.exc.complete(grant));
     for (const task of g.hosts) yield* task.halt();
   });
 });
