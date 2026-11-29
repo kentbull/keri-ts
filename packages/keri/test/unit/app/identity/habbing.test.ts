@@ -45,6 +45,7 @@ import { exchange as exchangeMessage } from "../../../../src/core/exchange/proto
 import { Kevery } from "../../../../src/core/kel/eventing.ts";
 import { fetchStoredTsgs } from "../../../../src/core/routing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 
 function makeExchangeSerder(
   route: string,
@@ -346,6 +347,7 @@ Deno.test("Anchorer uses the proxy habitat for delegated inception and retries w
           return { kin: "sent", evt, deliveries: ["mock"] };
         },
       } as unknown as Poster;
+      exchangesThroughSend(postman);
       const querying = {
         enqueue(request: QueryRequest) {
           queuedQueries.push(request);
@@ -487,6 +489,7 @@ Deno.test("Anchorer completes delegated inception once the delegator approval is
             return { kin: "sent", evt, deliveries: ["mock"] };
           },
         } as unknown as Poster;
+        exchangesThroughSend(postman);
         const querying = {
           enqueue() {
             return;
@@ -543,6 +546,7 @@ Deno.test("Anchorer completes delegated inception once the delegator approval is
           delegator.interact({ data: [{ i: witnessed.pre, s: "0", d: event.said }] });
           const runtime = yield* createAgentRuntime(hby, new NodeHttpClient(), systemClock);
           try {
+            exchangesThroughSend(runtime.postman);
             runtime.postman.send = postman.send; // Reuse the fixture's delegator mailbox sink; witness TCP is real.
             runtime.postman.wait = postman.wait;
             runtime.delegating.beginLatest(witnessed.pre, 0, { communicationHab: proxy });
@@ -605,6 +609,7 @@ Deno.test("a delegator that cannot take the request does not end the delegating 
             : { kin: "sent", evt, deliveries: ["mock"] };
         },
       } as unknown as Poster;
+      exchangesThroughSend(postman);
       const coordinator = new Anchorer(
         hby,
         postman,
@@ -662,6 +667,7 @@ Deno.test("a delegate witness that refuses or is unreachable does not end the de
             return { kin: "sent", evt, deliveries: ["mock"] };
           },
         } as unknown as Poster;
+        exchangesThroughSend(postman);
         const coordinator = new Anchorer(hby, postman, { enqueue() {} }, null, new NodeHttpClient(), systemClock);
         coordinator.beginLatest(witnessed.pre, 0, { communicationHab: proxy });
         hby.db.dpwe.rem([witnessed.pre, "0"]);
@@ -726,6 +732,7 @@ Deno.test("Anchorer fails delegated inception without an explicit proxy", async 
           throw new Error("delegated inception should not send without a proxy");
         },
       } as unknown as Poster;
+      exchangesThroughSend(postman);
       const querying = {
         enqueue() {
           throw new Error(
@@ -820,6 +827,7 @@ Deno.test("Anchorer uses the delegate habitat for delegated rotation and queues 
           return { kin: "sent", evt, deliveries: ["mock"] };
         },
       } as unknown as Poster;
+      exchangesThroughSend(postman);
       const querying = {
         enqueue(request: QueryRequest) {
           queuedQueries.push(request);

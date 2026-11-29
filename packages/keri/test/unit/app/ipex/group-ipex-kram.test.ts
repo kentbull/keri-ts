@@ -4,12 +4,15 @@
  * A 2-of-2 group's member signs its share of an Offer and feeds it to its own receiver. When KRAM refuses it for
  * its time or exchange lifetime, the consent throws `KramRefusedError`; when it is refused later, during the
  * operation's collection, the operation ends `expired` and `waitForGroupIpex` settles instead of timing out.
+ *
+ * A completed group exchange also reaches a KRAM receiver that holds the group only at its inception: the lead's
+ * delivery carries the group's key state ahead of the exchange.
  */
 import { Dater, parseBytes, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
 import { call, type Operation, run } from "effection";
 import { assert, assertEquals, assertInstanceOf, assertMatch } from "jsr:@std/assert";
 import { Regery } from "../../../../src/acdc/registraring.ts";
-import type { Poster, PosterEvent, PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
+import { Poster, type PosterEvent, type PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import {
@@ -47,14 +50,15 @@ interface Group {
   openedAt(timestampMs: number): void;
 }
 
-/** Poster whose sends all succeed at once; a collected contribution, not delivery, is what these tests exercise. */
-function deliveringPoster(): Poster {
-  const sent = (evt: PosterEvent): PosterOutcome => ({ kin: "sent", evt, deliveries: [] });
-  return {
-    send: (evt: PosterEvent) => ({ ...evt, kin: "msg" }),
-    sendStream: (evt: PosterEvent) => ({ ...evt, kin: "stream" }),
-    wait: (evt: PosterEvent): Operation<PosterOutcome> => call(() => Promise.resolve(sent(evt))),
-  } as unknown as Poster;
+/**
+ * A real Poster whose admissions all succeed at once without a delivery worker: each admitted event, with the bytes
+ * it would send, stays in `evts` for a test to read or hand to another party.
+ */
+function deliveringPoster(hby: Habery, clock: TestClock): Poster {
+  const poster = new Poster(hby, null, null, new FetchHttpClient(), clock, null);
+  poster.wait = (evt: PosterEvent): Operation<PosterOutcome> =>
+    call(() => Promise.resolve({ kin: "sent", evt, deliveries: [] } as PosterOutcome));
+  return poster;
 }
 
 /** Two members of a 2-of-2 group on KRAM, driven by a manual clock; the first member runs the operations. */
@@ -105,7 +109,7 @@ function* openGroup(): Operation<Group> {
     rgy: first.runtime.acdc!,
     exc: first.runtime.exc,
     protocol: first.runtime.protocol,
-    postman: deliveringPoster(),
+    postman: deliveringPoster(first.hby, clock),
     clock,
   });
   return {
@@ -173,5 +177,73 @@ Deno.test("waitForGroupIpex settles expired instead of timing out", async () => 
     const waited = yield* waitForGroupIpex(ops, said, { timeoutMs: 5_000 });
     assertEquals(waited.outcome, "settled");
     assertEquals(waited.status.state, "expired");
+  });
+});
+
+/** A habery with a KRAM-enabled runtime on `clock`. */
+function* kramMember(name: string, clock: TestClock): Operation<{ hby: Habery; runtime: AgentRuntime }> {
+  const hby = yield* createHabery({
+    name: `${name}-${crypto.randomUUID()}`,
+    bran: `${name}GroupIpexKramPasscodeABCDE`,
+    temp: true,
+    skipConfig: true,
+    skipSignator: true,
+  });
+  const baser = yield* openLmdbRegistry({ name: `${name}-${crypto.randomUUID()}`, temp: true });
+  const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
+    acdc: new Regery(hby, baser),
+    kram: KRAM,
+  });
+  return { hby, runtime };
+}
+
+/** Dispatch every message of `wire` into `hby`'s accepted state. */
+function* learn(hby: Habery, wire: Uint8Array): Operation<void> {
+  for (const frame of parseBytes(wire)) yield* dispatchEnvelope(envelopeFromFrame(frame, true), hby.rvy, hby.kevery);
+}
+
+Deno.test("a group Apply sent after a group rotation is accepted by a KRAM receiver holding the group's inception", async () => {
+  await run(function*() {
+    const clock = new TestClock();
+    const sender = yield* kramMember("sender", clock), receiver = yield* kramMember("receiver", clock);
+    const member = sender.hby.makeHab("member");
+    const creation = sender.hby.makeGroupHab("group", member, [member.pre!], [member.pre!], undefined, {
+      isith: "1",
+      nsith: "1",
+    });
+    const group = creation.hab;
+    yield* learn(sender.hby, messagize(creation.serder, { sigers: creation.sigers, gvrsn: Vrsn_2_0 }));
+    // The receiver holds the member and the group at inception, nothing later.
+    for (const pre of [member.pre!, group.pre!]) {
+      for (const wire of sender.hby.db.clonePreIter(pre, 0, Vrsn_2_0)) yield* learn(receiver.hby, wire);
+    }
+    assertEquals(receiver.hby.db.getKever(group.pre!)?.sn, 0);
+    const peer = receiver.hby.makeHab("peer");
+
+    member.rotate();
+    const rotation = sender.hby.rotateGroupHab("group");
+    yield* learn(sender.hby, messagize(rotation.serder, { sigers: rotation.sigers, gvrsn: Vrsn_2_0 }));
+    assertEquals(group.kever!.sn, 1, "the sender's group rotated");
+
+    const postman = deliveringPoster(sender.hby, clock);
+    const ops = new GroupIpexOperations({
+      hby: sender.hby,
+      rgy: sender.runtime.acdc!,
+      exc: sender.runtime.exc,
+      protocol: sender.runtime.protocol,
+      postman,
+      clock,
+    });
+    const apply = ipexExnBody(group.pre!, "/ipex/apply", [], { message: "Apply", recipient: peer.pre!, plan: [] });
+    yield* proposeGroupIpex(ops, { hab: group, exn: apply });
+    yield* ops.processOnce();
+    assertEquals(groupIpexStatus(ops, apply.said!).state, "done");
+    const delivered = [...postman.evts].filter((evt) => evt.dest === peer.pre);
+    assertEquals(delivered.map((evt) => evt.kin), ["exchange"]);
+
+    yield* receiver.runtime.reactor.processBytes(delivered[0].msg);
+    yield* receiver.runtime.protocol.processEscrowsOnce();
+    assertEquals(receiver.hby.db.getKever(group.pre!)?.sn, 1, "the delivery carried the group's rotation");
+    assert(receiver.runtime.exc.complete(apply.said!), "the receiver accepted the Apply signed at the new keys");
   });
 });

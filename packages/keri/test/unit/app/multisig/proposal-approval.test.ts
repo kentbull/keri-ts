@@ -11,6 +11,7 @@ import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { reply as replyEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 import { learn, peerInteraction, readDeps, receive, type Scenario, scenario } from "./proposal-fixture.ts";
 
 /** Approval deps over a scenario; the Counselor is a recorder. */
@@ -39,6 +40,7 @@ function instrument(s: Scenario) {
     if ((args[1] as { indices?: number[] } | undefined)?.indices) counts.signs++;
     return sign(...args);
   }) as typeof sign;
+  exchangesThroughSend(s.runtime.postman);
   s.runtime.postman.send = evt => {
     counts.sent.push(new TextDecoder().decode(evt.msg).match(/"d":"([^"]+)"/)?.[1] ?? "");
     return { ...evt, kin: "msg" };
@@ -268,6 +270,7 @@ Deno.test("crash window 2: wrapper stored but not sent is replayed, not re-signe
       const { deps } = approvalDeps(s);
       const { signed } = yield* peerInteraction(s, []);
       const send = s.runtime.postman.send;
+      exchangesThroughSend(s.runtime.postman);
       s.runtime.postman.send = () => {
         throw new Error("crash before send");
       };
@@ -275,6 +278,7 @@ Deno.test("crash window 2: wrapper stored but not sent is replayed, not re-signe
       assertEquals(first.members.map(({ outcome, reason }) => [outcome, reason]), [["failed", "crash before send"]]);
       const stored = storedGroupMessage(s.left.db, s.alice.pre, s.left.db.exns.get([signed.exnSaid])!);
       assertExists(stored);
+      exchangesThroughSend(s.runtime.postman);
       s.runtime.postman.send = send;
       yield* approveGroupProposal(deps, signed.exnSaid);
       assertEquals(counts.signs, 1);

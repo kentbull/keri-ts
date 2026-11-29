@@ -201,14 +201,24 @@ export interface IssuanceDelivery {
 
 /**
  * Adapt a `Poster`; its delivery worker must be running (a one-shot CLI runs it under `withRuntimeWorkers`).
- * A wire of several complete messages (proof support plus Grant) goes as one ordered stream, which mailbox
- * forwarding needs; a single message goes as an ordinary send, which is what a direct peer's query route expects.
+ * Bytes that end in a counterparty exchange (the message names its `sender`) go behind that sender's key state
+ * ({@link Poster.sendExchange}), at the genus of the final frame. Otherwise a wire of several complete messages
+ * (proof support plus Grant) goes as one ordered stream, which mailbox forwarding needs; a single message goes as
+ * an ordinary send, which is what a direct peer's query route expects.
  */
-export function posterDelivery(postman: Pick<Poster, "send" | "sendStream" | "wait">): IssuanceDelivery {
+export function posterDelivery(
+  postman: Pick<Poster, "send" | "sendStream" | "sendExchange" | "wait">,
+): IssuanceDelivery {
   return {
-    *deliver({ src, dest, msg, topic = CREDENTIAL_MAILBOX_TOPIC }) {
+    *deliver({ src, dest, msg, topic = CREDENTIAL_MAILBOX_TOPIC, sender }) {
       const event = { src, dest, topic };
-      const sent = parseBytes(msg).length > 1
+      const frames = parseBytes(msg), last = frames[frames.length - 1];
+      const sent = sender && last
+        ? postman.sendExchange(
+          { ...event, sender, genus: last.gvrsn ?? last.body.gvrsn ?? last.body.pvrsn, msgs: [msg] },
+          { notify: true },
+        )
+        : frames.length > 1
         ? postman.sendStream({ ...event, msgs: [msg] }, { notify: true })
         : postman.send({ ...event, msg }, { notify: true });
       const outcome = yield* postman.wait(sent);
@@ -1305,7 +1315,12 @@ export function* admitIssuance(deps: AdmitDeps, grant: string, options: AdmitOpt
 
 /** Deliver an accepted Admit; needs the host's delivery worker. Returns the destinations reached. */
 export function* deliverIssuanceAdmit(delivery: IssuanceDelivery, admitted: IssuanceAdmit): Operation<string[]> {
-  return yield* delivery.deliver({ src: admitted.src, dest: admitted.dest, msg: admitted.wire });
+  return yield* delivery.deliver({
+    src: admitted.src,
+    dest: admitted.dest,
+    msg: admitted.wire,
+    sender: admitted.admit.pre!,
+  });
 }
 
 /**

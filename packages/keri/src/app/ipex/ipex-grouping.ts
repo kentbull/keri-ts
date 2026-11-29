@@ -41,7 +41,7 @@ import { messageAttachmentGroups } from "../../core/protocol-serialization.ts";
 import type { Baser } from "../../db/basing.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import type { Reger } from "../../db/reger.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { deliverExchange, type Poster } from "../delivery/forwarding.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, localGroupMember, localIpexContribution } from "../multisig/group-members.ts";
@@ -622,20 +622,20 @@ export function* publishInitialGroupIpex(
 ): Operation<GroupSendResult> {
   const outcomes: GroupDelivery[] = [];
   for (const message of yield* prepareGroupIpexMessages(hby, protocol, groupHab, embedded, childGvrsn)) {
-    const evt = postman.sendStream({
+    const deliveries = yield* deliverExchange(postman, {
       src: message.src,
       dest: message.recipient,
-      msgs: [message.message],
       topic: "multisig",
-    }, { notify: true });
-    const outcome = yield* postman.wait(evt);
-    if (outcome.kin === "failed") throw outcome.error;
+      sender: message.src,
+      genus: message.genus,
+      msgs: [message.message],
+    });
     outcomes.push({
       recipient: message.recipient,
       exnSaid: message.exnSaid,
       payloadSaid: message.payloadSaid,
       outcome: "delivered",
-      deliveries: outcome.deliveries,
+      deliveries,
     });
   }
   return groupSendResult(outcomes);
@@ -765,7 +765,8 @@ export function* sendCompletedGroupIpex(
       throw new ValidationError("ACDC v2 group graph is unavailable for completed delivery.");
     }
     if (embedded.route === IPEX_GRANT_ROUTE) {
-      const nests = loadNests(hby.db, embedded.said!), aids = new Set([groupHab.pre]), regids = new Set<string>();
+      // The group's own KEL leads every exchange (Poster.sendExchange); this is the credential parties' support.
+      const nests = loadNests(hby.db, embedded.said!), aids = new Set<string>(), regids = new Set<string>();
       for (const node of nests) {
         const body = node.body as SerderACDC;
         if (body.issuer) aids.add(body.issuer);
@@ -774,7 +775,7 @@ export function* sendCompletedGroupIpex(
         const a = body.sad!.a as { rd?: unknown };
         if (a && typeof a === "object" && typeof a.rd === "string") regids.add(a.rd);
       }
-      messages.push(Counter.makeGVC(Vrsn_2_0));
+      aids.delete(groupHab.pre);
       for (const aid of aids) {
         const state = hby.db.getKever(aid);
         if (state) messages.push(...hby.db.cloneDelegation(state, Vrsn_2_0), ...hby.db.clonePreIter(aid, 0, Vrsn_2_0));
@@ -791,18 +792,21 @@ export function* sendCompletedGroupIpex(
     messages.push(...groupGrantSupport(hby, reger, embedded, recipient, gvrsn));
   }
 
-  if (embedded.pvrsn.major === 2) {
-    messages.push(yield* abortable(signal => collectBytes(exchanger!.replay(embedded.said!, signal))));
-    return yield* sendCredentialStream(postman, localGroupMember(hby, groupHab.pre), recipient, messages);
-  } else {
-    messages.push(storedExchangeMessage(hby, requireStoredExchange(hby, embedded.said), gvrsn));
-  }
-  return yield* sendCredentialBytes(
-    postman,
-    localGroupMember(hby, groupHab.pre),
-    recipient,
-    messages,
+  // The wire's own genus: a v2 exchange replays as stored; a legacy one is rebuilt at `gvrsn`.
+  const genus = embedded.pvrsn.major === 2 ? embedded.gvrsn ?? embedded.pvrsn : gvrsn;
+  messages.push(
+    embedded.pvrsn.major === 2
+      ? yield* abortable(signal => collectBytes(exchanger!.replay(embedded.said!, signal)))
+      : storedExchangeMessage(hby, requireStoredExchange(hby, embedded.said), gvrsn),
   );
+  return yield* deliverExchange(postman, {
+    src: localGroupMember(hby, groupHab.pre).pre,
+    dest: recipient,
+    topic: CREDENTIAL_MAILBOX_TOPIC,
+    sender: groupHab.pre,
+    genus,
+    msgs: messages,
+  });
 }
 
 /** Build credential support from the explicitly selected legacy store. */
@@ -855,57 +859,6 @@ export function storedExchangeMessage(
     pipelined: false,
     gvrsn,
   });
-}
-
-/**
- * Send raw credential/IPEX bytes over the credential mailbox topic.
- *
- * @param postman Borrowed Poster; its delivery worker must run while this operation awaits outcomes.
- * @param hab Local signing habitat; its state/store lifetime remains with the caller.
- * @param dest Final recipient AID.
- * @param msgs Complete signed credential/IPEX messages in required order.
- * @returns Successful destination URLs; failed concrete outcomes throw.
- */
-export function* sendCredentialBytes(
-  postman: Poster,
-  hab: Hab,
-  dest: string,
-  msgs: Uint8Array[],
-): Operation<string[]> {
-  const sent: string[] = [];
-  for (const msg of msgs) {
-    const evt = postman.send({
-      src: hab.pre,
-      dest,
-      msg,
-      topic: CREDENTIAL_MAILBOX_TOPIC,
-    }, { notify: true });
-    const outcome = yield* postman.wait(evt);
-    if (outcome.kin === "failed") throw outcome.error;
-    sent.push(...outcome.deliveries);
-  }
-  return sent;
-}
-
-/**
- * Send an initial IPEX command's prepared batch through one stream admission.
- *
- * @param postman Borrowed Poster; an independently running worker owns delivery.
- * @param hab Local source signer; bytes are already signed before admission.
- * @param dest Resolved final recipient AID.
- * @param msgs Finite ordered support and business messages sharing endpoint selection.
- * @returns Actual delivered URLs; a failed concrete outcome throws its original error.
- */
-export function* sendCredentialStream(
-  postman: Poster,
-  hab: Hab,
-  dest: string,
-  msgs: Uint8Array[],
-): Operation<string[]> {
-  const evt = postman.sendStream({ src: hab.pre, dest, topic: CREDENTIAL_MAILBOX_TOPIC, msgs }, { notify: true });
-  const outcome = yield* postman.wait(evt);
-  if (outcome.kin === "failed") throw outcome.error;
-  return outcome.deliveries;
 }
 
 function rebuildStoredExchangeGroups(db: Baser, said: string): TransIdxSigGroup[] {

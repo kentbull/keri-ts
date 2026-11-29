@@ -18,6 +18,7 @@ import {
 } from "../../../../src/app/multisig/proposing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 import { learn, readDeps, receive, type Scenario, scenario } from "./proposal-fixture.ts";
 
 function proposeDeps(s: Scenario) {
@@ -25,6 +26,7 @@ function proposeDeps(s: Scenario) {
   const sent: Array<{ dest: string; route: string }> = [];
   // The fixture's members have no end roles; the stubbed transport reaches them, so the reachability check agrees.
   s.runtime.postman.canReach = () => true;
+  exchangesThroughSend(s.runtime.postman);
   s.runtime.postman.send = (evt) => {
     const text = new TextDecoder().decode(evt.msg);
     sent.push({ dest: evt.dest, route: text.match(/"r":"([^"]+)"/)?.[1] ?? "" });

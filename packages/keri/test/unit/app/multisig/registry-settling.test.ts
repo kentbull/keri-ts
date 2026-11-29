@@ -11,16 +11,19 @@ import {
 } from "../../../../src/app/credentials/registry-settling.ts";
 import { approveAcdcV2Registry } from "../../../../src/app/multisig/multisig-workflows.ts";
 import { proposeRegistryEvent } from "../../../../src/app/multisig/proposing.ts";
+import { exchangesThroughStream } from "../../../support/poster-substitution.ts";
 import { depsFor, pair } from "./registry-fixture.ts";
 
 Deno.test("a registry event moves from awaiting-anchor to accepted as the anchor completes and escrows settle", async () => {
   await run(function*() {
     yield* pair("2", function*(p) {
       const wires: Uint8Array[] = [];
+      const proposing = depsFor(p.left, p.receiver, []);
+      exchangesThroughStream(p.receiver.postman);
       p.receiver.postman.sendStream =
-        ((evt: { msgs: Uint8Array[] }) => (wires.push(...evt.msgs), { ...evt, kin: "msg" })) as never;
+        ((evt: { msgs: Uint8Array[] }) => (wires.push(...evt.msgs), { ...evt, kin: "stream" })) as never;
       const proposed = yield* proposeRegistryEvent(
-        depsFor(p.left, p.receiver, []),
+        proposing,
         p.group,
         acdcV2Regcept(p.group.pre),
       );

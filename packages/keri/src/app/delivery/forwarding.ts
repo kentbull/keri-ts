@@ -4,11 +4,13 @@ import {
   type CesrFrame,
   collectPayload,
   concatBytes,
+  Counter,
   Diger,
   framePayload,
   MtrDex,
   parseBytes,
   ParserError,
+  type Versionage,
   Vrsn_2_0,
 } from "cesr-ts";
 import { call, type Operation, resource } from "npm:effection@^3.6.0";
@@ -35,6 +37,7 @@ import { requireTcpDialer } from "../transport/tcp-dialer.ts";
 import { TransportError } from "../transport/transport-error.ts";
 import { introduce } from "./introducing.ts";
 import { type Relay, relayEndpoint, relayRefusal } from "./relaying.ts";
+import { senderKeyState } from "./sender-key-state.ts";
 
 /** Prepared signed source; Poster copies its bytes before publishing an ordinary admission. */
 export interface PosterMsg {
@@ -66,10 +69,46 @@ export interface PosterStream extends Omit<PosterMsg, "msg"> {
   readonly msgs: readonly Uint8Array[];
 }
 
+/**
+ * One counterparty exchange message and its support, to be sent behind its sender's key state.
+ *
+ * `src` signs any forwarding wrapper and selects endpoints, as for {@link PosterMsg}; `sender` is the exchange's
+ * own `i`, which can differ (a group's exchange goes out from its local member).
+ */
+export interface PosterExchange {
+  /** Local AID whose endpoints and wrapper signature carry the delivery: the sender, or a group's local member. */
+  readonly src: string;
+  /** Final recipient AID. */
+  readonly dest: string;
+  /** Recipient mailbox topic. */
+  readonly topic: string;
+  /** The exchange's `i`: the identifier the receiver authenticates, whose key state goes first. */
+  readonly sender: string;
+  /** Attachment genus of the exchange, which selects the stream's genus and the key state's attachments. */
+  readonly genus: Versionage;
+  /** Complete signed support messages followed by the exchange itself, in delivery order. */
+  readonly msgs: readonly Uint8Array[];
+}
+
+/** How one admission traverses roles and which transport it uses. */
+export type PosterKin =
+  /** One CESR message to every controller and agent endpoint, then one mailbox, over ordinary transport. */
+  | "msg"
+  /** A finite stream to the first present role only, as KERIpy StreamPoster sends one. */
+  | "stream"
+  /** A counterparty exchange behind its sender's key state: every role, like "msg", sent as one stream. */
+  | "exchange";
+
 /** Concrete queued operation identity, shared by execution and its optional completion waiter. */
 export interface PosterEvent extends PosterMsg {
-  /** Ordinary traversal or first-present-role stream delivery, selected by the producer operation. */
-  readonly kin: "msg" | "stream";
+  /** Role traversal and transport, selected by the producer operation. */
+  readonly kin: PosterKin;
+}
+
+/** Choices of one Poster admission. */
+export interface PosterSendOptions {
+  /** Retain one terminal outcome for this admission, for {@link Poster.wait}; default false. */
+  readonly notify?: boolean;
 }
 
 /** Optional terminal observation of one concrete delivery attempt, not remote acceptance. */
@@ -221,6 +260,8 @@ function remoteCesrTarget(
  * storage). Only recipients without those roles use one witness. Transport
  * completion and opt-in outcomes do not prove remote protocol acceptance. Finite
  * stream admissions use the first present role through the same execution owner.
+ * Counterparty exchanges ({@link Poster.sendExchange}) traverse every role like an
+ * ordinary message but go as one stream led by the sender's key state.
  *
  * With a relay (an edge runtime) there is no role traversal: every recipient other
  * than the relay gets one `/fwd` delivery to the relay, which does the forwarding,
@@ -291,12 +332,14 @@ export class Poster {
    * Admit signed source bytes; callers must observe an outcome before reporting transmission.
    *
    * @param evt Concrete source-message record; completion/failure lookup uses object identity, not message SAID.
+   * Reserved for one CESR message that is not a counterparty exchange; exchanges use {@link sendExchange}.
+   *
    * @param options Set notify to retain one terminal outcome for this admission; default false.
    * @returns A fresh admitted record with copied msg bytes; admission is not transmission.
    * @throws Closed owner or unsupported reply capability rejects before queue publication.
    */
-  send(evt: PosterMsg, { notify = false }: { notify?: boolean } = {}): PosterEvent {
-    return this.admit(evt, "msg", notify);
+  send(evt: PosterMsg, options: PosterSendOptions = {}): PosterEvent {
+    return this.admit(evt, "msg", options.notify ?? false);
   }
 
   /**
@@ -307,18 +350,40 @@ export class Poster {
    * @param options Set notify to request the same concrete-event completion contract as send.
    * @returns Copied queued stream identity; admission does not establish delivery.
    */
-  sendStream({ msgs, ...evt }: PosterStream, { notify = false }: { notify?: boolean } = {}): PosterEvent {
-    return this.admit({ ...evt, msg: concatBytes(...msgs) }, "stream", notify);
+  sendStream({ msgs, ...evt }: PosterStream, options: PosterSendOptions = {}): PosterEvent {
+    return this.admit({ ...evt, msg: concatBytes(...msgs) }, "stream", options.notify ?? false);
+  }
+
+  /**
+   * Admit a counterparty exchange behind its sender's current key state, as one ordered stream.
+   *
+   * KRAM assumes the requester has made its latest key state available to the requestee, and a v2 receiver that
+   * holds the sender at an earlier establishment event drops the exchange instead of escrowing it. So every
+   * exchange carries, in order: the genus selector (v2 and later), the sender's delegation chain and KEL
+   * ({@link senderKeyState}), the support messages, then the exchange. The key state is read now, at admission, so
+   * a later rotation is not carried by this event. Delivery traverses every role like {@link send} and sends each
+   * target this whole stream; a forwarded target gets each message in its own `/fwd`.
+   *
+   * @param exchange Delivery addressing, the exchange's sender and genus, and the support plus exchange messages.
+   * @param options Set notify to request the same concrete-event completion contract as send.
+   * @returns Copied queued identity of kind "exchange"; admission does not establish delivery.
+   * @throws ValidationError when the sender has no accepted key state here; nothing is queued.
+   */
+  sendExchange(exchange: PosterExchange, options: PosterSendOptions = {}): PosterEvent {
+    const { sender, genus, msgs, ...evt } = exchange;
+    const selector = genus.major >= 2 ? [Counter.makeGVC(genus)] : [];
+    const msg = concatBytes(...selector, ...senderKeyState(this.hby.db, sender, genus), ...msgs);
+    return this.admit({ ...evt, msg }, "exchange", options.notify ?? false);
   }
 
   /**
    * Copy one source and atomically publish its concrete operation.
    * @param evt Resolved producer record; source bytes remain caller-owned until copied.
-   * @param kin Real ordinary or finite-stream operation, not a user routing preference.
+   * @param kin Real ordinary, finite-stream or exchange operation, not a user routing preference.
    * @param notify Whether this admission needs one terminal observation.
    * @returns New identity owned by the runnable queue.
    */
-  private admit(evt: PosterMsg, kin: PosterEvent["kin"], notify: boolean): PosterEvent {
+  private admit(evt: PosterMsg, kin: PosterKin, notify: boolean): PosterEvent {
     this.ensureOpen();
     if (evt.replies && !this.protocol) throw new Error("TCP reply delivery requires a protocol processor");
     const admitted = { ...evt, kin, msg: evt.msg.slice() };
@@ -598,7 +663,7 @@ export class Poster {
       });
       return;
     }
-    if (evt.kin === "stream") {
+    if (evt.kin !== "msg") {
       const response = yield* streamMessengerFrom(
         target.destination,
         target.urls,
@@ -638,10 +703,10 @@ export class Poster {
    * @param hab Local signing habitat borrowing accepted role/location state.
    * @param recipient Resolved final recipient AID.
    * @param topic Recipient mailbox topic; indirect routes require a nonempty topic.
-   * @param kin Ordinary messages traverse all primary roles; streams retain the first present role.
+   * @param kin Ordinary messages and exchanges traverse all primary roles; streams retain the first present role.
    * @returns Ordered role groups; no eligible role returns an empty array.
    */
-  private findBytesRoutes(hab: Hab, recipient: string, topic: string, kin: PosterEvent["kin"] = "msg"): RawCesrRoute[] {
+  private findBytesRoutes(hab: Hab, recipient: string, topic: string, kin: PosterKin = "msg"): RawCesrRoute[] {
     if (this.relay) return this.relayRoutes(hab, this.relay, recipient, topic);
     const ends = hab.endsFor(recipient);
     const roles: string[] = [Roles.controller, Roles.agent, Roles.mailbox].filter((role) =>
@@ -737,7 +802,7 @@ export class Poster {
    * @param hab Local habitat used to construct/sign this output; stores remain borrowed.
    * @param route Selected direct or forwarded endpoint group.
    * @param endpoint One selected endpoint AID and URL from the route.
-   * @param evt Original signed source and concrete ordinary/stream operation.
+   * @param evt Original signed source and concrete ordinary, stream or exchange operation.
    * @param frames The event's bytes, decoded once by {@link messageFrames}.
    * @returns A prepared remote target, or stored after authorized local mailbox publication.
    * @throws PeerVersionError when the wire needs a v2 reader that this peer is known not to be.
@@ -797,7 +862,8 @@ export class Poster {
    * @param recipient Final recipient AID, distinct from the intermediary endpoint.
    * @param topic Recipient mailbox topic used by the forwarding envelope.
    * @param evt Original signed source and operation; outer envelopes may be rebuilt.
-   * @param frames The event's decoded messages: exactly one for an ordinary event, each forwarded alone in a stream.
+   * @param frames The event's decoded messages: exactly one for an ordinary event, each forwarded alone in a stream
+   * or exchange.
    * @param endpoint Mailbox/witness endpoint selected for this attempt.
    * @returns Stored for a local endpoint, unsignable when the wrapper signer cannot sign now, or signed forwarding
    * wire with its introduction.
@@ -822,8 +888,9 @@ export class Poster {
     const signer = this.wrapperSigner(hab);
     // Poster does not retry: an event whose wrapper cannot be signed now fails like any other undeliverable one.
     if (!signer.canSign()) return { kind: "unsignable", signer: signer.pre! };
-    // A stream forwards each of its messages alone; an ordinary event is forwarded whole, so it must be one message.
-    if (evt.kin !== "stream" && frames.length !== 1) {
+    // A stream or exchange forwards each of its messages alone; an ordinary event is forwarded whole, so it must be
+    // one message.
+    if (evt.kin === "msg" && frames.length !== 1) {
       throw new UnsendableMessageError(`Forwarding to ${recipient} requires one complete CESR message.`);
     }
     // The provider reads the envelope, so it must read v2 whenever the envelope or child is v2.
@@ -837,7 +904,7 @@ export class Poster {
     for (const child of frames) forwarded.push(yield* buildForwardedDelivery(signer, { recipient, topic, child }));
     const intro = this.relayHoldsKel(signer, endpoint.eid) ? new Uint8Array() : introduce(signer, endpoint.eid);
     let message = concatBytes(intro, ...forwarded);
-    if (evt.kin === "stream") {
+    if (evt.kin !== "msg") {
       // This node's own wrappers around already-decoded children: a parse failure here is a fault.
       const prepared = parseBytes(message);
       if (prepared.some(frame => (frame.gvrsn?.major ?? 1) >= 2)) {
@@ -853,6 +920,21 @@ export class Poster {
     }
     return remoteCesrTarget(endpoint, message);
   }
+}
+
+/**
+ * Send one counterparty exchange behind its sender's key state ({@link Poster.sendExchange}) and wait for its outcome.
+ * The Poster's delivery worker must run independently while this waits.
+ *
+ * @param postman Borrowed Poster.
+ * @param exchange Addressing, sender, genus, and the support plus exchange messages in delivery order.
+ * @returns Successful destination URLs; a failed concrete outcome throws its original error.
+ */
+export function* deliverExchange(postman: Poster, exchange: PosterExchange): Operation<string[]> {
+  const evt = postman.sendExchange(exchange, { notify: true });
+  const outcome = yield* postman.wait(evt);
+  if (outcome.kin === "failed") throw outcome.error;
+  return outcome.deliveries;
 }
 
 /** What one forwarded delivery wraps: its final recipient, mailbox topic and one decoded source message. */

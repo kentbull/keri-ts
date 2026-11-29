@@ -6,6 +6,7 @@ import { proposeGroupInteraction } from "../../../../src/app/multisig/proposing.
 import { type JoinDeps, joinProposal } from "../../../../src/cli/messaging/group-join.ts";
 import { waitForAcceptance } from "../../../../src/cli/messaging/group-wait.ts";
 import { approvePrompt } from "../../../../src/cli/messaging/multisig.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 import { peerInteraction, readDeps, type Scenario, scenario } from "../multisig/proposal-fixture.ts";
 
 function joinDeps(s: Scenario): JoinDeps {
@@ -30,6 +31,7 @@ function countSigns(s: Scenario) {
     if ((args[1] as { indices?: number[] } | undefined)?.indices) counts.signs++;
     return sign(...args);
   }) as typeof sign;
+  exchangesThroughSend(s.runtime.postman);
   s.runtime.postman.send = evt => ({ ...evt, kin: "msg" });
   return counts;
 }

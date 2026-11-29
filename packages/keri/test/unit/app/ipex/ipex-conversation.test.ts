@@ -1,7 +1,8 @@
 import { SerderACDC, type SerderKERI } from "cesr-ts";
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals, assertInstanceOf, assertStringIncludes } from "jsr:@std/assert";
-import type { PosterEvent, PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
+import { Regery } from "../../../../src/acdc/registraring.ts";
+import { Poster, type PosterEvent, type PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import {
@@ -16,12 +17,16 @@ import {
 } from "../../../../src/app/ipex/ipex-conversation.ts";
 import { loadIpexHandlers } from "../../../../src/app/ipex/ipexing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
+import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
+import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
+import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { KRAM, TestClock } from "./issuance-fixtures.ts";
 
 interface Posted {
-  kind: "send" | "stream";
+  kind: "send" | "stream" | "exchange";
   dest: string;
   topic: string;
   msg: Uint8Array;
@@ -37,6 +42,10 @@ function fakePostman(fail?: Error) {
     },
     sendStream(evt: { dest: string; topic: string; msgs: Uint8Array[] }) {
       posted.push({ kind: "stream", dest: evt.dest, topic: evt.topic, msg: evt.msgs[0]! });
+      return evt as unknown as PosterEvent;
+    },
+    sendExchange(evt: { dest: string; topic: string; msgs: Uint8Array[] }) {
+      posted.push({ kind: "exchange", dest: evt.dest, topic: evt.topic, msg: evt.msgs[evt.msgs.length - 1]! });
       return evt as unknown as PosterEvent;
     },
     *wait(evt: PosterEvent): Operation<PosterOutcome> {
@@ -98,7 +107,7 @@ Deno.test("apply, offer and agree each sign one exchange, send it, and move the 
       assertEquals(apply.exn.ked?.a, { m: "please", s: bob.pre, a: {}, i: alice.pre });
       assertEquals(apply.deliveries, ["http://peer.test/"]);
       assertEquals(posted.length, 1);
-      assertEquals([posted[0]!.kind, posted[0]!.dest], ["send", alice.pre]);
+      assertEquals([posted[0]!.kind, posted[0]!.dest], ["exchange", alice.pre]);
       assertEquals(hby.db.exns.get([apply.exn.said!])?.said, apply.exn.said);
       assertEquals(ipexExchangeStatus(statusDeps(hby), apply.exn.said!), {
         state: "awaiting-reply",
@@ -137,14 +146,14 @@ Deno.test("apply, offer and agree each sign one exchange, send it, and move the 
   });
 });
 
-Deno.test("spurn goes out as a one-message stream", async () => {
+Deno.test("spurn goes out as an exchange like every other verb and answers its prior", async () => {
   await run(function*() {
     yield* withParties(function*({ hby, alice, bob, deps, posted }) {
       const apply = yield* sendIpexApply(deps, bob, { recipient: alice.pre, schema: bob.pre });
       const spurn = yield* sendIpexSpurn(deps, alice, { recipient: bob.pre, prior: apply.exn.said!, message: "no" });
       assertEquals(spurn.exn.route, "/ipex/spurn");
       assertEquals(spurn.deliveries, ["http://peer.test/"]);
-      assertEquals(posted.map((p) => p.kind), ["send", "stream"]);
+      assertEquals(posted.map((p) => p.kind), ["exchange", "exchange"]);
       assertEquals(ipexExchangeStatus(statusDeps(hby), apply.exn.said!).state, "replied");
     });
   });
@@ -317,5 +326,49 @@ Deno.test("waitForIpexExchange only observes: a timeout is a value and the host'
     outcome: "timed-out",
     status: { state: "unknown" },
     timeoutMs: 0,
+  });
+});
+
+/** A habery with a KRAM-enabled runtime that loads the IPEX handlers. */
+function* kramParty(name: string, clock: TestClock): Operation<{ hby: Habery; runtime: AgentRuntime }> {
+  const hby = yield* createHabery({ name: `${name}-${crypto.randomUUID()}`, temp: true, skipConfig: true });
+  const baser = yield* openLmdbRegistry({ name: `${name}-${crypto.randomUUID()}`, temp: true });
+  const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
+    acdc: new Regery(hby, baser),
+    kram: KRAM,
+  });
+  return { hby, runtime };
+}
+
+Deno.test("an apply sent after the sender rotates is accepted by a receiver holding the sender's inception", async () => {
+  await run(function*() {
+    const clock = new TestClock();
+    const sender = yield* kramParty("sender", clock), receiver = yield* kramParty("receiver", clock);
+    try {
+      const bob = sender.hby.makeHab("bob", undefined, {}), alice = receiver.hby.makeHab("alice", undefined, {});
+      for (const wire of sender.hby.db.clonePreIter(bob.pre)) yield* receiver.runtime.reactor.processBytes(wire);
+      assertEquals(receiver.hby.db.getKever(bob.pre)?.sn, 0);
+      bob.rotate();
+
+      // Loopback: each admitted event's bytes go straight to the receiver's reactor.
+      const postman = new Poster(sender.hby, null, null, new FetchHttpClient(), clock, null);
+      postman.wait = function*(evt: PosterEvent): Operation<PosterOutcome> {
+        yield* receiver.runtime.reactor.processBytes(evt.msg);
+        yield* receiver.runtime.protocol.processEscrowsOnce();
+        return { kin: "sent", evt, deliveries: ["loopback"] };
+      };
+      const deps = {
+        hby: sender.hby,
+        reactor: sender.runtime.reactor,
+        protocol: sender.runtime.protocol,
+        postman,
+      } satisfies IpexSendDeps;
+      const apply = yield* sendIpexApply(deps, bob, { recipient: alice.pre, schema: bob.pre });
+      assertEquals(receiver.hby.db.getKever(bob.pre)?.sn, 1, "the apply carried the sender's rotation");
+      assert(receiver.runtime.exc.complete(apply.exn.said!), "the receiver accepted the apply signed at the new keys");
+    } finally {
+      yield* sender.hby.close(true);
+      yield* receiver.hby.close(true);
+    }
   });
 });

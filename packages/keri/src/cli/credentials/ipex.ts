@@ -1,5 +1,6 @@
 import { concatBytes, Counter, parse, SerderKERI, type Versionage } from "cesr-ts";
 import { action, type Operation, spawn } from "npm:effection@^3.6.0";
+import { deliverExchange } from "../../app/delivery/forwarding.ts";
 import type { Hab, Habery } from "../../app/identity/habbing.ts";
 import { Organizer } from "../../app/identity/organizing.ts";
 import { approveGroupIpex, waitForGroupIpex } from "../../app/ipex/group-ipex.ts";
@@ -30,7 +31,6 @@ import {
   publishInitialGroupIpex,
   requireStoredExchange,
   sendCompletedGroupIpex,
-  sendCredentialStream,
   storedExchangeMessage,
   storedMultisigIpexBody,
 } from "../../app/ipex/ipex-grouping.ts";
@@ -60,6 +60,7 @@ import { fileBytes } from "../../app/transport/file-bytes.ts";
 import { parseGvrsn } from "../../core/attachment-countering.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { exchange } from "../../core/exchange/protocol-exchanging.ts";
+import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import { Reger } from "../../db/reger.ts";
 import { withAgentRuntime } from "../common/context.ts";
 import { parseBooleanOption, parseNumberOption, parseStringOption } from "../common/parsing.ts";
@@ -348,12 +349,14 @@ export function* ipexGrantCommand(args: Record<string, unknown>): Operation<Ipex
       if (ipexArgs.out) Deno.writeFileSync(ipexArgs.out, concatBytes(...grant.support, completedWire));
       else if (lead) {
         deliveries.push(
-          ...yield* sendCredentialStream(
-            runtime.postman,
-            signer,
-            recipient,
-            [...grant.support, completedWire],
-          ),
+          ...yield* deliverExchange(runtime.postman, {
+            src: signer.pre,
+            dest: recipient,
+            topic: CREDENTIAL_MAILBOX_TOPIC,
+            sender: hab.pre,
+            genus,
+            msgs: [...grant.support, completedWire],
+          }),
         );
       }
       return {
@@ -444,7 +447,16 @@ export function* ipexAdmitCommand(args: Record<string, unknown>): Operation<Ipex
         const completedWire = storedExchangeMessage(hby, requireStoredExchange(hby, prepared.admit.said!), genus);
         if (ipexArgs.out) Deno.writeFileSync(ipexArgs.out, completedWire);
         else if (lead) {
-          deliveries.push(...yield* sendCredentialStream(runtime.postman, signer, recipient, [completedWire]));
+          deliveries.push(
+            ...yield* deliverExchange(runtime.postman, {
+              src: signer.pre,
+              dest: recipient,
+              topic: CREDENTIAL_MAILBOX_TOPIC,
+              sender: hab.pre,
+              genus,
+              msgs: [completedWire],
+            }),
+          );
         }
       }
       return { admit: prepared.admit, grant, credential, saved, deliveries, group: { ...publication, complete, lead } };

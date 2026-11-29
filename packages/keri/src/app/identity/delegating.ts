@@ -758,7 +758,7 @@ export class Anchorer {
     // have receipted the event. That preserves the KERIpy approval ordering
     // and avoids anchoring an event the delegate cannot yet complete.
     const message = eventPayloadMessage(this.hby, serder);
-    const { msg } = createExchangeMessage(communicationHab, {
+    const { serder: request, msg } = createExchangeMessage(communicationHab, {
       dest: delpre,
       exchangeRecipient: null,
       route: DELEGATE_REQUEST_ROUTE,
@@ -768,14 +768,16 @@ export class Anchorer {
       embeds: { evt: message },
     });
     const postman = this.postman;
-    const request = postman.send({
+    const requesting = postman.sendExchange({
       src: communicationHab.pre,
       dest: delpre,
-      msg,
       topic: DELEGATE_MAILBOX_TOPIC,
+      sender: communicationHab.pre,
+      genus: request.gvrsn ?? request.pvrsn,
+      msgs: [msg],
     }, { notify: true });
     // Admission alone cannot release the next send or the delegation phase transition.
-    const requested = yield* postman.wait(request);
+    const requested = yield* postman.wait(requesting);
     if (requested.kin === "failed") return retainedForDelegator(pre, said, requested.error);
     const replay = postman.send({
       src: communicationHab.pre,

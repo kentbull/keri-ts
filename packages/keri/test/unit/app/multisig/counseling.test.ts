@@ -1244,6 +1244,7 @@ Deno.test("the real Anchorer, begun by the Counselor, completes and the Counselo
     const sent: unknown[] = [];
     const postman = {
       send: (request: unknown) => sent.push(request),
+      sendExchange: (request: unknown) => sent.push(request),
       *wait() {
         return { kin: "sent" };
       },
