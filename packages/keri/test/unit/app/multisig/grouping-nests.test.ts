@@ -102,6 +102,7 @@ import { Schemer } from "../../../../src/core/scheming.ts";
 import { loadNests } from "../../../../src/db/exchange/exchange-nests.ts";
 import { credential, Credentialer, Regery, serializeCredential } from "../../../../src/vdr/credentialing.ts";
 import framing714 from "../../../fixtures/multisig-framing-714.json" with { type: "json" };
+import { exchangesThroughSend, exchangesThroughStream } from "../../../support/poster-substitution.ts";
 import { approvePending } from "./approve-pending.ts";
 
 // @ts-expect-error Event publication cannot accept a registry proposal.
@@ -192,6 +193,7 @@ Deno.test("multisig publication records its actual local proposal before deliver
       try {
         let delivered: SerderKERI | undefined;
         // Only transmission is substituted; preparation, signing, intake and replay use real owners.
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = function(evt) {
           const [frame] = parseBytes(evt.msg);
           const serder = frame.body as SerderKERI;
@@ -286,6 +288,7 @@ for (const localSender of [false, true]) {
           yield* runtime.close();
           yield* left.db.reopen();
           runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
+          exchangesThroughSend(runtime.postman);
           runtime.postman.send = evt => ({ ...evt, kin: "msg" });
           runtime.postman.wait = function*(evt) {
             return { kin: "sent", evt, deliveries: ["test"] };
@@ -325,6 +328,7 @@ Deno.test("multisig join selects, signs and resumes v2 group inception and reply
         notifier,
       });
       try {
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = function(evt) {
           const [frame] = parseBytes(evt.msg);
           const serder = frame.body as SerderKERI;
@@ -508,6 +512,7 @@ Deno.test("multisig join answers a v2 nested rotation proposal in its proposal's
       const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
       try {
         const sent: CesrFrame[] = [];
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = function(evt) {
           sent.push(parseBytes(evt.msg)[0]);
           return { ...evt, kin: "msg" };
@@ -1088,6 +1093,7 @@ for (const route of ["ixn", "vcp"] as const) {
           notifier,
         });
         try {
+          exchangesThroughSend(runtime.postman);
           runtime.postman.send = function(evt) {
             return { ...evt, kin: "msg" };
           };
@@ -1207,6 +1213,7 @@ for (const kind of ["apply", "grant"] as const) {
             const partial = groupIpexPartial(right, remote.hab, embedded, attachments, genus);
             const hint = genus.major === 2 ? { cgvrsn: [2, 0] } : {};
             let initial: { serder: SerderKERI; message: Uint8Array } | undefined;
+            exchangesThroughStream(peerRuntime.postman);
             peerRuntime.postman.sendStream = function(evt) {
               const message = concatBytes(...evt.msgs), serder = new SerderKERI({ raw: message });
               assertEquals(
@@ -1267,6 +1274,7 @@ for (const kind of ["apply", "grant"] as const) {
             yield* runtime.reactor.processBytes(initial.message, { local: true });
             let outgoing: { serder: SerderKERI; message: Uint8Array } | undefined;
             // Substitute transmission only; the peer admits the actual signed outgoing bytes below.
+            exchangesThroughSend(runtime.postman);
             runtime.postman.send = function(evt) {
               const serder = new SerderKERI({ raw: evt.msg });
               assertEquals(serder.ked!.a, { gid: local.hab.pre, ...hint, i: bob.pre });
@@ -1526,6 +1534,7 @@ Deno.test("group TEL publication retains the original pending anchor across reop
           local: true,
         });
         yield* call(() => learn(right, local.hab));
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = evt => ({ ...evt, kin: "msg" });
         runtime.postman.wait = function*(evt) {
           return { kin: "sent", evt, deliveries: ["test"] };
@@ -1624,6 +1633,7 @@ Deno.test("group establishment-only registry inception, issuance and revocation 
     await run(function*() {
       const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
       try {
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = evt => ({ ...evt, kin: "msg" });
         runtime.postman.wait = function*(evt) {
           return { kin: "sent", evt, deliveries: ["test"] };
@@ -1691,6 +1701,7 @@ Deno.test("propose* wrappers hand each group anchor of a legacy registry, issuan
     await run(function*() {
       const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
       try {
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = evt => ({ ...evt, kin: "msg" });
         runtime.postman.wait = function*(evt) {
           return { kin: "sent", evt, deliveries: ["test"] };
@@ -1746,6 +1757,7 @@ Deno.test("VDR proposal preflight refuses mismatched evidence and waits for sche
     await run(function*() {
       const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
       try {
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = evt => ({ ...evt, kin: "msg" });
         runtime.postman.wait = function*(evt) {
           return { kin: "sent", evt, deliveries: ["test"] };
@@ -1970,6 +1982,7 @@ Deno.test("group credential producers publish typed evidence and usable proposal
       const peerRuntime = yield* createAgentRuntime(right, new FetchHttpClient(), systemClock);
       try {
         const wires: Uint8Array[] = [];
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = function(evt) {
           assertEquals(evt.dest, bob.pre);
           wires.push(evt.msg);
@@ -2400,7 +2413,8 @@ Deno.test("v2 IPEX group wrappers preserve child proofs and require explicit mem
             assertEquals(result.messages.length, 1);
             const sent = received.get(result.messages[0].recipient)?.at(-1);
             assertExists(sent);
-            const wrapper = parseBytes(sent)[0].body;
+            // The wrapper follows the member's key state in the delivered stream.
+            const wrapper = parseBytes(sent).at(-1)!.body;
             assertInstanceOf(wrapper, SerderKERI);
             assertEquals(wrapper.pvrsn, Vrsn_2_0);
             const children = loadNests(hby.db, wrapper.said!);

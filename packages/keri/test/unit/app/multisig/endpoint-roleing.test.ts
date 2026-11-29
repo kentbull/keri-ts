@@ -14,6 +14,7 @@ import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { Roles } from "../../../../src/core/roles.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 
 function makeTransferableHab(hby: Habery, name: string): Hab {
   return hby.makeHab(name, undefined, {
@@ -55,6 +56,7 @@ Deno.test("endpoint-roleing proposes group endpoint roles through /multisig/rpy"
 
       const sent: { recipient: string; exnSaid: string; payloadSaid: string }[] = [];
       let sends = 0;
+      exchangesThroughSend(runtime.postman);
       runtime.postman.send = function(evt) {
         const serder = new SerderKERI({ raw: evt.msg });
         assertEquals(evt.src, member.pre);

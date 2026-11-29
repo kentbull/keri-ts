@@ -460,6 +460,7 @@ function recordingPoster(sent: Uint8Array[]): Poster {
   return {
     send: (evt: PosterEvent & { msg: Uint8Array }) => (sent.push(evt.msg), { ...evt, kin: "msg" }),
     sendStream: (evt: PosterEvent & { msgs: Uint8Array[] }) => (sent.push(...evt.msgs), { ...evt, kin: "stream" }),
+    sendExchange: (evt: PosterEvent & { msgs: Uint8Array[] }) => (sent.push(...evt.msgs), { ...evt, kin: "exchange" }),
     wait: (evt: PosterEvent): Operation<PosterOutcome> => call(() => Promise.resolve(done(evt))),
   } as unknown as Poster;
 }

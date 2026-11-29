@@ -12,7 +12,9 @@ queues; the roadmap owns remaining parity work and accepted deployment boundarie
 The [runtime contract](../docs/design-docs/runtime/INGRESS_AND_EGRESS.md) owns current
 cue, protocol, transport and resource-lifetime behavior. Poster owns queued output;
 producers prepare messages, and concrete messengers own attempts and input-specific
-parsers over shared protocol processing. Composition supplies explicit dependencies.
+parsers over shared protocol processing. Every counterparty exn ships its sender's key
+state first (`Poster.sendExchange`): KRAM assumes KEL availability and drops an exn
+signed at an establishment the receiver lacks. Composition supplies explicit dependencies.
 Provider mailbox storage is independent from direct intake and remote polling.
 Reactor accepts awaited sources/bytes; its unused input queue and worker are removed.
 

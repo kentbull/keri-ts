@@ -15,10 +15,12 @@ import { approveGroupProposal } from "../../../../src/app/multisig/proposals.ts"
 import { proposeRegistryEvent } from "../../../../src/app/multisig/proposing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
+import { exchangesThroughSend, exchangesThroughStream } from "../../../support/poster-substitution.ts";
 import { depsFor, type Pair, pair, ripProposal } from "./registry-fixture.ts";
 
 /** Record what a runtime publishes as a stream, without delivering it. */
 function capture(runtime: Pair["receiver"], sink: Uint8Array[]) {
+  exchangesThroughStream(runtime.postman);
   runtime.postman.sendStream =
     ((evt: { msgs: Uint8Array[] }) => (sink.push(...evt.msgs), { ...evt, kin: "msg" })) as never;
 }
@@ -112,6 +114,7 @@ Deno.test("approveGroupProposal approves iss and rev after the registry exists",
   await run(function*() {
     yield* pair("1", function*(p) {
       const wires: Uint8Array[] = [];
+      exchangesThroughSend(p.receiver.postman);
       p.receiver.postman.send = evt => (wires.push(evt.msg), { ...evt, kin: "msg" });
       p.receiver.postman.wait = function*(evt) {
         return { kin: "sent", evt, deliveries: ["peer"] };

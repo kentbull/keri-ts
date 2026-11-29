@@ -107,9 +107,12 @@ separate. No proof retry renews the original lifetime. Requester Unblind replies
 superset of the required suffix within the original request, with every selected
 opening independently verified before reply acceptance; responders remain minimal. Pending DH authorization substitutes
 only eligible fresh-registry node-own proofs, then requires a valid full graph;
-unresolved DI2I authority cannot borrow the registry proof exception. Group DH public evidence
-aggregates use Poster.sendStream; Poster.send is reserved for one CESR message,
-including when the destination is a witness-hosted mailbox.
+unresolved DI2I authority cannot borrow the registry proof exception. Every counterparty
+exn, including multisig member wrappers, goes through `Poster.sendExchange`: all-role
+traversal like `send`, stream transport, and the exn sender's (`i`, not a group's
+wrapping member) delegation chain and KEL first, since KRAM drops an exn signed at an
+establishment the receiver lacks. `send` remains for one non-exn CESR message, including
+to a witness-hosted mailbox; `sendStream` for first-role finite streams such as group DH evidence.
 Exact file consent uses `acceptPreparedGrantContribution` for a retained partial
 or accepted Grant. Its writer enforces the original deadline, no terminal reply,
 and identical nested wire evidence before normal authentication. Unlike proof

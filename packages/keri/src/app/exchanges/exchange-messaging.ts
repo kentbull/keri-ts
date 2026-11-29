@@ -4,7 +4,7 @@ import { concatBytes, type SerderKERI, type Versionage, Vrsn_1_0 } from "cesr-ts
 import { call, type Operation, resource, spawn } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
 import { exchange } from "../../core/exchange/protocol-exchanging.ts";
-import { Poster } from "../delivery/forwarding.ts";
+import { deliverExchange, Poster } from "../delivery/forwarding.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { mailboxTopicForRoute } from "../mailbox/topic-routing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
@@ -108,9 +108,15 @@ export function sendExchangeMessage(
     if (!topic) throw new ValidationError(`Unable to derive mailbox topic from route ${args.route}.`);
     const { serder, msg } = createExchangeMessage(hab, { ...args, dest });
     yield* spawn(() => postman.deliverDo());
-    const evt = postman.send({ src: hab.pre, dest, topic, msg }, { notify: true });
-    const outcome = yield* postman.wait(evt);
-    if (outcome.kin === "failed") throw outcome.error;
-    return { serder, deliveries: outcome.deliveries };
+    const genus = serder.gvrsn ?? serder.pvrsn;
+    const deliveries = yield* deliverExchange(postman, {
+      src: hab.pre,
+      dest,
+      topic,
+      sender: hab.pre,
+      genus,
+      msgs: [msg],
+    });
+    return { serder, deliveries };
   });
 }

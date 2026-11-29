@@ -20,6 +20,7 @@ import { ValidationError } from "../../../../src/core/errors.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 import { approvePending } from "../multisig/approve-pending.ts";
 import { type Scenario, scenario } from "../multisig/proposal-fixture.ts";
 
@@ -138,6 +139,7 @@ Deno.test("a group delegator confirms through the CLI's library calls while a se
 
         // The first member proposes; the proposal wrapper is what the other member receives.
         const wrappers: Uint8Array[] = [];
+        exchangesThroughSend(s.runtime.postman);
         s.runtime.postman.send = evt => (wrappers.push(evt.msg), { ...evt, kin: "msg" });
         const sent = yield* proposeGroupDelegationApproval(
           {
@@ -158,6 +160,7 @@ Deno.test("a group delegator confirms through the CLI's library calls while a se
         // The second member runs its own runtime, receives the wrapper and approves it by SAID.
         const peer = yield* createAgentRuntime(s.right, new FetchHttpClient(), systemClock, {});
         try {
+          exchangesThroughSend(peer.postman);
           peer.postman.send = evt => ({ ...evt, kin: "msg" });
           peer.postman.wait = function*(evt) {
             return { kin: "sent", evt, deliveries: ["test"] };

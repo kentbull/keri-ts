@@ -1,7 +1,9 @@
+import { Counter, parseBytes, Vrsn_2_0 } from "cesr-ts";
 import { call, run, spawn } from "effection";
-import { assertEquals, assertInstanceOf, assertRejects, assertStrictEquals } from "jsr:@std/assert";
+import { assertEquals, assertInstanceOf, assertRejects, assertStrictEquals, assertThrows } from "jsr:@std/assert";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
+import { createExchangeMessage } from "../../../../src/app/exchanges/exchange-messaging.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
@@ -277,4 +279,96 @@ Deno.test("Poster reports unobserved and abandoned failures once without retaini
   } finally {
     console.error = error;
   }
+});
+
+Deno.test("sendExchange admits the sender's key state, support and exchange as one stream to every role", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const posted: { url: string; method: string; body: Uint8Array }[] = [];
+    const runtime = yield* createAgentRuntime(
+      hby,
+      httpClient(async (url, init) => {
+        posted.push({
+          url: String(url),
+          method: init?.method ?? "",
+          body: await readCesrRequestBytes(new Request(url, init)),
+        });
+        return new Response(null, { status: 204 });
+      }),
+      systemClock,
+    );
+    const postman = runtime.postman;
+    try {
+      const delegator = hby.makeHab("delegator", undefined, { toad: 0 });
+      const sender = hby.makeHab("sender", undefined, { toad: 0, delpre: delegator.pre });
+      const recipient = hby.makeHab("recipient"), agent = "E" + "B".repeat(43), provider = "E" + "C".repeat(43);
+      hby.db.ends.pin([recipient.pre, Roles.controller, recipient.pre], { allowed: true });
+      hby.db.locs.pin([recipient.pre, "https"], { url: "https://controller.test/" });
+      hby.db.ends.pin([recipient.pre, Roles.agent, agent], { allowed: true });
+      hby.db.locs.pin([agent, "https"], { url: "https://agent.test/" });
+      hby.db.ends.pin([recipient.pre, Roles.mailbox, provider], { allowed: true });
+      hby.db.locs.pin([provider, "https"], { url: "https://mailbox.test/" });
+
+      const support = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
+      const { serder, msg } = createExchangeMessage(sender, {
+        dest: recipient.pre,
+        route: "/test/exchange",
+        payload: {},
+      });
+      const evt = postman.sendExchange({
+        src: sender.pre,
+        dest: recipient.pre,
+        topic: "test",
+        sender: sender.pre,
+        genus: Vrsn_2_0,
+        msgs: [support, msg],
+      }, { notify: true });
+      assertEquals(evt.kin, "exchange");
+      const gvc = Counter.makeGVC(Vrsn_2_0);
+      assertEquals(evt.msg.slice(0, gvc.length), gvc, "the genus selector leads the stream");
+      assertEquals(
+        parseBytes(evt.msg).map((frame) => frame.body.said),
+        [delegator.kever!.said, sender.kever!.said, parseBytes(support)[0].body.said, serder.said],
+        "delegation chain, sender KEL, support, then the exchange",
+      );
+      yield* postman.process();
+      assertEquals((yield* postman.wait(evt)).kin, "sent");
+      assertEquals(
+        posted.map(({ url, method }) => [url, method]),
+        [["https://controller.test/", "PUT"], ["https://agent.test/", "PUT"], ["https://mailbox.test/", "PUT"]],
+        "every role, each sent as a stream",
+      );
+      assertEquals(posted[0].body, evt.msg, "a direct target gets the whole admitted stream");
+    } finally {
+      yield* postman.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("sendExchange refuses a sender with no accepted key state and queues nothing", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const runtime = yield* createAgentRuntime(hby, httpClient(() => new Response(null, { status: 204 })), systemClock);
+    try {
+      const sender = hby.makeHab("sender");
+      assertThrows(
+        () =>
+          runtime.postman.sendExchange({
+            src: sender.pre,
+            dest: sender.pre,
+            topic: "test",
+            sender: "E" + "D".repeat(43),
+            genus: Vrsn_2_0,
+            msgs: [],
+          }),
+        ValidationError,
+        "Missing accepted key state",
+      );
+      assertEquals(runtime.postman.hasPending, false);
+    } finally {
+      yield* runtime.postman.close();
+      yield* hby.close(true);
+    }
+  });
 });

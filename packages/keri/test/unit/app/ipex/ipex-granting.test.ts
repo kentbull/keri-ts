@@ -74,6 +74,7 @@ function* party(name: string, schemer: Schemer, fail?: Error): Operation<Party> 
   const postman = {
     send: (evt: { dest: string; msg: Uint8Array }) => (posted.push(["send", evt.dest, [evt.msg]]), evt),
     sendStream: (evt: { dest: string; msgs: Uint8Array[] }) => (posted.push(["stream", evt.dest, evt.msgs]), evt),
+    sendExchange: (evt: { dest: string; msgs: Uint8Array[] }) => (posted.push(["exchange", evt.dest, evt.msgs]), evt),
     *wait(evt: PosterEvent) {
       return outcome(evt);
     },
@@ -147,7 +148,7 @@ Deno.test("grant, settle and admit run a v1 credential end to end and a second a
       assert(sent.support.length > 0);
       assertEquals(issuer.posted.length, 1);
       const [kind, dest, messages] = issuer.posted[0]!;
-      assertEquals([kind, dest], ["stream", holder.hab.pre]);
+      assertEquals([kind, dest], ["exchange", holder.hab.pre]);
       assertEquals(concatBytes(...messages), concatBytes(...sent.support, sent.wire), "support precedes the grant");
       assertEquals(issuer.changes.changes, [{ kind: "ipex", id: sent.grant.said! }]);
       assertEquals(ipexExchangeStatus(issuer.deps, sent.grant.said!), {
@@ -179,7 +180,7 @@ Deno.test("grant, settle and admit run a v1 credential end to end and a second a
       assertEquals(admit.admit.route, "/ipex/admit");
       assertEquals(admit.admit.ked?.p, sent.grant.said);
       assertEquals([admit.credential, admit.saved], [credential, true]);
-      assertEquals(holder.posted.map(([kind, to]) => [kind, to]), [["stream", issuer.hab.pre]]);
+      assertEquals(holder.posted.map(([kind, to]) => [kind, to]), [["exchange", issuer.hab.pre]]);
       assertEquals(holder.posted[0]![2], [admit.wire]);
       assertEquals(ipexExchangeStatus(holder.deps, sent.grant.said!).state, "replied");
 

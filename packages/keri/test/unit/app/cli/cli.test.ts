@@ -201,8 +201,9 @@ Deno.test("CLI - IPEX apply runs queued delivery before closing its command stor
   let status = 204;
   const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (request) => {
     const { messages: received } = await inspectCesrStream(await readCesrRequestBytes(request));
-    assertEquals(received.length, 1);
-    messages.push(received[0]);
+    // The apply goes last, behind the sender's KEL.
+    assertEquals(received.map((message) => message.ilk), ["icp", "exn"]);
+    messages.push(received[1]);
     return new Response(status === 503 ? "service unavailable" : null, { status });
   });
   const url = `http://127.0.0.1:${server.addr.port}/`;

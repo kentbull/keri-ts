@@ -46,6 +46,7 @@ from the routing baseline, rather than the GLEIF revision's HTTP-first ordering.
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
 | Ordinary Poster send | All controller endpoints, all agent endpoints, then one random mailbox; witness only without those roles                               | Concrete admitted event, with partial deliveries on failure          |
 | Poster sendStream    | First present controller/agent/mailbox role, witness otherwise; all endpoints of a direct role or one relay for the whole finite batch | One admission/outcome for the ordered source batch                   |
+| Poster sendExchange  | Same roles as ordinary send; each target gets the whole stream (one `/fwd` per frame when forwarded)                                   | One admission/outcome for key state, support and exn                 |
 | Ordinary query       | One random endpoint in the first eligible controller/agent/witness role; supplied witness alternatives select within that list         | Transport intake followed by the workflow's accepted-state predicate |
 | Mailbox polling      | All allowed providers and current KEL witnesses over HTTP(S); one worker per recipient/provider history                                | Awaited event consumption before durable cursor advancement          |
 
@@ -417,11 +418,18 @@ one relay for the whole batch. Direct endpoints receive raw signed frames; a rel
 receives one `/fwd` envelope per source frame, and local storage keeps the source
 stream. No replay iterator survives admission. This corrects the reference
 StreamPoster's mixed-role wrapping/local-EID defects without copying its malformed
-wire behavior. Initial IPEX grant/admit/spurn and initial member proposals use this
-operation. IPEX join signaling and completed output use ordinary Poster sends.
-The producer chooses the operation; EXN route and topic do not infer it. The real
-apply/offer/agree implementations use ordinary EXN delivery (the pinned donor's
-corresponding commands are stubs).
+wire behavior. Group DH public evidence uses this operation.
+
+Poster.sendExchange admits one counterparty exn with its support messages. KRAM
+assumes KEL availability: the requester makes its latest key state available to the
+requestee, and a v2 receiver that holds the sender at an earlier establishment drops
+the exn as an authentication failure. So the admitted stream is the genus selector
+(v2 and later), the exn sender's delegation chain and KEL, read at admission, then the
+support and the exn. The sender is the exn's `i` (a group, not its wrapping member).
+Delivery traverses roles like ordinary send and sends each target the stream;
+forwarded targets wrap each frame in its own `/fwd`. Every IPEX verb, single-signature
+and group, every multisig member wrapper, generic exchange commands and the delegation
+request use it. The producer chooses the operation; EXN route and topic do not infer it.
 
 Exchange construction and signing live in exchange-messaging.ts. Producers call
 createExchangeMessage before publishing; the standalone sendExchangeMessage helper

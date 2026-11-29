@@ -262,9 +262,14 @@ export function* publishAcdcV2Registry(
   const member = localGroupMember(hby, group.pre), outcomes: GroupDelivery[] = [];
   const wire = concatBytes(approval[0].raw, approval[1]);
   for (const recipient of remoteGroupMembers(hby, member, groupSigningMembers(hby, group.pre))) {
-    const evt = postman.sendStream({ src: member.pre, dest: recipient, msgs: [wire], topic: "multisig" }, {
-      notify: true,
-    });
+    const evt = postman.sendExchange({
+      src: member.pre,
+      dest: recipient,
+      topic: "multisig",
+      sender: member.pre,
+      genus: approval[0].gvrsn ?? approval[0].pvrsn,
+      msgs: [wire],
+    }, { notify: true });
     const outcome = yield* postman.wait(evt);
     const ref = { recipient, exnSaid: approval[0].said!, payloadSaid: (approval[0].sad!.a as { anc: string }).anc };
     outcomes.push(

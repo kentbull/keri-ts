@@ -17,6 +17,7 @@ import { ValidationError } from "../../../../src/core/errors.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { interact as interactEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messageAttachmentGroups, messagize } from "../../../../src/core/protocol-serialization.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 import { learn } from "./proposal-fixture.ts";
 
 export interface Pair {
@@ -64,6 +65,7 @@ export function* pair(threshold: string, body: (p: Pair) => Operation<void>): Op
 }
 
 export function depsFor(hby: Habery, runtime: AgentRuntime, started: GroupEventRef[]) {
+  exchangesThroughSend(runtime.postman);
   runtime.postman.send = evt => ({ ...evt, kin: "msg" });
   runtime.postman.wait = function*(evt) {
     return { kin: "sent", evt, deliveries: ["test"] };
