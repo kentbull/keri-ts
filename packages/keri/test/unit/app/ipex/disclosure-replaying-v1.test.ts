@@ -7,7 +7,16 @@
  * The fixtures are the two-party runtimes of `issuance-fixtures.ts` driven with the v1 builders of
  * `ipex-credentialing.ts`; the exporter is always the holder, whose store holds the whole conversation.
  */
-import { concatBytes, Counter, type SerderACDC, type SerderKERI, type Versionage, Vrsn_1_0, Vrsn_2_0 } from "cesr-ts";
+import {
+  concatBytes,
+  Counter,
+  Saider,
+  type SerderACDC,
+  type SerderKERI,
+  type Versionage,
+  Vrsn_1_0,
+  Vrsn_2_0,
+} from "cesr-ts";
 import { type Operation, run } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { importCredentialStream } from "../../../../src/app/credentials/credential-importing.ts";
@@ -282,7 +291,7 @@ Deno.test("a v1 thread with an exchange stored at attachment genus 2 is refused 
   });
 });
 
-Deno.test("a v2 Apply answered by an accepted v1 exchange is not a thread", async () => {
+Deno.test("a v2 Apply with a v1 answer recorded by an older store is not a thread", async () => {
   await run(function*() {
     const s = yield* scenario(1, () => {}, true, NO_KRAM);
     const issuerHab = s.issuer.habs[0];
@@ -315,14 +324,13 @@ Deno.test("a v2 Apply answered by an accepted v1 exchange is not a thread", asyn
     const { exc } = s.holder.runtime;
     assert(exc.complete(said), "the holder accepted the v2 Apply");
 
+    // Intake now refuses a v1 answer to a v2 prior, but a store written before that fix can hold one, so the rows are
+    // written directly: the v1 Spurn stored as accepted and recorded as the Apply's answer.
     const apply = s.holder.hby.db.exns.get([said])!;
-    const [spurn, atc] = ipexSpurnExn(holderHab, "no", apply);
-    yield* s.holder.runtime.reactor.processBytes(
-      withGenus(Vrsn_1_0, concatBytes(holderHab.endorse(spurn, { pipelined: false }), atc)),
-      { local: true },
-    );
-    assert(exc.complete(spurn.said!), "the holder accepted the v1 answer");
-    assertEquals(s.holder.hby.db.erpy.get([said])?.qb64, spurn.said);
+    const [spurn] = ipexSpurnExn(holderHab, "no", apply);
+    s.holder.hby.db.exns.pin([spurn.said!], spurn);
+    s.holder.hby.db.erpy.pin([said], new Saider({ qb64: spurn.said! }));
+    assert(exc.complete(spurn.said!), "the older store holds the v1 answer as accepted");
 
     assertEquals(listApplyThreads(s.holder.hby, exc, holderHab.pre!), []);
   });
