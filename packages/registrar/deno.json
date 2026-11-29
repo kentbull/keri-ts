@@ -1,6 +1,6 @@
 {
   "name": "@keri-ts/registrar",
-  "version": "2.2.8",
+  "version": "2.2.9",
   "exports": "./mod.ts",
   "tasks": {
     "check": "deno check mod.ts scripts/build_npm.ts test/*.ts",

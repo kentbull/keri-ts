@@ -1,5 +1,35 @@
 # keri-ts
 
+## 2.2.11
+
+### Patch Changes
+
+- 42f0d38: A KERI v1 IPEX answer (Offer, Agree, Grant, Admit or Spurn) to a v2 prior is now refused. Before, the v1
+  handler checked only that the answer was v1 and the prior's route fit, so a v1 Offer could answer a v2
+  Apply and take its one response slot without the v2 recipient binding ever being checked. Local
+  preflight (`ipexConversationReady` and the send helpers that check a prior) refuses a v2 prior the same
+  way. A v2 answer to a v1 prior was already refused.
+- e6a6435: Refusing a v1 IPEX answer to a v2 prior now says why and what to do: the prior is a KERI v2 exchange,
+  which a v1 answer cannot answer, and it is answered through the v2 presentation flow (`present`). Before,
+  for example `tufa ipex offer --apply` against a v2 Apply reported only "Unsupported IPEX conversation
+  profile."
+- 707db66: A store can now read and export an AID's presentation history, for a single-signature AID or a group
+  (any member, whatever its weight). `listApplyThreads` lists each verifier request the AID answered with
+  every accepted exchange that followed (Apply, Offer, Agree, Grant and the verifier's Admit or Spurn), and
+  `exportApplyThread` returns one Apply thread as a CESR stream that `importCredentialStream` takes into an
+  empty store. Before, a store refilled from a co-member got its credentials back but not its own Offers and
+  Grants, so an answered request read as unanswered. A retained import now verifies its exchanges as of their
+  own proofs, so a presented Grant of a credential the issuer has since revoked imports too; network intake
+  is unchanged.
+- 89d38dc: Refill now covers KERI 1.0 IPEX history. `listGroupDisclosures`, `exportDisclosureStream`, `listApplyThreads`
+  and `exportApplyThread` read the head exchange's protocol version and serve a v1 conversation as well as a v2 one.
+  A v1 disclosure stream carries the KELs, registry TEL, credential TEL and ACDC that KERIpy `sendCredential`
+  sends, with no leading genus-version counter, so `importCredentialStream` restores the credential. The two
+  export functions now take `ReplaySources` (`replaySources(runtime)`: the discloser and the credential store)
+  instead of the discloser alone. The v1 IPEX handler no longer
+  refuses its own accepted answer when it is replayed or re-imported, matching the v2 handler, so importing v1
+  history a second time changes nothing and logs no verification failure.
+
 ## 2.2.10
 
 ### Patch Changes
