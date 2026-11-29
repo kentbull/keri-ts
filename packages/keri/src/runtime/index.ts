@@ -277,6 +277,8 @@ export {
   type GroupDisclosure,
   listApplyThreads,
   listGroupDisclosures,
+  type ReplaySources,
+  replaySources,
   type ThreadExchange,
 } from "../app/ipex/disclosure-replaying.ts";
 export { IpexAdmitter, type PreparedAdmit } from "../app/ipex/ipex-admitting.ts";

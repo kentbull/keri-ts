@@ -444,6 +444,12 @@ export function credentialSaidFromGrant(grant: SerderKERI): string | null {
   return typeof said === "string" ? said : null;
 }
 
+/** The credential a v1 grant embeds as `e.acdc`, as an unverified body, or null when the grant embeds none. */
+export function credentialFromGrant(grant: SerderKERI): SerderACDC | null {
+  const acdc = embeddedSection(grant)?.acdc;
+  return isRecord(acdc) ? acdcBody(acdc, "acdc") : null;
+}
+
 /** Return a raw exported credential message by SAID. */
 export function credentialExportMessage(reger: Reger, credentialSaidValue: string): Uint8Array {
   return new CredentialWallet(reger).exportCredential(credentialSaidValue);

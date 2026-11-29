@@ -16,7 +16,7 @@ import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { type RegistryEventRef, registryEventStatus } from "../../../../src/app/credentials/registry-settling.ts";
 import type { Poster, PosterEvent, PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
-import { exportApplyThread, listApplyThreads } from "../../../../src/app/ipex/disclosure-replaying.ts";
+import { exportApplyThread, listApplyThreads, replaySources } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   GroupIpexOperations,
   type GroupIpexPrerequisite,
@@ -260,10 +260,10 @@ Deno.test("a single-signature holder lists and exports the Apply it answered as 
     );
     assertEquals(listApplyThreads(hby, runtime.exc, verifier), [], "no Apply was addressed to the verifier");
 
-    const discloser = runtime.operations!.issuance.discloser;
-    const stream = yield* exportApplyThread(discloser, holder, answered);
+    const sources = replaySources(runtime);
+    const stream = yield* exportApplyThread(sources, holder, answered);
     assertEquals(saidsOf(stream).slice(-2), [answered, spurn.said], "the thread's exchanges follow its KEL support");
-    yield* refuses(() => exportApplyThread(discloser, holder, unanswered), "is not an accepted Apply");
+    yield* refuses(() => exportApplyThread(sources, holder, unanswered), "is not an accepted Apply");
   });
 });
 
