@@ -153,8 +153,8 @@ Deno.test("IPEX handler enforces KERIpy route graph and one response per prior",
 
       hby.db.erpy.pin([apply.said!], new Saider({ qb64: offer.said! }));
       assertThrows(() => ipexConversationReady(hby.db, spurn), Error, "another accepted response");
-      assertEquals(handlers.get(IPEX_OFFER_ROUTE)!.verify({ serder: offer }), false);
-      assertEquals(handlers.get(IPEX_SPURN_ROUTE)!.verify({ serder: spurn }), false);
+      assertEquals(handlers.get(IPEX_OFFER_ROUTE)!.verify({ serder: offer }), true, "the recorded answer itself");
+      assertEquals(handlers.get(IPEX_SPURN_ROUTE)!.verify({ serder: spurn }), false, "a competing answer");
 
       hby.db.exns.pin([offer.said!], offer);
       assertEquals(handlers.get(IPEX_AGREE_ROUTE)!.verify({ serder: agree }), true);
@@ -165,6 +165,14 @@ Deno.test("IPEX handler enforces KERIpy route graph and one response per prior",
 
       hby.db.exns.pin([grant.said!], grant);
       assertEquals(handlers.get(IPEX_ADMIT_ROUTE)!.verify({ serder: admit }), true);
+
+      // Once the Admit is the Grant's accepted answer, the same Admit again (a replay or re-import) is not a competing
+      // answer, but a different Admit is.
+      hby.db.exns.pin([admit.said!], admit);
+      hby.db.erpy.pin([grant.said!], new Saider({ qb64: admit.said! }));
+      const [otherAdmit] = ipexAdmitExn(recipient, "another admit", grant);
+      assertEquals(handlers.get(IPEX_ADMIT_ROUTE)!.verify({ serder: admit }), true, "the accepted answer itself");
+      assertEquals(handlers.get(IPEX_ADMIT_ROUTE)!.verify({ serder: otherAdmit }), false, "a competing answer");
     } finally {
       yield* hby.close(true);
     }

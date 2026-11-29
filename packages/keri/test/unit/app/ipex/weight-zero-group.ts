@@ -29,7 +29,11 @@ import type { RegBaser } from "../../../../src/acdc/regbasing.ts";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import { exportApplyThread, exportDisclosureStream } from "../../../../src/app/ipex/disclosure-replaying.ts";
+import {
+  exportApplyThread,
+  exportDisclosureStream,
+  replaySources,
+} from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   groupIpexProposals,
   groupIpexStatus,
@@ -485,7 +489,7 @@ export function* receives(g: WeightZeroGroup, granted: Granted, stream: Uint8Arr
 
 /** The exported replay of `grant` from `side`'s store, as `hab`. */
 export function* exported(side: Side, hab: Hab, grant: string): Operation<Uint8Array> {
-  return yield* exportDisclosureStream(side.runtime.operations!.issuance.discloser, hab, grant);
+  return yield* exportDisclosureStream(replaySources(side.runtime), hab, grant);
 }
 
 /** The four exchanges of a presentation the verifier never admitted. */
@@ -588,5 +592,5 @@ export function* presentToIssuer(g: WeightZeroGroup, granted: Granted): Operatio
 
 /** The exported replay of the Apply thread opened by `apply` from `side`'s store, as `hab`. */
 export function* exportedApplyThread(side: Side, hab: Hab, apply: string): Operation<Uint8Array> {
-  return yield* exportApplyThread(side.runtime.operations!.issuance.discloser, hab, apply);
+  return yield* exportApplyThread(replaySources(side.runtime), hab, apply);
 }

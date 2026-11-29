@@ -140,7 +140,9 @@ export class IpexHandler implements ExchangeRouteHandler {
     }
 
     const allowed = PREVIOUS_IPEX_ROUTES.get(verb) ?? [];
-    return allowed.includes(previousVerb) && !this.hasPriorResponse(prior);
+    const followsPrior = allowed.includes(previousVerb);
+    const answeredByAnother = this.answeredByAnother(prior, args.serder.said!);
+    return followsPrior && !answeredByAnother;
   }
 
   handle(args: { serder: SerderKERI }): void {
@@ -163,8 +165,14 @@ export class IpexHandler implements ExchangeRouteHandler {
     });
   }
 
-  private hasPriorResponse(prior: string): boolean {
-    return this.hby.db.erpy.get([prior]) !== null;
+  /**
+   * Whether `prior` already has an accepted answer other than `said`. The accepted answer itself, replayed or
+   * re-imported, is not a competing answer, as the v2 handler treats it.
+   */
+  private answeredByAnother(prior: string, said: string): boolean {
+    const answer = this.hby.db.erpy.get([prior]);
+    if (!answer) return false;
+    return answer.qb64 !== said;
   }
 }
 

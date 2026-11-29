@@ -570,11 +570,18 @@ and known gid/usage fields. Derive the signed genus hint from the local anchor,
 and serialize the credential source proof in that genus too; a valid local
 credential does not prove the outgoing embedded proof is parseable.
 
-Group history replay (`app/ipex/disclosure-replaying.ts`): one private `exchangeStream` (nest KELs and TELs, then
-`Exchanger.replay` per exchange) serves both `exportDisclosureStream` (Grant, Admit) and `exportApplyThread`
-(Apply, Offer, Agree, Grant, optional Admit or Spurn). The two list reads stay separate: a disclosure needs an
-accepted Admit, an Apply thread (`listApplyThreads`, for any AID, single-sig or group) needs only the
-presenter's answer to a v2 Apply. A retained import (`ExchangeInput.retained`) skips KRAM and is verified
+Group history replay (`app/ipex/disclosure-replaying.ts`): the four public reads (`listGroupDisclosures`,
+`exportDisclosureStream`, `listApplyThreads`, `exportApplyThread`) are version-neutral and dispatch on the head
+exchange's `pvrsn.major`; `disclosure-replaying-v1.ts` and `-v2.ts` own the Grant's credential source and the
+support framing. v2 reads nests and frames support through `proofSupportFor`, genus counter first. v1 sends the
+party KELs plus the KERIpy `sendCredential` artifacts from the `Reger`, with no genus counter (it arrived with v2),
+and refuses an exchange stored at attachment genus 2. The exports take `ReplaySources` (`replaySources(runtime)`:
+the discloser, and the `Reger` or null); `supportStream` gives v2 only the discloser and v1 only the `Reger`, so a
+runtime without a `Reger` still exports v2. `acceptedAnswer` requires the prior's major, so a thread never changes
+version midway. The two list reads stay separate: a disclosure needs an accepted Admit, an Apply thread (any AID,
+single-sig or group) needs only the presenter's answer to an Apply. The v1 `IpexHandler` treats a replayed or
+re-imported accepted answer as itself, not as a competing answer, as the v2 handler does; KERIpy refuses any
+recorded answer there. A retained import (`ExchangeInput.retained`) skips KRAM and is verified
 historically (`handler.verify({ historical })`, as `verifyAccepted` does): its Grant binds each node at the
 registry update its own proofs open, so a credential revoked since still imports; network intake never sets
 `retained` and stays current. keri-ts#1061 still refuses a retained Grant of a credential that names a

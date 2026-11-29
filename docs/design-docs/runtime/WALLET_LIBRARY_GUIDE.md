@@ -88,11 +88,13 @@ own (a co-member's host answers it from its stores, as KERIA serves its REST API
 1. On the edge: re-adopt the member (`makeSignedHab` and its held signer), then `recoverWebWallet` or
    `groups.rejoin`. On `written: true`, ask the co-member for the group's credentials.
 2. On the co-member: `listGroupDisclosures(hby, exc, group)` lists the group's completed disclosures, held and
-   issued. For each Grant, `exportDisclosureStream(runtime.operations.issuance.discloser, hab, grant)` returns one
-   CESR stream: KELs, the registry TEL, the Grant and its Admit, in dependency order. The group's presentation
+   issued. For each Grant, `exportDisclosureStream(replaySources(runtime), hab, grant)` returns one
+   CESR stream: KELs, the registry TEL, the Grant and its Admit, in dependency order. A KERI 1.0 disclosure also
+   carries the credential TEL and the ACDC (what KERIpy `sendCredential` sends), because a v1 Grant and Admit do not
+   restore the credential by themselves, and its stream has no leading genus-version counter. The group's presentation
    history is a separate read: `listApplyThreads(hby, exc, group)` lists each verifier request the group
    answered with every accepted exchange that followed (Apply, Offer, Agree, Grant and the verifier's Admit or
-   Spurn), and `exportApplyThread(runtime.operations.issuance.discloser, hab, apply)` returns one Apply thread
+   Spurn), and `exportApplyThread(replaySources(runtime), hab, apply)` returns one Apply thread
    as a stream in the same form. Without it an answered request reads as unanswered after a refill. For a
    registry the group issues from, send the registry root copy to the edge member with `replicateRootCopy`; the
    root is a random salt held in the keeper, so nothing else gives it to the edge.
