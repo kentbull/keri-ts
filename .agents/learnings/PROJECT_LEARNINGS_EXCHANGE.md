@@ -567,3 +567,13 @@ publication correlates registry/issuance routes with their required named childr
 and known gid/usage fields. Derive the signed genus hint from the local anchor,
 and serialize the credential source proof in that genus too; a valid local
 credential does not prove the outgoing embedded proof is parseable.
+
+Group history replay (`app/ipex/disclosure-replaying.ts`): one private `exchangeStream` (nest KELs and TELs, then
+`Exchanger.replay` per exchange) serves both `exportDisclosureStream` (Grant, Admit) and `exportApplyThread`
+(Apply, Offer, Agree, Grant, optional Admit or Spurn). The two list reads stay separate: a disclosure needs an
+accepted Admit, an Apply thread (`listApplyThreads`, for any AID, single-sig or group) needs only the
+presenter's answer to a v2 Apply. A retained import (`ExchangeInput.retained`) skips KRAM and is verified
+historically (`handler.verify({ historical })`, as `verifyAccepted` does): its Grant binds each node at the
+registry update its own proofs open, so a credential revoked since still imports; network intake never sets
+`retained` and stays current. keri-ts#1061 still refuses a retained Grant of a credential that names a
+presentation registry.

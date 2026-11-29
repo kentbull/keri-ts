@@ -16,6 +16,7 @@ import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { type RegistryEventRef, registryEventStatus } from "../../../../src/app/credentials/registry-settling.ts";
 import type { Poster, PosterEvent, PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
+import { exportApplyThread, listApplyThreads } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   GroupIpexOperations,
   type GroupIpexPrerequisite,
@@ -47,7 +48,10 @@ import {
   party,
   pastDeadline,
   pump,
+  refuses,
   route,
+  saidsOf,
+  type Scenario,
   scenario,
   TestClock,
 } from "./issuance-fixtures.ts";
@@ -55,6 +59,20 @@ import {
 const text = (msg: Uint8Array) => new TextDecoder().decode(msg);
 
 type Ctx = ReturnType<typeof setup> extends Operation<infer T> ? T : never;
+
+/** The holder's side of the exchange: the operations that answer what the issuer presents. */
+function holderOperations(s: Scenario): PresentationOperations {
+  return new PresentationOperations({
+    hby: s.holder.hby,
+    rgy: s.holder.rgy,
+    exc: s.holder.runtime.exc,
+    receiptor: s.holder.receiptor,
+    reactor: s.holder.runtime.reactor,
+    protocol: s.holder.runtime.protocol,
+    delivery: { deliver: s.delivery },
+    clock: s.clock,
+  });
+}
 
 /** The issuer presents (offers or grants) a credential it issued, as a wallet's views would select it. */
 function* setup(kram: KramConfig = KRAM) {
@@ -215,6 +233,40 @@ Deno.test("pendingApplies omits an Apply whose KRAM record was pruned", async ()
   });
 });
 
+Deno.test("a single-signature holder lists and exports the Apply it answered as an Apply thread", async () => {
+  await run(function*() {
+    const ctx = yield* setup();
+    const { s } = ctx;
+    const holder = s.holder.habs[0];
+    const verifier = s.issuer.habs[0].pre!;
+    const answered = (yield* deliveredApply(ctx)).apply;
+    const unanswered = (yield* deliveredApply(ctx)).apply;
+    const holderOps = holderOperations(s);
+    const spurn = yield* present(holderOps, { verb: "spurn", hab: holder, priorSaid: answered, message: "no" });
+    const { hby, runtime } = s.holder;
+
+    const expected = {
+      apply: answered,
+      verifier,
+      exchanges: [
+        { said: answered, route: "/ipex/apply", sender: verifier },
+        { said: spurn.said, route: "/ipex/spurn", sender: holder.pre! },
+      ],
+    };
+    assertEquals(
+      listApplyThreads(hby, runtime.exc, holder.pre!),
+      [expected],
+      "the unanswered Apply is left out",
+    );
+    assertEquals(listApplyThreads(hby, runtime.exc, verifier), [], "no Apply was addressed to the verifier");
+
+    const discloser = runtime.operations!.issuance.discloser;
+    const stream = yield* exportApplyThread(discloser, holder, answered);
+    assertEquals(saidsOf(stream).slice(-2), [answered, spurn.said], "the thread's exchanges follow its KEL support");
+    yield* refuses(() => exportApplyThread(discloser, holder, unanswered), "is not an accepted Apply");
+  });
+});
+
 Deno.test("pendingApplies without KRAM lists an Apply with no deadline", async () => {
   await run(function*() {
     const ctx = yield* setup({ enabled: false }), { s } = ctx, { apply, listing } = yield* deliveredApply(ctx);
@@ -248,16 +300,7 @@ Deno.test("a new owner reads interrupted and delivers nothing; resend delivers t
 Deno.test("status after a reload equals status before, once the peer answered", async () => {
   await run(function*() {
     const { s, deps, ops: offering, offer } = yield* setup();
-    const answering = new PresentationOperations({
-      hby: s.holder.hby,
-      rgy: s.holder.rgy,
-      exc: s.holder.runtime.exc,
-      receiptor: s.holder.receiptor,
-      reactor: s.holder.runtime.reactor,
-      protocol: s.holder.runtime.protocol,
-      delivery: { deliver: s.delivery },
-      clock: s.clock,
-    });
+    const answering = holderOperations(s);
     const first = yield* offer(offering);
     yield* offering.processOnce();
     const agree = yield* present(answering, {
@@ -307,16 +350,7 @@ Deno.test("the disclosee answers an accepted Offer with an Agree it signs and de
   await run(function*() {
     const { s, ops: offering, offer } = yield* setup();
     const holder = s.holder.habs[0];
-    const answering = new PresentationOperations({
-      hby: s.holder.hby,
-      rgy: s.holder.rgy,
-      exc: s.holder.runtime.exc,
-      receiptor: s.holder.receiptor,
-      reactor: s.holder.runtime.reactor,
-      protocol: s.holder.runtime.protocol,
-      delivery: { deliver: s.delivery },
-      clock: s.clock,
-    });
+    const answering = holderOperations(s);
     const first = yield* offer(offering);
     yield* offering.processOnce();
     const agree = yield* present(answering, { verb: "agree", hab: holder, priorSaid: first.said, message: "ok" });

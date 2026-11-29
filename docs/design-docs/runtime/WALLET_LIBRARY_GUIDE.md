@@ -89,11 +89,16 @@ own (a co-member's host answers it from its stores, as KERIA serves its REST API
    `groups.rejoin`. On `written: true`, ask the co-member for the group's credentials.
 2. On the co-member: `listGroupDisclosures(hby, exc, group)` lists the group's completed disclosures, held and
    issued. For each Grant, `exportDisclosureStream(runtime.operations.issuance.discloser, hab, grant)` returns one
-   CESR stream: KELs, the registry TEL, the Grant and its Admit, in dependency order. For a registry the group
-   issues from, send the registry root copy to the edge member with `replicateRootCopy`; the root is a random
-   salt held in the keeper, so nothing else gives it to the edge.
+   CESR stream: KELs, the registry TEL, the Grant and its Admit, in dependency order. The group's presentation
+   history is a separate read: `listApplyThreads(hby, exc, group)` lists each verifier request the group
+   answered with every accepted exchange that followed (Apply, Offer, Agree, Grant and the verifier's Admit or
+   Spurn), and `exportApplyThread(runtime.operations.issuance.discloser, hab, apply)` returns one Apply thread
+   as a stream in the same form. Without it an answered request reads as unanswered after a refill. For a
+   registry the group issues from, send the registry root copy to the edge member with `replicateRootCopy`; the
+   root is a random salt held in the keeper, so nothing else gives it to the edge.
 3. On the edge: pin each schema the credentials use (`credentials.pinSchema`; schemas are not in the stream),
-   `credentials.importStream(bytes)` each stream, then `credentials.rebuild()`. Import accepts the stream as
+   `credentials.importStream(bytes)` each stream (disclosures first, then threads, whose Grants re-present
+   credentials the disclosures brought in), then `credentials.rebuild()`. Import accepts the stream as
    retained history (KRAM's window does not apply to it, so old exchanges are accepted); rebuild writes the
    `admitted.` rows of the held credentials and, once the root copy is in, the `issued.` rows of the group's
    own issuances, and returns the inventory. Rebuild checks a held row against the history it was accepted
@@ -103,8 +108,9 @@ What is trusted: each artifact is verified on import (signatures, KEL anchors, t
 every row rebuild writes is checked against that evidence, so a co-member cannot forge a credential. Nothing
 proves the set is complete or current: a co-member can withhold a disclosure or serve an older TEL, and the
 edge cannot tell. An interrupted refill is repaired by comparing the two sides' `listGroupDisclosures` and
-importing what is missing; import and rebuild are idempotent, so repeating a stream or a rebuild changes
-nothing.
+`listApplyThreads` and importing what is missing (compare per message, not per thread: a store can hold an
+Apply thread's Apply from its mailbox and lack the Offer); import and rebuild are idempotent, so repeating a
+stream or a rebuild changes nothing.
 
 Known limit: a Grant in which the sender re-presents a credential that names a presentation registry
 (`a.rd`) is refused on a retained import, because that registry needs the receiver receipt a retained exchange

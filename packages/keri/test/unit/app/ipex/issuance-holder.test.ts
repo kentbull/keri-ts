@@ -24,18 +24,7 @@ import {
   waitForIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
-import { deadlineOf, pastDeadline, route, type Scenario, scenario } from "./issuance-fixtures.ts";
-
-/** Assert that an operation refuses with a ValidationError containing `message`. */
-function* refuses(op: () => Operation<unknown>, message: string): Operation<void> {
-  try {
-    yield* op();
-  } catch (error) {
-    assert(error instanceof ValidationError && error.message.includes(message), String(error));
-    return;
-  }
-  throw new Error(`expected refusal: ${message}`);
-}
+import { deadlineOf, pastDeadline, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 /** One exchange up to the point where the holder has consented and the issuer has begun. */
 function* started(s: Scenario) {

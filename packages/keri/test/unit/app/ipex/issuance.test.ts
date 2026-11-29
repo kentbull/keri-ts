@@ -6,7 +6,7 @@
  * exclusive-create write of the prepared Grant), so nothing of it is ported.
  */
 import { bytesEqual, Counter, parseBytes, Vrsn_2_0 } from "cesr-ts";
-import { type Operation, run, sleep } from "effection";
+import { run, sleep } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import {
   abandonIssuance,
@@ -19,7 +19,7 @@ import {
   waitForIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
-import { deadlineOf, pastDeadline, pump, route, type Scenario, scenario } from "./issuance-fixtures.ts";
+import { deadlineOf, pastDeadline, pump, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 const grantOptions = (s: Scenario, index = 0) => ({ recipient: s.holder.habs[index].pre!, message: "Issue" });
 const text = (msg: Uint8Array) => new TextDecoder().decode(msg);
@@ -32,17 +32,6 @@ function* settle(s: Scenario, ops: ReturnType<Scenario["owner"]>, grants: string
     yield* pump(s.holder, deliver);
     if (grants.every((g) => issuanceStatus(ops, g).state !== "active")) return;
   }
-}
-
-/** Assert that an operation refuses with a ValidationError containing `message`. */
-function* refuses(op: () => Operation<unknown>, message: string): Operation<void> {
-  try {
-    yield* op();
-  } catch (error) {
-    assert(error instanceof ValidationError && error.message.includes(message), String(error));
-    return;
-  }
-  throw new Error(`expected refusal: ${message}`);
 }
 
 /** The holder's explicit consent, which in these tests is the raw DH owner. */
