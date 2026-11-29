@@ -330,7 +330,12 @@ function rawMessage(message: Uint8Array | RawMessage): Uint8Array {
 
 /** Validate known signed response parties and the existing legacy predecessor graph. */
 export function validateIpexReply(prior: SerderKERI, verb: IpexVerb, sender: string, recipient: string): void {
-  if (!isLegacyIpex(prior)) throw new ValidationError("Unsupported IPEX conversation profile.");
+  if (!isLegacyIpex(prior)) {
+    throw new ValidationError(
+      "Prior IPEX exchange is a KERI v2 exchange, which a v1 answer cannot answer; "
+        + "answer it through the v2 presentation flow (present).",
+    );
+  }
   if (!(PREVIOUS_IPEX_ROUTES.get(verb) ?? []).some(route => prior.route === `/ipex/${route}`)) {
     throw new ValidationError("Prior IPEX exchange is missing or has the wrong route.");
   }

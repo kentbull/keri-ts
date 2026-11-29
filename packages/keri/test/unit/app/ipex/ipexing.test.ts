@@ -5,6 +5,7 @@ import { Exchanger } from "../../../../src/app/exchanges/exchanging.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
+import { requireIpexPrior } from "../../../../src/app/ipex/ipex-conversation.ts";
 import {
   IPEX_ADMIT_ROUTE,
   IPEX_AGREE_ROUTE,
@@ -207,7 +208,14 @@ Deno.test("v1 IPEX handler refuses a v1 answer to a v2 prior", async () => {
       assertEquals(new IpexHandler(IPEX_OFFER_ROUTE, hby).verify({ serder: offer }), false);
       assertNotEquals((yield* submit(offer, responder)).kind, "accept");
       assertEquals(hby.db.erpy.get([apply.said!]), null, "a cross-version answer cannot consume the response");
-      assertThrows(() => ipexConversationReady(hby.db, offer), Error, "Unsupported IPEX conversation profile");
+      for (
+        const preflight of [
+          () => ipexConversationReady(hby.db, offer),
+          () => requireIpexPrior(hby, responder.pre, requester.pre, apply.said!, "offer"),
+        ]
+      ) {
+        assertThrows(preflight, Error, "KERI v2 exchange, which a v1 answer cannot answer");
+      }
     } finally {
       yield* hby.close(true);
     }
