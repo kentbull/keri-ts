@@ -1,13 +1,13 @@
 {
   "name": "@keri-ts/observer",
-  "version": "2.2.7",
+  "version": "2.2.8",
   "description": "Configured-source ACDC evidence observation and cache-only queries",
   "license": "Apache-2.0",
   "dependencies": {
     "cesr-ts": "2.2.1",
-    "keri-ts": "2.2.9",
-    "@keri-ts/hosting": "2.2.9",
-    "@keri-ts/registrar": "2.2.7"
+    "keri-ts": "2.2.10",
+    "@keri-ts/hosting": "2.2.10",
+    "@keri-ts/registrar": "2.2.8"
   },
   "repository": {
     "type": "git",

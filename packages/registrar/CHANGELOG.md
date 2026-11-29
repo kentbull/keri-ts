@@ -1,5 +1,13 @@
 # @keri-ts/registrar
 
+## 2.2.8
+
+### Patch Changes
+
+- Updated dependencies [608da49]
+  - keri-ts@2.2.10
+  - @keri-ts/hosting@2.2.10
+
 ## 2.2.7
 
 ### Patch Changes
