@@ -1,8 +1,10 @@
 import { call, run } from "effection";
-import { assertEquals, assertExists, assertThrows } from "jsr:@std/assert";
-import { Diger, Prefixer, Saider } from "../../../../../cesr/mod.ts";
+import { assertEquals, assertExists, assertNotEquals, assertThrows } from "jsr:@std/assert";
+import { Diger, Prefixer, Saider, type SerderKERI } from "../../../../../cesr/mod.ts";
 import { Exchanger } from "../../../../src/app/exchanges/exchanging.ts";
+import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
+import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
 import {
   IPEX_ADMIT_ROUTE,
   IPEX_AGREE_ROUTE,
@@ -162,6 +164,50 @@ Deno.test("IPEX handler enforces KERIpy route graph and one response per prior",
 
       hby.db.exns.pin([grant.said!], grant);
       assertEquals(handlers.get(IPEX_ADMIT_ROUTE)!.verify({ serder: admit }), true);
+    } finally {
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("v1 IPEX handler refuses a v1 answer to a v2 prior", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({
+      name: `ipex-cross-version-${crypto.randomUUID()}`,
+      temp: true,
+      skipConfig: true,
+    });
+    try {
+      const requester = hby.makeHab("requester"), responder = hby.makeHab("responder");
+      const exchanger = new Exchanger(hby);
+      loadIpexHandlers(hby, exchanger);
+      const submit = (serder: SerderKERI, signer: Hab) =>
+        exchanger.processEvent({
+          serder,
+          tsgs: [
+            new TransIdxSigGroup(
+              signer.kever!.prefixer,
+              signer.kever!.sner,
+              new Diger({ qb64: signer.kever!.said }),
+              signer.sign(serder.raw, true),
+            ),
+          ],
+        });
+
+      const apply = ipexExnBody(requester.pre, IPEX_APPLY_ROUTE, [], {
+        message: "v2 apply",
+        recipient: responder.pre,
+        plan: [],
+      });
+      assertEquals((yield* submit(apply, requester)).kind, "accept");
+
+      const acdc = exchangeMessage("/dummy/acdc", { d: "data" }, { sender: responder.pre })[0];
+      const [offer] = ipexOfferExn(responder, "v1 offer", acdc, apply);
+      assertEquals(offer.pvrsn.major, 1);
+      assertEquals(new IpexHandler(IPEX_OFFER_ROUTE, hby).verify({ serder: offer }), false);
+      assertNotEquals((yield* submit(offer, responder)).kind, "accept");
+      assertEquals(hby.db.erpy.get([apply.said!]), null, "a cross-version answer cannot consume the response");
+      assertThrows(() => ipexConversationReady(hby.db, offer), Error, "Unsupported IPEX conversation profile");
     } finally {
       yield* hby.close(true);
     }

@@ -188,7 +188,9 @@ Generic XIP dispatch and Exchanger admission/retry use the same independent send
 authentication and evidence stores as EXN. Selected v2-spec public vectors own
 the four-codec XIP/EXN body contract; an XIP uses its own SAID for transaction
 schema deadlines. The handler still owns route acceptance. IPEX openers are XIP and derive their identity from their own SAID; EXN replies
-carry that identity in x and preserve the accepted prior chain. Only Offer/Grant
+carry that identity in x and preserve the accepted prior chain. An IPEX conversation never
+crosses KERI versions: the v1 and v2 handlers each refuse a prior of the other version, because
+neither can check the other's recipient binding (v1 `rp`/`a.i`, v2 `ri`/`x`). Only Offer/Grant
 XIP routes admit child trees. The selected wire uses exactly one outer DAG list,
 q.dp=[plan], while the graph owner retains one internal flat plan. Empty inner
 plans inherit with a prior or mean no disclosure at an opener; vacuous Grants
