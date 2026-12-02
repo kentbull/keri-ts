@@ -457,10 +457,17 @@ export class IpexV2Handler implements ExchangeRouteHandler {
   /**
    * Notify only after Exchanger has durably accepted the parent and its evidence. A retained exchange (history a
    * local import replayed, such as an already admitted Grant and its Admit) is not news: no notice asks anyone to act.
+   *
+   * The notice route is `/{ilk}{route}`, as KERIpy writes it: `/xip/ipex/apply|offer|grant` for an opener and
+   * `/exn/ipex/...` for a reply, so a reader tells a new exchange from a continuation by route alone.
    */
   handle({ serder, retained }: Parameters<ExchangeRouteHandler["handle"]>[0]): void {
     if (retained) return;
-    this.notifier?.add({ r: `/exn${serder.route}`, d: serder.said, m: (serder.sad!.a as Record<string, unknown>).m });
+    this.notifier?.add({
+      r: `/${serder.ilk}${serder.route}`,
+      d: serder.said,
+      m: (serder.sad!.a as Record<string, unknown>).m,
+    });
   }
 
   /** Every disclosed own schema vets before presentation and issuer graph reduction. */

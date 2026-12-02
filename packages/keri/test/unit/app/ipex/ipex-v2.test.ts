@@ -580,6 +580,17 @@ Deno.test("nested IPEX between two Haberies retains missing issuer evidence for 
       assertExists(left.db.exns.get(grant.said!));
       assertEquals(left.db.epse.get(grant.said!), null);
       assertEquals(notifier.list().length, 4);
+      const routes = (notices: { r: string; d: string }[]) => notices.map(({ r, d }) => `${r} ${d}`).sort();
+      assertEquals(
+        routes(notifier.list<{ r: string; d: string; m: string }>().map((note) => note.attrs)),
+        routes([
+          { r: "/xip/ipex/apply", d: apply.said! },
+          { r: "/exn/ipex/offer", d: offer.said! },
+          { r: "/exn/ipex/agree", d: agree.said! },
+          { r: "/exn/ipex/grant", d: grant.said! },
+        ]),
+        "a notice route carries the message ilk, as KERIpy's /{ilk}{route}",
+      );
       assertEquals(left.db.exns.get(node.body.said!), null);
       assertEquals(
         new Exchanger(left).verifyAccepted(grant.said!, "/ipex/grant"),
