@@ -39,6 +39,7 @@ import { Notifier, openNoterForHabery } from "../../../../src/app/notifications/
 import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { exincept } from "../../../../src/core/exchange/protocol-exchanging.ts";
@@ -908,6 +909,67 @@ Deno.test("IPEX fresh-registry Grant keeps authenticated pending scope and origi
     } finally {
       yield* runtime.close();
       yield* hby.close(true);
+    }
+  });
+});
+Deno.test("KRAM hands an XIP opener's verified signatures to IPEX for single-key, complete and accumulated multikey senders", async () => {
+  // Mirrors KERIpy tests/acdc/test_ipexing.py::test_ipex_v2_multikey_xip_signatures_through_kram.
+  await run(function*() {
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
+      kram: { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } },
+    });
+    try {
+      const applicant = source.makeHab("applicant", undefined, { icount: 3, isith: "2", ncount: 3, nsith: "2" });
+      const discloser = hby.makeHab("discloser");
+      for (const wire of source.db.clonePreIter(applicant.pre, 0)) yield* call(() => learn(hby, wire));
+      const schema = new Schemer({ sed: { $id: "", type: "object" } }).said;
+      const apply = (message: string) =>
+        ipexExnBody(applicant.pre, "/ipex/apply", [], {
+          kind: Kinds.json,
+          message,
+          recipient: discloser.pre,
+          plan: [[schema, "/", []]],
+        });
+      const deliver = (body: SerderKERI, sigers: Siger[]) =>
+        runtime.reactor.process((signal) => chunkBytes(messagize(body, { sigers, gvrsn: Vrsn_2_0 }), { signal }));
+      const stored = (body: SerderKERI) => [...hby.db.esigs.getTopItemIter([body.said!, ""])].length;
+
+      // Threshold met in one message: KRAM wraps the bare signatures as the sender's current establishment group.
+      const complete = apply("complete");
+      assertEquals(complete.ilk, "xip");
+      yield* deliver(complete, applicant.sign(complete.raw, true).slice(0, 2));
+      assertExists(hby.db.tmsc.get([applicant.pre, complete.said!, complete.said!]), "KRAM admitted the opener");
+      assertExists(hby.db.exns.get(complete.said!), "a complete XIP opener reaches IPEX");
+      assertEquals(stored(complete), 2);
+
+      // Threshold met across two messages: the accumulated pool reaches IPEX the same way.
+      const split = apply("accumulated");
+      const signatures = applicant.sign(split.raw, true);
+      yield* deliver(split, [signatures[0]]);
+      assertEquals(hby.db.exns.get(split.said!), null, "one of two required signatures waits in KRAM");
+      yield* deliver(split, [signatures[1]]);
+      assertExists(hby.db.exns.get(split.said!), "an accumulated XIP opener reaches IPEX");
+      assertEquals(stored(split), 2);
+
+      // One key: KRAM verifies the bare signature itself and binds it to the sender's current establishment.
+      const solo = source.makeHab("solo");
+      for (const wire of source.db.clonePreIter(solo.pre, 0)) yield* call(() => learn(hby, wire));
+      const single = ipexExnBody(solo.pre, "/ipex/apply", [], {
+        kind: Kinds.json,
+        message: "single key",
+        recipient: discloser.pre,
+        plan: [[schema, "/", []]],
+      });
+      yield* deliver(single, solo.sign(single.raw, true));
+      assertExists(hby.db.tmsc.get([solo.pre, single.said!, single.said!]), "KRAM admitted the single-key opener");
+      assertExists(hby.db.exns.get(single.said!), "a single-key XIP opener reaches IPEX");
+      assertEquals(stored(single), 1);
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+      yield* source.close(true);
     }
   });
 });
