@@ -372,7 +372,7 @@ for (const tsDiscloser of [true, false]) {
                     );
                     const grant = ids[3];
                     assertEquals(snapshot.messages.length, 5);
-                    assertEquals(snapshot.notifications, 5);
+                    assertEquals(snapshot.notices?.length, 5);
                     for (const store of hbys) {
                       assertEquals([...store.db.exns.getItemIter()].length, 5);
                       assertEquals(store.db.erpy.get(grant)?.qb64, ids[4]);

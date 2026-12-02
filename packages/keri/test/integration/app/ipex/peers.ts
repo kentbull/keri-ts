@@ -113,7 +113,8 @@ export interface PeerSnapshot {
   }[];
   received: string[];
   known: string[];
-  notifications?: number;
+  /** Accepted-exchange notices, `r` as `/{ilk}{route}`; omitted where the peer records none. */
+  notices?: { r: string; d: string }[];
   inspected: { accepted: boolean; escrowed: boolean; nests: number; decision?: string; reason?: string } | null;
   nodes: {
     said: string;
@@ -789,6 +790,9 @@ class TypeScriptPeer implements DerivedIpexPeer {
       messages: messages.map((body) => body.sad as unknown as PeerSnapshot["messages"][number]),
       received: this.received.map(({ said }) => said),
       known: [...db.kevers.keys()],
+      notices: this.runtime.notifier?.list<{ r: string; d: string }>(0, 1000)
+        .map(({ attrs: { r, d } }) => ({ r, d }))
+        .filter(({ r }) => r.slice(r.indexOf("/", 1)).startsWith("/ipex/")),
       inspected: inspect
         ? {
           accepted: db.exns.get(inspect) !== null,
