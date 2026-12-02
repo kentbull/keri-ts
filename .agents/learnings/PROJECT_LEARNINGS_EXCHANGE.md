@@ -185,7 +185,9 @@ Schema query cues do not imply a host fetcher or completed IPEX schema gates.
 ## Route ownership
 
 Generic XIP dispatch and Exchanger admission/retry use the same independent sender
-authentication and evidence stores as EXN. Selected v2-spec public vectors own
+authentication and evidence stores as EXN. KRAM binds verified bare sender signatures
+on an XIP or EXN to the sender's current establishment group (KERIpy `kraming.py`
+`_setVerifiedSenderTsg`), because Exchanger authenticates groups, not bare sigers. Selected v2-spec public vectors own
 the four-codec XIP/EXN body contract; an XIP uses its own SAID for transaction
 schema deadlines. The handler still owns route acceptance. IPEX openers are XIP and derive their identity from their own SAID; EXN replies
 carry that identity in x and preserve the accepted prior chain. An IPEX conversation never
