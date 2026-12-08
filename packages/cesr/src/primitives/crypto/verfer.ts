@@ -1,6 +1,6 @@
-import { ed25519 } from "npm:@noble/curves@1.9.7/ed25519";
-import { p256 } from "npm:@noble/curves@1.9.7/nist";
-import { secp256k1 } from "npm:@noble/curves@1.9.7/secp256k1";
+import { ed25519 } from "npm:@noble/curves@2.4.0/ed25519.js";
+import { p256 } from "npm:@noble/curves@2.4.0/nist.js";
+import { secp256k1 } from "npm:@noble/curves@2.4.0/secp256k1.js";
 import { UnknownCodeError } from "../../core/errors.ts";
 import type { CesrDomain } from "../../core/types.ts";
 import { matterCodexName, MtrDex, VERFER_CODES } from "../base/codex.ts";
