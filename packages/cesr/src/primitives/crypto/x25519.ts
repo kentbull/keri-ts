@@ -1,5 +1,5 @@
 /** Raw X25519 agreement over fresh caller-owned keys; no signing-key conversion or KDF. */
-import { x25519 } from "npm:@noble/curves@1.9.7/ed25519";
+import { x25519 } from "npm:@noble/curves@2.4.0/ed25519.js";
 
 /** Recover the public key for one 32-byte X25519 private scalar. */
 export function x25519PublicKey(privateKey: Uint8Array): Uint8Array {

@@ -1,6 +1,6 @@
 import { call, run } from "effection";
 import { assert, assertEquals, assertExists, assertThrows } from "jsr:@std/assert";
-import { ed25519 } from "npm:@noble/curves@1.9.7/ed25519";
+import { ed25519 } from "npm:@noble/curves@2.4.0/ed25519.js";
 import {
   Cigar,
   Dater,
