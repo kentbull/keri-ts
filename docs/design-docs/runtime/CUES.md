@@ -132,7 +132,7 @@ mailbox SSE retain their actual request-owned lifetimes. Focused tests may expli
 
 Poster processes events FIFO with an ordinary sequential loop over targets.
 An observed refusal does not prevent remaining targets from being attempted.
-Each target gets one attempt of at most 30 seconds ([waiting-work policy](WAITING_WORK_POLICY.md)).
+Each target gets one attempt, which ends after 30 seconds without progress ([waiting-work policy](WAITING_WORK_POLICY.md)).
 A failed event leaves runnable work. The caller's Deck receives the outcome with the original error and the
 deliveries that succeeded. A failure without a Deck is reported at Poster with routing context and the original error;
 reported source bytes are not retained in a recovery backlog. Closing Poster answers every message still queued as

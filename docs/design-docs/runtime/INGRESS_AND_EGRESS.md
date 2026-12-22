@@ -360,7 +360,7 @@ active I/O and joined cleanup. Each evts record is a signed message or finite or
 Route snapshots and target preparation are private implementation details; callers
 admit signed messages and observe concrete completion outcomes.
 Observed refusals attempt remaining targets and let later FIFO events proceed.
-Each target gets one network attempt of at most 30 seconds.
+Each target gets one network attempt, which ends after 30 seconds without progress.
 A caller that passed its own Deck receives the outcome there, with the original error and
 the deliveries that succeeded, and reads it with `wait(outcomes, timeoutMs)`. A failure
 without a Deck is reported on the console with src, dest, topic, deliveries and the
