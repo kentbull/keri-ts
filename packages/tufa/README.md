@@ -359,6 +359,9 @@ tufa boot backend --name localdev-boot --head-dir "$STATE/tufa" --passcode "$PAS
 | `--registrar-boot-url`, `--registrar-public-url`, `--registrar-service-aid`, `--registrar-ca-file` | `KF_BOOT_REGISTRAR_*`                                         | optional; boot URL loopback HTTP, public URL HTTPS, all three together |
 | `--observer-boot-url`, `--observer-public-url`, `--observer-service-aid`, `--observer-ca-file`     | `KF_BOOT_OBSERVER_*`                                          | as registrar                                                           |
 
+`KF_BOOT_CLEANUP_INTERVAL_SECONDS` and `--cleanup-interval` were removed. The service refuses to start while
+either is given, because `0` used to turn the cleanup off; set `KF_BOOT_CLEANUP_RUNNER_ENABLED=false` for that.
+
 A session expires when its lease ends. Unless `KF_BOOT_CLEANUP_RUNNER_ENABLED` is
 false, the service then deletes the witnesses and watcher of the expired, failed or
 cancelled session on their backends and releases the account AID for a new start. A

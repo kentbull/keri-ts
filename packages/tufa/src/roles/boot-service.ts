@@ -267,6 +267,13 @@ export function bootServiceConfig(values: Readonly<Record<string, string | undef
     if (fallback === undefined) throw new ValidationError(`Missing environment variable KF_BOOT_${name}`);
     return fallback;
   };
+  // `0` used to turn the cleanup off. Ignoring it now would delete resources its operator meant to keep.
+  if (values.CLEANUP_INTERVAL_SECONDS !== undefined) {
+    throw new ValidationError(
+      "KF_BOOT_CLEANUP_INTERVAL_SECONDS and --cleanup-interval were removed: cleanup now runs when a session ends. "
+        + "Remove the setting; to keep cleanup off, set KF_BOOT_CLEANUP_RUNNER_ENABLED=false or --cleanup-runner false.",
+    );
+  }
   const host = get("HOST", "127.0.0.1");
   const port = parseInteger("PORT", get("PORT", "9723"));
   const onboardingPath = normalizeUrl(get("ONBOARDING_PATH", "/onboarding")) || "/onboarding";
