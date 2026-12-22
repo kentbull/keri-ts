@@ -3,7 +3,7 @@
  * Usage: deno run -A packages/cesr/scripts/qualify-argon2-backends.ts --allow-high-memory [--modes temp,low,med,high] [--backends pwhash,noble,hashwasm]
  */
 import { argon2id as wasmArgon2id } from "npm:@keri-ts/hash-wasm@4.14.0";
-import { argon2id as nobleArgon2id } from "npm:@noble/hashes@1.8.0/argon2";
+import { argon2id as nobleArgon2id } from "npm:@noble/hashes@2.4.0/argon2.js";
 import { deriveArgon2id } from "../src/primitives/crypto/pwhash.ts";
 import { SALTER_PWHASH_VECTORS } from "../test/fixtures/salter-pwhash-vectors.ts";
 import parity from "../test/fixtures/sodium-parity-vectors.json" with { type: "json" };

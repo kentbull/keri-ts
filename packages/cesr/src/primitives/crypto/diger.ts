@@ -1,7 +1,7 @@
-import { blake2b, blake2s } from "npm:@noble/hashes@1.8.0/blake2";
-import { blake3 } from "npm:@noble/hashes@1.8.0/blake3";
-import { sha256, sha512 } from "npm:@noble/hashes@1.8.0/sha2";
-import { sha3_256, sha3_512 } from "npm:@noble/hashes@1.8.0/sha3";
+import { blake2b, blake2s } from "npm:@noble/hashes@2.4.0/blake2.js";
+import { blake3 } from "npm:@noble/hashes@2.4.0/blake3.js";
+import { sha256, sha512 } from "npm:@noble/hashes@2.4.0/sha2.js";
+import { sha3_256, sha3_512 } from "npm:@noble/hashes@2.4.0/sha3.js";
 import { bytesEqual } from "../../core/bytes.ts";
 import { UnknownCodeError } from "../../core/errors.ts";
 import type { CesrDomain } from "../../core/types.ts";

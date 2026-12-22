@@ -28,8 +28,8 @@ import {
   x25519SharedSecret,
 } from "cesr-ts";
 import type { Operation } from "effection";
-import { hkdf } from "npm:@noble/hashes@1.8.0/hkdf";
-import { sha256 } from "npm:@noble/hashes@1.8.0/sha2";
+import { hkdf } from "npm:@noble/hashes@2.4.0/hkdf.js";
+import { sha256 } from "npm:@noble/hashes@2.4.0/sha2.js";
 import type { ExchangeDecision, ExchangeInput, Exchanger } from "../app/exchanges/exchanging.ts";
 import { Hab } from "../app/identity/habbing.ts";
 import {

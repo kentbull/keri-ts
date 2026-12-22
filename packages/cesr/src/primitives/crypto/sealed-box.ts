@@ -1,6 +1,6 @@
-import { hsalsa, xsalsa20poly1305 } from "npm:@noble/ciphers@1.3.0/salsa";
-import { ed25519, x25519 } from "npm:@noble/curves@1.9.7/ed25519";
-import { blake2b } from "npm:@noble/hashes@1.8.0/blake2";
+import { hsalsa, xsalsa20poly1305 } from "npm:@noble/ciphers@2.4.0/salsa.js";
+import { ed25519, x25519 } from "npm:@noble/curves@2.4.0/ed25519.js";
+import { blake2b } from "npm:@noble/hashes@2.4.0/blake2.js";
 
 /**
  * libsodium-compatible sealed boxes built from audited pure-JS primitives.
