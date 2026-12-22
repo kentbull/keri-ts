@@ -816,7 +816,7 @@ Deno.test({
   },
 });
 
-// --- candidate (kentbull/keripy v2-spec 06aa382e), for what main cannot perform (above) ---
+// --- candidate (kentbull/keripy v2-spec ea079c6f), for what main cannot perform (above) ---
 
 Deno.test("KERIpy candidate -> relay single-sig", async () => {
   await withKeriPyPeer("candidate", (py) => run(() => receiveCheck(py, "transferable", "private")));
