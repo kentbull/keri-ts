@@ -17,11 +17,11 @@ concurrency:
 env:
   # Match the main CI toolchain exactly so OS is the primary variable changing.
   DENO_DIR: ${{ github.workspace }}/.deno-cache
-  DENO_VERSION: "2.9.8"
+  DENO_VERSION: "2.9.10"
   KERIPY_INTEROP_ROOT: ${{ github.workspace }}/.cache/keripy-mailbox-main
   KERIPY_INTEROP_PYTHON: ${{ github.workspace }}/.cache/keripy-venv/bin/python
   KERIPY_VENV: ${{ github.workspace }}/.cache/keripy-venv
-  NODE_VERSION: "25.9.0"
+  NODE_VERSION: "24.24.0"
   PYTHON_VERSION: "3.14"
   DEPS_CACHE_KEY_PREFIX: ci-deps-v4
   INTEROP_NODE_MODULES_CACHE_KEY_PREFIX: interop-node-modules-v3
@@ -38,7 +38,7 @@ jobs:
       # surrounding automation drifts independently.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "npm"
