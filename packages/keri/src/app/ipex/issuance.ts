@@ -98,6 +98,7 @@ import type { ExchangeInput, Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
 import { remoteGroupMembers } from "../multisig/multisig-messaging.ts";
+import type { WrapperLook } from "../multisig/stored-wrappers.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
 import {
@@ -569,12 +570,13 @@ export class IssuanceOperations {
     }
     for (const grant of arrived) this.addCandidates(grant, null);
     const looksAtAll = packets.isFull || packets.has("signerHeld");
+    const look: WrapperLook = packets.isFull ? "stored" : "indexed";
     const named = this.namedByFacts(packets);
     for (const [key, candidate] of [...this.candidates]) {
       const isOver = candidate.dueAt !== null && this.deps.clock.now() >= candidate.dueAt;
       const isNamed = !candidate.awaits.isDisjointFrom(named);
       if (isOver || this.isSpokenFor(key)) this.candidates.delete(key);
-      else if (looksAtAll || isNamed) yield* this.consider(key, candidate);
+      else if (looksAtAll || isNamed) yield* this.consider(key, candidate, look);
     }
   }
 
@@ -623,8 +625,12 @@ export class IssuanceOperations {
     }
   }
 
-  /** Take on a candidate whose stores are ready; keep one that waits; drop one whose Grant is no longer pending. */
-  private *consider(key: string, candidate: Candidate): Operation<void> {
+  /**
+   * Take on a candidate whose stores are ready; keep one that waits; drop one whose Grant is no longer pending.
+   *
+   * @param look Where to look for a custodian's proof.
+   */
+  private *consider(key: string, candidate: Candidate, look: WrapperLook): Operation<void> {
     const { deps } = this, { hab, grant, role } = candidate;
     const parties = grantParties(deps.hby, grant);
     if (!parties || deps.hby.habs.get(hab.pre!) !== hab || partyComplete(deps, grant, role)) {
@@ -641,7 +647,7 @@ export class IssuanceOperations {
       yield* this.takeOn(candidate);
       return;
     }
-    const election = followable(deps, candidate, parties.serder);
+    const election = followable(deps, candidate, parties.serder, look);
     if (!election) return;
     this.candidates.delete(key);
     this.follow(candidate, election);
@@ -1029,11 +1035,12 @@ function followable(
   deps: IssuanceDeps,
   { hab, grant, role }: GrantParty,
   serder: SerderKERI,
+  look: WrapperLook,
 ): GroupElection | null {
   if (!isLocalGroupHab(deps.hby, hab) || partyComplete(deps, grant, role)) return null;
   const deadline = deps.exc.exchangeDeadline(serder), expires = deadline ? timestampMicros(deadline) : null;
   if (expires === null || reached(deps.clock, expires)) return null;
-  return storedGroupProof(deps, hab, grant);
+  return storedGroupProof(deps, hab, grant, look);
 }
 
 /** The terminal reading of a pending Grant no process can complete: ended by a restart, or by another exchange. */

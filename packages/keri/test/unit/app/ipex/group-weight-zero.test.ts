@@ -56,10 +56,12 @@ import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import type { AgentCue } from "../../../../src/core/cues.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
 import { isKramLateReason } from "../../../../src/core/mailbox/kram-time.ts";
+import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
+import { counted } from "../../../support/packet-runtime.ts";
 import { refuses, saidsOf } from "./issuance-fixtures.ts";
 import {
   assertCustodianHolds,
@@ -139,6 +141,50 @@ Deno.test("an automatic follow resumes after a reload", async () => {
         }
         assertEquals(reloaded.liveOf(grant), undefined, "the follow finished");
         assertEquals(shape(issuanceStatus(reloaded, grant)), ["active", "awaitingAdmitConsent", "admit"]);
+      },
+    });
+    for (const task of g.hosts) yield* task.halt();
+  });
+});
+
+Deno.test("a pending group Grant is looked at again only for what it waits for, and at start past the index", async () => {
+  await run(function*() {
+    const g = yield* weightZeroGroup(false);
+    const { custodian, edge, issuer, group } = g, { db } = custodian.hby;
+    yield* grantToGroup(g, {
+      *beforeConsent() {
+        yield* g.hosts[2].halt();
+      },
+      *follow(grant) {
+        // The process ended after storing the proof and before indexing it.
+        const [proof] = db.meids.get([grant]);
+        assertExists(proof, "the custodian indexed the proof");
+        db.meids.rem([grant]);
+        const reloaded = new IssuanceOperations(custodian.runtime.operations!.issuance.deps);
+        const considered = counted(reloaded, "consider");
+        /** How many times a pass over one packet looks at the Grant. */
+        function* looksOn(packet: WorkPacket): Operation<number> {
+          const before = considered();
+          yield* reloaded.processOnce(new PacketBatch([packet]));
+          return considered() - before;
+        }
+        assertEquals(yield* looksOn({ kind: "escrowed", family: "epse", id: grant }), 1);
+        const unrelated: WorkPacket[] = [
+          { kind: "kel", pre: "EStranger", said: "" },
+          { kind: "registry", regk: "EStranger" },
+          { kind: "exn", said: "EStranger" },
+        ];
+        for (const packet of unrelated) assertEquals(yield* looksOn(packet), 0, `an unrelated ${packet.kind}`);
+        const related: WorkPacket[] = [
+          { kind: "kel", pre: group, said: "" },
+          { kind: "kel", pre: edge.member.pre!, said: "" },
+          { kind: "receipt", pre: issuer.hab.pre!, said: "" },
+          { kind: "exn", said: proof.qb64 },
+        ];
+        for (const packet of related) assertEquals(yield* looksOn(packet), 1, `a related ${packet.kind}`);
+        assertFalse(custodian.runtime.exc.complete(grant), "the index does not name the proof");
+        yield* reloaded.processOnce(new PacketBatch([{ kind: "started" }]));
+        assert(custodian.runtime.exc.complete(grant), "the owner that starts follows the unindexed proof");
       },
     });
     for (const task of g.hosts) yield* task.halt();

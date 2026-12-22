@@ -354,12 +354,19 @@ function electingCoordinator(hby: Habery, group: string, member: string): GroupC
  * exchange finished and the registry update was accepted, so once it is stored no member's signature is still wanted
  * for this issuance. The sender names the custodian exactly, which a root copy cannot (any member holding a root
  * sends copies). Null when no such proof is stored. A pure read of the stored exchanges.
+ *
+ * @param look `stored` when the worker starts, so a proof whose process ended before indexing it is found.
  */
-export function storedGroupProof(deps: CustodyDeps, hab: Hab, grant: string): GroupElection | null {
+export function storedGroupProof(
+  deps: CustodyDeps,
+  hab: Hab,
+  grant: string,
+  look: WrapperLook = "indexed",
+): GroupElection | null {
   const { hby } = deps;
   if (!isLocalGroupHab(hby, hab) || !hab.kever) return null;
   const member = localGroupMember(hby, hab.pre!).pre, signing = groupSigningMembers(hby, hab.pre!);
-  for (const parent of proofWrappers(hby, hab.pre!, grant, "indexed")) {
+  for (const parent of proofWrappers(hby, hab.pre!, grant, look)) {
     if (!parent.pre || parent.pre === member || !signing.includes(parent.pre)) continue;
     const coordinator = electingCoordinator(hby, hab.pre!, parent.pre);
     if (coordinator) return { coordinator, custodian: parent.pre, lead: false };
