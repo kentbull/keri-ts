@@ -1,5 +1,5 @@
 /** Operator validation belongs to the Tufa-owned verifier command. */
-import { VerifierAgent, VerifierCueBaser } from "@keri-ts/verifier";
+import { createVerifierCueBaser, VerifierAgent, VerifierCueBaser } from "@keri-ts/verifier";
 import { run } from "effection";
 import { assertEquals, assertRejects, assertStrictEquals } from "jsr:@std/assert";
 import { createHabery } from "keri-ts/db/lmdb";
@@ -88,6 +88,38 @@ Deno.test("verifier command preserves owned-close failures and reports success o
     console.log = log;
     VerifierCueBaser.prototype.close = close;
     VerifierAgent.prototype.processOnce = processOnce;
+    await Deno.remove(headDirPath, { recursive: true });
+  }
+});
+
+Deno.test("verifier run --once lists the webhooks that were given up, without the credential's contents", async () => {
+  const headDirPath = await Deno.makeTempDir({ prefix: "verifier-command-failed-" }), name = "verifier";
+  const log = console.log, lines: string[] = [];
+  const report = {
+    action: "iss" as const,
+    credential: "credential",
+    grants: ["grant"],
+    failures: 11,
+    firstFailedAt: "2034-01-01T00:00:00.000000+00:00",
+    deadLetteredAt: "2034-01-01T00:13:31.000000+00:00",
+    lastFailure: { status: 503, reason: "HTTP 503" },
+  };
+  try {
+    await run(function*() {
+      const hby = yield* createHabery({ name, headDirPath, skipConfig: true });
+      yield* hby.close();
+      const cdb = yield* createVerifierCueBaser({ name, headDirPath });
+      const payload = { action: "iss" as const, actor: "issuer", data: { attributes: { name: "private" } } };
+      cdb.dead.pin(["iss", "credential", "1"], { ...report, payload });
+      yield* cdb.close();
+    });
+    console.log = (line: string) => void lines.push(line);
+    await run(() => verifierRunCommand({ name, headDirPath, hook: "http://unused.test/", once: true }));
+    const printed = JSON.parse(lines.at(-1)!);
+    assertEquals(printed.failedWebhooks, [report]);
+    assertEquals(printed.counts.dead, 1);
+  } finally {
+    console.log = log;
     await Deno.remove(headDirPath, { recursive: true });
   }
 });

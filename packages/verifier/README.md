@@ -15,7 +15,13 @@ epoch-millisecond clock, and closes the cue sidecar before its enclosing protoco
 stores. A host that runs the runtime's workers connects `runtime.applicationWork` to
 `agent.work` and loops over `agent.nextPass()`, which sleeps until accepted state changes
 or a webhook is due. A host without workers calls `processOnce()`. `VerifierAgent`
-keeps pending/ready issuance and revocation webhook work in `VerifierCueBaser`;
+keeps pending/ready issuance and revocation webhook work in `VerifierCueBaser`. A
+refused webhook is tried again after 1 second, doubling to 5 minutes. When the try
+after a 5 minute wait fails too, it is given up and kept as a dead letter:
+`cdb.deadLetters()` lists what failed, when and why, and `tufa verifier run --once`
+prints that list as `failedWebhooks`. A new Grant for the same credential is
+delivered as usual, and the old record stays.
+
 HTTP success markers are local workflow history, not KERI receipts or business
 acknowledgements. Schema-specific validators decide business policy separately
 from authenticated protocol evidence.
@@ -53,7 +59,7 @@ the same credential distinct. Every attempted ACDC v2 delivery rechecks current
 policy: a previously ready webhook cannot bypass a later opaque head. Historical
 accepted views and delivered markers remain history after revocation. ACDC v2
 payloads identify the Grant, presenter, verifier and configured observations.
-Transport failures retain ordinary pending webhook work; genuine cleanup/storage
+Transport failures retain ordinary pending webhook work until its last try; genuine cleanup/storage
 failures remain visible. No exactly-once delivery is claimed.
 
 `tufa verifier run --acdc-v2 --alias NAME --config verifier.json --hook URL`

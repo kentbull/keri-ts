@@ -10,16 +10,39 @@ import {
 } from "keri-ts/runtime";
 import { credentialSchema } from "./policy.ts";
 
+/** What a webhook reports: that a credential was presented, or that it was revoked. */
+export type VerifierWebhookAction = "iss" | "rev";
+
 export interface VerifierWebhookBody {
-  action: "iss" | "rev";
+  action: VerifierWebhookAction;
   actor: string;
   data: Record<string, unknown>;
 }
 
+/** Why one attempt did not deliver a webhook. */
+export interface VerifierWebhookFailure {
+  /** HTTP status of the answer; null when none arrived. */
+  status: number | null;
+  reason: string;
+}
+
+/** An attempt that got a 2xx answer. */
+export interface WebhookDelivered {
+  kind: "delivered";
+}
+
+/** An attempt that was refused or got no answer. */
+export interface WebhookFailed extends VerifierWebhookFailure {
+  kind: "failed";
+}
+
+/** What came of one attempt. */
+export type WebhookOutcome = WebhookDelivered | WebhookFailed;
+
 /** Project an accepted credential and selected revocation state without changing protocol evidence. */
 export function webhookBody(
   creder: SerderACDC,
-  action: "iss" | "rev",
+  action: VerifierWebhookAction,
   state: VcStateRecordShape | null,
 ): VerifierWebhookBody {
   const actor = creder.issuer ?? "";
@@ -50,16 +73,16 @@ function revocationPayload(creder: SerderACDC, state: VcStateRecordShape | null)
   };
 }
 
-/** Return HTTP success only after response cleanup; no receipt or exactly-once delivery is inferred. */
+/** Report HTTP success only after response cleanup; no receipt or exactly-once delivery is inferred. */
 export function* postWebhook(
   http: HttpClient,
   clock: RuntimeClock,
   hook: string,
   body: VerifierWebhookBody,
-): Operation<boolean> {
+): Operation<WebhookOutcome> {
   const raw = JSON.stringify(body);
   try {
-    return yield* withinAttempt(clock, http, function*(limited) {
+    return yield* withinAttempt(clock, http, function*(limited): Operation<WebhookOutcome> {
       const response = yield* limited.open(hook, {
         method: "POST",
         headers: {
@@ -70,10 +93,11 @@ export function* postWebhook(
         body: raw,
       });
       // Returning from the attempt closes the unread response before publishing success.
-      return response.ok;
+      const { ok, status } = response;
+      return ok ? { kind: "delivered" } : { kind: "failed", status, reason: `HTTP ${status}` };
     });
   } catch (error) {
-    if (error instanceof TransportError) return false;
+    if (error instanceof TransportError) return { kind: "failed", status: null, reason: error.message };
     throw error;
   }
 }
