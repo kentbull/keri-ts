@@ -6,14 +6,17 @@
  * - embedded credential/TEL/KEL artifacts in `Baser.epath`
  * - saved credentials and TEL state in `Reger`
  *
- * A pass runs when a packet says that evidence was accepted, or at a time the agent holds: a webhook's next try, the
- * expiry of a queued row, or the next fetch of a v2 credential's registry state from its observer.
+ * A pass runs when a packet says that evidence was accepted, or at a time the agent holds: the next try of a step that
+ * failed, the expiry of a queued row, or the next fetch of a v2 credential's registry state from its observer.
+ *
+ * Nothing is given up while the Grant it belongs to is held: a refused webhook, and evidence that did not suffice yet,
+ * are tried again after 1 s, doubling to 5 minutes, at a stored time.
  *
  * `Notifier` rows are intentionally not consumed here; they remain operator
  * visibility, matching the roadmap contract.
  */
 
-import { Dater, Ilks, Prefixer, SerderACDC, type Versionage, Vrsn_1_0 } from "cesr-ts";
+import { Dater, Ilks, Prefixer, SerderACDC, type SerderKERI, type Versionage, Vrsn_1_0 } from "cesr-ts";
 import type { Reger } from "keri-ts/db";
 import {
   credentialSaidFromGrant,
@@ -34,22 +37,16 @@ import {
 } from "keri-ts/runtime";
 import { type Operation } from "npm:effection@^3.6.0";
 import type { AcdcV2Verifier } from "./acdc-v2.ts";
-import type { VerifierCueBaser } from "./cue-store.ts";
+import type { VerifierCueBaser, VerifierStep } from "./cue-store.ts";
 import { validateCredential, type VerifierBusinessValidator } from "./policy.ts";
 import { postWebhook, type VerifierWebhookBody, webhookBody } from "./webhook.ts";
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 /** How long after one fetch of a v2 credential's registry state the next one follows, in milliseconds. */
 const DEFAULT_OBSERVE_INTERVAL_MS = 1_000;
-/** Wait before a refused webhook is tried again, in milliseconds: the first one, and the one the doubling stops at. */
-const WEBHOOK_RETRY_BASE_MS = 1_000;
-const WEBHOOK_RETRY_MAX_MS = 60_000;
-
-/** The tries of one webhook that were refused, and when the next one is due. */
-interface WebhookRetry {
-  failures: number;
-  dueAt: number;
-}
+/** Wait before a failed step is tried again, in milliseconds: the first one, and the one the doubling stops at. */
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 5 * 60 * 1_000;
 
 export interface VerifierAgentProcessResult {
   grantsQueued: number;
@@ -70,7 +67,7 @@ export interface VerifierAgentOptions {
   hook: string;
   /** Attachment genus of grant children, independent of legacy EXN framing. */
   gvrsn?: Versionage;
-  /** Local workflow expiry window in milliseconds. */
+  /** How long a queued row waits for the evidence it lacks, in milliseconds; ready webhooks do not expire. */
   timeoutMs?: number;
   /** Require a schema-specific validator before admitting a credential. */
   requireKnownSchemas?: boolean;
@@ -106,7 +103,7 @@ export class VerifierAgent {
   readonly hook: string;
   /** Attachment genus used when settling accepted grant artifacts. */
   readonly gvrsn: Versionage;
-  /** Existing workflow expiry window; elapsed time is measured by the injected clock. */
+  /** How long a queued row waits for evidence; elapsed time is measured by the injected clock. */
   readonly timeoutMs: number;
   /** Schema-specific business checks copied from configuration at construction. */
   readonly validators: Record<string, VerifierBusinessValidator>;
@@ -114,10 +111,6 @@ export class VerifierAgent {
   readonly requireKnownSchemas: boolean;
   readonly acdcV2?: AcdcV2Verifier;
   readonly observeIntervalMs: number;
-  /** v1 Grants whose artifacts this process has taken in; what they lacked waits in the ordinary escrows. */
-  private readonly takenIn = new Set<string>();
-  /** Refused webhooks by action and workflow key. In memory: after a restart each is tried at once. */
-  private readonly retries = new Map<string, WebhookRetry>();
   /** v2 Grants whose registry state was fetched at least once. */
   private readonly observed = new Set<string>();
   /** When the next fetch of v2 registry states is due; null while no v2 Grant needs one. */
@@ -195,11 +188,11 @@ export class VerifierAgent {
     return result;
   }
 
-  /** The times this agent holds: webhooks' next tries, queued rows' expiries, the next observer fetch. */
+  /** The times this agent holds: failed steps' next tries, queued rows' expiries, the next observer fetch. */
   private *dueTimes(): Generator<number> {
     for (const [, dater] of this.cdb.iss.getTopItemIter()) yield this.expiresAt(dater);
     for (const [, dater] of this.cdb.rev.getTopItemIter()) yield this.expiresAt(dater);
-    for (const { dueAt } of this.retries.values()) yield dueAt;
+    for (const [, { dueAt }] of this.cdb.retries.getTopItemIter()) yield Date.parse(dueAt);
     if (this.observeAt !== null) yield this.observeAt;
   }
 
@@ -217,7 +210,8 @@ export class VerifierAgent {
 
   /**
    * Settle grant artifacts before queuing their verified credentials for webhook delivery. A Grant whose evidence
-   * is incomplete is passed over: the packet for its credential brings the agent back.
+   * is incomplete is passed over: the packet for its credential brings the agent back, or the time its evidence is
+   * taken in again.
    *
    * @returns Number of newly queued presentations after artifact intake and verification.
    */
@@ -228,17 +222,11 @@ export class VerifierAgent {
         continue;
       }
       const credentialSaid = credentialSaidFromGrant(grant);
-      if (!credentialSaid || this.hasQueuedOrSent(credentialSaid)) {
+      if (!credentialSaid || this.hasReadyOrSent(credentialSaid)) {
         continue;
       }
-
-      if (!this.takenIn.has(grant.said)) {
-        yield* processCredentialPresentationArtifacts(
-          this.protocol,
-          storedGrantArtifacts(this.hby, grant, this.gvrsn),
-        );
-        this.takenIn.add(grant.said);
-      }
+      yield* this.takeInEvidence(grant, grant.said, credentialSaid);
+      if (this.cdb.iss.get([credentialSaid]) !== null) continue;
       const creder = this.reger.creds.get([credentialSaid]);
       if (!creder) continue;
       const issuer = requireString(creder.issuer, "credential issuer");
@@ -247,6 +235,19 @@ export class VerifierAgent {
       queued += 1;
     }
     return queued;
+  }
+
+  /**
+   * Give a Grant's artifacts to the protocol processor until its credential is verified. What they lack waits in the
+   * ordinary escrows, which drop it after an hour, so they are taken in again for as long as the Grant is held.
+   */
+  private *takeInEvidence(grant: SerderKERI, grantSaid: string, credentialSaid: string): Operation<void> {
+    const isVerified = () => this.reger.saved.get([credentialSaid]) !== null;
+    if (!isVerified() && this.isDue("evidence", grantSaid)) {
+      yield* processCredentialPresentationArtifacts(this.protocol, storedGrantArtifacts(this.hby, grant, this.gvrsn));
+      if (!isVerified()) this.postpone("evidence", grantSaid);
+    }
+    if (isVerified()) this.forgetRetry("evidence", grantSaid);
   }
 
   /** ACDC v2 work is keyed by exact Grant, preserving distinct retained partial/full views in the existing tables. */
@@ -260,7 +261,7 @@ export class VerifierAgent {
       if (this.cdb.rack.get([said])) continue;
       // A packet may bring the agent here early: an observer is asked at the interval, for a new Grant, or for a
       // webhook to be tried again, which needs a current observation.
-      if (!isObservationDue && this.observed.has(said) && !this.isRetryDue(said)) continue;
+      if (!isObservationDue && this.observed.has(said) && !this.isWebhookRetryDue(said)) continue;
       this.observed.add(said);
       this.observeAt ??= now + this.observeIntervalMs;
       if (!this.hasQueuedOrSent(said)) {
@@ -270,15 +271,13 @@ export class VerifierAgent {
       const verification = yield* this.acdcV2.verifyCurrent(said), creder = verification.credential;
       if (verification.kind === "missing") continue;
       if (verification.kind === "refused" || !creder) {
-        this.cdb.iss.rem([said]);
-        this.cdb.recv.trim([said]);
+        this.dropPresentation(said);
         result.rejected++;
         continue;
       }
       const action = verification.kind === "revoked" ? "rev" : "iss";
       if (action === "rev" && !this.cdb.ack.get([said])) {
-        this.cdb.iss.rem([said]);
-        this.cdb.recv.trim([said]);
+        this.dropPresentation(said);
         result.rejected++;
         continue;
       }
@@ -295,12 +294,6 @@ export class VerifierAgent {
       const waiting = [...ready.getTopItemIter([said, ""])][0];
       const dater = this.cdb.iss.get([said])
         ?? (waiting ? new Dater({ qb64: waiting[0][1] }) : nowDater(this.clock.now()));
-      if (this.expired(dater)) {
-        this.cdb.iss.rem([said]);
-        ready.trim([said]);
-        this.retries.delete(retryKey(action, said));
-        continue;
-      }
       ready.pin([said, dater.qb64], creder);
       this.cdb.snd.pin([said], new Prefixer({ qb64: creder.issuer! }));
       this.cdb.iss.rem([said]);
@@ -311,8 +304,8 @@ export class VerifierAgent {
       payload.data.presenter = grant.pre;
       payload.data.verifier = this.acdcV2.hab.pre;
       payload.data.observations = verification.observations;
-      if (!this.isWebhookDue(action, said)) continue;
-      if (yield* this.post(action, said, dater, payload)) {
+      if (!this.isDue(action, said)) continue;
+      if (yield* this.post(action, said, payload)) {
         ready.rem([said, dater.qb64]);
         (action === "iss" ? this.cdb.ack : this.cdb.rack).pin([said], creder);
         result.webhooksSent++;
@@ -337,7 +330,7 @@ export class VerifierAgent {
         continue;
       }
       const state = credentialState(this.reger, creder);
-      if (!state || (state.et !== Ilks.rev && state.et !== Ilks.brv)) {
+      if (!isRevoked(state)) {
         continue;
       }
       if (creder.issuer) {
@@ -373,7 +366,7 @@ export class VerifierAgent {
       if (!state) {
         continue;
       }
-      if (state.et === Ilks.rev || state.et === Ilks.brv) {
+      if (isRevoked(state)) {
         this.cdb.iss.rem([said]);
         continue;
       }
@@ -412,10 +405,7 @@ export class VerifierAgent {
         continue;
       }
       const state = credentialState(this.reger, creder);
-      if (!state || state.et === Ilks.iss || state.et === Ilks.bis) {
-        continue;
-      }
-      if (state.et === Ilks.rev || state.et === Ilks.brv) {
+      if (isRevoked(state)) {
         if (creder.issuer) {
           this.cdb.snd.pin([said], new Prefixer({ qb64: creder.issuer }));
         }
@@ -427,7 +417,10 @@ export class VerifierAgent {
     return ready;
   }
 
-  /** Deliver each ready webhook before recording success or applying its expiry policy. */
+  /**
+   * Deliver each ready webhook that is due. A refused one stays ready and is tried again for as long as the Grant that
+   * presented its credential is held. A credential revoked before its presentation was delivered is not presented.
+   */
   private *processReady(
     db: VerifierCueBaser["recv"] | VerifierCueBaser["revk"],
     action: "iss" | "rev",
@@ -441,11 +434,15 @@ export class VerifierAgent {
         continue;
       }
 
-      let state: VcStateRecordShape | null = null;
-      if (action === "rev") state = credentialState(this.reger, creder);
-      if (!this.isWebhookDue(action, said)) continue;
-      const dater = new Dater({ qb64: daterQb64 });
-      const accepted = yield* this.post(action, said, dater, webhookBody(creder, action, state));
+      if (!this.isDue(action, said)) continue;
+      const state = credentialState(this.reger, creder);
+      const isOutdated = action === "iss" && isRevoked(state);
+      if (isOutdated || !this.hasAcceptedGrantForCredential(said)) {
+        db.rem([said, daterQb64]);
+        this.forgetRetry(action, said);
+        continue;
+      }
+      const accepted = yield* this.post(action, said, webhookBody(creder, action, action === "rev" ? state : null));
       if (accepted) {
         db.rem([said, daterQb64]);
         if (action === "iss") {
@@ -458,50 +455,58 @@ export class VerifierAgent {
       }
 
       result.webhooksFailed += 1;
-      if (this.expired(dater)) {
-        db.rem([said, daterQb64]);
-        this.retries.delete(retryKey(action, said));
-      }
     }
     return sent;
   }
 
-  /** Whether a webhook may be tried now: never tried here, or the wait after its last refusal is over. */
-  private isWebhookDue(action: "iss" | "rev", said: string): boolean {
-    const retry = this.retries.get(retryKey(action, said));
-    return retry === undefined || this.clock.now() >= retry.dueAt;
+  /** Whether a step may be tried now: it did not fail yet, or the wait after its last failure is over. */
+  private isDue(step: VerifierStep, said: string): boolean {
+    const retry = this.cdb.retries.get([step, said]);
+    return retry === null || this.clock.now() >= Date.parse(retry.dueAt);
   }
 
   /** Whether a webhook that was refused for `said` is due again. */
-  private isRetryDue(said: string): boolean {
+  private isWebhookRetryDue(said: string): boolean {
     return (["iss", "rev"] as const).some((action) =>
-      this.retries.has(retryKey(action, said)) && this.isWebhookDue(action, said)
+      this.cdb.retries.get([action, said]) !== null && this.isDue(action, said)
     );
   }
 
-  /** Try one webhook, and after a refusal set its next try: 1 s, doubling to 60 s, but not past the row's expiry. */
-  private *post(
-    action: "iss" | "rev",
-    said: string,
-    dater: Dater,
-    payload: VerifierWebhookBody,
-  ): Operation<boolean> {
-    const key = retryKey(action, said);
-    if (yield* postWebhook(this.http, this.clock, this.hook, payload)) {
-      this.retries.delete(key);
-      return true;
-    }
-    const failures = (this.retries.get(key)?.failures ?? 0) + 1;
-    const waitMs = Math.min(WEBHOOK_RETRY_BASE_MS * 2 ** (failures - 1), WEBHOOK_RETRY_MAX_MS);
-    this.retries.set(key, { failures, dueAt: Math.min(this.clock.now() + waitMs, this.expiresAt(dater)) });
-    return false;
+  /** Store when a step that failed is tried again: after 1 s, doubling to 5 minutes. */
+  private postpone(step: VerifierStep, said: string): void {
+    const failures = (this.cdb.retries.get([step, said])?.failures ?? 0) + 1;
+    const waitMs = Math.min(RETRY_BASE_MS * 2 ** (failures - 1), RETRY_MAX_MS);
+    this.cdb.retries.pin([step, said], { failures, dueAt: makeNowIso8601(new Date(this.clock.now() + waitMs)) });
+  }
+
+  /** Forget the failures of a step that succeeded or is not wanted any more. */
+  private forgetRetry(step: VerifierStep, said: string): void {
+    if (this.cdb.retries.get([step, said]) !== null) this.cdb.retries.rem([step, said]);
+  }
+
+  /** Try one webhook, and after a refusal store when it is tried again. */
+  private *post(action: "iss" | "rev", said: string, payload: VerifierWebhookBody): Operation<boolean> {
+    const isAccepted = yield* postWebhook(this.http, this.clock, this.hook, payload);
+    if (isAccepted) this.forgetRetry(action, said);
+    else this.postpone(action, said);
+    return isAccepted;
   }
 
   /** Avoid duplicate presentation work already pending, ready or acknowledged. */
   private hasQueuedOrSent(said: string): boolean {
-    return this.cdb.iss.get([said]) !== null
-      || this.cdb.ack.get([said]) !== null
-      || this.hasReady(this.cdb.recv, said);
+    return this.cdb.iss.get([said]) !== null || this.hasReadyOrSent(said);
+  }
+
+  /** Whether the presentation webhook of a credential or v2 Grant is ready or was acknowledged. */
+  private hasReadyOrSent(said: string): boolean {
+    return this.cdb.ack.get([said]) !== null || this.hasReady(this.cdb.recv, said);
+  }
+
+  /** Forget a presentation that is not to be delivered. */
+  private dropPresentation(said: string): void {
+    this.cdb.iss.rem([said]);
+    this.cdb.recv.trim([said]);
+    this.forgetRetry("iss", said);
   }
 
   /** Avoid duplicate revocation work already pending, ready or acknowledged. */
@@ -536,8 +541,7 @@ export class VerifierAgent {
 
   /**
    * Compare workflow age against the injected epoch clock.
-   * Ready work is attempted before expiry is checked after refusal. Expiry removes
-   * that ready row; it is not a permanent tombstone preventing later rediscovery.
+   * Only a queued row that still lacks evidence expires, and a later pass queues it again. A ready webhook does not.
    *
    * @param dater Persisted local workflow admission time encoded as a CESR Dater.
    * @returns True once timeoutMs has elapsed on the injected clock.
@@ -564,6 +568,11 @@ function credentialState(reger: Reger, creder: SerderACDC): VcStateRecordShape |
     return null;
   }
   return (tever.vcState as (vcid: string) => VcStateRecordShape | null)(said);
+}
+
+/** Whether a credential's registry state says that it was revoked; not when the state is unknown. */
+function isRevoked(state: VcStateRecordShape | null): state is VcStateRecordShape {
+  return state?.et === Ilks.rev || state?.et === Ilks.brv;
 }
 
 /**
@@ -600,9 +609,4 @@ function noResult(): VerifierAgentProcessResult {
     webhooksFailed: 0,
     rejected: 0,
   };
-}
-
-/** Key of one webhook's refused tries. */
-function retryKey(action: "iss" | "rev", said: string): string {
-  return `${action}:${said}`;
 }
