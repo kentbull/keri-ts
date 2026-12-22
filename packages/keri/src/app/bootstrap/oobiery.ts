@@ -986,11 +986,9 @@ export class Oobiery {
       cigars: args.cigars,
       tsgs: args.tsgs,
     });
-    const queryCues = this.rvy.cues;
-
     if (proof.kind === "unverified") {
       this.rvy.writeReply(proof);
-      if (proof.cues.length) queryCues.extend(proof.cues);
+      this.rvy.ask(args.diger.qb64, proof.cues);
       return unverifiedReplyDecision(`Unverified introduction reply ${args.serder.said ?? "<unknown>"}.`);
     }
     const meta = parseOobiUrl(oobi), kind = queueKindFor(oobi);
@@ -1008,7 +1006,7 @@ export class Oobiery {
     this.rvy.writeReply(proof);
     this.pinQueueStore(kind, oobi, record);
     this.sendQueued(kind, oobi);
-    if (proof.cues.length) queryCues.extend(proof.cues);
+    this.rvy.ask(args.diger.qb64, proof.cues);
     this.cues.extend(cues);
     return acceptReplyDecision();
   }

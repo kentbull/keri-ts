@@ -317,3 +317,35 @@ Deno.test("an exchange whose deadline passes during its own retry still arms the
     }
   });
 });
+
+Deno.test("a waiting introduction asks for its signer once, however many passes follow", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* composeRuntime();
+    const source = yield* temporaryHabery();
+    try {
+      const hab = source.makeHab("h");
+      const oobi = `http://x.test/oobi/${hab.pre}`;
+      const body = reply("/introduce", { cid: hab.pre, oobi }, { pvrsn: Vrsn_2_0, pre: hab.pre });
+      const tsg = new TransIdxSigGroup(
+        hab.kever!.prefixer,
+        hab.kever!.sner,
+        new Diger({ qb64: hab.kever!.said }),
+        hab.sign(body.raw, true) as Siger[],
+      );
+      const asked = counted(runtime.querying, "enqueueCue");
+      yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      runtime.protocol.rvy.processReply({ serder: body, tsgs: [tsg] });
+      yield* tocks(clock);
+      for (let round = 0; round < 5; round++) {
+        hby.db.facts.send({ kind: "schema", said: "E".repeat(44) });
+        yield* tocks(clock, 2);
+      }
+      assertEquals(asked(), 1);
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
