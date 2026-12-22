@@ -10,6 +10,8 @@ import { CesrSuber, Komer, openOwner, SerderSuber, type StoreFamily, StoreOwner 
 import { lmdbDefaultsFor, LMDBer, type LMDBerOptions } from "keri-ts/db/lmdb";
 import { RawRecord, type VerifierEscrowReason } from "keri-ts/runtime";
 import { type Operation } from "npm:effection@^3.6.0";
+import type { AcdcV2Refusal } from "./acdc-v2.ts";
+import type { VerifierPolicyRefusalKind } from "./policy.ts";
 import type { VerifierWebhookAction, VerifierWebhookBody, VerifierWebhookFailure } from "./webhook.ts";
 
 /** Options for opening the verifier cue sidecar. */
@@ -46,7 +48,7 @@ export interface VerifierDeadLetter {
   credential: string;
   /** SAIDs of the Grants it reported. A Grant that is not among them gets a delivery of its own. */
   grants: string[];
-  /** The body exactly as it was last sent. */
+  /** The body of the last try: as it was sent, or as it would have been when nothing could be sent. */
   payload: VerifierWebhookBody;
   failures: number;
   /** ISO-8601 time of the first failed try. */
@@ -69,17 +71,26 @@ export class VerifierDeadLetterRecord extends RawRecord<VerifierDeadLetter> impl
 }
 
 /**
- * What the evidence of a Grant lacked: what its credential waited for in escrow, a current observation of an ACDC v2
- * registry, or, for `notVerified`, a credential that was not accepted and waited for nothing by name.
+ * Why a Grant ended as failed. Its evidence lacked something until the window was over: what its credential waited for
+ * in escrow, a current observation of an ACDC v2 registry (`missingObservation`), or, for `notVerified`, a credential
+ * that was not accepted and waited for nothing by name. Or an ACDC v2 Grant was refused: by its evidence
+ * ({@link AcdcV2Refusal}), because its credential was revoked before the presentation was delivered (`revoked`), or by
+ * the operator's policy ({@link VerifierPolicyRefusalKind}).
  */
-export type VerifierEvidenceReason = VerifierEscrowReason | "missingObservation" | "notVerified";
+export type VerifierEvidenceReason =
+  | VerifierEscrowReason
+  | "missingObservation"
+  | "notVerified"
+  | "revoked"
+  | AcdcV2Refusal
+  | VerifierPolicyRefusalKind;
 
-/** One Grant whose evidence did not verify within its window. */
+/** One Grant that was refused, or whose evidence did not verify within its window. */
 export interface VerifierEvidenceFailure {
   /** SAID of the Grant, which is not looked at any more. */
   grant: string;
-  /** SAID of the credential it presented. */
-  credential: string;
+  /** SAID of the credential it presented; null when it disclosed none. */
+  credential: string | null;
   reason: VerifierEvidenceReason;
   failures: number;
   /** ISO-8601 time of the first failed try. */
@@ -93,7 +104,7 @@ export class VerifierEvidenceFailureRecord extends RawRecord<VerifierEvidenceFai
   implements VerifierEvidenceFailure
 {
   declare grant: string;
-  declare credential: string;
+  declare credential: string | null;
   declare reason: VerifierEvidenceReason;
   declare failures: number;
   declare firstFailedAt: string;
@@ -111,7 +122,7 @@ export interface VerifierCueCounts {
   rack: number;
   /** Webhooks that were given up. */
   dead: number;
-  /** Grants whose evidence did not verify within its window. */
+  /** Grants that were refused, or whose evidence did not verify within its window. */
   failedEvidence: number;
 }
 
@@ -141,7 +152,7 @@ export class VerifierCueBaser extends StoreOwner {
   dead!: Komer<VerifierDeadLetterRecord>;
 
   /**
-   * Grants whose evidence did not verify within its window, by Grant SAID. They are apart from {@link dead} because
+   * Grants that were refused, or whose evidence did not verify within its window, by Grant SAID. They are apart from {@link dead} because
    * what failed is a Grant and not the delivery of a webhook.
    */
   failedEvidence!: Komer<VerifierEvidenceFailureRecord>;
@@ -191,7 +202,7 @@ export class VerifierCueBaser extends StoreOwner {
   }
 
   /**
-   * The Grants whose evidence did not verify within its window, for reports.
+   * The Grants that were refused, or whose evidence did not verify within its window, for reports.
    *
    * @returns Every one since the store was made, the oldest first.
    */

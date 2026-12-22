@@ -460,6 +460,10 @@ states. Known revoked far nodes remain Boolean False; opaque/malformed/missing
 material cannot authorize use. Public source openings are current proof inputs,
 never fuller credential-view substitution. Failed ready webhooks recheck standing
 before another attempt; source observation never proves global latest state.
+A `refused` verdict is final, so its Grant ends in `fevd.` at once; whatever later evidence can cure is `missing`
+(a registry with only its inception too) or a validator's refusal, and has the evidence window. A due revocation
+webhook without a current observation is a failed try, so it ends in `dead.`. A delivered Grant is only watched for its
+revocation.
 Verifier observation URL/age/deadline belong in its existing application JSON config.
 It borrows `runtime.http` with ordinary HTTPS certificate/hostname trust, refuses
 redirects and clears its finite request timer. Only its own deadline or transport
