@@ -135,10 +135,10 @@ Deno.test("root replicator: a copy that is still queued is waited for and not se
     yield* storeGrant(w.alice, [w.credential]);
     reachable(w.alice, w.bob);
     const replicating = replicator(w.alice), { postman } = w.alice.runtime;
-    // The Poster delivers nothing within these passes' own time.
+    // No delivery runs, so the first pass waits its whole time, which must be enough to seal the copy on a busy host.
     for (let attempt = 0; attempt < 3; attempt++) {
       replicating.prompt(w.gid);
-      const { sends } = yield* replicating.processOnce({ timeoutMs: 1 });
+      const { sends } = yield* replicating.processOnce({ timeoutMs: 1_000 });
       assertEquals(recipients(sends), [[w.bob.hab.pre, "failed"]]);
     }
     assertEquals(postman.evts.length, 1);
