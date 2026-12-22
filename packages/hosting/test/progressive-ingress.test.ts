@@ -642,7 +642,7 @@ function* rotatedWalletWithMailboxes(down: number | null) {
   return { client, wallet, hosts, http };
 }
 
-/** Complete the wallet's rotation with a publisher announced to, then run one publisher pass. */
+/** Complete the wallet's rotation, then run one publisher pass. */
 function* rotateAndPublish(
   { client, wallet, http }: { client: Habery; wallet: Hab; http: ReturnType<typeof httpClient> },
 ) {
@@ -654,7 +654,6 @@ function* rotateAndPublish(
       protocol: {} as ProtocolProcessor,
       http,
       clock: systemClock,
-      rotated: publisher.rotated,
       withDelegation() {
         throw new Error("not delegated");
       },
@@ -662,10 +661,10 @@ function* rotateAndPublish(
     wallet,
     wallet.kever!.sn,
   );
-  return { completion, publisher, results: yield* publisher.processOnce() };
+  return { completion, publisher, results: (yield* publisher.processOnce()).posts };
 }
 
-Deno.test("completing a rotation prompts the publisher to tell every mailbox, whose next poll is then accepted", async () => {
+Deno.test("a completed rotation is told to every mailbox, whose next poll is then accepted", async () => {
   await run(function*() {
     const fixture = yield* rotatedWalletWithMailboxes(null);
     const { client, wallet, hosts } = fixture;

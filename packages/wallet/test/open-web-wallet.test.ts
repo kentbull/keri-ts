@@ -661,7 +661,8 @@ Deno.test("wallet health is ok after replacing and retiring a member", async () 
     // The old member polls a mailbox, so retiring it must stop that worker too.
     w.hby.db.locs.pin(["Emailbox", "http"], { url: "http://retire-mailbox.test/" });
     w.hby.db.ends.pin([a.pre, "mailbox", "Emailbox"], { allowed: true });
-    w.runtime.mailboxPoller.prompt(a.pre);
+    // The rows are stored directly, so the packet an accepted role sends is too.
+    w.runtime.mailboxPoller.work.append({ kind: "endRole", cid: a.pre });
     const sides = [{ hby: w.hby, hab: a }, b, c];
     for (const from of sides) shareKel(from.hby, from.hab.pre, sides.filter((s) => s !== from).map((s) => s.hby));
     shareKel(w.hby, fresh.pre, [b.hby, c.hby]);
@@ -686,7 +687,7 @@ Deno.test("wallet health is ok after replacing and retiring a member", async () 
       retired: { pre: a.pre, name: "a", released: [], mailboxes: ["Emailbox"] },
     });
     assertEquals(w.hby.habs.has(a.pre), false);
-    // Let the poller and publisher take their next tocks, then read health with no special case.
+    // Let the poller and publisher answer the packets of the retirement, then read health with no special case.
     await sleep(1_500);
     assertEquals(w.runtime.kelPublisher.statusOf(a.pre), []);
     assertEquals(w.health(), { status: "ok" });

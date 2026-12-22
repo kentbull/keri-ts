@@ -1,4 +1,4 @@
-import { WireParseError } from "cesr-ts";
+import { type Versionage, WireParseError } from "cesr-ts";
 import { call, ensure, type Operation, resource, spawn, suspend } from "npm:effection@^3.6.0";
 import type { AcdcWalkPolicy } from "../../acdc/chaining.ts";
 import { RegistryObserver } from "../../acdc/observing.ts";
@@ -17,7 +17,7 @@ import {
   REPLAY_MAILBOX_TOPIC,
   REPLY_MAILBOX_TOPIC,
 } from "../../core/mailbox/mailbox-topics.ts";
-import type { Fact, FactPort, WorkPacket } from "../../core/packets.ts";
+import { type Fact, type FactPort, type WorkPacket, WorkPort } from "../../core/packets.ts";
 import { Revery } from "../../core/routing.ts";
 import { openOwner } from "../../db/core/store-owner.ts";
 import { Mailboxer } from "../../db/mailbox/mailboxing.ts";
@@ -61,7 +61,7 @@ import { WitnessInquisitor } from "../queries/witness-inquisitor.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor } from "../witness/receipting.ts";
 import { cueDo } from "./cue-runtime.ts";
-import { type DoerPacing, doEvery, PROTOCOL_PACING } from "./doing.ts";
+import { type DoerPacing, PROTOCOL_PACING } from "./doing.ts";
 import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "./fact-router.ts";
 import { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
 import { kramPruneDo } from "./kram-pruner.ts";
@@ -134,9 +134,11 @@ export interface AgentRuntime {
   readonly ipex: IpexAuxiliaries | null;
   /**
    * Issuance, presentation and Unblind operations owners, composed whenever `ipex` is.
-   * `runAgentRuntime` runs them on one fiber with an adaptive cadence.
+   * `runAgentRuntime` runs them on one fiber.
    */
   readonly operations: RuntimeOperations | null;
+  /** Input of the owners loop. */
+  readonly ownerWork: WorkPort;
   /** Root copy replicator driven by the owners loop; null without `ipex` or under `registryRoots: "refuse"`. */
   readonly rootReplicator: RootReplicator | null;
   /** Durable OOBI job owner, independent of outgoing delivery. */
@@ -160,6 +162,8 @@ export interface AgentRuntime {
   counselor: Counselor;
   /** Tells an identifier's mailboxes its KEL after a rotation; `runAgentRuntime` runs its fiber. */
   kelPublisher: KelPublisher;
+  /** Genus of the attachments sent to witnesses with an event to receipt; v1 when absent. */
+  readonly witnessGvrsn?: Versionage;
   /** Pacing of the owners loop `runAgentRuntime` runs. */
   readonly ownerPacing: Readonly<DoerPacing>;
   /** Pacing of the KEL publisher loop `runAgentRuntime` runs. */
@@ -239,15 +243,17 @@ export interface AgentRuntimeOptions {
   issuanceQueryResendMs?: number;
   /** Receipt retry delays of the Counselor; only `baseMs` and `maxMs` apply. Production policy when absent. */
   counselorReceiptRetry?: Readonly<RetryPolicy>;
+  /** Genus of the attachments sent to witnesses with an event to receipt; v1 when absent. */
+  witnessGvrsn?: Versionage;
   /** Retry delays and budget of KEL posts to mailboxes; the production policy when absent. */
   kelPublishRetry?: Readonly<RetryPolicy>;
-  /** Tock and sweep interval of the operation owners loop; {@link OWNER_PACING} when absent. A host that must be gentler (a background tab, a battery) slows it. */
+  /** Least time between passes of the operation owners loop; {@link OWNER_PACING} when absent. A host that must be gentler (a background tab, a battery) slows it. */
   ownerPacing?: Readonly<DoerPacing>;
-  /** Tock and sweep interval of the KEL publisher loop; {@link KEL_PUBLISHER_PACING} when absent. */
+  /** Least time between passes of the KEL publisher loop; {@link KEL_PUBLISHER_PACING} when absent. */
   publisherPacing?: Readonly<DoerPacing>;
   /** Tock of the protocol-facing background loops (cues, OOBI, authentication, signals, TEL publication, delegation, group counseling); {@link PROTOCOL_PACING} when absent. */
   protocolPacing?: Readonly<DoerPacing>;
-  /** Tock and sweep interval of the mailbox poller; {@link MAILBOX_POLLER_PACING} when absent: a sweep every five seconds. */
+  /** Least time between two selections of the mailbox endpoints to poll; {@link MAILBOX_POLLER_PACING} when absent. */
   pollerPacing?: Readonly<DoerPacing>;
   /** Borrowed legacy registry store; the runtime creates its processors and never closes this store. */
   reger?: Reger;
@@ -374,7 +380,7 @@ export function* createAgentRuntime(
   const ownsSignaler = injectedSignaler === undefined && hby.signator !== null;
   const signaler = injectedSignaler ?? (ownsSignaler
     ? (yield* resource<Signaler>(function*(provide) {
-      const owned = new Signaler();
+      const owned = new Signaler({ now: () => clock.now() });
       try {
         yield* provide(owned);
       } finally {
@@ -424,10 +430,11 @@ export function* createAgentRuntime(
   const kvy = new Kevery(hby.db, { cues: protocolCues, rvy: revery, messagePolicy: options.messagePolicy, kramer });
   const exc = new Exchanger(hby, { cues: protocolCues, now });
   const registry = acdc ? new RegistryObserver(hby.db, acdc.store, protocolCues) : null;
+  const ownerWork = new WorkPort(), pollerWork = new WorkPort();
   // Every runtime with a v2 registry store owns the per-identifier DH and Unblind owners: one dispatch path.
   const ipex = registry
     ? yield* resource<IpexAuxiliaries>(function*(provide) {
-      const owners = new IpexAuxiliaries(exc, registry, revery, now, options.kram?.enabled === true);
+      const owners = new IpexAuxiliaries(exc, registry, revery, cues, now, options.kram?.enabled === true, ownerWork);
       try {
         owners.registerReplyRoutes(revery.rtr);
         yield* provide(owners);
@@ -470,6 +477,7 @@ export function* createAgentRuntime(
   const mailboxDirector = yield* resource<MailboxDirector>(function*(provide) {
     const director = new MailboxDirector(hby, {
       ...(mailboxer ? { mailboxer } : {}),
+      poller: pollerWork,
     });
     try {
       yield* provide(director);
@@ -513,7 +521,7 @@ export function* createAgentRuntime(
     http,
     clock,
     options.relay ?? null,
-    { polls: kelPublisher.polls, timeouts: options.mailboxPolling },
+    { polls: kelPublisher.work, work: pollerWork, timeouts: options.mailboxPolling },
   );
   for (
     const topic of [
@@ -535,16 +543,12 @@ export function* createAgentRuntime(
     }
   });
   const delegating = new Anchorer(hby, postman, querying, protocol, http, clock);
-  // Only a runtime with operations owners and a registry root has a root replicator to drain this deck.
-  const groupChanges = registryRoot && ipex ? new Deck<string>() : undefined;
   const counselor = new Counselor(
     hby,
-    new Receiptor(hby, protocol, http, clock),
+    new Receiptor(hby, protocol, http, clock, { gvrsn: options.witnessGvrsn }),
     clock,
     signaler ? signalerChangeSink(signaler) : undefined,
     { anchorer: delegating, querying },
-    kelPublisher.rotated,
-    groupChanges,
     options.counselorReceiptRetry,
     groupEventForwarding(hby, postman),
   );
@@ -556,13 +560,13 @@ export function* createAgentRuntime(
       protocol,
       reactor,
       postman,
-      receiptor: new Receiptor(hby, protocol, http, clock),
+      receiptor: new Receiptor(hby, protocol, http, clock, { gvrsn: options.witnessGvrsn }),
       ipex,
       clock,
       registryRoot,
       mux,
       counselor,
-      groupChanges,
+      work: ownerWork,
       retry: options.operationRetry,
       queryResendMs: options.issuanceQueryResendMs,
       changes: signaler ? signalerChangeSink(signaler) : undefined,
@@ -595,6 +599,7 @@ export function* createAgentRuntime(
     exc,
     mux,
     ipex,
+    ownerWork,
     operations: owned?.operations ?? null,
     rootReplicator: owned?.rootReplicator ?? null,
     oobiery,
@@ -607,6 +612,7 @@ export function* createAgentRuntime(
     counselor,
     kelPublisher,
     ownerPacing: options.ownerPacing ?? OWNER_PACING,
+    witnessGvrsn: options.witnessGvrsn,
     publisherPacing: options.publisherPacing ?? KEL_PUBLISHER_PACING,
     protocolPacing: options.protocolPacing ?? PROTOCOL_PACING,
     pollerPacing: options.pollerPacing ?? MAILBOX_POLLER_PACING,
@@ -951,37 +957,51 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
   const delegation = runtime.delegating.work, multisig = runtime.counselor.work, query = runtime.querying.work;
   const tel = runtime.vdr ? [runtime.vdr.publication.work] : [];
   const responder = runtime.respondant.work;
+  const poller = runtime.mailboxPoller.work, publisher = runtime.kelPublisher.work, owners = runtime.ownerWork;
   return {
     // escrows: events, replies, queries, receipts and anchors waiting on key state. oobis: a relay job answers once
     // the key state is known, and its asker may become able to sign. auth: a well-known job waits for the key state.
     // delegation: the delegator's approving event and late witness receipts. multisig: group and member key state.
     // tel: a publication waits for its anchor. responder: a parked response's habitat may be able to sign. query: the
-    // attester and its witnesses come from key state.
-    kel: [escrows, oobis, auth, delegation, multisig, ...tel, responder, query],
+    // attester and its witnesses come from key state. poller: witnesses are polled, and a key may have become the held one.
+    // publisher: the mailboxes must hold it. owners: peers are authenticated and members elected from key state, and
+    // the root copies follow both.
+    kel: [escrows, oobis, auth, delegation, multisig, ...tel, responder, query, poller, publisher, owners],
     // escrows: full witnessing releases anchors, query replies and exchanges. delegation, multisig, tel: each waits
-    // for its event to be fully witnessed.
-    receipt: [escrows, delegation, multisig, ...tel],
+    // for its event to be fully witnessed. publisher: only a fully witnessed event is posted. owners: a pending Grant
+    // is authentic once its sender's event is fully witnessed.
+    receipt: [escrows, delegation, multisig, ...tel, publisher, owners],
     // oobis: the relay endpoint's address. delegation: the anchor query needs a witness URL. query: the destination.
-    location: [oobis, delegation, query],
-    // oobis: whether the relay is authorized. query: the attesters and the relay.
-    endRole: [oobis, query],
+    // poller, publisher: a mailbox or witness is reached at its URL.
+    location: [oobis, delegation, query, poller, publisher],
+    // oobis: whether the relay is authorized. query: the attesters and the relay. poller, publisher:
+    // the mailboxes of an identifier.
+    endRole: [oobis, query, poller, publisher],
+    // publisher: a delegated event is posted once its authorizing seal is stored.
+    anchored: [publisher],
     // escrows: a pending exchange reads its prior and responses.
-    exn: [escrows],
+    // owners: a member's contribution, a final proof, the answer to a Grant.
+    exn: [escrows, owners],
     // escrows: TEL events, credentials and Grants waiting on registry state. tel: it publishes what the registry holds.
-    registry: [escrows, ...tel],
+    // owners: an issuance waits for its registry update, an Unblind for the head to stay.
+    registry: [escrows, ...tel, owners],
+    // owners: a Grant whose exchange retained its root can be finished, and members are owed copies of the root.
+    root: [owners],
     // escrows: a credential waiting on a chained one.
     credential: [escrows],
     // escrows: credentials and exchanges waiting on their schema.
     schema: [escrows],
     // escrows: a newly stored row may already be releasable, and it has an expiry to learn.
-    escrowed: [escrows],
+    // owners: a pending Grant is stored in the exchange escrow.
+    escrowed: [escrows, owners],
     // oobis: rows to resolve, and the end of a child job. auth: well-known rows to authenticate.
     oobi: [oobis, auth],
     // escrows: misfits and Grants wait on a local habitat. oobis, query: a habitat to sign with. delegation: the
     // delegate's habitat. multisig: the group's members. tel: the issuer's habitat.
-    habitat: [escrows, oobis, delegation, multisig, ...tel, query],
+    // poller, publisher: whose mail to fetch and whose KEL to post. owners: a Grant's local party, a group's members.
+    habitat: [escrows, oobis, delegation, multisig, ...tel, query, poller, publisher, owners],
     // Each has work parked until it can sign.
-    signerHeld: [escrows, oobis, delegation, multisig, responder, query],
+    signerHeld: [escrows, oobis, delegation, multisig, responder, query, poller, owners],
     // multisig: a group event waits for its delegation to finish.
     delegated: [multisig],
     // The pruner: a staged message sets its next expiry.
@@ -1060,7 +1080,9 @@ export function* runAgentRuntime(
           telPublicationDo(
             runtime.hby,
             runtime.vdr!.publication,
-            new Receiptor(runtime.hby, runtime.protocol, runtime.http, runtime.clock),
+            new Receiptor(runtime.hby, runtime.protocol, runtime.http, runtime.clock, {
+              gvrsn: runtime.witnessGvrsn,
+            }),
             runtime.http,
             runtime.clock,
             tockMs,
@@ -1076,28 +1098,31 @@ export function* runAgentRuntime(
     ...(kramer ? [yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock, tockMs))] : []),
     ...(runtime.signaler
       ? [
-        yield* spawn(() => runtime.signaler!.signalDo(runtime.clock, runtime.protocolPacing)),
+        yield* spawn(() => runtime.signaler!.signalDo(runtime.clock, tockMs)),
       ]
       : []),
     ...(options.pollMailbox ?? true
       ? [
         yield* spawn(function*() {
-          yield* runtime.mailboxPoller.pollDo((batch) => settleMailboxPollBatch(runtime, batch), runtime.pollerPacing);
+          yield* runtime.mailboxPoller.pollDo(
+            (batch) => settleMailboxPollBatch(runtime, batch),
+            runtime.pollerPacing.tockMs,
+          );
         }),
       ]
       : []),
     yield* spawn(() => runtime.delegating.delegateDo(tockMs)),
     yield* spawn(() => runtime.counselor.counselDo(runtime.clock, tockMs)),
-    yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock, runtime.publisherPacing)),
-    ...(runtime.operations && runtime.ipex
+    yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock, runtime.publisherPacing.tockMs)),
+    ...(runtime.operations
       ? [
         yield* spawn(() =>
           operationOwnersDo({
             operations: runtime.operations!,
             rootReplicator: runtime.rootReplicator,
-            ipex: runtime.ipex!,
+            work: runtime.ownerWork,
             clock: runtime.clock,
-          }, runtime.ownerPacing)
+          }, runtime.ownerPacing.tockMs)
         ),
       ]
       : []),

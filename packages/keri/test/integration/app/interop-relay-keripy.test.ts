@@ -161,7 +161,6 @@ function adminDeps(runtime: AgentRuntime): MailboxAdminDeps {
     http: runtime.http,
     reactor: runtime.reactor,
     protocol: runtime.protocol,
-    publisher: runtime.kelPublisher,
   };
 }
 

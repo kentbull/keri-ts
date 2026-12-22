@@ -365,9 +365,6 @@ export class Groups {
       hby: runtime.hby,
       oobiery: runtime.oobiery,
       clock: runtime.clock,
-      mailboxPoller: runtime.mailboxPoller,
-      kelPublisher: runtime.kelPublisher,
-      rootReplicator: runtime.rootReplicator,
       changes,
     };
     return await this.#scope.go(() => rejoinGroup(deps, input));
@@ -443,7 +440,6 @@ export class Groups {
         http: runtime.http,
         reactor: runtime.reactor,
         protocol: runtime.protocol,
-        publisher: runtime.kelPublisher,
       };
       try {
         const done = yield* within(runtime.clock, timeoutMs, () => completeGroupMailbox(deps, hab, mailbox));

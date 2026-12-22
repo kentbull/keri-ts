@@ -1,7 +1,7 @@
-/** Finite individual issuance over the selected runtime's DH owner; wallet owns issuance and Admit stays separate. */
+/** Finite individual issuance through the selected runtime's issuance owner; wallet owns issuance and Admit stays separate. */
 import { type IssuanceGrantOptions, RegistryCustody, type Wallet } from "@keri-ts/wallet";
-import { bytesEqual, parseBytes, SerderACDC, type SerderKERI, type Versionage } from "cesr-ts";
-import { action, call, type Operation, scoped, spawn } from "effection";
+import { bytesEqual, parseBytes, SerderACDC, type SerderKERI } from "cesr-ts";
+import { call, type Operation, scoped } from "effection";
 import {
   parseBooleanOption,
   parseGvrsn,
@@ -20,14 +20,11 @@ import {
   groupIssuanceElection,
   type Hab,
   isLocalGroupHab,
-  IssuanceOperations,
+  type IssuanceOperations,
   type IssuanceStatus,
   type KramConfig,
   Organizer,
-  posterDelivery,
   prepareIssuanceGrant,
-  Receiptor,
-  type RuntimeClock,
   systemClock,
   ValidationError,
   waitForIssuance,
@@ -60,18 +57,10 @@ export interface DerivedIssuanceResult {
   admitted: false;
 }
 
-/** Wait using the same timer owner as this runtime; cancellation releases the timer. */
-function* wait(clock: RuntimeClock, milliseconds: number): Operation<void> {
-  yield* action<void>(resolve => {
-    const timer = clock.setTimeout(resolve, milliseconds);
-    return () => clock.clearTimeout(timer);
-  });
-}
-
 /** Check actual composition before any approval, signing or root access. */
-function owners(runtime: AgentRuntime, wallet: Wallet, hab: Hab) {
+function issuanceOwner(runtime: AgentRuntime, wallet: Wallet, hab: Hab): IssuanceOperations {
   if (
-    !runtime.acdc || !runtime.ipex || wallet.hby !== runtime.hby || wallet.registry !== runtime.acdc.store
+    !runtime.acdc || !runtime.operations || wallet.hby !== runtime.hby || wallet.registry !== runtime.acdc.store
     || wallet.exc !== runtime.exc
   ) {
     throw new ValidationError("Derived issuance requires the wallet's DH runtime and registry");
@@ -81,29 +70,7 @@ function owners(runtime: AgentRuntime, wallet: Wallet, hab: Hab) {
       "This finite issuance workflow requires an individual habitat; group issuance needs explicit member coordination",
     );
   }
-  return { dh: runtime.ipex.dhke(hab), hab, rgy: runtime.acdc };
-}
-
-/** Compose the library issuance owner over this CLI runtime; the CLI is its only embedder. */
-function issuanceOperations(
-  runtime: AgentRuntime,
-  wallet: Wallet,
-  hab: Hab,
-  receiptor: Receiptor,
-): IssuanceOperations {
-  const custody = new RegistryCustody({ hby: runtime.hby, hab, registry: wallet.registry, db: wallet.db });
-  return new IssuanceOperations({
-    hby: runtime.hby,
-    rgy: runtime.acdc!,
-    exc: runtime.exc,
-    receiptor,
-    dhkes: runtime.ipex!,
-    reactor: runtime.reactor,
-    protocol: runtime.protocol,
-    delivery: posterDelivery(runtime.postman),
-    derived: custody.options.store,
-    clock: runtime.clock,
-  });
+  return runtime.operations.issuance;
 }
 
 /** Prepare and locally authenticate a fresh pending Grant without generating a root or issuing a BUP. */
@@ -114,56 +81,51 @@ export function* prepareDerivedIssuance(
   credential: SerderACDC,
   options: IssuanceGrantOptions,
 ): Operation<{ grant: string; wire: Uint8Array }> {
-  owners(runtime, wallet, hab);
-  const receiptor = new Receiptor(runtime.hby, runtime.protocol, runtime.http, runtime.clock);
-  return yield* prepareIssuanceGrant(issuanceOperations(runtime, wallet, hab, receiptor), {
-    credential,
-    options,
-  });
+  return yield* prepareIssuanceGrant(issuanceOwner(runtime, wallet, hab), { credential, options });
+}
+
+/** Options of one finite issuance. */
+export interface IssuanceRunOptions {
+  timeoutMs: number;
+  /** Transient witness codes for the anchor. */
+  auths?: WitnessAuthMap;
 }
 
 /** The fixed text the CLI always printed when its elapsed limit or the Grant deadline ended the wait. */
 const ELAPSED = "Derived issuance reached its elapsed limit or original Grant deadline; no Admit was created";
 
 /**
- * One explicitly selected issuance, either side: begin or consent in the library owner, drive `processOnce`
- * under the host workers, and wait observe-only to the elapsed limit. The holder stops where it needs its
+ * One explicitly selected issuance, either side: begin or consent in the runtime's owner, which its
+ * workers advance, and wait observe-only to the elapsed limit. The holder stops where it needs its
  * Admit consent. The wallet inventory is this embedder's reaction to completion; the library never writes it.
  */
 function* runIssuance(
   runtime: AgentRuntime,
   wallet: Wallet,
   request: DerivedIssuanceRequest,
-  { timeoutMs, witnessGvrsn, auths }: { timeoutMs: number; witnessGvrsn?: Versionage; auths?: WitnessAuthMap },
+  { timeoutMs, auths }: IssuanceRunOptions,
 ): Operation<DerivedIssuanceResult> {
-  const { hab } = owners(runtime, wallet, request.hab);
-  const receiptor = new Receiptor(runtime.hby, runtime.protocol, runtime.http, runtime.clock, { gvrsn: witnessGvrsn });
-  const ops = issuanceOperations(runtime, wallet, hab, receiptor);
+  const { hab } = request, ops = issuanceOwner(runtime, wallet, hab);
   const issuer = request.role === "issuer";
   const { grant, xid } = issuer
     ? yield* beginIssuance(ops, request.grant, auths)
     : approveIssuanceExchange(ops, request.grant);
   const credential = runtime.exc.retainedInput(grant, { pending: true })!.nests![0].body as SerderACDC;
-  const outcome = yield* withRuntimeWorkers(runtime, { hab, pollMailbox: true }, function*() {
-    const driver = yield* spawn(function*() {
-      while (true) {
-        yield* ops.processOnce();
-        yield* wait(runtime.clock, 50);
-      }
-    });
-    try {
-      const until = (status: IssuanceStatus) => status.state !== "active" || status.needs === "admit";
-      return yield* waitForIssuance(ops, grant, { timeoutMs, until });
-    } finally {
-      yield* driver.halt();
-    }
-  });
+  const until = (status: IssuanceStatus) => status.state !== "active" || status.needs === "admit";
+  const outcome = yield* withRuntimeWorkers(
+    runtime,
+    { hab, pollMailbox: true },
+    () => waitForIssuance(ops, grant, { timeoutMs, until }),
+  );
   const { status } = outcome;
   const registry = credential.regid!;
   if (status.state === "done" || (status.state === "active" && status.needs === "admit")) {
     if (issuer) {
       const head = wallet.registry.headEvent(registry)!;
       const custody = new RegistryCustody({ hby: runtime.hby, hab, registry: wallet.registry, db: wallet.db });
+      // The runtime keeps the derivation coordinates with its registry store; a later derived disclosure reads the wallet's.
+      const derivation = ops.deps.derived.get(head.said!);
+      if (derivation) custody.options.store.pin(head.said!, derivation);
       wallet.recordIssued(credential, head.said!, { blinder: custody.derivedOpening(head) });
     }
     return { grant, xid, registry, registryIssued: true, admitted: false };
@@ -180,7 +142,7 @@ export function* runDerivedIssuance(
   runtime: AgentRuntime,
   wallet: Wallet,
   request: DerivedIssuanceRequest,
-  options: { timeoutMs: number; witnessGvrsn?: Versionage; auths?: WitnessAuthMap },
+  options: IssuanceRunOptions,
 ): Operation<DerivedIssuanceResult> {
   if (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0) {
     throw new ValidationError("Issuance timeout must be finite and positive");
@@ -235,6 +197,7 @@ function* issuanceCommand(args: Record<string, unknown>, role: "issuer" | "recip
       }
       const runtime = yield* createAgentRuntime(hby, new NodeHttpClient(), systemClock, {
         kram: hby.cf?.get<{ kram?: KramConfig }>().kram,
+        witnessGvrsn: parseGvrsn(args.witnessGvrsn ?? "1"),
       });
       try {
         return yield* scoped(function*() {
@@ -369,7 +332,6 @@ function* issuanceCommand(args: Record<string, unknown>, role: "issuer" | "recip
           return yield* runDerivedIssuance(runtime, wallet, { hab, role, grant: selected }, {
             timeoutMs: timeout * 1000,
             auths,
-            witnessGvrsn: parseGvrsn(args.witnessGvrsn ?? "1"),
           });
         });
       } finally {
