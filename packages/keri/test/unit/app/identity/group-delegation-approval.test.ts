@@ -1,5 +1,5 @@
 /** A group delegator approves a delegated event through the group proposal API. */
-import type { SerderKERI } from "cesr-ts";
+import { Dater, type SerderKERI } from "cesr-ts";
 import { call, run } from "effection";
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
 import {
@@ -20,6 +20,7 @@ import { ValidationError } from "../../../../src/core/errors.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 import { approvePending } from "../multisig/approve-pending.ts";
 import { type Scenario, scenario } from "../multisig/proposal-fixture.ts";
@@ -31,6 +32,7 @@ function seedDelegable(s: Scenario, template: Hab): { dip: SerderKERI; request: 
   });
   s.left.db.putEvtSerder(dip.pre!, dip.said!, dip.raw);
   s.left.db.sigs.put(dgKey(dip.pre!, dip.said!), template.sign(dip.raw, true));
+  s.left.db.dtss.put(dgKey(dip.pre!, dip.said!), new Dater({ dts: makeNowIso8601() }));
   s.left.db.delegables.add([dip.pre!], dip.said!);
   return { dip, request: { delegate: dip.pre!, sn: 0, said: dip.said!, ilk: "dip", delegator: s.group } };
 }

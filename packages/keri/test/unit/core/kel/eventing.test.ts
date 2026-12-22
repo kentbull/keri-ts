@@ -1,4 +1,4 @@
-import { call, run } from "effection";
+import { call, ensure, run } from "effection";
 import { assert, assertEquals, assertExists, assertThrows } from "jsr:@std/assert";
 import { ed25519 } from "npm:@noble/curves@1.9.7/ed25519";
 import {
@@ -21,12 +21,14 @@ import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup, TransReceiptQuadruple } from "../../../../src/core/dispatch.ts";
 import { Kevery } from "../../../../src/core/kel/eventing.ts";
 import { consoleLogger } from "../../../../src/core/logger.ts";
-import { receipt as makeReceiptSerder } from "../../../../src/core/protocol-eventing.ts";
+import { delcept, receipt as makeReceiptSerder } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey, snKey } from "../../../../src/db/core/keys.ts";
+import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { eventingTestApi, expectKind, withPatchedMethod } from "../../../private-access.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
 
 const textEncoder = new TextEncoder();
+const LONG_AGO = new Dater({ dts: "2020-01-01T00:00:00.000000+00:00" });
 
 interface EscrowReplayCall {
   escrow: string;
@@ -2462,6 +2464,146 @@ Deno.test("Kevery.processEscrowDuplicitous replays stored `duplicitous` entries 
   });
 });
 
+Deno.test("a receipt from an unknown receiptor leaves an accepted event's first-seen time alone", async () => {
+  await run(function*() {
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    yield* ensure(() => source.close(true));
+    yield* ensure(() => remote.close(true));
+    const controller = source.makeHab("controller"), validator = source.makeHab("validator");
+    const event = controller.kever!.serder;
+    const kvy = new Kevery(remote.db);
+    acceptEvent(kvy, controller, event);
+    const key = dgKey(controller.pre, event.said!);
+    const firstSeen = LONG_AGO;
+    remote.db.dtss.pin(key, firstSeen);
+
+    kvy.processReceipt(transferableReceiptEnvelope(validator, event, false));
+    assertEquals(remote.db.vres.cnt(), 1, "the receipt waits for its receiptor's KEL");
+    assertEquals(remote.db.dtss.get(key)?.dts, firstSeen.dts);
+
+    kvy.processAttachedReceiptQuadruples({
+      serder: event,
+      trqs: [attachedTransferableReceiptQuadruple(validator, event)],
+      local: false,
+    });
+    assertEquals(remote.db.dtss.get(key)?.dts, firstSeen.dts);
+  });
+});
+
+Deno.test("a receipt that expired before its event arrived can be sent again and waits anew", async () => {
+  await run(function*() {
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    yield* ensure(() => source.close(true));
+    yield* ensure(() => remote.close(true));
+    const controller = source.makeHab("controller"), validator = source.makeHab("validator");
+    const receipt = transferableReceiptEnvelope(validator, controller.kever!.serder, false);
+    const kvy = new Kevery(remote.db);
+    kvy.processReceipt(receipt);
+    const key = dgKey(controller.pre, controller.kever!.said);
+    const due = Date.parse(remote.db.dtss.get(key)!.dts) + Kevery.TimeoutVRE;
+    assertEquals(kvy.processEscrows(due - 1), due, "the pass reports when the receipt expires");
+    assertEquals(remote.db.vres.cnt(), 1);
+    kvy.processEscrows(due);
+    assertEquals(remote.db.vres.cnt(), 0);
+
+    assertEquals(remote.db.dtss.get(key), null, "its waiting time goes with it");
+    kvy.processReceipt(receipt);
+    kvy.processEscrows();
+    assertEquals(remote.db.vres.cnt(), 1, "a re-sent receipt gets its own hour");
+  });
+});
+
+Deno.test("a witness receipt completes an event that has waited longer than a receipt may", async () => {
+  await run(function*() {
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    yield* ensure(() => source.close(true));
+    yield* ensure(() => remote.close(true));
+    const witness = source.makeHab("witness", undefined, { transferable: false, ncount: 0 });
+    const controller = source.makeHab("controller", undefined, { wits: [witness.pre], toad: 1 });
+    const event = controller.kever!.serder;
+    const kvy = new Kevery(remote.db);
+    acceptEvent(kvy, controller, event);
+    assertEquals(remote.db.pwes.getOn(controller.pre, 0), [event.said]);
+    remote.db.dtss.pin(dgKey(controller.pre, event.said!), LONG_AGO);
+
+    kvy.processReceipt(witnessReceiptEnvelope(witness, event, false));
+    kvy.processEscrows();
+    assertEquals(remote.db.getKever(controller.pre)?.said, event.said);
+  });
+});
+
+Deno.test("an escrowed event keeps this store's arrival time, not the first-seen time its sender attached", async () => {
+  await run(function*() {
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    yield* ensure(() => source.close(true));
+    yield* ensure(() => remote.close(true));
+    const controller = source.makeHab("controller", undefined, { icount: 2, isith: "2", ncount: 2, nsith: "2" });
+    const event = controller.kever!.serder;
+    const before = Date.now();
+    new Kevery(remote.db).processEvent({
+      serder: event,
+      sigers: [controller.sign(event.raw, true)[0]],
+      wigers: [],
+      frcs: [{ f: NumberPrimitive.fromNum(0n), dt: LONG_AGO }],
+      sscs: [],
+      ssts: [],
+      local: false,
+    });
+    assertEquals(remote.db.pses.getOn(controller.pre, 0), [event.said]);
+    assert(Date.parse(remote.db.dtss.get(dgKey(controller.pre, event.said!))!.dts) >= before);
+  });
+});
+
+/** A delegated inception held in a local delegator's `delegables.` escrow, delivered as the delegate would. */
+function* heldDelegation() {
+  const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+  const source = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+  yield* ensure(() => hby.close(true));
+  yield* ensure(() => source.close(true));
+  const delegator = hby.makeHab("delegator"), template = source.makeHab("template");
+  const dip = delcept([template.kever!.verfers[0]!.qb64], delegator.pre, {
+    ndigs: [template.kever!.ndigers[0]!.qb64],
+  });
+  const kvy = new Kevery(hby.db);
+  const send = () => acceptEvent(kvy, template, dip);
+  send();
+  assertEquals(hby.db.delegables.get([dip.pre!]), [dip.said]);
+  const key = dgKey(dip.pre!, dip.said!);
+  const dueAt = () => Date.parse(hby.db.dtss.get(key)!.dts) + Kevery.TimeoutDelegables;
+  return { hby, delegator, dip, kvy, key, send, dueAt };
+}
+
+Deno.test("an unapproved delegation request is dropped at its due time and can be sent again", async () => {
+  await run(function*() {
+    const { hby, dip, kvy, key, send, dueAt } = yield* heldDelegation();
+    const due = dueAt();
+    assertEquals(kvy.processEscrows(due - 1), due, "the pass reports when the request expires");
+    assertEquals(hby.db.delegables.cnt(), 1);
+    kvy.processEscrows(due);
+    assertEquals(hby.db.delegables.cnt(), 0);
+    assertEquals(hby.db.getKever(dip.pre!), null);
+
+    hby.db.dtss.pin(key, LONG_AGO);
+    send();
+    assertEquals(kvy.processEscrows(), dueAt(), "the re-sent request waits from its own arrival");
+    assertEquals(hby.db.delegables.cnt(), 1);
+  });
+});
+
+Deno.test("an approval that is stored by the due time accepts the delegation instead of dropping it", async () => {
+  await run(function*() {
+    const { hby, delegator, dip, kvy, dueAt } = yield* heldDelegation();
+    delegator.interact({ data: [eventSeal(dip)] });
+    kvy.processEscrowDelegables(dueAt());
+    assertEquals(hby.db.delegables.cnt(), 0);
+    assertEquals(hby.db.getKever(dip.pre!)?.said, dip.said);
+  });
+});
+
 Deno.test("Kevery.processEscrowDelegables replays stored `delegables` entries through the generic escrow path", async () => {
   await run(function*() {
     const hby = yield* createHabery({
@@ -2505,6 +2647,7 @@ Deno.test("Kevery.processEscrows leaves `delegables` entries for explicit approv
         nsith: "1",
         toad: 0,
       });
+      hby.db.dtss.put(dgKey(hab.pre, "Edel"), new Dater({ dts: makeNowIso8601() }));
       hby.db.delegables.add([hab.pre], "Edel");
 
       const kvy = new Kevery(hby.db);

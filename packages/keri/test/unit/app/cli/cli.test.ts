@@ -4,6 +4,7 @@ import {
   concatBytes,
   Counter,
   CtrDexV1,
+  Dater,
   Prefixer,
   SerderACDC,
   SerderKERI,
@@ -54,6 +55,7 @@ import { verifyCommand } from "../../../../src/cli/tools/verify.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { assertOperationThrows, CLITestHarness, createMockArgs } from "../../../utils.ts";
 
 interface CmdResult {
@@ -459,6 +461,7 @@ Deno.test("CLI - delegate confirm auto approves multiple unwitnessed events and 
         assertExists(dip.said);
         hby.db.putEvtSerder(dip.pre, dip.said, dip.raw);
         hby.db.sigs.put(dgKey(dip.pre, dip.said), template.sign(dip.raw, true));
+        hby.db.dtss.put(dgKey(dip.pre, dip.said), new Dater({ dts: makeNowIso8601() }));
         hby.db.delegables.add([dip.pre], dip.said);
         delegated.push({ pre: dip.pre, said: dip.said });
       }
@@ -584,6 +587,7 @@ Deno.test("CLI - delegate confirm does not pin aess or accept the delegate befor
         hby.db.wits.put(dgKey(dip.pre, dip.said), [
           new Prefixer({ qb64: witness.pre }),
         ]);
+        hby.db.dtss.put(dgKey(dip.pre, dip.said), new Dater({ dts: makeNowIso8601() }));
         hby.db.delegables.add([dip.pre], dip.said);
       } finally {
         yield* templateHby.close(true);

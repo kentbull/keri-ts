@@ -195,6 +195,17 @@ interface EventMetadata {
 /** The `aess` value: the ordinal and SAID of the delegator event that authorizes a delegated event. */
 export type SourceSealCouple = [NumberPrimitive, Diger];
 
+/** One transferable receipt as `vres.` holds it: receipted digest, receiptor, its establishment sn and digest, signature. */
+export type EscrowedTransferableReceipt = [Diger, Prefixer, NumberPrimitive, Diger, Siger];
+
+/** Escrow families whose rows expire: queries, the three receipt families and delegation requests. */
+type ExpiringEscrow = "QNF" | "UWE" | "URE" | "VRE" | "DEL";
+
+/** The present as the stored `Dater` the escrows keep. */
+function nowDater(): Dater {
+  return new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) });
+}
+
 /**
  * Minimal but real KEL event processor backed by live `Kever` instances.
  *
@@ -207,6 +218,8 @@ export class Kevery {
   static readonly TimeoutURE = 3600_000;
   static readonly TimeoutVRE = 3600_000;
   static readonly TimeoutQNF = 300_000;
+  /** How long a delegation request waits for the local delegator's approval, as KERIpy's `processEscrowDelegables`. */
+  static readonly TimeoutDelegables = 1200_000;
 
   readonly db: Baser;
   readonly cues: Deck<AgentCue>;
@@ -1230,9 +1243,21 @@ export class Kevery {
     this.processOrdinalEscrow("duplicitous");
   }
 
-  /** Reprocess one pass of locally delegable pending events. */
-  processEscrowDelegables(): void {
-    this.processSetEscrow("delegables");
+  /**
+   * Reprocess one pass of locally delegable pending events, then drop the ones whose approval time is over.
+   *
+   * An approval that is stored by the due time is accepted. KERIpy judges expiry before it looks for the approval.
+   *
+   * @param nowMs The time expiries are judged against.
+   */
+  processEscrowDelegables(nowMs: number = Date.now()): void {
+    this.passNow = nowMs;
+    try {
+      this.processSetEscrow("delegables");
+      this.expireDelegables();
+    } finally {
+      this.passNow = null;
+    }
   }
 
   /**
@@ -1279,10 +1304,12 @@ export class Kevery {
    * Run one full bootstrap KEL escrow sweep.
    *
    * The call ordering mirrors KERIpy's general escrow sweep. Delegable events
-   * are promoted only by explicit approval handling via processEscrowDelegables.
+   * are promoted only by explicit approval handling via processEscrowDelegables;
+   * this sweep only drops the ones whose approval time is over.
    *
    * @param nowMs The time expiries are judged against.
-   * @returns The earliest expiry among the receipt and query rows it kept, or null. Event escrows have none.
+   * @returns The earliest expiry among the rows it kept, or null. Receipts, queries and delegation requests expire;
+   *   the other event escrows do not.
    */
   processEscrows(nowMs: number = Date.now()): number | null {
     this.passNow = nowMs;
@@ -1306,6 +1333,7 @@ export class Kevery {
     this.processEscrowPartialSigs();
     this.processEscrowDuplicitous();
     this.processEscrowMisfits();
+    this.expireDelegables();
     this.processQueryNotFound();
   }
 
@@ -1548,7 +1576,7 @@ export class Kevery {
     // node has held the retry rather than sender-supplied clock data.
     this.db.dtss.pin(
       dgkey,
-      new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
+      nowDater(),
     );
 
     const sigers = envelope.sigers ?? [];
@@ -1707,10 +1735,7 @@ export class Kevery {
     if (!pre || sn === null) {
       return;
     }
-    this.db.dtss.pin(
-      dgKey(pre, said),
-      new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
-    );
+    this.stampEscrow(pre, said);
     for (const wiger of wigers) {
       // Witness verifiers are assigned later from the resolved witness list of
       // the receipted event, so escrow stores the detached signature plus the
@@ -1748,10 +1773,7 @@ export class Kevery {
     if (!pre || sn === null) {
       return;
     }
-    this.db.dtss.pin(
-      dgKey(pre, said),
-      new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
-    );
+    this.stampEscrow(pre, said);
     const snkey = snKey(pre, sn);
     for (const cigar of cigars) {
       const verfer = cigar.verfer;
@@ -1800,10 +1822,7 @@ export class Kevery {
     if (!pre || sn === null || !said) {
       return;
     }
-    this.db.dtss.pin(
-      dgKey(pre, said),
-      new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
-    );
+    this.stampEscrow(pre, said);
     const snkey = snKey(pre, sn);
     for (const tsg of tsgs) {
       // Flatten each group into one escrow row per siger so later unescrow can
@@ -1852,10 +1871,7 @@ export class Kevery {
     if (!pre || sn === null || !said) {
       return;
     }
-    this.db.dtss.pin(
-      dgKey(pre, said),
-      new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
-    );
+    this.stampEscrow(pre, said);
     const snkey = snKey(pre, sn);
     // The receipted event is known here, but the receiptor's establishment
     // event is not, so escrow still uses the same quintuple shape as grouped
@@ -1897,10 +1913,7 @@ export class Kevery {
     if (!pre || sn === null || !said) {
       return;
     }
-    this.db.dtss.pin(
-      dgKey(pre, said),
-      new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
-    );
+    this.stampEscrow(pre, said);
     this.db.vres.add(
       snKey(pre, sn),
       [
@@ -2360,14 +2373,11 @@ export class Kevery {
     said: string,
     wiger: Siger,
   ): EscrowProcessDecision {
-    const expiry = this.escrowReplayExpiry("UWE", pre, said, Kevery.TimeoutUWE);
-    if (expiry) {
-      return expiry;
-    }
-    const decision = this.processEscrowFindUnver(pre, sn, said, { wiger });
-    return decision.kind === "continue"
+    const found = this.processEscrowFindUnver(pre, sn, said, { wiger });
+    const decision = found.kind === "continue"
       ? keepEscrow("missingReceiptedEvent", `UWE Missing witness receipted evt at pre=${pre} sn=${sn.toString(16)}`)
-      : decision;
+      : found;
+    return this.keepUntilExpiry(decision, "UWE", pre, said, Kevery.TimeoutUWE);
   }
 
   /**
@@ -2377,10 +2387,10 @@ export class Kevery {
    * out to be a current witness, otherwise it lands in `rcts.`.
    *
    * Steps:
-   * - validate timeout state
    * - first try partial-witness replay against `pwes.`
    * - if that does not apply, resolve the accepted receipted event from the KEL
    * - verify the detached signature and store the receipt in `wigs.` or `rcts.`
+   * - drop a receipt that still waits when its time is over
    */
   private reprocessEscrowedNonTransReceipt(
     pre: string,
@@ -2388,11 +2398,18 @@ export class Kevery {
     diger: Diger,
     cigar: Cigar,
   ): EscrowProcessDecision {
+    const decision = this.settleNonTransReceipt(pre, sn, diger, cigar);
+    return this.keepUntilExpiry(decision, "URE", pre, diger.qb64, Kevery.TimeoutURE);
+  }
+
+  /** Store one escrowed non-transferable receipt whose event is held, or say what it still waits for. */
+  private settleNonTransReceipt(
+    pre: string,
+    sn: number,
+    diger: Diger,
+    cigar: Cigar,
+  ): EscrowProcessDecision {
     const said = diger.qb64;
-    const expiry = this.escrowReplayExpiry("URE", pre, said, Kevery.TimeoutURE);
-    if (expiry) {
-      return expiry;
-    }
     const verfer = cigar.verfer;
     if (!verfer) {
       return dropEscrow(
@@ -2445,23 +2462,29 @@ export class Kevery {
    * replay writes only the verified quadruple into `vrcs.`.
    *
    * Steps:
-   * - validate timeout state
    * - resolve the accepted receipted event at `(pre, sn)`
    * - resolve the receiptor establishment event at the seal `(spre, ssn, sdig)`
    * - verify the indexed signature against the receipted event bytes
    * - promote the verified quadruple into `vrcs.`
+   * - drop a receipt that still waits when its time is over
    */
   public reprocessEscrowedTransferableReceipt(
     pre: string,
     sn: number,
-    quintuple: [Diger, Prefixer, NumberPrimitive, Diger, Siger],
+    quintuple: EscrowedTransferableReceipt,
+  ): EscrowProcessDecision {
+    const decision = this.settleTransferableReceipt(pre, sn, quintuple);
+    return this.keepUntilExpiry(decision, "VRE", pre, quintuple[0].qb64, Kevery.TimeoutVRE);
+  }
+
+  /** Store one escrowed transferable receipt whose event and receiptor are known, or say what it still waits for. */
+  private settleTransferableReceipt(
+    pre: string,
+    sn: number,
+    quintuple: EscrowedTransferableReceipt,
   ): EscrowProcessDecision {
     const [receiptedDiger, prefixer, snumber, ssaider, siger] = quintuple;
     const said = receiptedDiger.qb64;
-    const expiry = this.escrowReplayExpiry("VRE", pre, said, Kevery.TimeoutVRE);
-    if (expiry) {
-      return expiry;
-    }
     const lookup = this.lookupAcceptedReceiptedEvent("VRE", pre, sn, said);
     if (lookup.kind !== "accept") {
       return lookup;
@@ -2528,9 +2551,51 @@ export class Kevery {
     return acceptEscrow();
   }
 
-  /** Return one replay-drop reason when a receipt/query escrow item is no longer retryable. */
+  /**
+   * Drop a receipt that still waits when its time is over.
+   *
+   * Expiry is judged after the attempt to store it, so a receipt whose event is held is stored however old the event is.
+   * KERIpy judges expiry first; there the waiting event has expired too, while an event escrow here has no expiry.
+   */
+  private keepUntilExpiry(
+    decision: EscrowProcessDecision,
+    scope: ExpiringEscrow,
+    pre: string,
+    said: string,
+    timeoutMs: number,
+  ): EscrowProcessDecision {
+    if (decision.kind !== "keep") return decision;
+    const expired = this.escrowReplayExpiry(scope, pre, said, timeoutMs);
+    if (!expired) return decision;
+    this.forgetMissingEvent(pre, said);
+    return expired;
+  }
+
+  /**
+   * Remove the waiting time of an event this store never received, when its receipts expire.
+   *
+   * Left behind, it would end the same receipt at once if it were sent again. KERIpy leaves it.
+   */
+  private forgetMissingEvent(pre: string, said: string): void {
+    const key = dgKey(pre, said);
+    if (this.db.evts.get(key) === null) this.db.dtss.rem(key);
+  }
+
+  /** Drop every delegation request whose approval time is over. */
+  private expireDelegables(): void {
+    for (const [keys, said] of [...this.db.delegables.getTopItemIter()]) {
+      const pre = keys[0];
+      if (!pre) continue;
+      const expired = this.escrowReplayExpiry("DEL", pre, said, Kevery.TimeoutDelegables);
+      if (!expired) continue;
+      this.db.delegables.rem([pre], said);
+      logEscrowDecision(`Kevery DEL pre=${pre} said=${said}`, expired);
+    }
+  }
+
+  /** Return one replay-drop reason when an escrow item with an expiry is no longer retryable. */
   private escrowReplayExpiry(
-    scope: "QNF" | "UWE" | "URE" | "VRE",
+    scope: ExpiringEscrow,
     pre: string,
     said: string,
     timeoutMs: number,
@@ -2842,7 +2907,7 @@ export class Kevery {
         this.db.ldes.addOn(instruction.pre, instruction.sn, instruction.said);
         break;
       case "delegables":
-        this.db.delegables.add([instruction.pre], instruction.said);
+        this.escrowDelegable(instruction.pre, instruction.said);
         break;
       case "misfit":
         this.db.misfits.add([instruction.pre], instruction.said);
@@ -2854,10 +2919,35 @@ export class Kevery {
   }
 
   /**
+   * Record when this store began to hold material for `said`, keeping a time that is already there.
+   *
+   * - for an accepted event that time is its first-seen time, which a late receipt must not move
+   * - a repeated arrival cannot postpone an expiry
+   * - KERIpy uses `dtss.put` in the same places
+   */
+  private stampEscrow(pre: string, said: string): void {
+    this.db.dtss.put(dgKey(pre, said), nowDater());
+  }
+
+  /**
+   * Hold a delegated event for the local delegator's approval.
+   *
+   * The approval time starts here, not at the event's first arrival: an event that waited for signatures or witness
+   * receipts first still gets the whole of it, and so does one sent again after it expired. KERIpy keeps the time of the
+   * first arrival.
+   */
+  private escrowDelegable(pre: string, said: string): void {
+    const key = dgKey(pre, said);
+    const added = this.db.delegables.add([pre], said);
+    const accepted = this.db.fons.get(key) !== null;
+    if (added && !accepted) this.db.dtss.pin(key, nowDater());
+  }
+
+  /**
    * Persist event material required for later event-escrow reprocessing.
    *
    * Stored artifacts mirror the KERIpy event escrow model:
-   * - `dtss.` for local escrow insertion time
+   * - `dtss.` for local escrow insertion time, never the first-seen time a sender attached
    * - `sigs.` / `wigs.` for retained attachment candidates; early escrows may
    *   precede their verification
    * - `wits.` for the derived witness cohort when available
@@ -2873,13 +2963,7 @@ export class Kevery {
     }
     const dgkey = dgKey(pre, said);
 
-    if (!this.db.dtss.get(dgkey)) {
-      this.db.dtss.put(
-        dgkey,
-        log.frc?.dt
-          ?? new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
-      );
-    }
+    this.stampEscrow(pre, said);
     if (log.sigers.length > 0) {
       this.db.sigs.put(dgkey, [...log.sigers]);
     }

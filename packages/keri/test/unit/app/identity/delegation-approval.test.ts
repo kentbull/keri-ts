@@ -1,5 +1,6 @@
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
+import { Dater } from "../../../../../cesr/mod.ts";
 import {
   approveDelegation,
   type DelegationApprovalDeps,
@@ -17,6 +18,7 @@ import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.
 import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 
 /** A delegator store plus a template store that authors delegated inceptions. */
 function* delegationFixture() {
@@ -44,6 +46,7 @@ function* delegationFixture() {
     });
     hby.db.putEvtSerder(dip.pre!, dip.said!, dip.raw);
     hby.db.sigs.put(dgKey(dip.pre!, dip.said!), template.sign(dip.raw, true));
+    hby.db.dtss.put(dgKey(dip.pre!, dip.said!), new Dater({ dts: makeNowIso8601() }));
     hby.db.delegables.add([dip.pre!], dip.said!);
     return { delegate: dip.pre!, sn: 0, said: dip.said!, ilk: "dip", delegator: delegatorPre };
   }
