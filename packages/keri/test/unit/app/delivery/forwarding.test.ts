@@ -727,15 +727,14 @@ Deno.test("Queued exchanges falls back to local witness mailbox storage", async 
 Deno.test("Queued CESR falls back to a remote witness with introduce plus forwarded delivery", async () => {
   const bodies: Uint8Array[] = [];
   const controller = new AbortController();
-  const port = 9125;
-  const server = Deno.serve({
-    hostname: "127.0.0.1",
-    port,
-    signal: controller.signal,
-  }, async (request) => {
-    bodies.push(await readCesrRequestBytes(request));
-    return new Response(null, { status: 204 });
-  });
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, signal: controller.signal, onListen() {} },
+    async (request) => {
+      bodies.push(await readCesrRequestBytes(request));
+      return new Response(null, { status: 204 });
+    },
+  );
+  const { port } = server.addr;
 
   try {
     await run(function*() {
@@ -839,11 +838,14 @@ Deno.test("Queued CESR falls back to a remote witness with introduce plus forwar
             tcpBodies.push(chunks);
             socket.on("error", () => {});
             socket.on("data", (chunk) => chunks.push(new Uint8Array(chunk)));
+            // The third sender is transmit-only and closes without reading. A reply to it can
+            // reset the connection, and then this side never sees `end`.
+            const transmitOnly = connection === 3;
             // A real signed receipt travels independently of the prepared upload's framing.
-            socket.write(receipt);
+            if (!transmitOnly) socket.write(receipt);
             socket.once("end", () => {
               socket.end();
-              if (connection === 3) transmitReceived.resolve();
+              if (transmitOnly) transmitReceived.resolve();
             });
           });
           yield* call(() => new Promise<void>((resolve) => tcp.listen(0, "127.0.0.1", resolve)));
