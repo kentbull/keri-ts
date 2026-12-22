@@ -98,6 +98,12 @@ export class DeliveryOutbox {
       };
   }
 
+  /** When the head message may be tried again (epoch ms), or null when nothing waits for a retry. */
+  get retryAt(): number | null {
+    const isRetrying = this.queue.length > 0 && this.backoff.attempts > 0;
+    return isRetrying ? this.backoff.next : null;
+  }
+
   /** Queue a message behind the others. */
   enqueue(message: Outbound): void {
     this.queue.push(message);

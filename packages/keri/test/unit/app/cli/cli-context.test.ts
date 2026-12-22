@@ -1,5 +1,5 @@
 import { parseBytes, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, run } from "effection";
+import { call, type Operation, run, sleep, spawn, suspend } from "effection";
 import { assertEquals, assertRejects, assertStrictEquals } from "jsr:@std/assert";
 import { type Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
@@ -12,8 +12,10 @@ import {
   withExistingHabery,
   withHabAndAgentRuntime,
 } from "../../../../src/cli/common/context.ts";
+import { withRuntimeWorkers } from "../../../../src/cli/common/runtime-workers.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { query } from "../../../../src/core/protocol-eventing.ts";
+import { composeRuntime } from "../../../support/packet-runtime.ts";
 
 function fakeHabery(events: string[], hab?: Hab): Habery {
   return {
@@ -368,4 +370,27 @@ Deno.test("cli context - Habery attempts every owned close and preserves failure
   const error = await assertRejects(() => run(() => Habery.prototype.close.call(hby)), AggregateError);
   assertEquals((error as AggregateError).errors, [dbFailure, ksFailure]);
   assertEquals(events, ["db", "ks", "cf"]);
+});
+
+Deno.test("a command halted while its runtime works does not go on past the wait", async () => {
+  await run(function*() {
+    const { runtime } = yield* composeRuntime();
+    // A runtime whose shutdown takes a turn, as one with a request in flight does.
+    const { postman } = runtime, deliver = postman.deliverDo.bind(postman);
+    postman.deliverDo = function*(...args) {
+      try {
+        return yield* deliver(...args);
+      } finally {
+        yield* sleep(0);
+      }
+    };
+    let hasGoneOn = false;
+    const command = yield* spawn(function*() {
+      yield* withRuntimeWorkers(runtime, {}, () => suspend());
+      hasGoneOn = true;
+    });
+    yield* sleep(0);
+    yield* command.halt();
+    assertEquals(hasGoneOn, false);
+  });
 });

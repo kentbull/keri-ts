@@ -1,7 +1,6 @@
 import { type Operation } from "npm:effection@^3.6.0";
-import type { AgentCue, EndRoleSavedCue } from "../../core/cues.ts";
+import type { AgentCue } from "../../core/cues.ts";
 import type { Deck } from "../../core/deck.ts";
-import { Roles } from "../../core/roles.ts";
 import { isResponseCue } from "../delivery/respondant.ts";
 import type { Hab } from "../identity/habbing.ts";
 import type { AgentRuntime } from "./agent-runtime.ts";
@@ -31,24 +30,10 @@ function resolveCueHab(runtime: AgentRuntime, hab?: Hab): Hab | null {
 }
 
 /**
- * Hand an accepted mailbox end role to the KEL publisher and the mailbox poller, so both look at its controller on
- * their next tock rather than at their next sweep. Other roles concern neither.
- *
- * @param runtime Borrowed composed runtime containing the publisher and poller.
- * @param cue The committed end-role fact from `Revery`.
- */
-function promptForEndRole(runtime: AgentRuntime, cue: EndRoleSavedCue): void {
-  if (cue.role !== Roles.mailbox) return;
-  runtime.kelPublisher.prompt(cue.cid);
-  runtime.mailboxPoller.prompt(cue.cid);
-}
-
-/**
  * Hand every cue published so far to its owner, once.
  *
  * - query instructions go to the query sender; a relaying runtime skips one identical to a request already queued
  * - receipts, replays and replies go to the responder, which signs them or waits for their signer
- * - accepted mailbox end roles prompt the KEL publisher and the poller
  * - KRAM refusals go to the change sink
  * - saved key-state notices go to the command's own query Deck, when it gave one
  * - every other cue has no consumer and is dropped
@@ -64,7 +49,6 @@ export function processCuesOnce(runtime: AgentRuntime, { hab, queryCues }: CueOp
     const cue = runtime.cues.pull()!;
     if (isResponseCue(cue)) runtime.respondant.owe(cue);
     else if (cue.kin === "kramRefused") runtime.changes?.push({ kind: "kramRefused", id: cue.said, refusal: cue });
-    else if (cue.kin === "endRoleSaved") promptForEndRole(runtime, cue);
     else if (cue.kin === "keyStateSaved") queryCues?.append(cue);
     else if (cue.kin === "query") {
       const asker = resolveCueHab(runtime, hab);

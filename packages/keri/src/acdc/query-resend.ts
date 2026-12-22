@@ -50,6 +50,11 @@ export class ThresholdQueryResend {
     return windowMs === null || now - this.queryAt < windowMs;
   }
 
+  /** When the query is due to be sent again (epoch ms), or null: none is frozen, or `fresh` is past for good. */
+  nextAt(now: number, windowMs: number | null): number | null {
+    return this.query && this.fresh(now, windowMs) ? this.next : null;
+  }
+
   /** Record a send at `now`: the next gap doubles from `baseMs` up to {@link QUERY_RESEND_CAP_MS}. */
   sent(now: number, baseMs: number): void {
     this.wait = this.wait ? Math.max(baseMs, Math.min(this.wait * 2, QUERY_RESEND_CAP_MS)) : baseMs;

@@ -685,6 +685,22 @@ Deno.test("v2 KERI/ACDC group Unblind elects a rootless sender after exact proof
     // A group discloser needs member contributions before any reply exists; none has been authored yet.
     assertEquals(replies, []);
 
+    // A group discloser with no local answer yet is not asked to act on the request before the Grant's deadline, is
+    // looked at again then, and ends it: nothing else would.
+    const unanswered = presenters[0], endsAt = Date.parse(deadlines[0]!);
+    const ownerAt = (now: () => number) =>
+      new Unblind({
+        hab: unanswered.hab,
+        exc: unanswered.runtime.exc,
+        registry: unanswered.runtime.protocol.registry!,
+        now,
+      });
+    // The query was seen on its way; this presenter may still be taking it in.
+    while ([...unanswered.runtime.hby.db.heldu.getTopItemIter()].length === 0) yield* sleep(10);
+    const [waiting, late] = [ownerAt(Date.now), ownerAt(() => endsAt)];
+    assertEquals([waiting.awaitingReply(), waiting.dueAt()], [[], endsAt]);
+    assertEquals(late.awaitingReply().map((owed) => owed.grant), [grant.said!]);
+
     // Index 1 authors the proof; rootless index 0 validates and contributes under its one setup approval.
     const peerRelease = yield* spawn(() =>
       libraryUnblind(sender.runtime, sender.hab, grant.said!, {
@@ -860,6 +876,7 @@ for (const keys of [1, 2]) {
 
       // The owner and its memory are lost; the reopened one is owed the reply and answers with no resend.
       presenter.runtime.ipex!.release(sender.pre!);
+      presenter.runtime.ipex!.restoreOwed();
       const reopened = [...presenter.runtime.ipex!.unblindOwners()].find(owner => owner.hab.pre === sender.pre);
       assertExists(reopened, "an owner is made for the identifier that owes a reply");
       assertEquals(reopened.awaitingReply(), [{ xid: grant.said!, grant: grant.said! }]);

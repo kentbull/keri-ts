@@ -298,7 +298,6 @@ export class Identifiers {
       http: runtime.http,
       clock: runtime.clock,
       changes,
-      rotated: runtime.kelPublisher.rotated,
       *withDelegation(_hab, use) {
         return yield* use({ anchorer: runtime.delegating, changes });
       },
@@ -469,7 +468,6 @@ export class Mailboxes {
         http: runtime.http,
         reactor: runtime.reactor,
         protocol: runtime.protocol,
-        publisher: runtime.kelPublisher,
       };
       try {
         const result = yield* within(runtime.clock, timeoutMs, () => admin(deps, hab, mailbox));

@@ -21,3 +21,8 @@ export function nextAfter(now: number, times: Iterable<number>): number | null {
   for (const time of times) if (time > now) first = earliest(first, time);
   return first;
 }
+
+/** The first whole epoch millisecond at which a time in epoch microseconds has been reached. */
+export function dueMs(micros: bigint): number {
+  return Number((micros + 999n) / 1000n);
+}

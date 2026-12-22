@@ -417,7 +417,7 @@ Deno.test("cue pass keeps an unsignable reply cue and routes the cues behind it"
   });
 });
 
-Deno.test("an accepted end-role reply reaches its consumer as a cue", async () => {
+Deno.test("an accepted end-role reply puts no cue on the runtime's deck", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const http = new FakeRuntimeHttpClient();
@@ -436,16 +436,7 @@ Deno.test("an accepted end-role reply reaches its consumer as a cue", async () =
       hby.db.locs.pin([mailbox, "http"], { url });
       http.registerOrigin(url, () => new Response(null, { status: 204 }));
       yield* settleRuntimeIngress(runtime, [hab.makeEndRole(mailbox, Roles.mailbox, true)]);
-      assertEquals(runtime.cues.toArray(), [
-        { kin: "endRoleSaved", cid: hab.pre, role: Roles.mailbox, eid: mailbox, allowed: true },
-      ]);
-      assertEquals(yield* runtime.kelPublisher.processDue(), [], "the publisher has not been told yet");
-      yield* settleCues(runtime);
-      assertEquals(runtime.cues.empty, true);
-      // The cue pass prompted the publisher: its next tock posts the KEL to the new mailbox without a sweep.
-      const posted = yield* runtime.kelPublisher.processDue();
-      assertEquals(posted.map((result) => result.outcome), ["told"]);
-      assertEquals(http.requests.length, 1);
+      assertEquals(runtime.cues.toArray(), [], "its fact tells the workers that read end roles");
     } finally {
       yield* runtime.close();
       yield* hby.close(true);

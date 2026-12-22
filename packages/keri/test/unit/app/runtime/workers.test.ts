@@ -12,10 +12,12 @@ import { PARKED_RESPONSE_LIMIT_MS } from "../../../../src/app/delivery/respondan
 import {
   Anchorer,
   DELEGATION_ANCHOR_QUERY_RETRY_MS,
+  pinAuthorizingSeal,
   retryDelegatorWitnessQuery,
 } from "../../../../src/app/identity/delegating.ts";
 import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
+import { Signaler } from "../../../../src/app/notifications/signaling.ts";
 import { UNSENDABLE_QUERY_LIMIT_MS } from "../../../../src/app/queries/witness-inquisitor.ts";
 import { type AgentRuntime, createAgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
 import { cueDo } from "../../../../src/app/runtime/cue-runtime.ts";
@@ -25,9 +27,10 @@ import type { RetryBackoff } from "../../../../src/app/runtime/retry-backoff.ts"
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
 import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
-import type { Fact } from "../../../../src/core/packets.ts";
+import { type Fact, type WorkPacket, WorkPort } from "../../../../src/core/packets.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
+import { dgKey } from "../../../../src/db/core/keys.ts";
 import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
 import { settleCues } from "../../../support/cues.ts";
 import { keylessReply } from "../../../support/packet-runtime.ts";
@@ -167,6 +170,71 @@ Deno.test("each committing owner publishes its fact, and the router delivers it 
       yield* hby.close(true);
     }
   });
+});
+
+Deno.test("a delegated event's authorizing seal is announced when it is stored and not when it is stored again", async () => {
+  await run(function*() {
+    const { hby, runtime } = yield* compose();
+    try {
+      const delegator = hby.makeHab("delegator"),
+        delegate = hby.makeHab("delegate", undefined, { delpre: delegator.pre });
+      const serder = delegate.kever!.serder, key = dgKey(delegate.pre, serder.said!);
+      delegator.interact({ data: [{ i: delegate.pre, s: "0", d: serder.said! }] });
+      const facts = new Deck<Fact>(), anchored = () => [...facts].filter(({ kind }) => kind === "anchored");
+      connectFacts([hby.db.facts], facts);
+      // The delegation workflow found the delegator's approval.
+      hby.db.aess.rem(key);
+      for (let time = 0; time < 2; time++) pinAuthorizingSeal(hby, serder, delegator.kever!.serder);
+      assertEquals(anchored(), [{ kind: "anchored", pre: delegate.pre, said: serder.said! }]);
+      // A query for the delegate's log repairs a seal that is missing from the log it replays.
+      facts.clear();
+      hby.db.aess.rem(key);
+      const asker = hby.makeHab("asker");
+      for (let time = 0; time < 2; time++) {
+        yield* runtime.reactor.processBytes(asker.query(delegate.pre, delegator.pre, { route: "logs", q: {} }));
+      }
+      assertEquals(anchored(), [{ kind: "anchored", pre: delegate.pre, said: serder.said! }]);
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a signal is gone at exactly its lifetime, an older one pushed later goes first, and an empty signaler arms no timer", async () => {
+  await run(function*() {
+    const clock = new ManualRuntimeClock(Date.now()), signaler = new Signaler({ now: () => clock.now() });
+    const topics = () => signaler.list().map(({ topic }) => topic);
+    yield* spawn(() => signaler.signalDo(clock));
+    yield* flush();
+    yield* elapse(clock);
+    assertEquals(clock.pendingTimers, 0);
+    const pushedAt = clock.now();
+    signaler.push({}, "/new");
+    signaler.push({}, "/old", { dt: new Date(pushedAt - 60_000) });
+    yield* flush();
+    yield* elapse(clock);
+    yield* elapse(clock, pushedAt + Signaler.SignalTimeoutMs - 60_000 - 1 - clock.now());
+    assertEquals(topics(), ["/new", "/old"]);
+    yield* elapse(clock, 1);
+    assertEquals(topics(), ["/new"]);
+    yield* elapse(clock);
+    yield* elapse(clock, pushedAt + Signaler.SignalTimeoutMs - 1 - clock.now());
+    assertEquals(topics(), ["/new"]);
+    yield* elapse(clock, 1);
+    assertEquals(topics(), []);
+    yield* elapse(clock);
+    assertEquals(clock.pendingTimers, 0);
+  });
+});
+
+Deno.test("a worker nobody runs keeps no packets", () => {
+  const work = new WorkPort();
+  for (let n = 0; n < 1_000; n++) assertEquals(work.append({ kind: "begun" }), 0);
+  const reader = new Deck<WorkPacket>();
+  work.connect(reader);
+  assertEquals(reader.length, 0);
+  assertEquals(work.append({ kind: "begun" }), 1);
 });
 
 Deno.test("an unsignable response is parked with only its expiry pending, and holding the signer sends it", async () => {

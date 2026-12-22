@@ -186,8 +186,7 @@ export function* challengeVerifyCommand(
         );
       }
 
-      runtime.mailboxDirector.topics.clear();
-      runtime.mailboxDirector.registerTopic("/challenge");
+      runtime.mailboxDirector.setTopics(["/challenge"]);
       const timeoutMs = commandArgs.timeout * 1000;
       const pollDelayMs = commandArgs.pollDelayMs;
       let status = challengeStatus(hby, signer, words);

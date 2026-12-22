@@ -1,11 +1,12 @@
 /** Recipient mailbox polling: signed queries, awaited SSE intake and persisted cursor progression. */
-import { call, type Operation, scoped, spawn, type Task } from "npm:effection@^3.6.0";
-import type { MailboxPollCue } from "../../core/cues.ts";
-import type { Deck } from "../../core/deck.ts";
+import { call, type Operation, race, scoped, spawn, type Task } from "npm:effection@^3.6.0";
+import { Deck } from "../../core/deck.ts";
+import { type PacketBatch, type PacketPort, type WorkPacket, WorkPort } from "../../core/packets.ts";
 import type { Relay } from "../delivery/relaying.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
+import { localGroupsOf } from "../multisig/group-members.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { type DoerPacing, doEvery, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
+import { type DoerPacing, PROTOCOL_TOCK_MS, waitUntil, workerDo } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
@@ -21,7 +22,7 @@ import { TransportError } from "../transport/transport-error.ts";
 import { keepsForPickup } from "./agent-inbox.ts";
 import type { MailboxDirector } from "./mailbox-director.ts";
 import { consumeMailboxSse, type MailboxSseMessage } from "./mailbox-sse.ts";
-import { mailboxPollEndpoints } from "./mailboxing.ts";
+import { type MailboxPollEndpoint, mailboxPollEndpoints } from "./mailboxing.ts";
 
 /**
  * Scalar polling policy overrides; dependencies are constructor arguments.
@@ -31,26 +32,34 @@ interface MailboxPollerOptions {
    * Optional millisecond header and poll-window overrides.
    */
   timeouts?: Partial<MailboxPollingTimeoutPolicy>;
-  /**
-   * Where each served poll (`polled`) and each 403 (`unauthorized`) is pushed; the runtime wires the KEL publisher's
-   * `polls` deck here, which the publisher drains on its tock. Omitted, polls are reported nowhere.
-   */
-  polls?: Deck<MailboxPollCue>;
+  /** Told of each served poll and each 403; the runtime wires the KEL publisher's input. Omitted, nobody is told. */
+  polls?: PacketPort<WorkPacket>;
+  /** Input of the poller's loop, when a component made before the poller already sends to it. */
+  work?: WorkPort;
 }
 
-/** Tocks between the poller's full re-selection of workers: 160 tocks of 31.25 ms is five seconds. */
-export const MAILBOX_POLLER_SWEEP_TOCKS = 160;
-/**
- * The production pacing of the mailbox poller. Between sweeps it re-selects workers only when the registered
- * topics or the number of identifiers change, or for an identifier passed to {@link MailboxPoller.prompt} (the
- * runtime prompts one when a mailbox end role is accepted). Endpoint changes other than an accepted mailbox end
- * role (a rotated-in witness, a location accepted after its role, another process writing the same store) are
- * therefore picked up within five seconds.
- */
-export const MAILBOX_POLLER_PACING: Readonly<DoerPacing> = Object.freeze({
-  tockMs: PROTOCOL_TOCK_MS,
-  sweepTocks: MAILBOX_POLLER_SWEEP_TOCKS,
-});
+/** The production pacing of the mailbox poller's selection of endpoints; polling itself is paced by the mailboxes. */
+export const MAILBOX_POLLER_PACING: Readonly<DoerPacing> = Object.freeze({ tockMs: PROTOCOL_TOCK_MS });
+
+/** Told to an endpoint worker whose signer could not sign: look again. */
+interface LookPacket {
+  kind: "look";
+}
+
+/** Awaited consumer of one polled batch. */
+type BatchConsumer = (batch: MailboxPollBatch) => void | Operation<void>;
+
+/** One endpoint of one subject to poll. */
+interface EndpointPoll {
+  readonly target: MailboxPollTarget;
+  readonly endpoint: MailboxPollEndpoint;
+}
+
+/** A running endpoint worker and its input. */
+interface EndpointWorker extends EndpointPoll {
+  readonly look: Deck<LookPacket>;
+  readonly task: Task<void>;
+}
 
 /**
  * Retrieve recipient messages from remote mailbox or witness endpoints over HTTP/SSE.
@@ -96,8 +105,10 @@ export class MailboxPoller {
   readonly http: HttpClient;
   /** Borrowed clock for this owner's actual network deadlines. */
   readonly clock: RuntimeClock;
-  /** Where served polls and 403s are pushed, for the KEL publisher; null when nothing consumes them. */
-  readonly polls: Deck<MailboxPollCue> | null;
+  /** Told of served polls and 403s, for the KEL publisher; null when nobody is. */
+  readonly polls: PacketPort<WorkPacket> | null;
+  /** Input of the loop that selects what to poll. */
+  readonly work: WorkPort;
   /** The agent this runtime polls through (an edge), its only provider; null polls mailboxes and witnesses. */
   readonly relay: Relay | null;
 
@@ -109,7 +120,7 @@ export class MailboxPoller {
    * @param http Borrowed HTTP implementation selected by composition.
    * @param clock Borrowed clock with epoch-millisecond now and millisecond timer delays.
    * @param relay The agent every subject is polled through; null selects authorized mailboxes and witnesses.
-   * @param options Optional timeout overrides and poll-report deck; finite positive timeouts are floored with a 1 ms minimum. Missing/nonpositive/nonfinite values use 5-second headers and 30-second poll windows.
+   * @param options Optional timeout overrides, receiver of poll reports and input; finite positive timeouts are floored with a 1 ms minimum. Missing/nonpositive/nonfinite values use 5-second headers and 30-second poll windows.
    */
   constructor(
     hby: Habery,
@@ -119,8 +130,9 @@ export class MailboxPoller {
     relay: Relay | null,
     options: MailboxPollerOptions = {},
   ) {
-    const { timeouts, polls } = options;
+    const { timeouts, polls, work } = options;
     this.polls = polls ?? null;
+    this.work = work ?? new WorkPort();
     this.hby = hby;
     this.mailboxDirector = mailboxDirector;
     this.timeoutPolicy = normalizeMailboxPollingTimeoutPolicy(timeouts);
@@ -142,52 +154,72 @@ export class MailboxPoller {
    * Poll forever, streaming typed batches into one sink.
    *
    * Each remote endpoint progresses independently, and awaits the consumer before
-   * reading the next event or advancing its persisted cursor.
+   * reading the next event or advancing its persisted cursor. This loop only decides which endpoints are polled: it
+   * sleeps until a packet names an identifier whose endpoints may have changed.
    *
    * @param onBatch Awaited endpoint-batch consumer; the durable event cursor advances only after it succeeds. Failure or cancellation leaves that event available for later retrieval.
+   * @param tockMs Least time between two selections.
    * @throws Consumer/transport failures propagate; endpoint workers are joined on scope exit.
    */
-  *pollDo(
-    onBatch: (batch: MailboxPollBatch) => void | Operation<void>,
-    pacing: Readonly<DoerPacing> = MAILBOX_POLLER_PACING,
-  ): Operation<never> {
-    const remoteWorkers = new Map<string, Task<void>>();
+  *pollDo(onBatch: BatchConsumer, tockMs: number = MAILBOX_POLLER_PACING.tockMs): Operation<never> {
+    const workers = new Map<string, EndpointWorker>();
     // deno-lint-ignore no-this-alias -- Generator callbacks have no lexical this.
     const self = this;
-    let habs = -1, shape = "";
     try {
-      return yield* doEvery(this.clock, pacing.tockMs, function*(tock) {
-        const topics = self.mailboxDirector.registeredTopics();
-        // Every tock looks only at what changed: the topics, the number of identifiers, and the identifiers
-        // prompted since. Everything else is found by the sweep on tock 0 and every `sweepTocks`.
-        const changed = topics.join("|") !== shape || self.hby.habs.size !== habs;
-        if (tock % pacing.sweepTocks === 0 || changed) {
-          shape = topics.join("|");
-          habs = self.hby.habs.size;
-          self.#dirty.clear();
-          yield* self.syncRemoteWorkers(remoteWorkers, onBatch, topics, pacing.tockMs);
-        } else if (self.#dirty.size) {
-          const only = new Set(self.#dirty);
-          self.#dirty.clear();
-          yield* self.syncRemoteWorkers(remoteWorkers, onBatch, topics, pacing.tockMs, only);
-        }
+      return yield* workerDo(this.work, this.clock, tockMs, function*(packets) {
+        const named = self.namedSubjects(packets, workers);
+        if (named === null || named.size > 0) yield* self.syncWorkers(workers, onBatch, named);
+        self.tellSigners(packets, workers);
+        return { dueAt: null, progressed: false };
       });
     } finally {
-      for (const task of [...remoteWorkers.values()].reverse()) {
-        yield* task.halt();
-      }
+      for (const { task } of [...workers.values()].reverse()) yield* task.halt();
     }
   }
 
-  /** Identifiers whose mailbox endpoints changed; the poller re-selects their workers on the next tock. */
-  readonly #dirty = new Set<string>();
-
   /**
-   * Tell the poller `pre`'s mailbox roles or endpoints changed, so its workers are re-selected on the next tock
-   * instead of at the next sweep.
+   * The local identifiers whose endpoints the packets may have changed; null means all of them.
+   *
+   * - `topics`: no topic means nothing is polled
+   * - `kel`: the identifier's witnesses. The groups it signs the polls of keep theirs; their workers are only told
+   *   that it may be able to sign ({@link tellSigners})
+   * - `endRole`: the identifier's mailboxes
+   * - `location`: whoever polls at that endpoint, or did
+   * - `habitat`: the identifier, the groups it signs for, and whoever polls at it, whose mail this runtime may now
+   *   take on arrival
    */
-  prompt(pre: string): void {
-    this.#dirty.add(pre);
+  private namedSubjects(
+    packets: PacketBatch,
+    workers: ReadonlyMap<string, EndpointWorker>,
+  ): ReadonlySet<string> | null {
+    if (packets.isFull || packets.has("topics")) return null;
+    const named = new Set([
+      ...packets.of("endRole").map(({ cid }) => cid),
+      ...packets.of("kel").map(({ pre }) => pre),
+    ]);
+    for (const { pre } of packets.of("habitat")) {
+      named.add(pre);
+      for (const group of localGroupsOf(this.hby, pre)) named.add(group);
+    }
+    const eids = new Set([
+      ...packets.of("location").map(({ eid }) => eid),
+      ...packets.of("habitat").map(({ pre }) => pre),
+    ]);
+    if (eids.size === 0) return named;
+    for (const { target, endpoint } of workers.values()) if (eids.has(endpoint.eid)) named.add(target.targetPre);
+    for (const hab of this.hby.habs.values()) {
+      if (mailboxPollEndpoints(hab, this.relay).some(({ eid }) => eids.has(eid))) named.add(hab.pre);
+    }
+    return named;
+  }
+
+  /** Have the workers whose signer may be able to sign now look again. */
+  private tellSigners(packets: PacketBatch, workers: ReadonlyMap<string, EndpointWorker>): void {
+    const isHeld = packets.has("signerHeld");
+    const changed = new Set(packets.of("kel").map(({ pre }) => pre));
+    for (const { target, look } of workers.values()) {
+      if (isHeld || changed.has(target.signerHab.pre)) look.append({ kind: "look" });
+    }
   }
 
   /**
@@ -219,7 +251,7 @@ export class MailboxPoller {
         this.clock,
         function* deliverThenAdvanceCursor(message) {
           yield* call(() => onBatch({ pre: target.targetPre, eid: endpoint.eid, messages: [message.msg] }));
-          // A subject retired during this poll keeps no cursor: its worker halts on the next tock.
+          // A subject retired during this poll keeps no cursor: its worker is halted by the packet of its removal.
           if (!self.hby.habs.has(target.targetPre)) return;
           self.mailboxDirector.updateRemoteCursor(target.targetPre, endpoint.eid, message.topic, message.idx);
         },
@@ -230,41 +262,45 @@ export class MailboxPoller {
   /**
    * Keep one long-lived worker running for each currently configured remote endpoint.
    *
-   * @param remoteWorkers Owned worker map, mutated to match current endpoint selection.
+   * @param workers Owned worker map, mutated to match current endpoint selection.
    * @param onBatch Shared awaited consumer used independently by each endpoint worker.
-   * @param topics Current registered topics; no topics means no remote workers.
-   * @param tockMs How long a worker whose signer cannot sign yet waits before it looks again.
+   * @param only The subjects to select for; null for all.
    */
-  private *syncRemoteWorkers(
-    remoteWorkers: Map<string, Task<void>>,
-    onBatch: (batch: MailboxPollBatch) => void | Operation<void>,
-    topics: readonly string[],
-    tockMs: number,
-    only?: ReadonlySet<string>,
+  private *syncWorkers(
+    workers: Map<string, EndpointWorker>,
+    onBatch: BatchConsumer,
+    only: ReadonlySet<string> | null,
   ): Operation<void> {
-    const wanted = new Map<string, { target: MailboxPollTarget; endpoint: { eid: string; url: string } }>();
-    if (topics.length > 0) {
-      for (const target of this.remotePollTargets(only)) {
-        for (const endpoint of mailboxPollEndpoints(target.hab, this.relay)) {
-          if (this.deliveredOnArrival(target.targetPre, endpoint.eid)) continue;
-          // The signer is part of the identity: a group whose local member was replaced gets a new worker.
-          wanted.set(`${target.targetPre}:${target.signerHab.pre}:${endpoint.key}`, { target, endpoint });
-        }
+    const wanted = this.wantedPolls(only);
+    for (const [key, worker] of [...workers]) {
+      if (only && !only.has(worker.target.targetPre)) continue;
+      const poll = wanted.get(key);
+      // The worker signs with its habitat for as long as it lives. A group whose local member was replaced has
+      // another one, and so has an identifier that was removed and joined again.
+      const isSameSigner = poll?.target.signerHab === worker.target.signerHab;
+      if (isSameSigner) continue;
+      yield* worker.task.halt();
+      workers.delete(key);
+    }
+    for (const [key, poll] of wanted) {
+      if (workers.has(key)) continue;
+      const look = new Deck<LookPacket>();
+      const task = yield* spawn(() => this.remoteEndpointWorker(poll, look, onBatch));
+      workers.set(key, { ...poll, look, task });
+    }
+  }
+
+  /** What should be polled now, by worker key; nothing without a registered topic. */
+  private wantedPolls(only: ReadonlySet<string> | null): Map<string, EndpointPoll> {
+    const wanted = new Map<string, EndpointPoll>();
+    if (this.mailboxDirector.registeredTopics().length === 0) return wanted;
+    for (const target of this.remotePollTargets(only)) {
+      for (const endpoint of mailboxPollEndpoints(target.hab, this.relay)) {
+        if (this.deliveredOnArrival(target.targetPre, endpoint.eid)) continue;
+        wanted.set(`${target.targetPre}:${endpoint.key}`, { target, endpoint });
       }
     }
-
-    for (const [workerKey, task] of [...remoteWorkers.entries()]) {
-      if (wanted.has(workerKey) || (only && !only.has(workerKey.slice(0, workerKey.indexOf(":"))))) {
-        continue;
-      }
-      yield* task.halt();
-      remoteWorkers.delete(workerKey);
-    }
-
-    for (const [workerKey, { target, endpoint }] of wanted) {
-      if (remoteWorkers.has(workerKey)) continue;
-      remoteWorkers.set(workerKey, yield* spawn(() => this.remoteEndpointWorker(target, endpoint, onBatch, tockMs)));
-    }
+    return wanted;
   }
 
   /**
@@ -274,28 +310,28 @@ export class MailboxPoller {
    * `keri-ts`'s split between mailbox transport and runtime parser ownership. Each poll ends in a
    * {@link PollOutcome}; {@link nextPoll} maps it and the backoff state to the next action. A mailbox that is
    * unreachable or refuses is retried on {@link MailboxPoller.RefusalBackoff}, never in a tight loop and never
-   * by failing the runtime. A served poll and a 403 are pushed onto `polls` for the KEL publisher, which owns posting
+   * by failing the runtime. A served poll and a 403 are reported on `polls` to the KEL publisher, which owns posting
    * the KEL.
    *
    * A signer that cannot sign yet (a store opened without it) is not a remote failure: the worker neither polls
-   * nor backs off, and looks again each tock, so it polls within one tock of `Manager.hold`. Because it never polls
+   * nor backs off, and sleeps until it is told to look again. Because it never polls
    * for such a subject, the consumer's protocol work never runs for it either.
    *
-   * @param target Mailbox subject habitat plus the actual local signer (a member for groups).
-   * @param endpoint Selected remote endpoint AID and HTTP(S) URL.
+   * @param poll The subject, its actual local signer (a member for groups), and the selected remote endpoint.
+   * @param look The worker's input: its signer may be able to sign now.
    * @param onBatch Awaited consumer; successful completion precedes durable cursor advancement.
-   * @param tockMs How long the worker waits before it looks again at a signer that cannot sign.
    */
   private *remoteEndpointWorker(
-    target: MailboxPollTarget,
-    endpoint: { eid: string; url: string },
-    onBatch: (batch: MailboxPollBatch) => void | Operation<void>,
-    tockMs: number,
+    { target, endpoint }: EndpointPoll,
+    look: Deck<LookPacket>,
+    onBatch: BatchConsumer,
   ): Operation<never> {
     let state: PollState = { backoffMs: 0 };
     while (true) {
+      // Cleared before the check, with nothing between them that suspends, so a packet cannot be missed.
+      look.clear();
       if (!target.signerHab.canSign()) {
-        yield* waitOnClock(this.clock, tockMs);
+        yield* look.nonEmpty();
         continue;
       }
       const outcome = yield* this.pollRemoteEndpointOnce(target, endpoint, onBatch);
@@ -304,19 +340,17 @@ export class MailboxPoller {
         maxMs: this.timeoutPolicy.refusalMaxMs,
       });
       state = step.state;
-      switch (step.action.kind) {
-        case "poll":
-          this.polls?.push({ kin: "polled", pre: target.targetPre, mailbox: endpoint.eid });
-          yield* runtimeTurn();
-          break;
-        case "prompt-publisher":
-          this.polls?.push({ kin: "unauthorized", pre: target.targetPre, mailbox: endpoint.eid });
-          yield* waitOnClock(this.clock, step.action.ms);
-          break;
-        case "wait":
-          yield* waitOnClock(this.clock, step.action.ms);
-          break;
+      const about = { pre: target.targetPre, mailbox: endpoint.eid };
+      if (step.action.kind === "poll") {
+        this.polls?.append({ kind: "polled", outcome: "served", ...about });
+        yield* runtimeTurn();
+        continue;
       }
+      const retryAt = this.clock.now() + step.action.ms;
+      if (step.action.kind === "prompt-publisher") {
+        this.polls?.append({ kind: "polled", outcome: "unauthorized", ...about });
+      }
+      yield* waitUntil(this.clock, retryAt);
     }
   }
 
@@ -341,10 +375,10 @@ export class MailboxPoller {
   /**
    * Select locally pollable subjects without substituting the group for its member signer.
    *
-   * @param only When given, only these identifiers are considered.
+   * @param only Only these identifiers are considered; null for all.
    * @returns Local subject/signing pairs; groups without an available local member are omitted.
    */
-  private remotePollTargets(only?: ReadonlySet<string>): MailboxPollTarget[] {
+  private remotePollTargets(only: ReadonlySet<string> | null): MailboxPollTarget[] {
     const targets: MailboxPollTarget[] = [];
     for (const hab of this.hby.habs.values()) {
       if (only && !only.has(hab.pre)) continue;
@@ -574,7 +608,11 @@ function* fetchMailboxMessages(
         const response = yield* requestWithHeaderTimeout(http, clock, url, request, timeouts.requestOpenTimeoutMs);
         if (!response) return { kind: "outcome", outcome: "no-response" };
         if (!response.ok) {
-          const detail = yield* abortable(signal => readResponseDetail(response, signal));
+          // A mailbox that stalls inside a refusal would otherwise hold this worker for good.
+          const detail = yield* race([
+            abortable(signal => readResponseDetail(response, signal)),
+            unread(clock, timeouts.requestOpenTimeoutMs),
+          ]);
           if (isLegacyCesrMediaRejection(request, response.status, detail)) return { kind: "legacy-media-required" };
           return { kind: "outcome", outcome: classifyPollRefusal(response.status) };
         }
@@ -595,6 +633,12 @@ function* fetchMailboxMessages(
   if (first.kind === "outcome") return first.outcome;
   const second = yield* attempt(KERIPY_CESR_JSON_CONTENT_TYPE);
   return second.kind === "outcome" ? second.outcome : "refused";
+}
+
+/** The detail of a refusal whose body did not arrive within `timeoutMs`. */
+function* unread(clock: RuntimeClock, timeoutMs: number): Operation<string> {
+  yield* waitOnClock(clock, timeoutMs);
+  return "";
 }
 
 /**

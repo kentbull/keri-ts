@@ -87,7 +87,7 @@ Changed:
 ## New runtime options and status fields
 
 - `createAgentRuntime` / `openWebWallet`'s `runtime` option take pacing and retry values, each with a production default:
-  `ownerPacing`, `publisherPacing`, `protocolPacing` and `pollerPacing` (`DoerPacing`: `tockMs`, `sweepTocks`; a host may
+  `ownerPacing`, `publisherPacing`, `protocolPacing` and `pollerPacing` (`DoerPacing`: `tockMs`; a host may
   slow them for a background tab or battery), `operationRetry`, `counselorReceiptRetry` and `kelPublishRetry`
   (`RetryPolicy`: `baseMs`, `maxMs`, `boundMs`), `issuanceQueryResendMs`, and `mailboxPolling` (request-open, poll-window,
   read-idle and refusal back-off times). See the [wallet guide](../../design-docs/runtime/WALLET_LIBRARY_GUIDE.md#pacing).

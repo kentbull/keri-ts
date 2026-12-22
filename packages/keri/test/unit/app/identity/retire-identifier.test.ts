@@ -115,7 +115,7 @@ Deno.test("retireIdentifier stops its mailbox workers and clears cursors", async
       hby.db.kpub.pin([other.pre, eid], published);
 
       runtime.mailboxPoller.registerTopic("/reply");
-      const worker = yield* spawn(() => runtime.mailboxPoller.pollDo(() => {}, MAILBOX_POLLER_PACING));
+      const worker = yield* spawn(() => runtime.mailboxPoller.pollDo(() => {}, MAILBOX_POLLER_PACING.tockMs));
       try {
         yield* tockUntil(clock, () => polls() > 0, "the identifier is polled");
         const retired = retireIdentifier(runtime, hab.pre);

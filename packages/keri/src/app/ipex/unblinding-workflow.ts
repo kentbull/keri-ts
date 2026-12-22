@@ -30,8 +30,10 @@ import { bytesEqual, type CesrFrame, collectPayload, framePayload, parseBytes, S
 import { call, type Operation, race } from "npm:effection@^3.6.0";
 import { QUERY_RESEND_MS, ThresholdQueryResend } from "../../acdc/query-resend.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
+import { dueMs, nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { multiKeyQueryWindow, singleKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
+import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
 import { timestampMicros } from "../../time/mod.ts";
 import type { Exchanger, ExchangeRouteHandler } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
@@ -43,9 +45,12 @@ import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
 import { type DeliveryFailure, DeliveryOutbox } from "../runtime/delivery-outbox.ts";
 import type { DeliveryMessage } from "../runtime/delivery-outbox.ts";
+import { type PassResult, waitUntil } from "../runtime/doing.ts";
+import type { IpexAuxiliaries } from "../runtime/ipex-auxiliaries.ts";
+import { OperationTurn } from "../runtime/operation-turn.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, waitOnClock, type WaitResult } from "../runtime/workflow-contract.ts";
+import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
 import type { IssuanceDelivery } from "./issuance.ts";
 
 /**
@@ -102,7 +107,7 @@ export interface UnblindingDeps {
   /** Collaborators of group Unblind; absent, this owner refuses group identifiers. */
   readonly group?: GroupUnblindDeps;
   /** Per-identifier Unblind owners (`runtime.ipex`), so several identifiers can unblind on one runtime. */
-  readonly unblinds: { unblind(hab: Hab): Unblind; unblindOwners(): Iterable<Unblind> };
+  readonly unblinds: Pick<IpexAuxiliaries, "unblind" | "unblindOwners" | "restoreOwed">;
   readonly delivery: IssuanceDelivery;
   /** Takes in bytes for a recipient held in this Habery, through the ordinary path; without it they go to `delivery`. */
   readonly reactor?: Pick<Reactor, "processBytes">;
@@ -111,6 +116,8 @@ export interface UnblindingDeps {
   /** Delivery retry delays; the production policy when absent. */
   readonly retry?: Readonly<RetryPolicy>;
   readonly changes?: ChangeSink;
+  /** Input of the loop that runs the passes, told of every operation begun; absent when the caller runs them. */
+  readonly work?: PacketPort<WorkPacket>;
 }
 
 /** One operation the user consented to or the discloser owes; exists only while its approval is live in memory. */
@@ -139,8 +146,8 @@ interface LiveUnblinding {
   readonly outbox: DeliveryOutbox;
   /** The steps are done; the operation ends once the outbox is empty. */
   finished: boolean;
-  /** A step is running; overlapping `processOnce` calls skip it. */
-  busy: boolean;
+  /** Overlapping `processOnce` calls skip an operation that another one is stepping. */
+  readonly turn: OperationTurn;
 }
 
 /** Per-operation state of a group party; memory only. */
@@ -230,6 +237,7 @@ export class UnblindingOperations {
   begin(op: LiveUnblinding): void {
     this.settled.delete(unblindingKey(op.grant, op.role));
     this.live.set(unblindingKey(op.grant, op.role), op);
+    this.deps.work?.append({ kind: "begun" });
   }
 
   /** Remember how a party's operation on `grant` finished or ended without a live operation to end. */
@@ -245,40 +253,70 @@ export class UnblindingOperations {
   }
 
   /**
-   * Whether a pass has work: a live operation, or an owner holds an authenticated peer query whose reply is
-   * owed (an in-memory walk of the owners, no store read). Finding what is owed reprocesses held queries, which
-   * answers them (signs), so an owner whose habitat cannot sign yet is skipped here as it is in `adopt`.
+   * Take on owed replies and advance every live operation by one step, each bounded by its Grant deadline.
+   *
+   * @param packets What happened since the last pass; omitted, everything is looked at.
    */
-  active(): boolean {
-    if (this.live.size > 0) return true;
-    for (const owner of this.deps.unblinds.unblindOwners()) {
-      if (owner.hab.canSign() && owner.awaitingReply().length) return true;
+  *processOnce(packets: PacketBatch = PacketBatch.full): Operation<PassResult> {
+    const startedAt = this.deps.clock.now();
+    // A stored request may be for an identifier that became local, or whose owner was replaced with its habitat.
+    if (packets.isFull || packets.has("habitat")) this.deps.unblinds.restoreOwed();
+    this.adopt();
+    let progressed = false;
+    for (const op of [...this.live.values()]) {
+      const isLive = this.live.get(unblindingKey(op.grant, op.role)) === op;
+      if (!isLive || !op.turn.take()) continue;
+      try {
+        if (yield* this.advanceOrEnd(op)) progressed = true;
+      } finally {
+        op.turn.release();
+      }
     }
-    return false;
+    return { dueAt: nextAfter(startedAt, this.dueTimes()), progressed };
   }
 
-  /** Advance every live operation by one pass, each bounded by its Grant deadline. */
-  *processOnce(): Operation<void> {
+  /** One turn of one operation: end it if its Grant did, step it if it can sign. True when the step changed it. */
+  private *advanceOrEnd(op: LiveUnblinding): Operation<boolean> {
     const { deps } = this;
-    this.adopt();
-    for (const op of [...this.live.values()]) {
-      if (op.busy || this.live.get(unblindingKey(op.grant, op.role)) !== op) continue;
-      op.busy = true;
-      try {
-        const left = op.expires - BigInt(deps.clock.now()) * 1000n;
-        if (left <= 0n) this.end(op, "expired", this.expiry(op));
-        // A habitat that cannot sign yet waits for its signer; only its Grant deadline ends the operation meanwhile.
-        else if (!op.hab.canSign()) continue;
-        else if ((yield* race([this.advance(op), this.timer(Number(left) / 1000)])) === "expired") {
-          this.end(op, "expired", this.expiry(op));
-        }
-      } catch (error) {
-        // A discloser whose presentation closed before it was asked had nothing left to answer; that is not a failure.
-        if (op.role === "responder" && deps.hby.db.erpy.get([op.grant])) this.end(op, "unneeded", UNNEEDED);
-        else this.end(op, "failed", message(error));
-      } finally {
-        op.busy = false;
-      }
+    if (deps.clock.now() >= dueMs(op.expires)) {
+      this.end(op, "expired", this.expiry(op));
+      return false;
+    }
+    // A habitat that cannot sign yet waits for its signer; only its Grant deadline ends the operation meanwhile.
+    if (!op.hab.canSign()) return false;
+    const before = this.state(op);
+    try {
+      const outcome = yield* race([this.advance(op), this.expired(op)]);
+      if (outcome === "expired") this.end(op, "expired", this.expiry(op));
+    } catch (error) {
+      // A discloser whose presentation closed before it was asked had nothing left to answer; that is not a failure.
+      if (op.role === "responder" && deps.hby.db.erpy.get([op.grant])) this.end(op, "unneeded", UNNEEDED);
+      else this.end(op, "failed", message(error));
+    }
+    return this.state(op) !== before;
+  }
+
+  /** What a step can change and a next step can go on from; equal before and after a step that only looked. */
+  private state(op: LiveUnblinding): string {
+    const { phase, outbox, group } = op;
+    return [phase, outbox.length, outbox.delivered.length, group?.pending.size, group?.contributed].join();
+  }
+
+  /** The times at which an operation, or an owner with an unanswered request, has something to do unprompted. */
+  private *dueTimes(): Iterable<number> {
+    const { deps } = this;
+    for (const op of this.live.values()) {
+      yield dueMs(op.expires);
+      if (!op.hab.canSign()) continue;
+      const { retryAt } = op.outbox;
+      if (retryAt !== null) yield retryAt;
+      if (op.query) yield op.nextQuery;
+      const resendAt = op.group?.resend.nextAt(deps.clock.now(), multiKeyQueryWindow(deps.hby.db, Unblind.Route));
+      if (typeof resendAt === "number") yield resendAt;
+    }
+    for (const owner of deps.unblinds.unblindOwners()) {
+      const askAt = owner.dueAt();
+      if (askAt !== null) yield askAt;
     }
   }
 
@@ -286,14 +324,11 @@ export class UnblindingOperations {
    * Take on the replies the owners owe. The discloser has no consent step: an owner that authenticated a
    * peer query for a live Grant its identifier sent holds the operation, and this delivers its reply
    * under the Grant's deadline. Decided from the owners' state, so a restarted process re-answers a
-   * repeated query.
+   * repeated query. A request whose Grant has ended is abandoned at once, whether or not its identifier can sign.
    */
   private adopt(): void {
     const { deps } = this;
     for (const owner of deps.unblinds.unblindOwners()) {
-      // Finding what is owed reprocesses held queries, which answers them (signs); an owner whose habitat cannot
-      // sign yet is asked on a later pass.
-      if (!owner.hab.canSign()) continue;
       for (const { xid, grant } of owner.awaitingReply()) {
         if (this.live.has(unblindingKey(grant, "responder"))) continue;
         let input, deadline, expires;
@@ -303,16 +338,15 @@ export class UnblindingOperations {
           expires = timestampMicros(deadline);
         } catch (error) {
           // Unreadable stored state fails this reply alone; release the owner's approval so it is not retried.
-          owner.abandon(xid);
-          this.settled.set(unblindingKey(grant, "responder"), {
-            role: "responder",
-            state: "failed",
-            reason: message(error),
-          });
-          deps.changes?.push({ kind: "unblinding", id: grant });
+          this.refuse(owner, xid, grant, { role: "responder", state: "failed", reason: message(error) });
           continue;
         }
-        if (!input || !deadline || expires === null || BigInt(deps.clock.now()) * 1000n >= expires) continue;
+        if (!input || !deadline || expires === null || deps.clock.now() >= dueMs(expires)) {
+          const missing = owner.missingSource(xid);
+          const reason = missing ? `${EXPIRED}; ${missing}` : EXPIRED;
+          this.refuse(owner, xid, grant, { role: "responder", state: "expired", reason });
+          continue;
+        }
         this.settled.delete(unblindingKey(grant, "responder"));
         this.live.set(unblindingKey(grant, "responder"), {
           grant,
@@ -328,11 +362,18 @@ export class UnblindingOperations {
           phase: "proving",
           outbox: new DeliveryOutbox(deps.retry),
           finished: false,
-          busy: false,
+          turn: new OperationTurn(deps.work),
         });
         deps.changes?.push({ kind: "unblinding", id: grant });
       }
     }
+  }
+
+  /** End a peer request that no live operation holds. */
+  private refuse(owner: Unblind, xid: string, grant: string, settled: SettledUnblinding): void {
+    owner.abandon(xid);
+    this.remember(grant, settled);
+    this.deps.changes?.push({ kind: "unblinding", id: grant });
   }
 
   /** The reason an operation reached its deadline; a query still waiting for the issuer's anchoring event says so. */
@@ -379,8 +420,9 @@ export class UnblindingOperations {
     this.deps.changes?.push({ kind: "unblinding", id: op.grant });
   }
 
-  private *timer(milliseconds: number): Operation<"expired"> {
-    yield* waitOnClock(this.deps.clock, milliseconds);
+  /** Return once the Grant's deadline is reached, so a step that does not return is cut off there. */
+  private *expired(op: LiveUnblinding): Operation<"expired"> {
+    yield* waitUntil(this.deps.clock, dueMs(op.expires));
     return "expired";
   }
 
@@ -506,6 +548,11 @@ export class UnblindingOperations {
       }
     }
     if (replied) return this.finishedStep(op);
+    // Without a signer the owner kept the request; with one it already queued the reply when the request arrived.
+    if (op.role === "responder" && owner.hasPeerQuery(xid)) {
+      owner.respond(xid);
+      return yield* this.step(op);
+    }
     if (op.role === "requester" && owner.complete(xid)) {
       this.setPhase(op, "proving");
       const decision = yield* owner.finish(xid);
@@ -647,7 +694,7 @@ function consent(
       phase: role === "requester" ? "awaitingReply" : "proving",
       outbox: new DeliveryOutbox(deps.retry),
       finished: false,
-      busy: false,
+      turn: new OperationTurn(deps.work),
     },
   };
 }

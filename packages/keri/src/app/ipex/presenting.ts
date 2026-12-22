@@ -45,10 +45,12 @@ import {
   type SerderKERI,
   Vrsn_2_0,
 } from "cesr-ts";
-import { action, call, type Operation, race } from "npm:effection@^3.6.0";
+import { call, type Operation, race } from "npm:effection@^3.6.0";
 import { type DerivedUpdateStore, RegistryCustody } from "../../acdc/custody.ts";
 import type { Regery } from "../../acdc/registraring.ts";
+import { dueMs, nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
+import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
 import { timestampMicros } from "../../time/mod.ts";
 import { registryEventRef } from "../credentials/registry-settling.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
@@ -59,9 +61,11 @@ import { proposeRegistryEvent } from "../multisig/proposing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
 import { type DeliveryFailure, DeliveryOutbox } from "../runtime/delivery-outbox.ts";
+import { type PassResult, waitUntil } from "../runtime/doing.ts";
+import { OperationTurn } from "../runtime/operation-turn.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, waitOnClock, type WaitResult } from "../runtime/workflow-contract.ts";
+import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
 import type { Receiptor, WitnessAuthMap } from "../witness/receipting.ts";
 import {
   type GroupIpexBegun,
@@ -136,6 +140,8 @@ export interface PresentationDeps {
   /** Derivation coordinates, needed only for a selection with `derive`. */
   readonly derived?: DerivedUpdateStore;
   readonly changes?: ChangeSink;
+  /** Input of the loop that runs the passes, told of every delivery queued; absent when the caller runs them. */
+  readonly work?: PacketPort<WorkPacket>;
 }
 
 /** Body options of a selecting message, plus the presentation registry that carries a Grant's proof. */
@@ -195,8 +201,8 @@ interface LivePresentation extends QueuedPresentation {
   readonly expires: bigint | null;
   /** The signed bytes, delivered with retry; a failure waits for a later pass instead of ending the delivery. */
   readonly outbox: DeliveryOutbox;
-  /** A delivery is running; overlapping `processOnce` calls skip it. */
-  busy: boolean;
+  /** Overlapping `processOnce` calls skip a delivery that another one is making. */
+  readonly turn: OperationTurn;
 }
 
 /** What a presentation that ended or delivered in this process reports until the process ends. */
@@ -235,24 +241,39 @@ export class PresentationOperations {
     return (this.live.get(said)?.outbox.length ?? 0) > 0;
   }
 
-  /** Whether a delivery is live. */
-  active(): boolean {
-    return this.live.size > 0;
+  /**
+   * Attempt every live delivery that is due.
+   *
+   * @param _packets What happened since the last pass; a delivery waits for none of it, only for its retry time.
+   */
+  *processOnce(_packets: PacketBatch = PacketBatch.full): Operation<PassResult> {
+    const startedAt = this.deps.clock.now();
+    for (const op of [...this.live.values()]) {
+      const isLive = this.live.get(op.said) === op;
+      if (!isLive || !op.turn.take()) continue;
+      try {
+        yield* this.deliverOrEnd(op);
+      } finally {
+        op.turn.release();
+      }
+    }
+    return { dueAt: nextAfter(startedAt, this.dueTimes()), progressed: false };
   }
 
-  /** Advance every live delivery by one pass. */
-  *processOnce(): Operation<void> {
-    const { deps } = this;
-    for (const op of [...this.live.values()]) {
-      if (op.busy || !this.live.has(op.said)) continue;
-      op.busy = true;
-      try {
-        const left = op.expires === null ? null : op.expires - BigInt(deps.clock.now()) * 1000n;
-        if (left !== null && left <= 0n) this.end(op, "expired", EXPIRED);
-        else if ((yield* race([this.deliver(op), this.timer(left)])) === "expired") this.end(op, "expired", EXPIRED);
-      } finally {
-        op.busy = false;
-      }
+  /** One turn of one delivery: end it if its exchange did, else attempt it no longer than until then. */
+  private *deliverOrEnd(op: LivePresentation): Operation<void> {
+    const { expires } = op;
+    if (expires === null) return yield* this.deliver(op);
+    const isOver = this.deps.clock.now() >= dueMs(expires);
+    const outcome = isOver ? "expired" : yield* race([this.deliver(op), this.expired(expires)]);
+    if (outcome === "expired") this.end(op, "expired", EXPIRED);
+  }
+
+  /** The times at which a delivery is retried or ended. */
+  private *dueTimes(): Iterable<number> {
+    for (const { expires, outbox } of this.live.values()) {
+      if (expires !== null) yield dueMs(expires);
+      if (outbox.retryAt !== null) yield outbox.retryAt;
     }
   }
 
@@ -263,10 +284,9 @@ export class PresentationOperations {
     this.deps.changes?.push({ kind: "presentation", id: op.said });
   }
 
-  /** Resolves only when the deadline passes; never resolves for an exchange without one. */
-  private *timer(left: bigint | null): Operation<"expired" | "waiting"> {
-    if (left === null) return yield* action<never>(() => () => {});
-    yield* waitOnClock(this.deps.clock, Number(left) / 1000);
+  /** Return once the exchange's deadline is reached, so a delivery that does not return is cut off there. */
+  private *expired(expires: bigint): Operation<"expired"> {
+    yield* waitUntil(this.deps.clock, dueMs(expires));
     return "expired";
   }
 
@@ -275,7 +295,7 @@ export class PresentationOperations {
    * or, for an exchange with none, until failures have lasted {@link PRESENTATION_RETRY_BOUND_MS}.
    */
   private *deliver(op: LivePresentation): Operation<void> {
-    const { deps } = this;
+    const { deps } = this, { retryAt } = op.outbox;
     try {
       const done = yield* op.outbox.drain(
         deps.delivery,
@@ -283,7 +303,8 @@ export class PresentationOperations {
         op.expires === null ? PRESENTATION_RETRY_BOUND_MS : undefined,
       );
       if (!done) {
-        deps.changes?.push({ kind: "presentation", id: op.said });
+        const wasAttempted = op.outbox.retryAt !== retryAt;
+        if (wasAttempted) deps.changes?.push({ kind: "presentation", id: op.said });
         return;
       }
     } catch (error) {
@@ -532,7 +553,9 @@ function queue(ops: PresentationOperations, op: QueuedPresentation): void {
   const outbox = new DeliveryOutbox(ops.deps.retry);
   outbox.enqueue({ src: op.src ?? op.hab.pre!, dest: op.recipient, msg: op.wire });
   ops.settled.delete(op.said);
-  ops.live.set(op.said, { ...op, expires: timestampMicros(op.deadline), outbox, busy: false });
+  const turn = new OperationTurn(ops.deps.work);
+  ops.live.set(op.said, { ...op, expires: timestampMicros(op.deadline), outbox, turn });
+  ops.deps.work?.append({ kind: "begun" });
 }
 
 /** The signed exchange of a local sender, with the verb its route names. */

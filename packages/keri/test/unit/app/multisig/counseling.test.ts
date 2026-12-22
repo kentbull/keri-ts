@@ -38,9 +38,9 @@ import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.
 import type { AgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
-import type { RotatedCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { DatabaseOperationError } from "../../../../src/core/errors.ts";
+import { type Fact, PacketBatch } from "../../../../src/core/packets.ts";
 import { exchange } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { MemStoreOpener } from "../../../../src/db/core/memstore.ts";
@@ -184,19 +184,12 @@ class FakeReceipting implements GroupReceipting {
   }
 }
 
-/** Where a test Counselor announces completed rotations and changed groups. */
-interface Announced {
-  rotated?: Deck<RotatedCue>;
-  groupChanges?: Deck<string>;
-}
-
 /** Counselor with a controllable clock over `side`. */
 function counselor(
   side: Side,
   wits: Hab[] = [],
   clock = { t: 0 },
   delegated = false,
-  announced: Announced = {},
   forwarding?: GroupForwarding,
 ) {
   const receipting = new FakeReceipting(side.hby, wits);
@@ -210,8 +203,6 @@ function counselor(
     { now: () => clock.t },
     changes,
     delegation,
-    announced.rotated,
-    announced.groupChanges,
     undefined,
     forwarding,
   );
@@ -292,50 +283,6 @@ function* counseledGroup(sides: Side[], c: Counselor): Operation<string> {
   deliver(s1.hby, created[0]);
   return created[0].serder.pre!;
 }
-
-Deno.test("a completed group rotation puts one rotated record on the deck it was given", async () => {
-  await run(function*() {
-    const sides = yield* members(2);
-    const [s0, s1] = sides;
-    const rotated = new Deck<RotatedCue>(), groupChanges = new Deck<string>();
-    const { c } = counselor(s0, [], { t: 0 }, false, { rotated, groupChanges });
-    const gid = yield* counseledGroup(sides, c);
-    assertEquals(rotated.toArray(), [], "an inception puts no rotated record on the deck");
-    assertEquals(groupChanges.toArray(), [gid], "a completed inception is a changed group");
-    groupChanges.clear();
-    rotateMembers(sides, sides);
-    const smids = pres(sides);
-    const proposals = sides.map(s => rotate(s, smids, smids, { isith: "2", nsith: "2", toad: 0 }));
-    const event = ref(proposals[0].serder);
-    c.start(event);
-    deliver(s0.hby, proposals[1]);
-    yield* c.processOnce();
-    assert(c.complete(event));
-    assertEquals(rotated.toArray(), [{ kin: "rotated", ...event }]);
-    assertEquals(groupChanges.toArray(), [gid], "the root replicator is told the group changed");
-    deliver(s1.hby, proposals[0]);
-    yield* c.processOnce();
-    assertEquals(rotated.length, 1, "a later pass puts nothing more on the deck");
-  });
-});
-
-Deno.test("a completed interaction puts nothing on the deck", async () => {
-  await run(function*() {
-    const sides = yield* members(2);
-    const [s0] = sides;
-    const rotated = new Deck<RotatedCue>(), groupChanges = new Deck<string>();
-    const { c } = counselor(s0, [], { t: 0 }, false, { rotated, groupChanges });
-    yield* counseledGroup(sides, c);
-    groupChanges.clear();
-    const interactions = sides.map(s => s.hby.interactGroupHab("g"));
-    const event = ref(interactions[0].serder);
-    c.start(event);
-    deliver(s0.hby, interactions[1]);
-    yield* c.processOnce();
-    assert(c.complete(event));
-    assertEquals([rotated.toArray(), groupChanges.toArray()], [[], []]);
-  });
-});
 
 Deno.test("group receipting allows TCP witnesses", async () => {
   await run(function*() {
@@ -1295,8 +1242,8 @@ Deno.test("the elected member forwards a completed event to the other members, r
         });
       },
     };
-    const elected = counselor(sides[0], [], { t: 0 }, false, undefined, forwarding);
-    const other = counselor(sides[1], [], { t: 0 }, false, undefined, forwarding);
+    const elected = counselor(sides[0], [], { t: 0 }, false, forwarding);
+    const other = counselor(sides[1], [], { t: 0 }, false, forwarding);
     elected.c.start(event);
     other.c.start(event);
     yield* elected.c.processOnce();
@@ -1333,7 +1280,7 @@ Deno.test("a failed member forward does not end the Counselor loop and is retrie
       sent.push(evt.dest);
       return send(evt, options);
     };
-    const elected = counselor(sides[0], [], { t: 0 }, false, undefined, groupEventForwarding(sides[0].hby, postman));
+    const elected = counselor(sides[0], [], { t: 0 }, false, groupEventForwarding(sides[0].hby, postman));
     elected.c.start(event);
     yield* elected.c.processOnce();
     const others = [pres(sides)[1], pres(sides)[2]];
@@ -1347,7 +1294,7 @@ Deno.test("a failed member forward does not end the Counselor loop and is retrie
     // A fault in forwarding is not a member's failure: it ends the pass and spends no attempt.
     const group = yield* members(3);
     const brokenGid = pair(group);
-    const broken = counselor(group[0], [], { t: 0 }, false, undefined, {
+    const broken = counselor(group[0], [], { t: 0 }, false, {
       *forward() {
         throw new DatabaseOperationError("accepted event body is unreadable");
       },
@@ -1404,7 +1351,7 @@ function* lateRotation() {
  * stand-in for `RegistryRoot.members`, so these tests show what the stored list alone makes owed). Nothing is sent:
  * every copy is deferred, as for a root whose hint evidence is not local yet.
  */
-function storedMemberReplicator(hby: Habery, changed?: Deck<string>): RootReplicator {
+function storedMemberReplicator(hby: Habery): RootReplicator {
   const root = { hby, held: () => ["Eregistry"], members: (group: string) => groupSigningMembers(hby, group) };
   const prepare = () => {
     throw new RootDeferred("no hint evidence in this test");
@@ -1413,7 +1360,6 @@ function storedMemberReplicator(hby: Habery, changed?: Deck<string>): RootReplic
     root: { ...root, contributor: () => "K", prepare } as unknown as RegistryRoot,
     postman: {} as Poster,
     clock: new ManualRuntimeClock(0),
-    changed,
   });
 }
 
@@ -1457,11 +1403,11 @@ Deno.test("group messages go to the new member after a late-completing rotation"
         }));
       },
     };
-    const { c } = counselor(p, [], { t: 0 }, false, undefined, forwarding);
+    const { c } = counselor(p, [], { t: 0 }, false, forwarding);
     const replicator = storedMemberReplicator(p.hby);
     c.start(ref(own.serder));
     yield* c.processOnce();
-    replicator.sweep();
+    yield* replicator.processOnce();
     assertEquals(owedCopies(replicator), [e.hab.pre!], "before the rotation the old member is owed the root");
     deliver(p.hby, late);
     yield* c.processOnce();
@@ -1473,7 +1419,7 @@ Deno.test("group messages go to the new member after a late-completing rotation"
       "every group recipient list is built from the stored members, which now name the new member",
     );
     assert(!groupSigningMembers(p.hby, gid).includes(e.hab.pre!));
-    replicator.sweep();
+    yield* replicator.processOnce();
     assertEquals(owedCopies(replicator), [n.hab.pre!], "the new member is owed the root, the old one no longer");
   });
 });
@@ -1488,7 +1434,7 @@ Deno.test("stored members are not rewritten while a member's KEL is missing, and
     yield* c.processOnce();
     assertEquals(e.hby.db.getHab(gid)!.smids, before, "no partial list is written");
     assertEquals(e.hby.alignGroupMembers(gid), "unattributed");
-    replicator.sweep();
+    yield* replicator.processOnce();
     assertEquals(owedCopies(replicator), [p.hab.pre!], "copies are derived from the stored members as they stand");
     // n's rotation arrives; the next pass attributes every key and aligns.
     share(n.hby, n.hab.pre!, [e.hby]);
@@ -1496,29 +1442,27 @@ Deno.test("stored members are not rewritten while a member's KEL is missing, and
     assertEquals(groupSigningMembers(e.hby, gid), next);
     assertEquals(e.hby.db.getHab(gid)!.rmids, next);
     // The establishment event is unchanged; the replicator re-derives because the stored members changed.
-    replicator.sweep();
+    yield* replicator.processOnce();
     assertEquals(owedCopies(replicator), next.slice().sort(), "the new member is owed its copy");
   });
 });
 
-Deno.test("a member list aligned late makes the root copy due on the next owner tock", async () => {
+Deno.test("a member list aligned late is announced, and the packet makes the root copy due", async () => {
   await run(function*() {
     const { p, e, n, gid, own, late, next } = yield* lateRotation();
-    const groupChanges = new Deck<string>();
-    const { c } = counselor(e, [], { t: 0 }, false, { groupChanges });
-    const replicator = storedMemberReplicator(e.hby, groupChanges);
+    const { c } = counselor(e);
+    const replicator = storedMemberReplicator(e.hby);
     deliver(e.hby, { serder: own.serder, sigers: [...own.sigers, ...late.sigers] });
     yield* c.processOnce();
-    replicator.sweep();
+    yield* replicator.processOnce();
     assertEquals(owedCopies(replicator), [p.hab.pre!], "the stored members still name the old list");
-    groupChanges.clear();
     share(n.hby, n.hab.pre!, [e.hby]);
+    const facts = new Deck<Fact>();
+    e.hby.db.facts.connect(facts);
     yield* c.processOnce();
-    assertEquals(groupChanges.toArray(), [gid], "the late alignment is put on the replicator's deck");
-    // The next owner tock runs the fixed-tock pass, not the sweep.
-    yield* replicator.processDue();
+    assertEquals(facts.toArray(), [{ kind: "habitat", pre: gid }]);
+    yield* replicator.processOnce({ packets: new PacketBatch(facts.toArray()) });
     assertEquals(owedCopies(replicator), next.slice().sort(), "the new member is owed its copy");
-    assertEquals(groupChanges.length, 0, "the pass drained the deck");
   });
 });
 
@@ -1558,27 +1502,15 @@ function* rotatedOutMember() {
   return { a, b, c, fresh, gid, next };
 }
 
-Deno.test("replaceGroupMember prompts poller, publisher and replicator", async () => {
+Deno.test("replaceGroupMember announces the group's habitat", async () => {
   await run(function*() {
     const { a, fresh, gid, next } = yield* rotatedOutMember();
-    const prompted: string[] = [];
-    const spy = (name: string) => ({ prompt: (group: string) => void prompted.push(`${name}:${group}`) });
-    const runtime = {
-      hby: a.hby,
-      operations: null,
-      mailboxPoller: spy("poller"),
-      kelPublisher: spy("publisher"),
-      rootReplicator: spy("replicator"),
-    } as unknown as AgentRuntime;
+    const runtime = { hby: a.hby, operations: null } as unknown as AgentRuntime;
+    const facts = new Deck<Fact>();
+    a.hby.db.facts.connect(facts);
     replaceGroupMember(runtime, { group: gid, member: fresh, smids: next, keepPrevious: true });
-    assertEquals(prompted, [`poller:${gid}`, `publisher:${gid}`, `replicator:${gid}`]);
-    // A runtime without a root replicator (no IPEX) is replaced all the same.
-    const { a: other, fresh: replacement, gid: group, next: members2 } = yield* rotatedOutMember();
-    replaceGroupMember(
-      { ...runtime, hby: other.hby, rootReplicator: null } as unknown as AgentRuntime,
-      { group, member: replacement, smids: members2, keepPrevious: true },
-    );
-    assertEquals(other.hby.db.getHab(group)!.mid, replacement.pre);
+    assert(facts.toArray().some(fact => fact.kind === "habitat" && fact.pre === gid));
+    assertEquals(a.hby.db.getHab(gid)!.mid, fresh.pre);
   });
 });
 
@@ -1599,17 +1531,15 @@ Deno.test("expired KEL budget re-arms after member replacement", async () => {
     }
     assertEquals(publisher.statusOf(gid).map(entry => entry.state), ["timed-out"]);
     status = 204;
-    assertEquals(yield* publisher.processDue(), [], "an expired budget is not retried by itself");
+    assertEquals((yield* publisher.processOnce()).posts, [], "an expired budget is not retried by itself");
 
     const runtime = {
       hby: a.hby,
       operations: null,
-      mailboxPoller: { prompt() {} },
-      kelPublisher: publisher,
-      rootReplicator: null,
     } as unknown as AgentRuntime;
+    const packets = new PacketBatch([{ kind: "habitat", pre: gid }]);
     replaceGroupMember(runtime, { group: gid, member: fresh, smids: next, keepPrevious: true });
-    assertEquals((yield* publisher.processDue()).map(result => result.outcome), ["told"]);
+    assertEquals((yield* publisher.processOnce({ packets })).posts.map(result => result.outcome), ["told"]);
     assertEquals(publisher.statusOf(gid).map(entry => entry.state), ["published"]);
     assertEquals(a.hby.db.kpub.get([gid, "alpha"])?.m, fresh.kever!.lastEst.d, "the new member's head is recorded");
   });
@@ -1620,25 +1550,25 @@ Deno.test("root copies re-derive for the new sender", async () => {
     const { a, b, c, fresh, gid, next } = yield* rotatedOutMember();
     const everyone = [a.hab.pre!, ...next];
     // Only what the replicator reads of the root: the held registry, the members and the contribution key.
-    const root = { hby: a.hby, held: () => ["Eregistry"], members: () => everyone, contributor: () => "K" };
+    const prepare = () => {
+      throw new RootDeferred("no hint evidence in this test");
+    };
+    const root = { hby: a.hby, held: () => ["Eregistry"], members: () => everyone, contributor: () => "K", prepare };
     const replicator = new RootReplicator({
       root: root as unknown as RegistryRoot,
       postman: {} as Poster,
       clock: new ManualRuntimeClock(0),
     });
     const owed = () => replicator.status().owed.map(copy => copy.recipient).sort();
-    replicator.sweep();
+    yield* replicator.processOnce();
     assertEquals(owed(), [b.hab.pre!, c.hab.pre!, fresh.pre!].sort(), "the recorded member sends to every other");
 
     const runtime = {
       hby: a.hby,
       operations: null,
-      mailboxPoller: { prompt() {} },
-      kelPublisher: { prompt() {} },
-      rootReplicator: replicator,
     } as unknown as AgentRuntime;
     replaceGroupMember(runtime, { group: gid, member: fresh, smids: next, keepPrevious: true });
-    replicator.sweep();
+    yield* replicator.processOnce();
     assertEquals(owed(), [a.hab.pre!, b.hab.pre!, c.hab.pre!].sort(), "the new sender owes the old member, not itself");
   });
 });

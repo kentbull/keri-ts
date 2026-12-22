@@ -33,12 +33,15 @@ import { TransportError } from "../../../../src/app/transport/transport-error.ts
 import { FakeRuntimeHttpClient } from "../../../support/runtime-fakes.ts";
 
 import { runtimeTurn } from "../../../../src/app/runtime/runtime-turn.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
+import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
 import { incept } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { waitForTaskHalt } from "../../../effection-http.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { routeStores } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /**
@@ -273,8 +276,7 @@ Deno.test("provider runtime leaves stored local messages untouched while remote 
         });
         return { recipient, sender, words, storedWords, stored, endpoint };
       });
-      runtime.mailboxDirector.topics.clear();
-      runtime.mailboxDirector.registerTopic("/challenge");
+      runtime.mailboxDirector.setTopics(["/challenge"]);
       const worker = yield* spawn(() => runAgentRuntime(runtime));
       try {
         yield* waitForCondition(
@@ -505,7 +507,7 @@ Deno.test("a mailbox that refuses the query is retried on a doubling backoff, an
   });
 });
 
-Deno.test("the KEL publisher re-posts after an unauthorized poll through its deck, and the worker backs off", async () => {
+Deno.test("the KEL publisher re-posts after an unauthorized poll on the poller's packet, and the worker backs off", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const hab = makeTransferableHab(hby, "recipient"), endpoint = seedMailboxEndpoint(hby, hab.pre, "stale");
@@ -527,7 +529,8 @@ Deno.test("the KEL publisher re-posts after an unauthorized poll through its dec
     // The mailbox was told the KEL once, so the publisher thinks it holds it; the 403 says it does not.
     hby.db.kpub.pin([hab.pre, endpoint.eid], { d: hab.kever!.lastEst.d, dt: "2026-01-01T00:00:00.000000+00:00" });
     const publisher = new KelPublisher({ hby, http, clock });
-    const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null, { polls: publisher.polls });
+    const polls = new Deck<WorkPacket>();
+    const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null, { polls });
     poller.registerTopic("/reply");
     const worker = yield* spawn(() => poller.pollDo(() => {}));
     const kinds = () => bodies.map((body) => body.includes("\"qry\"") ? "poll" : "kel");
@@ -537,11 +540,13 @@ Deno.test("the KEL publisher re-posts after an unauthorized poll through its dec
     try {
       yield* settle();
       assertEquals(kinds(), ["poll"], "the poller does not post the KEL itself");
-      assertEquals([...publisher.polls], [{ kin: "unauthorized", pre: hab.pre, mailbox: endpoint.eid }]);
-      assertEquals(hby.db.kpub.get([hab.pre, endpoint.eid])?.d, hab.kever!.lastEst.d, "nothing acts until a tock");
-      // The publisher's tock drains the record, forgets what the mailbox was given and posts the KEL again.
-      assertEquals((yield* publisher.processDue()).map((result) => result.outcome), ["told"]);
-      assert(publisher.polls.empty);
+      const refusal = { kind: "polled", outcome: "unauthorized", pre: hab.pre, mailbox: endpoint.eid } as const;
+      assertEquals([...polls], [refusal]);
+      assertEquals(hby.db.kpub.get([hab.pre, endpoint.eid])?.d, hab.kever!.lastEst.d, "the poller only reports");
+      // The publisher forgets what the mailbox was given and posts the KEL again.
+      polls.clear();
+      const answered = yield* publisher.processOnce({ packets: new PacketBatch([refusal]) });
+      assertEquals(answered.posts.map((result) => result.outcome), ["told"]);
       assert(bodies[1].includes(hab.pre) && bodies[1].includes("\"icp\""), "the publisher's post carries the KEL");
       const { initialMs } = MailboxPoller.RefusalBackoff;
       clock.advance(initialMs - 1);
@@ -550,7 +555,7 @@ Deno.test("the KEL publisher re-posts after an unauthorized poll through its dec
       clock.advance(1);
       yield* settle();
       assertEquals(kinds().slice(0, 3), ["poll", "kel", "poll"], "the next poll is served");
-      assertEquals(publisher.polls.peekHead(), { kin: "polled", pre: hab.pre, mailbox: endpoint.eid });
+      assertEquals(polls.peekHead(), { kind: "polled", outcome: "served", pre: hab.pre, mailbox: endpoint.eid });
     } finally {
       yield* waitForTaskHalt(worker);
       yield* hby.close(true);
@@ -558,7 +563,7 @@ Deno.test("the KEL publisher re-posts after an unauthorized poll through its dec
   });
 });
 
-Deno.test("the KEL publisher reacts to a polled mailbox through its deck", async () => {
+Deno.test("the KEL publisher tries again a mailbox it had given up once it serves a poll", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const hab = makeTransferableHab(hby, "recipient"), endpoint = seedMailboxEndpoint(hby, hab.pre, "back");
@@ -574,19 +579,21 @@ Deno.test("the KEL publisher reacts to a polled mailbox through its deck", async
     // The mailbox refuses the KEL until the publisher gives the post up.
     yield* publisher.processOnce();
     clock.advance(2);
-    yield* publisher.processDue();
+    yield* publisher.processOnce();
     assertEquals(state(), ["timed-out"]);
     kelStatus = 204;
     clock.advance(10);
-    assertEquals(yield* publisher.processDue(), [], "a timed-out post is not retried on its own");
-    const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null, { polls: publisher.polls });
+    assertEquals((yield* publisher.processOnce()).posts, [], "a timed-out post is not retried on its own");
+    const polls = new Deck<WorkPacket>();
+    const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null, { polls });
     poller.registerTopic("/reply");
     const worker = yield* spawn(() => poller.pollDo(() => {}));
     try {
-      for (let turn = 0; turn < 50 && publisher.polls.empty; turn++) yield* runtimeTurn();
-      assertEquals(publisher.polls.peekHead(), { kin: "polled", pre: hab.pre, mailbox: endpoint.eid });
-      // The served poll says the mailbox is back: the publisher's next tock re-arms the entry and posts.
-      assertEquals((yield* publisher.processDue()).map((result) => result.outcome), ["told"]);
+      for (let turn = 0; turn < 50 && polls.empty; turn++) yield* runtimeTurn();
+      assertEquals(polls.peekHead(), { kind: "polled", outcome: "served", pre: hab.pre, mailbox: endpoint.eid });
+      // The served poll says the mailbox is back: the packet re-arms the entry and the pass posts.
+      const answered = yield* publisher.processOnce({ packets: new PacketBatch(polls.toArray()) });
+      assertEquals(answered.posts.map((result) => result.outcome), ["told"]);
       assertEquals(state(), ["published"]);
     } finally {
       yield* waitForTaskHalt(worker);
@@ -643,7 +650,8 @@ Deno.test("poller worker resumes within one tock of hold", async () => {
     const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null);
     poller.registerTopic("/reply");
     // A worker that threw would fail this root through its parent; the run below only ends if it does not.
-    const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING));
+    yield* routeStores([hby.mgr.facts], { signerHeld: [poller.work] });
+    const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING.tockMs));
     function* tock(): Operation<void> {
       clock.advance(MAILBOX_POLLER_PACING.tockMs);
       for (let turn = 0; turn < 50; turn++) yield* runtimeTurn();
@@ -1001,7 +1009,7 @@ Deno.test("settleMailboxPollBatch propagates a dispatch-side ParserError from co
   });
 });
 
-Deno.test("a witness rotated in is polled within one poller sweep", async () => {
+Deno.test("a witness rotated in is polled once its event is accepted", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const witness = hby.makeHab("witness", undefined, { transferable: false, ncount: 0 });
@@ -1013,7 +1021,8 @@ Deno.test("a witness rotated in is polled within one poller sweep", async () => 
     const clock = new ManualRuntimeClock();
     const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null);
     poller.registerTopic("/challenge");
-    const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING));
+    yield* routeStores([hby.db.facts], { kel: [poller.work] });
+    const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING.tockMs));
     const settle = function*() {
       for (let turn = 0; turn < 20; turn++) yield* runtimeTurn();
     };
@@ -1021,13 +1030,11 @@ Deno.test("a witness rotated in is polled within one poller sweep", async () => 
       yield* settle();
       assertEquals(http.requests.length, 0, "no endpoint yet");
       bob.rotate({ adds: [witness.pre], toad: 1 });
-      // Nothing prompted the poller: the rotation is found by the sweep, at most sweepTocks tocks later.
-      for (let tock = 0; tock < MAILBOX_POLLER_PACING.sweepTocks && http.requests.length === 0; tock++) {
+      for (let tock = 0; tock < 5 && http.requests.length === 0; tock++) {
         clock.advance(MAILBOX_POLLER_PACING.tockMs);
         yield* settle();
       }
       assert(http.requests.some((request) => request.url === url), "the rotated-in witness is polled");
-      assert(MAILBOX_POLLER_PACING.sweepTocks * MAILBOX_POLLER_PACING.tockMs <= 5_000);
     } finally {
       yield* waitForTaskHalt(worker);
       yield* hby.close(true);
@@ -1075,12 +1082,12 @@ Deno.test("poller respawns group worker when local member changes", async () => 
     const clock = new ManualRuntimeClock();
     const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null);
     poller.registerTopic("/reply");
-    const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING));
+    const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING.tockMs));
     try {
       yield* tockUntil(clock, () => signedBy(bodies, alice) > 0, "the recorded member polls");
       assertEquals(signedBy(bodies, bob), 0);
       replaceWith(bob);
-      poller.prompt(group.pre);
+      poller.work.append({ kind: "habitat", pre: group.pre });
       yield* tockUntil(clock, () => signedBy(bodies, bob) > 0, "the replacement polls on the next tock");
       // The old worker is halted, not left polling beside the new one.
       const stale = signedBy(bodies, alice);
@@ -1101,7 +1108,7 @@ Deno.test("poller signs group poll with replacement member", async () => {
     const clock = new ManualRuntimeClock();
     const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null);
     poller.registerTopic("/reply");
-    const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING));
+    const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING.tockMs));
     try {
       yield* tockUntil(clock, () => bodies.length > 0, "the group is polled");
       assertEquals(signedBy(bodies, alice), 0, "the recorded member's replacement signs, never the old member");
@@ -1138,7 +1145,7 @@ Deno.test("a mailbox host never polls itself for a local group it keeps mail for
         const director = new MailboxDirector(hby, store ? { mailboxer: store } : {});
         const poller = new MailboxPoller(hby, director, http, clock, null);
         poller.registerTopic("/reply");
-        const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING));
+        const worker = yield* spawn(() => poller.pollDo(() => {}, MAILBOX_POLLER_PACING.tockMs));
         try {
           // The single-sig habitat's only local delivery of stored mail is the loopback poll, with or without a store.
           yield* tockUntil(clock, () => signedBy(own, solo) > 0, "the single-sig subject polls its local mailbox");

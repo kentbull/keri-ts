@@ -1,6 +1,6 @@
 /** Browser-safe wallet entrypoint: inventory, consent, authoring and disclosure over borrowed protocol owners. */
 export { type AcdcV2UpdateOptions, WalletAuthor } from "./src/authoring.ts";
-export { RegistryCustody } from "./src/custody.ts";
+export { RegistryCustody, WalletDerivedUpdates } from "./src/custody.ts";
 export {
   type DisclosureSelection,
   exchangeWire,

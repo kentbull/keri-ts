@@ -13,25 +13,27 @@
  * key, never a root. A crash between send and marker costs one harmless resend, since
  * receiving is idempotent.
  *
- * A pass runs for a group on the replicator's first pass, after its latest establishment
- * changes (an accepted rotation) or its stored members change (they follow accepted state once
- * every member's KEL is known), and when the Dhke completion cue prompts it, so a cue lost in a
- * crash is recovered by the next start. The Counselor puts a group on the `changed` deck when it
- * completes the group's establishment event or aligns its stored members, so the next pass
- * re-derives it; the sweep finds the same changes later for a group nobody put there. Sending a
- * root a member already holds to the group's current members is not a new consent, so nothing
- * here asks anyone.
+ * A pass re-derives a group when a packet names it, and every group on its first pass:
+ *
+ * - `root`: the group's root was retained
+ * - `kel`: the group's latest establishment changed (an accepted rotation), or a member's did
+ * - `habitat`: the group's stored members changed; they follow accepted state once every member's KEL is known
+ *
+ * A packet lost in a crash is made up for by the next start. Sending a root a member already holds to the group's
+ * current members is not a new consent, so nothing here asks anyone.
  *
  * A copy that cannot be prepared or delivered stays owed and is retried with a
  * process-local backoff; `status` reports it until it goes.
  */
 import type { Operation } from "effection";
-import type { DhkeReplicate } from "../../acdc/dhking.ts";
 import type { RegistryRoot } from "../../acdc/salting.ts";
-import type { Deck } from "../../core/deck.ts";
+import { nextAfter } from "../../core/due.ts";
+import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
 import type { Poster } from "../delivery/forwarding.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
+import type { PassResult } from "../runtime/doing.ts";
+import { OperationTurn } from "../runtime/operation-turn.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import type { ChangeSink } from "../runtime/workflow-contract.ts";
 import { replicateRootCopy, type RootCopyResult, RootResealBudgetMs } from "./root-replicating.ts";
@@ -61,11 +63,21 @@ export interface RootReplicatorDeps {
   postman: Poster;
   clock: RuntimeClock;
   changes?: ChangeSink;
-  /**
-   * Prefixes of groups whose establishment event or stored members changed, which the Counselor pushes. Each pass
-   * drains it as if each group were prompted.
-   */
-  changed?: Deck<string>;
+  /** Input of the loop that runs the passes, told of a prompted group; absent when the caller runs them. */
+  work?: PacketPort<WorkPacket>;
+}
+
+/** Choices of one pass. */
+export interface RootPassOptions {
+  /** How long the pass may spend on its sends. */
+  timeoutMs?: number;
+  /** What happened since the last pass; omitted, every group is looked at. */
+  packets?: PacketBatch;
+}
+
+/** What one pass attempted, and what it leaves to do. */
+export interface RootPassResult extends PassResult {
+  sends: RootCopyResult[];
 }
 
 interface Pending extends OwedCopyStatus {
@@ -75,29 +87,33 @@ interface Pending extends OwedCopyStatus {
 const idOf = (group: string, registry: string, recipient: string) => [group, registry, recipient].join("/");
 
 /**
- * What a group's owed copies were last derived from: its latest establishment SAID and its stored signing members.
- * The members change without a new establishment event when a member's KEL arrives after the event was accepted.
+ * What a group's owed copies depend on besides the roots it holds: its latest establishment event, its signing
+ * members, and the key each one contributes. The members change without a new establishment event when a member's
+ * KEL arrives after the event was accepted, and a member's own rotation changes its key alone.
  */
-function derivedFrom(hby: Habery, hab: Hab): string | null {
-  const established = hab.pre && isLocalGroupHab(hby, hab) ? hab.kever?.lastEst.d : null;
-  return established ? [established, ...groupSigningMembers(hby, hab.pre!)].join(" ") : null;
+function owedFrom(root: RegistryRoot, hab: Hab): string {
+  const group = hab.pre!;
+  const members = root.members(group).map((member) => `${member}=${root.contributor(group, member)}`);
+  return [hab.kever!.lastEst.d, ...members].join(" ");
 }
 
 /**
  * Derives, sends and records registry root copies for a wallet's local groups.
  *
  * Holds no durable state of its own beyond `Baser.rrsn`; what is pending and the
- * backoff are process-local and rebuilt from state. A host calls `prompt` (or
- * `replicate`) for each Dhke cue and `processOnce` on its loop; both are safe to repeat,
- * and overlapping `processOnce` calls never send one copy twice. Groups on the `changed`
- * deck are prompted by the next pass.
+ * backoff are process-local and rebuilt from state. `prompt` and `processOnce` are safe to repeat,
+ * and overlapping `processOnce` calls never send one copy twice.
  */
 export class RootReplicator {
   readonly #deps: RootReplicatorDeps;
   readonly #pending = new Map<string, Pending>();
-  readonly #inflight = new Set<string>();
-  readonly #seen = new Map<string, string>();
+  /** Who is sending each copy, so an overlapping pass skips it. */
+  readonly #turns = new Map<string, OperationTurn>();
   readonly #dirty = new Set<string>();
+  /** Groups that retained a root. A root that arrived as a copy is left to whoever sent it. */
+  readonly #retained = new Set<string>();
+  /** What each group's owed copies were last derived from ({@link owedFrom}). */
+  readonly #seen = new Map<string, string>();
   #pruned = false;
 
   constructor(deps: RootReplicatorDeps) {
@@ -108,11 +124,7 @@ export class RootReplicator {
   prompt(group: string): void {
     this.#dirty.add(group);
     for (const entry of this.#pending.values()) if (entry.group === group) entry.retryAt = 0;
-  }
-
-  /** The Dhke completion cue: a prompt to run the pass now, not the source of truth. */
-  replicate(cue: Pick<DhkeReplicate, "gid" | "registries">): void {
-    this.prompt(cue.gid);
+    this.#deps.work?.append({ kind: "prompted", pre: group });
   }
 
   /**
@@ -120,26 +132,19 @@ export class RootReplicator {
    * `timeoutMs`. A copy is recorded when sent and kept for retry otherwise. Never throws
    * on a remote failure; every attempt is returned. The host runs `postman.deliverDo`.
    */
-  *processOnce({ timeoutMs = RootResealBudgetMs }: { timeoutMs?: number } = {}): Operation<RootCopyResult[]> {
-    this.sweep();
-    return yield* this.processDue({ timeoutMs });
-  }
-
-  /**
-   * The fixed-tock pass: re-derive only the groups that were prompted or are on the `changed` deck, then send up
-   * to {@link RootSendsPerPass} due copies. A rotation nobody prompted for waits for {@link RootReplicator.sweep}.
-   */
-  *processDue({ timeoutMs = RootResealBudgetMs }: { timeoutMs?: number } = {}): Operation<RootCopyResult[]> {
-    const { clock } = this.#deps, deadline = clock.now() + Math.max(timeoutMs, 0);
+  *processOnce(
+    { timeoutMs = RootResealBudgetMs, packets = PacketBatch.full }: RootPassOptions = {},
+  ): Operation<RootPassResult> {
+    const { clock } = this.#deps, startedAt = clock.now(), deadline = startedAt + Math.max(timeoutMs, 0);
+    this.#markDirty(packets);
     this.#refreshDirty();
-    const results: RootCopyResult[] = [];
+    const sends: RootCopyResult[] = [];
     for (const entry of [...this.#pending.values()]) {
-      if (results.length >= RootSendsPerPass) break;
-      // The group's local member signs the copy; one that cannot sign yet keeps it without spending an attempt.
-      if (entry.retryAt > clock.now() || !this.#deps.root.hby.habs.get(entry.group)?.canSign()) continue;
+      if (sends.length >= RootSendsPerPass) break;
+      if (entry.retryAt > clock.now() || !this.#canSend(entry.group)) continue;
       const result = yield* this.#attempt(entry.group, entry.registry, entry.recipient, deadline);
       if (!result) continue;
-      results.push(result);
+      sends.push(result);
       if (result.kin === "sent") {
         this.#pending.delete(idOf(entry.group, entry.registry, entry.recipient));
       } else {
@@ -148,7 +153,17 @@ export class RootReplicator {
         entry.retryAt = clock.now() + Math.min(RootRetryBaseMs * 2 ** (entry.attempts - 1), RootRetryMaxMs);
       }
     }
-    return results;
+    const retries = [...this.#pending.values()].filter(({ group }) => this.#canSend(group)).map(({ retryAt }) =>
+      retryAt
+    );
+    // A pass that used up its allowance may have left copies that are due already.
+    const progressed = sends.length >= RootSendsPerPass;
+    return { sends, dueAt: nextAfter(startedAt, retries), progressed };
+  }
+
+  /** The group's local member signs the copy; one that cannot sign yet keeps it without spending an attempt. */
+  #canSend(group: string): boolean {
+    return this.#deps.root.hby.habs.get(group)?.canSign() ?? false;
   }
 
   /**
@@ -176,7 +191,7 @@ export class RootReplicator {
 
   /** Whether a copy is owed or a group is waiting to be re-derived; in memory, reads no store. */
   pending(): boolean {
-    return this.#pending.size > 0 || this.#dirty.size > 0 || !(this.#deps.changed?.empty ?? true);
+    return this.#pending.size > 0 || this.#dirty.size > 0;
   }
 
   /** Pure read: what is owed and why it has not gone yet. */
@@ -189,8 +204,9 @@ export class RootReplicator {
   /** Deliver one copy unless an overlapping call already is; record it when sent. */
   *#attempt(group: string, registry: string, recipient: string, deadline: number): Operation<RootCopyResult | null> {
     const { root, postman, clock, changes } = this.#deps, id = idOf(group, registry, recipient);
-    if (this.#inflight.has(id)) return null;
-    this.#inflight.add(id);
+    const turn = this.#turns.get(id) ?? new OperationTurn(this.#deps.work);
+    if (!turn.take()) return null;
+    this.#turns.set(id, turn);
     try {
       const key = root.contributor(group, recipient);
       const result = yield* replicateRootCopy(root, postman, clock, group, registry, recipient, deadline);
@@ -200,59 +216,78 @@ export class RootReplicator {
       changes?.push({ kind: "group", id: group });
       return result;
     } finally {
-      this.#inflight.delete(id);
+      this.#turns.delete(id);
+      turn.release();
     }
   }
 
-  /** Prompt each group on the `changed` deck, then re-derive the owed copies of each prompted local group. */
-  #refreshDirty(): void {
-    const { root, changed } = this.#deps, hby = root.hby;
-    for (let group = changed?.pull(); group !== undefined; group = changed?.pull()) this.prompt(group);
-    for (const group of [...this.#dirty]) {
-      const hab = hby.habs.get(group);
-      const derived = hab ? derivedFrom(hby, hab) : null;
-      this.#dirty.delete(group);
-      if (!derived) continue;
-      this.#seen.set(group, derived);
-      this.#derive(group);
+  /** Note the groups whose owed copies the packets may have changed. */
+  #markDirty(packets: PacketBatch): void {
+    if (packets.isFull) {
+      this.#pruneMarkers();
+      for (const group of this.#localGroups()) this.#dirty.add(group.pre!);
+      return;
     }
+    for (const { aid } of packets.of("root")) this.#retained.add(aid);
+    const changed = new Set([...packets.of("kel"), ...packets.of("habitat")].map(({ pre }) => pre));
+    if (changed.size === 0) return;
+    for (const group of this.#localGroups()) {
+      const isNamed = changed.has(group.pre!)
+        || groupSigningMembers(this.#deps.root.hby, group.pre!).some((member) => changed.has(member));
+      // Most events of a group or a member change neither who holds a copy nor the key it is sealed to.
+      if (isNamed && this.#seen.get(group.pre!) !== owedFrom(this.#deps.root, group)) this.#dirty.add(group.pre!);
+    }
+  }
+
+  /** The local groups with an accepted event. */
+  #localGroups(): Hab[] {
+    const { hby } = this.#deps.root;
+    return [...hby.habs.values()].filter((hab) => hab.kever && isLocalGroupHab(hby, hab));
+  }
+
+  /** Drop the markers of groups that are gone, once per process. */
+  #pruneMarkers(): void {
+    if (this.#pruned) return;
+    this.#pruned = true;
+    const { db } = this.#deps.root.hby;
+    for (const [[group]] of [...db.rrsn.getTopItemIter()]) {
+      if (!db.getHab(group)?.mid) db.rrsn.trim(group, { topive: true });
+    }
+  }
+
+  /** Re-derive the owed copies of each noted group that is local and has an accepted event. */
+  #refreshDirty(): void {
+    const { root } = this.#deps, groups = new Map(this.#localGroups().map((hab) => [hab.pre!, hab]));
+    for (const pre of new Set([...this.#dirty, ...this.#retained])) {
+      const hab = groups.get(pre);
+      if (!hab) continue;
+      const isWhole = this.#dirty.has(pre);
+      if (isWhole) this.#seen.set(pre, owedFrom(root, hab));
+      this.#derive(pre, isWhole ? new Set() : root.copied(pre));
+    }
+    this.#dirty.clear();
+    this.#retained.clear();
   }
 
   /**
-   * The full check: drop markers of groups that are gone (once) and re-derive each local group that is new or
-   * whose establishment event or stored members changed. One keyed read per local identifier, so a host runs it
-   * every many tocks, not every tock.
+   * Replace `group`'s pending copies with those its held roots and current members owe, and drop stale markers.
+   *
+   * @param left Registries whose copies are left to another member: nothing new is owed for them.
    */
-  sweep(): void {
-    const { root } = this.#deps, hby = root.hby;
-    if (!this.#pruned) {
-      this.#pruned = true;
-      for (const [[group]] of [...hby.db.rrsn.getTopItemIter()]) {
-        if (!hby.db.getHab(group)?.mid) hby.db.rrsn.trim(group, { topive: true });
-      }
-    }
-    for (const hab of hby.habs.values()) {
-      const derived = derivedFrom(hby, hab);
-      if (!derived || (this.#seen.get(hab.pre!) === derived && !this.#dirty.has(hab.pre!))) continue;
-      this.#seen.set(hab.pre!, derived);
-      this.#dirty.delete(hab.pre!);
-      this.#derive(hab.pre!);
-    }
-  }
-
-  /** Replace `group`'s pending copies with those its held roots and current members owe, and drop stale markers. */
-  #derive(group: string): void {
+  #derive(group: string, left: ReadonlySet<string>): void {
     const { root, changes } = this.#deps, db = root.hby.db;
     const sender = localGroupMember(root.hby, group).pre, registries = root.held(group);
     const members = root.members(group).filter(aid => aid !== sender);
-    const wanted = new Set<string>();
+    const wanted = new Set<string>(), before = this.#pending.size;
+    let isChanged = false;
     for (const registry of registries) {
       for (const recipient of members) {
         const id = idOf(group, registry, recipient);
         wanted.add(id);
         if (db.rrsn.get([group, registry, recipient])?.key === root.contributor(group, recipient)) {
           this.#pending.delete(id);
-        } else if (!this.#pending.has(id)) {
+        } else if (!this.#pending.has(id) && !left.has(registry)) {
+          isChanged = true;
           this.#pending.set(id, { group, registry, recipient, attempts: 0, lastFailure: null, retryAt: 0 });
         }
       }
@@ -263,6 +298,6 @@ export class RootReplicator {
     for (const [[, registry, recipient]] of [...db.rrsn.getTopItemIter(group, { topive: true })]) {
       if (!wanted.has(idOf(group, registry, recipient))) db.rrsn.rem([group, registry, recipient]);
     }
-    if (wanted.size) changes?.push({ kind: "group", id: group });
+    if (isChanged || this.#pending.size !== before) changes?.push({ kind: "group", id: group });
   }
 }
