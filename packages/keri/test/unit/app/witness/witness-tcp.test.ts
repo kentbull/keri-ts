@@ -17,6 +17,8 @@ import {
   tocks,
 } from "../../../support/packet-runtime.ts";
 
+type OperationValue<T> = T extends Generator<unknown, infer R> ? R : never;
+
 const LIMIT_MS = 30_000;
 
 /** The peer's end of one connection. */
@@ -59,6 +61,7 @@ function* tcpHost() {
     controller,
     subject,
     refusals,
+    server,
     /** Connect a peer that keeps its write side open. */
     *connect(): Operation<Peer> {
       const socket = createConnection({ port, host: "127.0.0.1" });
@@ -85,6 +88,8 @@ function* tcpHost() {
     },
   };
 }
+
+type TcpHost = OperationValue<ReturnType<typeof tcpHost>>;
 
 function identity({ body }: CesrFrame): { ilk: string | null; said: string | null } {
   return { ilk: body.ilk ?? null, said: String(body.ilk === "rct" ? body.ked?.d : body.said) };
@@ -113,6 +118,24 @@ function holdFirstEscrowPass(runtime: AgentRuntime): { entered: () => boolean; r
     return yield* pass();
   };
   return { entered: () => passes > 0, release: () => gate.resolve() };
+}
+
+/** Far more than the socket buffers of one connection hold, so a peer that does not read stops the write. */
+const LARGE_ANSWER_BYTES = 40_000_000;
+
+/** Have `peer` ask for a large answer, read none of it, and wait until the write is under way. */
+function* beginUnreadAnswer({ runtime, source, controller }: TcpHost, peer: Peer): Operation<void> {
+  const answer = runtime.respondant.answer;
+  let isWriting = false;
+  runtime.respondant.answer = () => {
+    isWriting = true;
+    return [new Uint8Array(LARGE_ANSWER_BYTES)];
+  };
+  peer.socket.pause();
+  peer.socket.write(eventWire(source, controller.pre, 0));
+  yield* until("the answer is being written", () => isWriting);
+  runtime.respondant.answer = answer;
+  yield* sleep(100); // Nothing shows that the socket buffers are full; too short a wait only makes the test easier.
 }
 
 function kinds(cues: Iterable<AgentCue>): string[] {
@@ -340,6 +363,59 @@ Deno.test("a badly signed copy of an event cannot take the receipts of the real 
       assertEquals(forger.received(), []);
       assertEquals(hby.db.wigs.get([controller.pre, controller.kever!.said]).length, 1);
       assertEquals(sent.map(({ dest }) => dest), [controller.pre, controller.pre]);
+    } finally {
+      yield* host.close();
+    }
+  });
+});
+
+/** The ways a peer leaves while its answer is being written. */
+const DEPARTURES: { name: string; leave(socket: Socket): void }[] = [
+  { name: "resets", leave: (socket) => socket.resetAndDestroy() },
+  { name: "closes", leave: (socket) => socket.destroy() },
+];
+
+for (const { name, leave } of DEPARTURES) {
+  Deno.test(`a peer that ${name} while its answer is written ends only its own connection`, async () => {
+    await run(function*() {
+      const host = yield* tcpHost();
+      const { source, subject, refusals } = host;
+      try {
+        const leaver = yield* host.connect();
+        yield* beginUnreadAnswer(host, leaver);
+        leave(leaver.socket);
+        yield* until("the connection ends", () => refusals.length === 1);
+        assertEquals(refusals, ["peer"]);
+        const next = yield* host.connect();
+        next.socket.write(eventWire(source, subject.pre, 0));
+        yield* until("the next peer's receipt", () => next.received().length === 1);
+      } finally {
+        yield* host.close();
+      }
+    });
+  });
+
+  Deno.test(`a listener stopped as a peer ${name} during its answer stops cleanly`, async () => {
+    await run(function*() {
+      const host = yield* tcpHost();
+      try {
+        const leaver = yield* host.connect();
+        yield* beginUnreadAnswer(host, leaver);
+        leave(leaver.socket);
+      } finally {
+        yield* host.close();
+      }
+    });
+  });
+}
+
+Deno.test("a listener stopped while an answer is being written stops cleanly", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    try {
+      yield* beginUnreadAnswer(host, yield* host.connect());
+      yield* host.server.halt();
+      assertEquals(host.refusals, []);
     } finally {
       yield* host.close();
     }

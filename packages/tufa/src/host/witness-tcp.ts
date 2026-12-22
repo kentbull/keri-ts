@@ -11,6 +11,7 @@ import {
   type ReplyClaim,
   type ReplyPacket,
   rethrowCleanupFailure,
+  TransportError,
   UnsupportedTelReplayError,
 } from "keri-ts/runtime";
 import { socketBytes, writeCesrTcpSocket } from "keri-ts/runtime/node";
@@ -54,17 +55,34 @@ export interface WitnessTcpOptions {
   onRefusal?: (reason: "wire" | "peer" | "unsupported-replay") => void;
 }
 
-const PEER_ERRORS = new Set(["ECONNRESET", "ECONNABORTED", "EPIPE", "ETIMEDOUT"]);
+/**
+ * Native codes of a connection that ended, by its peer or by its own teardown. A write still queued when its socket
+ * closes reports `ECANCELED`, and one started after that `ERR_STREAM_DESTROYED`.
+ */
+const PEER_ERRORS = new Set([
+  "ECONNRESET",
+  "ECONNABORTED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ECANCELED",
+  "ERR_STREAM_DESTROYED",
+]);
 
 /**
  * Recognize peer I/O failures without treating native capacity/infrastructure errors as input refusal.
  *
  * @param error Native socket error whose code is inspected.
- * @returns True for the explicit reset/abort/pipe/timeout codes treated as peer failures.
+ * @returns True for the explicit codes of an ended connection.
  */
 function isPeerError(error: Error): boolean {
   return PEER_ERRORS.has((error as NodeJS.ErrnoException).code ?? "");
 }
+
+/** Whether `error` is a write that failed because the connection ended, not because the answer could not be made. */
+function isPeerWriteFailure(error: unknown): boolean {
+  return error instanceof TransportError && error.cause instanceof Error && isPeerError(error.cause);
+}
+
 /**
  * Own one accepted connection from buffered input through response drain and close.
  *
@@ -267,11 +285,13 @@ function* processWitnessSocket(
           const sendAnswer = function*({ cues }: ReplyPacket): Operation<void> {
             const msgs = runtime.respondant.answer(cues, serviceHab);
             if (!msgs.length) return;
-            yield* writeCesrTcpSocket(socket, async function*(signal) {
+            const chunks = async function*(signal: AbortSignal) {
               for (const msg of msgs) {
                 yield* chunkBytes(msg, { signal, maxChunkBytes: 65536 });
               }
-            }, runtime.clock);
+            };
+            // Teardown aborts `signal` and closes the socket, so the write it cuts short is no failure of its own.
+            yield* writeCesrTcpSocket(socket, chunks, runtime.clock, { signal });
           };
           /**
            * Settle one frame and write its answer, or retain the one query that waits for missing state.
@@ -334,7 +354,13 @@ function* processWitnessSocket(
           }
           // Genuine RX EOF leaves TX available until every scoped reply has drained.
           yield* call(() =>
-            new Promise<void>((resolve, reject) => socket.end((error?: Error) => error ? reject(error) : resolve()))
+            new Promise<void>((resolve, reject) => {
+              socket.end((error?: Error) => {
+                if (!error) return resolve();
+                if (isPeerError(error)) peers.add(error);
+                reject(error);
+              });
+            })
           );
           yield* call(() => closed);
         } finally {
@@ -349,7 +375,7 @@ function* processWitnessSocket(
   } catch (error) {
     if (error instanceof UnsupportedTelReplayError) onRefusal("unsupported-replay");
     else if (error instanceof WireParseError) onRefusal("wire");
-    else if (peers.has(error)) onRefusal("peer");
+    else if (peers.has(error) || isPeerWriteFailure(error)) onRefusal("peer");
     else throw error;
   }
 }
