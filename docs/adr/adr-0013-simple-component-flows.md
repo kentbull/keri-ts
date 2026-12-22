@@ -48,6 +48,22 @@ client object identity never chooses failure semantics.
 A shared Deck is not broadcast. Define its consumer and routing; fan out only when
 actual consumers require it. Preserve demonstrated ordering without global ordering.
 
+### Facts, the fact router and its wiring table
+
+Background workers learn of committed state from typed facts. An owner of state sends a fact after its commit, the fact
+router is the one reader of those outputs, and a wiring table at composition (`factWiring`) copies each fact to the
+input Decks of the workers that depend on it.
+
+- A fact names one kind of state change and carries what identifies the changed item. No catch-all facts (`changed`,
+  `updated`, `tick`).
+- A row of the wiring table lists only workers whose pass reads that state. Each cell has a stated reason, kept as a
+  comment beside the table; a worker added "just in case" is a defect.
+- Publishers append only to their own output Deck, workers read only their own input Deck, and the wiring table is the
+  only place the two meet. No Deck has more than one reader.
+
+`runtime.cues` does not yet meet the last rule: several readers take from it. It is scheduled for removal, with each cue
+kind becoming a typed fact ([flow scheduling](../plans/runtime/FLOW_SCHEDULING_PLAN.md)).
+
 ## Decisions, contracts and commits
 
 State machines decide with plain domain data. Processing owners apply decisions,

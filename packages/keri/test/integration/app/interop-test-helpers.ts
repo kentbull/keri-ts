@@ -776,31 +776,15 @@ export function extractLastNonEmptyLine(output: string): string {
 
 /** Pause between readiness probes; hosts answer within tens of milliseconds once listening. */
 const HTTP_PROBE_INTERVAL_MS = 50;
+/**
+ * Limit of one readiness probe. Without it a listener that accepts and never answers, such as another host's CESR
+ * TCP port, holds the probe open for ever and the caller's deadline is never read.
+ */
+const HTTP_PROBE_TIMEOUT_MS = 5_000;
 
 /** Wait until one long-lived host reports healthy on `/health`. */
-export async function waitForHealth(
-  port: number,
-  timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  let lastError = "health check did not return 200";
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`http://127.0.0.1:${port}/health`);
-      try {
-        if (response.ok) {
-          return;
-        }
-        lastError = `health returned HTTP ${response.status}`;
-      } finally {
-        await response.body?.cancel().catch(() => undefined);
-      }
-    } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
-    }
-    await new Promise((resolve) => setTimeout(resolve, HTTP_PROBE_INTERVAL_MS));
-  }
-  throw new Error(lastError);
+export function waitForHealth(port: number, timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS): Promise<void> {
+  return waitForHttpOk(`http://127.0.0.1:${port}/health`, timeoutMs);
 }
 
 async function waitForHealthOrChildExit(
@@ -848,7 +832,7 @@ export async function waitForHttpOk(url: string, timeoutMs = DEFAULT_HEALTH_TIME
   let lastError = `HTTP probe did not return 2xx for ${url}`;
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal: AbortSignal.timeout(HTTP_PROBE_TIMEOUT_MS) });
       try {
         if (response.ok) {
           return;
@@ -1423,28 +1407,33 @@ export async function requireSuccess(
   return result;
 }
 
-/** Return one currently available localhost port for temporary test hosts. */
+/**
+ * Return one currently available port for temporary test hosts.
+ *
+ * KERIpy hosts listen on every address and Tufa hosts on loopback. macOS lets a loopback listener share a port with
+ * one on every address, so a port is free only when both can be bound.
+ */
 export function randomPort(excludedPorts = new Set<number>()): number {
   for (let attempt = 0; attempt < 100; attempt += 1) {
     const port = TEST_PORT_MIN + Math.floor(
       Math.random() * (TEST_PORT_MAX_EXCLUSIVE - TEST_PORT_MIN),
     );
-    if (excludedPorts.has(port)) {
-      continue;
-    }
-
-    let listener: Deno.Listener | undefined;
-    try {
-      listener = Deno.listen({ hostname: "127.0.0.1", port });
-      excludedPorts.add(port);
-      return port;
-    } catch {
-      continue;
-    } finally {
-      listener?.close();
-    }
+    if (excludedPorts.has(port)) continue;
+    if (!canListen("127.0.0.1", port) || !canListen("0.0.0.0", port)) continue;
+    excludedPorts.add(port);
+    return port;
   }
   throw new Error("Unable to allocate an available localhost port.");
+}
+
+/** Whether a listener can be opened on this address now; it is closed again at once. */
+function canListen(hostname: string, port: number): boolean {
+  try {
+    Deno.listen({ hostname, port }).close();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

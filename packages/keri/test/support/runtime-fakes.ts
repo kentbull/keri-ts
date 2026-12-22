@@ -51,6 +51,11 @@ export class ManualRuntimeClock implements RuntimeClock {
     }
   }
 
+  /** Number of timers that are armed and not yet fired. */
+  get pendingTimers(): number {
+    return this.timers.size;
+  }
+
   advance(ms: number): void {
     this.currentMs += Math.max(0, Math.floor(ms));
     this.flushDue();

@@ -153,7 +153,7 @@ export class RegistryEventer {
       }
       candidates.sort((a, b) => this.compareAnchors(a.said, b.said));
       for (const event of candidates) {
-        const result = this.processEvent(event.serder);
+        const result = this.settleEvent(event.serder, {});
         if (result.kind === "reject" || result.kind === "duplicate") {
           const removed = this.store.clearEscrows(this.regk, sn, event.said);
           if (removed && result.kind === "reject") {
@@ -231,6 +231,18 @@ export class RegistryEventer {
 
   /** Accept one parsed event, then advance ready successors without recursive replay. */
   processEvent(serder: SerderACDC, locators: RegistrySourceLocators = {}): RegistryEventDecision {
+    const decision = this.settleEvent(serder, locators);
+    if (decision.kind === "escrow") {
+      this.store.baser.facts.send({ kind: "escrowed", family: decision.reason, id: decision.event.said });
+    }
+    return decision;
+  }
+
+  /**
+   * Accept or retain one event, for an arrival and for an escrow retry alike. It does not say that the event is
+   * waiting: a retry that says so would wake the worker that retried it.
+   */
+  private settleEvent(serder: SerderACDC, locators: RegistrySourceLocators): RegistryEventDecision {
     const decision = this.processOne(serder, locators);
     if (decision.kind === "accept") this.processQueued();
     // The escrow row is committed; ask the issuer's KEL holders for what the anchor needs through the ordinary cue path.
@@ -255,7 +267,7 @@ export class RegistryEventer {
     if (previous) return previous;
     if (!this.store.baser.opened) throw new DatabaseNotOpenError("Registry acceptance requires an open backing store.");
     if (this.store.baser.readonly) throw new DatabaseOperationError("Cannot write readonly registry storage.");
-    return this.store.baser.transaction((): RegistryEventDecision => {
+    const decision = this.store.baser.transaction((): RegistryEventDecision => {
       const prior = this.acceptedAt(event.regid, Number(event.sn) - 1);
       if (prior && prior.said !== event.prior) return { kind: "reject", reason: "prior" };
       const previous = this.acceptedEvent(event);
@@ -273,6 +285,13 @@ export class RegistryEventer {
       this.commit(event);
       return { kind: "accept", event };
     });
+    if (decision.kind === "accept") this.sendRegistry(decision.event.regid);
+    return decision;
+  }
+
+  /** Say that a registry event was accepted. */
+  private sendRegistry(regk: string): void {
+    this.store.baser.facts.send({ kind: "registry", regk });
   }
 
   /** Validate, anchor and accept one inception, or retain its body in anchor escrow. */
@@ -302,6 +321,7 @@ export class RegistryEventer {
       return { kind: "accept", event };
     });
     if (decision.kind !== "reject") this.regk = event.regid;
+    if (decision.kind === "accept") this.sendRegistry(event.regid);
     return decision;
   }
 

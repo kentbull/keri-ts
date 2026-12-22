@@ -1,0 +1,65 @@
+# Flow scheduling plan
+
+Tracked in [#1144](https://github.com/kentbull/keri-ts/issues/1144). Each runtime loop should sleep on the thing it
+waits for, so an idle runtime costs close to nothing.
+
+## The one rule
+
+Every background worker is a component with one input Deck of packets, wired at composition:
+
+1. sleep until the Deck holds a packet, or until the earliest deadline the worker holds;
+2. take the packets, run one pass that reads the store again;
+3. wait one tock on a real timer;
+4. append to its own Deck if the pass made progress that may unblock more work.
+
+A packet says what happened; the store stays the source of truth. No worker waits on a store write counter.
+
+## Supporting rules
+
+- A packet that arrives during a pass stays on the Deck, so nothing is lost.
+- Facts are published where state is committed, on a change only, never for a row that is still waiting. One fact
+  router is the only reader of the store objects' fact ports and copies each fact to the workers that depend on it; the
+  table at composition is the list of who depends on what.
+- Composition sends `started` to every worker, so rows left in the store get one pass.
+- No periodic sweep. One process owns an agent keystore; a second writer is not supported. A missing packet is a bug
+  that tests must catch.
+- Work that cannot be done now is parked by the worker that owns it. A clock appears only as that item's own retry or
+  expiry time, and every retry has a stored due time.
+- `Manager.hold` sends `signerHeld`; receivers look at parked work again on it and on every `kel` fact.
+- A worker takes its packets before clearing its Deck when it uses their contents.
+- A retry never goes through the public arrival method, or it would feed itself.
+- A pass that changes nothing writes nothing.
+
+## PR 1: queue and store workers (this change)
+
+Cue routing, Poster delivery, the query sender, KEL/reply/TEL/credential/exchange escrows, OOBI resolution,
+authentication, delegation, group counseling, TEL publication and KRAM pruning run on packets and due times.
+
+No new expiry was added to KEL event escrows, TEL or v2 registry escrows, delegation, multisig or well-known OOBI
+rows; those deadlines are PR 3a.
+
+## PR 2: mailbox poller, KEL publisher, operation owners
+
+Each fact a sweep used to rediscover becomes a packet, and the sweeps go. The owners stay one worker running its five
+steps in order. Deadlines and forgotten entries that the owners hold today are applied before their signer checks.
+
+## PR 2c: cues become typed facts
+
+`runtime.cues` still has several readers (the cue worker, HTTP and witness ingress drains and command noticers) and is
+scheduled for removal. Every cue kind becomes a typed fact on its publisher's output Deck, routed by the wiring table to
+the worker that acts on it, and ingress gets its response through a reply Deck carried with the request.
+
+## PR 3a: waiting-work policy
+
+Network attempt deadlines, KEL escrow expiry, limits counted in passes become time, deadlines for human-paced work,
+and a decision record.
+
+## PR 3b: result waits
+
+Waits on a result take a required deadline. A wait on stored state nobody requested sends a typed need to one result
+watcher wired from the fact router.
+
+## PR 4: remove the tock API
+
+Remove `doEvery`, the pacing options and the tock constants from the public API, amend ADR-0013 and the guides, and
+release as 2.3.0.

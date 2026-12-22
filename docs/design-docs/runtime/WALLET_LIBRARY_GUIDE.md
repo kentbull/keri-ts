@@ -341,27 +341,36 @@ that holds both the requester and the responder of one Grant; that is the same r
 
 ### Pacing
 
-Background loops are fixed-tock doers (`doEvery` in `app/runtime/doing.ts`): a pass, then a wait of one tock on the
-runtime clock, as a HIO `Doer` re-runs every `tock`. Nothing wakes a loop early, and work that arrives between tocks is
-seen on the next one (`OwnerWake` and `operations.wake` do not exist). A `DoerPacing` is `{ tockMs, sweepTocks, idleTocks? }`: a loop that has a full sweep does it on tock 0 and every `sweepTocks`, and does lighter work on the tocks
-between.
+A background loop is one of two kinds (`app/runtime/doing.ts`). A worker that sleeps on packets wakes when its input
+Deck holds one or at the earliest retry or expiry time it holds, runs one pass, then waits at least one tock on the
+runtime clock. The other loops are fixed-tock doers (`doEvery`) that run every tock. `OwnerWake` and `operations.wake`
+do not exist. A `DoerPacing` is `{ tockMs, sweepTocks }`: a fixed-tock loop with a full sweep does it on tock 0 and
+every `sweepTocks`, and does lighter work on the tocks between.
 
-| Loop                                                                                                 | Tock                          | Sweep                 | Runtime option    |
-| ---------------------------------------------------------------------------------------------------- | ----------------------------- | --------------------- | ----------------- |
-| Operation owners (and the root replicator's rotation check)                                          | 50 ms (`OWNER_TOCK_MS`)       | 1200 tocks (a minute) | `ownerPacing`     |
-| `KelPublisher`                                                                                       | 250 ms                        | 240 tocks (a minute)  | `publisherPacing` |
-| Cue routing, OOBI resolution, authentication, signals, TEL publication, delegation, group counseling | 31.25 ms (`PROTOCOL_TOCK_MS`) | 1920 tocks (a minute) | `protocolPacing`  |
-| Delivery workers (`Poster.deliverDo`, the query sender) and the escrow loop                          | 31.25 ms                      | none                  | `protocolPacing`  |
-| Mailbox poller worker selection                                                                      | 31.25 ms                      | 1920 tocks            | `pollerPacing`    |
+| Loop                                                                                | Wakes on                | Sweep                 | Runtime option    |
+| ----------------------------------------------------------------------------------- | ----------------------- | --------------------- | ----------------- |
+| Cue routing, escrows, OOBI, authentication, delegation, counseling, TEL publication | packets and due times   | none                  | `protocolPacing`  |
+| Delivery workers (`Poster.deliverDo`, the query sender) and KRAM pruning            | packets and due times   | none                  | `protocolPacing`  |
+| Operation owners (and the root replicator's rotation check)                         | 50 ms (`OWNER_TOCK_MS`) | 1200 tocks (a minute) | `ownerPacing`     |
+| `KelPublisher`                                                                      | 250 ms                  | 240 tocks (a minute)  | `publisherPacing` |
+| Signal expiry                                                                       | 1 s                     | none                  | `protocolPacing`  |
+| Mailbox poller worker selection                                                     | 31.25 ms                | 1920 tocks            | `pollerPacing`    |
 
 A host that must be gentler (a browser wallet in a background tab, a mobile wallet on battery) passes longer
-`DoerPacing` values; a test passes small ones. `protocolPacing.tockMs` governs the escrow loop, the delivery workers
-and every other protocol-facing loop. A loop whose work lives in store rows runs on tock 0, on the tock after this
-handle wrote the store (`Dber.writeActivity`, an in-process counter that touches no store), when it holds work in
-memory, and every `idleTocks` tocks (default `PROTOCOL_IDLE_TOCKS`, 32, one second at the default tock) for what only
-time releases or another process wrote: the escrow loop, OOBI resolution, authentication, delegation and group
-counseling. A delivery worker looks only at its in-memory queue. So an idle runtime reads no store between sweeps and a
-row written by this process is seen on the next tock. A queued message waits at most one tock before delivery starts.
+`DoerPacing` values; a test passes small ones. `protocolPacing.tockMs` is the rest after each pass of a packet worker.
+
+A packet worker with nothing waiting reads no store and arms no timer. `runAgentRuntime` connects the fact ports of the
+store objects (`Baser.facts`, `Manager.facts`, `Reger.facts`, the registry store's `facts`) to one fact router and
+sends `started` to each store worker, which gives it one look at rows already stored. A port takes one reader, so run
+one `runAgentRuntime` per store at a time. After a write that bypasses the protocol processors, the writer sends the
+matching fact (`db.pinSchema` does this for schemas). A second process writing the same keystore is not supported: its
+writes are never noticed. An embedder that runs `cueDo` itself must also route `kel` and `signerHeld` facts to it
+(`CueSignablePort`), or a cue parked for an unheld signer is dropped after an hour.
+
+Time-driven behavior: an unsignable receipt or reply cue waits 1 hour and an unsendable query 5 minutes; a reply or
+TEL query that found no signer key state is asked again after 8 s, doubling to 60 s, on a later escrow pass; a relay
+OOBI is retried every second; TEL publication and delegation sends back off from 1 s to 60 s; the delegator anchor
+query repeats every 8 s. Signals expire on a one-second tock.
 The mailbox poller no longer walks every identifier each turn: it re-selects workers on tock 0 and every sweep, when the
 topics or the number of identifiers change, and for identifiers given to `MailboxPoller.prompt`; an accepted
 `/end/role` reply puts an `endRoleSaved` cue on the runtime's cue deck, and the cue pass prompts the KEL publisher and the

@@ -132,6 +132,9 @@ export function signal<T extends SignalAttrs = SignalAttrs>(
   });
 }
 
+/** Milliseconds between passes that expire old signals. */
+const SIGNAL_TOCK_MS = 1000;
+
 /** Transient reload hints with KERIpy-style collapse keys and expiry. */
 export class Signaler {
   static readonly SignalTimeoutMs = 10 * 60 * 1000;
@@ -185,9 +188,11 @@ export class Signaler {
   }
 
   *signalDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
+    // Only time releases work here: signals expire after ten minutes. A slower host tock is still honored.
+    const tockMs = Math.max(pacing.tockMs, SIGNAL_TOCK_MS);
     return yield* doEvery(
       clock,
-      pacing.tockMs,
+      tockMs,
       function*(this: Signaler) {
         this.processOnce();
       }.bind(this),

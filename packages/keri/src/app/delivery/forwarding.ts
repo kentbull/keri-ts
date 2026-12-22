@@ -457,13 +457,16 @@ export class Poster {
   }
 
   /**
-   * Run queued delivery independently of query response intake and producer lifetimes, as a fixed-tock doer:
-   * a pass only when something is queued (an emptiness check, no store read), then one tock. A message queued
-   * between tocks waits at most `tockMs` before its delivery starts.
+   * Deliver queued messages until halted.
+   *
+   * - sleeps while nothing is queued, and starts as soon as a message is
+   * - waits at least `tockMs` between passes
+   * - does not return after `close()`; the host halts it
    */
-  *deliverDo(tockMs: number = PROTOCOL_TOCK_MS): Operation<void> {
-    while (!this.closed) {
-      if (!this.evts.empty) yield* this.process();
+  *deliverDo(tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
+    while (true) {
+      yield* this.evts.nonEmpty();
+      yield* this.process();
       yield* waitOnClock(this.clock, tockMs);
     }
   }

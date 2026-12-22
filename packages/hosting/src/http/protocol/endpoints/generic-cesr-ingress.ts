@@ -266,8 +266,13 @@ function* ingest(
           const { decision, mailboxQueryAuthorized } = yield* runtime.protocol.dispatch(frame, {
             local: route.kind === "witnessLocalIngress",
             mailboxAid: route.kind === "witnessLocalIngress" ? hosted.endpoint?.eid : route.mailboxAid,
-            escrows: true,
           });
+          const drain = () =>
+            route.kind === "witnessLocalIngress"
+              ? drainWitnessCues(runtime, route.witnessHab, runtime.cues)
+              : drainRuntimeCues(runtime, context.policy.serviceHab, runtime.cues);
+          // Before anything can suspend: the cue worker reads the same Deck and would take this input's cues.
+          yield* drain();
           if (decision?.kind === "drop" && isKramLateReason(decision.reason)) late = decision.reason;
           // Each frame of a request body is its own arrival; a `/fwd` child enters through the reactor, never here.
           if (route.kind === "runtimeIngress" && route.mailboxAid) {
@@ -282,11 +287,8 @@ function* ingest(
               && decision?.kind !== "missing"
               && (!query.mailbox || mailboxQueryAuthorized);
           }
-          if (route.kind === "witnessLocalIngress") {
-            yield* drainWitnessCues(runtime, route.witnessHab, runtime.cues);
-          } else {
-            yield* drainRuntimeCues(runtime, context.policy.serviceHab, runtime.cues);
-          }
+          yield* runtime.protocol.processEscrowsOnce();
+          yield* drain();
         });
       }
     } finally {

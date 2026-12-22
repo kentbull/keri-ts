@@ -184,7 +184,10 @@ export class RegistryStore {
       if (!bytesEqual(old, raw)) {
         throw new ValidationError("A different public opening is already retained for this event.");
       }
-    } else if (!this.baser.openings.put(event.said!, raw)) {
+    } else if (this.baser.openings.put(event.said!, raw)) {
+      // The event may be an old duplicate, yet Grants and root copies wait on its opening.
+      this.baser.facts.send({ kind: "registry", regk: event.regid! });
+    } else {
       const retained = this.opening(event.said!);
       if (!retained || !bytesEqual(retained, raw)) {
         throw new ValidationError("A different public opening is already retained for this event.");

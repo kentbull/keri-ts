@@ -1,8 +1,11 @@
 /** Finite introduction/authentication composition shared by environment creation and inception. */
-import { type Operation, scoped, spawn } from "effection";
+import { ensure, type Operation, scoped, spawn } from "effection";
+import { Deck } from "../../core/deck.ts";
+import type { Fact } from "../../core/packets.ts";
 import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { createProtocolProcessor } from "../protocol/protocol-processing.ts";
+import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "../runtime/fact-router.ts";
 import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Authenticator, hasWellKnownAuth } from "./authenticating.ts";
@@ -61,14 +64,27 @@ export function resolveBootstrap(
     const oobiery = new Oobiery(hby, protocol, protocol.rvy, http, protocol.cues);
     oobiery.registerReplyRoutes();
     const authenticator = new Authenticator(hby, http);
+    const escrows = protocol.work, oobis = oobiery.work, auth = authenticator.work;
+    // Both waits, on the controller's key state and on evidence arriving in separate responses, are packets.
+    const wiring: FactWiring = {
+      kel: [escrows, oobis, auth],
+      receipt: [escrows],
+      location: [oobis],
+      endRole: [oobis],
+      escrowed: [escrows],
+      oobi: [oobis, auth],
+      habitat: [escrows, oobis],
+      signerHeld: [escrows, oobis],
+    };
+    const ports = [hby.db.facts, hby.mgr.facts];
+    const facts = new Deck<Fact>();
+    connectFacts(ports, facts);
+    yield* ensure(() => disconnectFacts(ports));
+    for (const input of [escrows, oobis, auth]) input.append({ kind: "started" });
+    yield* spawn(() => factRouterDo(facts, wiring));
     yield* spawn(() => oobiery.oobiDo());
     yield* spawn(() => authenticator.authDo());
-    yield* spawn(function*() {
-      while (true) {
-        protocol.processKelReplyEscrowsOnce();
-        yield* runtimeTurn();
-      }
-    });
+    yield* spawn(() => protocol.kelReplyEscrowDo());
     const deadline = performance.now() + timeoutMs;
     while (true) {
       collectPendingUrls(hby.db, selected);

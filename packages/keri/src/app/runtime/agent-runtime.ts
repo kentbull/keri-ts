@@ -1,5 +1,5 @@
 import { WireParseError } from "cesr-ts";
-import { call, type Operation, resource, spawn, suspend } from "npm:effection@^3.6.0";
+import { call, ensure, type Operation, resource, spawn, suspend } from "npm:effection@^3.6.0";
 import type { AcdcWalkPolicy } from "../../acdc/chaining.ts";
 import { RegistryObserver } from "../../acdc/observing.ts";
 import { createRegery as createAcdcRegery, type Regery as AcdcRegery } from "../../acdc/registraring.ts";
@@ -17,6 +17,7 @@ import {
   REPLAY_MAILBOX_TOPIC,
   REPLY_MAILBOX_TOPIC,
 } from "../../core/mailbox/mailbox-topics.ts";
+import type { Fact, FactPort, WorkPacket } from "../../core/packets.ts";
 import { Revery } from "../../core/routing.ts";
 import { openOwner } from "../../db/core/store-owner.ts";
 import { Mailboxer } from "../../db/mailbox/mailboxing.ts";
@@ -27,7 +28,7 @@ import { Tevery } from "../../vdr/eventing.ts";
 import { Authenticator } from "../bootstrap/authenticating.ts";
 import { loadOobiHandlers, Oobiery, type OobiJob, oobiTerminalState } from "../bootstrap/oobiery.ts";
 import type { RootReplicator } from "../credentials/root-replicator.ts";
-import { publishPendingTel } from "../credentials/tel-publishing.ts";
+import { telPublicationDo } from "../credentials/tel-publishing.ts";
 import { Poster } from "../delivery/forwarding.ts";
 import { type Relay, relayEndpoint, relayOnlyHttpClient } from "../delivery/relaying.ts";
 import { ReplyStreams } from "../delivery/reply-streams.ts";
@@ -59,9 +60,11 @@ import { QueryReplies } from "../queries/query-replies.ts";
 import { WitnessInquisitor } from "../queries/witness-inquisitor.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor } from "../witness/receipting.ts";
-import { cueDo } from "./cue-runtime.ts";
-import { type DoerPacing, doEvery, doEveryOnWrite, PROTOCOL_PACING } from "./doing.ts";
+import { cueDo, CueSignablePort, ParkedCues } from "./cue-runtime.ts";
+import { type DoerPacing, doEvery, PROTOCOL_PACING } from "./doing.ts";
+import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "./fact-router.ts";
 import { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
+import { kramPruneDo } from "./kram-pruner.ts";
 import {
   composeOwners,
   operationOwnersDo,
@@ -107,8 +110,12 @@ export interface AgentRuntime {
   notifier: Notifier | null;
   /** Transient notice hints; only a runtime-created instance is closed here. */
   signaler: Signaler | null;
+  /** Input of the KRAM pruning worker. */
+  readonly kramWork: Deck<WorkPacket>;
   /** Ordinary protocol facts, consumed by the composed cue workers. */
   cues: Deck<AgentCue>;
+  /** Cues whose habitat cannot sign yet; the cue router holds them until a signer is held. */
+  readonly parkedCues: ParkedCues;
   /** Where the cue worker publishes `kramRefused` cues: the injected operation sink, else the Signaler's; null with neither. */
   readonly changes: ChangeSink | null;
   /** Demand-driven input lifetime; protocol decisions stay with ProtocolProcessor. */
@@ -444,6 +451,7 @@ export function* createAgentRuntime(
     replies,
     ipex ?? undefined,
     options.relaying === true,
+    now,
   );
   const reactor = new Reactor(protocol);
   loadChallengeHandlers(hby.db, exc);
@@ -581,6 +589,8 @@ export function* createAgentRuntime(
     notifier,
     signaler,
     cues,
+    parkedCues: new ParkedCues(),
+    kramWork: new Deck<WorkPacket>(),
     changes: changes ?? null,
     reactor,
     protocol,
@@ -935,16 +945,88 @@ export function* runAgentRuntimeUntil(
 export { runtimeTurn } from "./runtime-turn.ts";
 
 /**
+ * Who depends on what: the one list of the facts each sleeping worker of `runtime` receives.
+ *
+ * A worker also gets what a local component asks of it directly on its own Deck.
+ */
+export function factWiring(runtime: AgentRuntime): FactWiring {
+  const escrows = runtime.protocol.work, oobis = runtime.oobiery.work, auth = runtime.authenticator.work;
+  const delegation = runtime.delegating.work, multisig = runtime.counselor.work, query = runtime.querying.work;
+  const tel = runtime.vdr ? [runtime.vdr.publication.work] : [];
+  const cues = new CueSignablePort(runtime.cues);
+  return {
+    // escrows: events, replies, queries, receipts and anchors waiting on key state. oobis: a relay job answers once
+    // the key state is known, and its asker may become able to sign. auth: a well-known job waits for the key state.
+    // delegation: the delegator's approving event and late witness receipts. multisig: group and member key state.
+    // tel: a publication waits for its anchor. cues: a parked cue's habitat may be able to sign. query: the attester
+    // and its witnesses come from key state.
+    kel: [escrows, oobis, auth, delegation, multisig, ...tel, cues, query],
+    // escrows: full witnessing releases anchors, query replies and exchanges. delegation, multisig, tel: each waits
+    // for its event to be fully witnessed.
+    receipt: [escrows, delegation, multisig, ...tel],
+    // oobis: the relay endpoint's address. delegation: the anchor query needs a witness URL. query: the destination.
+    location: [oobis, delegation, query],
+    // oobis: whether the relay is authorized. query: the attesters and the relay.
+    endRole: [oobis, query],
+    // escrows: a pending exchange reads its prior and responses.
+    exn: [escrows],
+    // escrows: TEL events, credentials and Grants waiting on registry state. tel: it publishes what the registry holds.
+    registry: [escrows, ...tel],
+    // escrows: a credential waiting on a chained one.
+    credential: [escrows],
+    // escrows: credentials and exchanges waiting on their schema.
+    schema: [escrows],
+    // escrows: a newly stored row may already be releasable, and it has an expiry to learn.
+    escrowed: [escrows],
+    // oobis: rows to resolve, and the end of a child job. auth: well-known rows to authenticate.
+    oobi: [oobis, auth],
+    // escrows: misfits and Grants wait on a local habitat. oobis, query: a habitat to sign with. delegation: the
+    // delegate's habitat. multisig: the group's members. tel: the issuer's habitat.
+    habitat: [escrows, oobis, delegation, multisig, ...tel, query],
+    // Each has work parked until it can sign.
+    signerHeld: [escrows, oobis, delegation, multisig, cues, query],
+    // multisig: a group event waits for its delegation to finish.
+    delegated: [multisig],
+    // The pruner: a staged message sets its next expiry.
+    staged: [runtime.kramWork],
+  };
+}
+
+/** The store objects whose committed facts this runtime routes. */
+function factPorts(runtime: AgentRuntime): FactPort[] {
+  const ports = [runtime.hby.db.facts, runtime.hby.mgr.facts];
+  if (runtime.vdr) ports.push(runtime.vdr.reger.facts);
+  const registry = runtime.protocol.registry;
+  if (registry) ports.push(registry.store.baser.facts);
+  return ports;
+}
+
+/** The inputs of the workers that act on stored rows, which need one look when the runtime starts. */
+function startedInputs(runtime: AgentRuntime): Deck<WorkPacket>[] {
+  const inputs = [
+    runtime.protocol.work,
+    runtime.oobiery.work,
+    runtime.authenticator.work,
+    runtime.delegating.work,
+    runtime.counselor.work,
+    runtime.kramWork,
+  ];
+  if (runtime.vdr) inputs.push(runtime.vdr.publication.work);
+  return inputs;
+}
+
+/**
  * Start the independently progressing runtime workers and suspend until halted.
  * Compose query delivery, Poster delivery, cue routing,
  * ProtocolProcessor escrows, OOBI/authentication, optional notice/mailbox workers,
  * delegation and ordinary query sending. The finalizer halts children in reverse
  * order; store ownership remains with the composition scope.
  *
- * Each loop is a plain spawned fixed-tock doer. A loop that signs for a local habitat reads `Hab.canSign()` on its
- * tock and skips a habitat that cannot sign yet (a store opened without its signer); a later `Manager.hold` lets
- * that habitat act on the next tock. A `SignerNotHeldError` that still escapes a loop is a fault: the loop ends
- * and the failure ends this operation.
+ * Each store worker sleeps on its own input Deck. Committed changes reach it as packets through the fact router, and
+ * `started`, sent here, gives it one look at rows already stored; see `doing.ts`. A habitat whose signer is not held
+ * is skipped by what it would sign, and `Manager.hold` sends the packet that lets it act.
+ *
+ * One `runAgentRuntime` at a time per store: the fact ports take one reader.
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
  * @param options Optional default query/cue signer, remote pollMailbox switch
@@ -961,34 +1043,42 @@ export function* runAgentRuntime(
   } = {},
 ): Operation<void> {
   runtime.querying.configure({ hab: options.hab });
-  const pacing = runtime.protocolPacing;
-  const telReceiptor = runtime.vdr ? new Receiptor(runtime.hby, runtime.protocol, runtime.http, runtime.clock) : null;
+  const tockMs = runtime.protocolPacing.tockMs;
+  const kramer = runtime.protocol.kvy.kramer;
+  const ports = factPorts(runtime);
+  const facts = new Deck<Fact>();
+  // Connected before any worker starts; what was committed before now is covered by `started`.
+  connectFacts(ports, facts);
+  // Registered before any worker is spawned, so a worker that fails at startup releases the ports too. It runs after
+  // the workers have halted.
+  yield* ensure(() => disconnectFacts(ports));
+  for (const input of startedInputs(runtime)) input.append({ kind: "started" });
   const tasks = [
-    yield* spawn(() => runtime.querying.deliverDo(pacing.tockMs)),
-    yield* spawn(() => runtime.postman.deliverDo(pacing.tockMs)),
-    ...(runtime.vdr && telReceiptor
+    yield* spawn(() => factRouterDo(facts, factWiring(runtime))),
+    yield* spawn(() => runtime.querying.deliverDo(tockMs)),
+    yield* spawn(() => runtime.postman.deliverDo(tockMs)),
+    ...(runtime.vdr
       ? [
         yield* spawn(() =>
-          doEveryOnWrite(
+          telPublicationDo(
+            runtime.hby,
+            runtime.vdr!.publication,
+            new Receiptor(runtime.hby, runtime.protocol, runtime.http, runtime.clock),
+            runtime.http,
             runtime.clock,
-            pacing,
-            {
-              get writeActivity() {
-                return runtime.hby.db.writeActivity + runtime.vdr!.publication.reger.writeActivity;
-              },
-            },
-            () => publishPendingTel(runtime.hby, runtime.vdr!.publication, telReceiptor, runtime.http, runtime.clock),
+            tockMs,
           )
         ),
       ]
       : []),
-    yield* spawn(() => cueDo(runtime, options, pacing)),
-    yield* spawn(() => runtime.protocol.escrowDo(runtime.clock, pacing)),
-    yield* spawn(() => runtime.oobiery.oobiDo(runtime.clock, pacing)),
-    yield* spawn(() => runtime.authenticator.authDo(runtime.clock, pacing)),
+    yield* spawn(() => cueDo(runtime, options, runtime.protocolPacing)),
+    yield* spawn(() => runtime.protocol.escrowDo(runtime.clock, tockMs)),
+    yield* spawn(() => runtime.oobiery.oobiDo(runtime.clock, tockMs)),
+    yield* spawn(() => runtime.authenticator.authDo(runtime.clock, tockMs)),
+    ...(kramer ? [yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock, tockMs))] : []),
     ...(runtime.signaler
       ? [
-        yield* spawn(() => runtime.signaler!.signalDo(runtime.clock, pacing)),
+        yield* spawn(() => runtime.signaler!.signalDo(runtime.clock, runtime.protocolPacing)),
       ]
       : []),
     ...(options.pollMailbox ?? true
@@ -998,18 +1088,8 @@ export function* runAgentRuntime(
         }),
       ]
       : []),
-    yield* spawn(() =>
-      doEveryOnWrite(runtime.clock, pacing, runtime.hby.db, () => runtime.delegating.processAllOnce())
-    ),
-    yield* spawn(() =>
-      doEveryOnWrite(
-        runtime.clock,
-        pacing,
-        runtime.hby.db,
-        () => runtime.counselor.processOnce(),
-        () => runtime.counselor.holdsForwards,
-      )
-    ),
+    yield* spawn(() => runtime.delegating.delegateDo(tockMs)),
+    yield* spawn(() => runtime.counselor.counselDo(runtime.clock, tockMs)),
     yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock, runtime.publisherPacing)),
     ...(runtime.operations && runtime.ipex
       ? [

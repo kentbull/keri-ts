@@ -25,6 +25,7 @@ import {
 } from "cesr-ts";
 import type { AgentCue } from "../core/cues.ts";
 import { Deck } from "../core/deck.ts";
+import { earliest } from "../core/due.ts";
 import { DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import type { QueryEnvelope } from "../core/kel/eventing.ts";
 import { acceptEscrow, dropEscrow, keepEscrow } from "../core/kel/kever-decisions.ts";
@@ -49,7 +50,7 @@ import type { Baser } from "../db/basing.ts";
 import { dgKey } from "../db/core/keys.ts";
 import type { BrokerProcessReplyArgs } from "../db/escrowing.ts";
 import type { Reger } from "../db/reger.ts";
-import { encodeDateTimeToDater, makeNowIso8601 } from "../time/mod.ts";
+import { encodeDateTimeToDater, makeNowIso8601, timestampFromMicros } from "../time/mod.ts";
 import { backerThreshold, resolveBackerState } from "./backer-state.ts";
 import { credentialRecord } from "./credential-tsn-record.ts";
 import { qualifiedPrefix, registryRecord } from "./registry-tsn-record.ts";
@@ -847,15 +848,29 @@ export class Tever {
   ): void {
     const pre = okPre(serder);
     const said = okSaid(serder);
+    this.retainEvidence(dgKey(pre, said), serder, seqner, saider, bigers);
     const key = dgKey(pre, said);
-    if (seqner && saider) {
+    if (!sameMembers(this.reger.baks.get(key), baks)) {
+      this.reger.baks.rem(key);
+      this.reger.baks.put(key, [...baks]);
+    }
+    if (!this.reger.twes.getOn(pre, okSn(serder)).includes(said)) this.reger.twes.put(pre, okSn(serder), said);
+  }
+
+  /** Write the evidence an escrow retains; rows that already hold it are left, so a retry writes nothing. */
+  private retainEvidence(
+    key: Uint8Array,
+    serder: SerderKERI,
+    seqner: NumberPrimitive | null | undefined,
+    saider: Diger | null | undefined,
+    bigers: readonly Siger[],
+  ): void {
+    if (seqner && saider && this.reger.ancs.get(key) === null) {
       this.reger.ancs.put(key, [seqner, new Diger({ qb64: saider.qb64 })]);
     }
-    this.reger.tibs.pin(key, [...bigers]);
-    this.reger.baks.rem(key);
-    this.reger.baks.put(key, [...baks]);
-    this.reger.tvts.put(key, serder.raw);
-    this.reger.twes.put(pre, okSn(serder), said);
+    const held = this.reger.tibs.get(key).map((biger) => biger.qb64);
+    if (!sameMembers(held, bigers.map((biger) => biger.qb64))) this.reger.tibs.pin(key, [...bigers]);
+    if (this.reger.tvts.get(key) === null) this.reger.tvts.put(key, serder.raw);
   }
 
   /**
@@ -907,15 +922,12 @@ export class Tever {
     const pre = okPre(serder);
     const said = okSaid(serder);
     const key = dgKey(pre, said);
-    if (seqner && saider) {
-      this.reger.ancs.put(key, [seqner, new Diger({ qb64: saider.qb64 })]);
-    }
-    this.reger.tibs.pin(key, [...bigers]);
-    if (baks.length > 0) {
+    this.retainEvidence(key, serder, seqner, saider, bigers);
+    if (baks.length > 0 && !sameMembers(this.reger.baks.get(key), baks)) {
       this.reger.baks.rem(key);
       this.reger.baks.put(key, [...baks]);
     }
-    this.reger.tvts.put(key, serder.raw);
+    if (this.reger.taes.getOn(pre, okSn(serder)).includes(said)) return false;
     return this.reger.taes.put(pre, okSn(serder), said);
   }
 
@@ -945,6 +957,13 @@ export class Tever {
     this.reger.tvts.put(key, args.serder.raw);
     this.reger.tels.putOn(args.pre, args.sn, new Diger({ qb64: said }));
   }
+}
+
+/** Whether two insertion-unordered sets of qualified strings hold the same members. */
+function sameMembers(held: readonly string[], wanted: readonly string[]): boolean {
+  const members = new Set(wanted);
+  if (held.length !== members.size) return false;
+  return held.every((member) => members.has(member));
 }
 
 /** Missing dependencies for registry and credential transaction-state notices. */
@@ -1007,8 +1026,25 @@ export class Tevery {
     }
   }
 
-  /** Decide and persist under one owned writer, then publish accepted cache state and cues. */
+  /** Process one arriving TEL event, and say so when it has to wait in an escrow. */
   processEvent(args: TelProcessEventArgs): TelProcessDecision {
+    const decision = this.settleEvent(args);
+    if (decision.kind === "escrow") this.sendEscrowed(decision);
+    return decision;
+  }
+
+  /** Say that a TEL event is waiting in an escrow. */
+  private sendEscrowed(decision: Extract<TelProcessDecision, { kind: "escrow" }>): void {
+    this.reger.facts.send({ kind: "escrowed", family: decision.escrow, id: decision.said });
+  }
+
+  /**
+   * Decide and persist under one owned writer, then publish accepted cache state and cues.
+   *
+   * Arrivals and escrow retries both come through here. It does not say that an event is waiting: a retry that
+   * says so for a row that stayed put would wake the worker that retried it.
+   */
+  private settleEvent(args: TelProcessEventArgs): TelProcessDecision {
     if (this.reger.inWriteTransaction) {
       throw new Error("Tevery must own the TEL transaction; process events outside caller-owned writers");
     }
@@ -1091,6 +1127,7 @@ export class Tevery {
       return reject(error instanceof Error ? error.message : String(error), args.serder);
     }
     if (accepted) this.tevers.set(accepted.regk, accepted);
+    if (decision.kind === "accept") this.reger.facts.send({ kind: "registry", regk: decision.regk });
     if (decision.kind === "escrow" && decision.query) {
       // The event is now escrowed; ask the issuer's KEL holders for what its anchor needs through the ordinary cue path.
       const { pre, fn, s } = decision.query;
@@ -1242,7 +1279,7 @@ export class Tevery {
       if (added !== isNew) throw new Error("Registry escrow membership changed before publication");
       // Broker now owns copied pending proof; retain prior accepted BADA evidence in Baser.
       disposeIncoming();
-      if (queryCues.length) rvy.cues.extend(queryCues);
+      rvy.ask(diger.qb64, queryCues);
       if (cues.length) rvy.cues.extend(cues);
       return {
         kind: "unverified",
@@ -1278,7 +1315,7 @@ export class Tevery {
     if (proof.kind !== "accept") {
       if (proof.reason === "proofPending") return escrow("registry-mae", false, proof);
       rvy.writeReply(proof);
-      if (queryCues.length) rvy.cues.extend(queryCues);
+      rvy.ask(diger.qb64, queryCues);
       return reject("Unverified registry state attester.");
     }
     const accepted = this.reger.tels.getOn(regk, sn);
@@ -1300,7 +1337,7 @@ export class Tevery {
     rvy.writeReply(proof);
     this.reger.txnsb.updateReply(aid, serder, diger, dater);
     if (previous?.qb64 !== diger.qb64) rvy.removeReply(previous);
-    if (queryCues.length) rvy.cues.extend(queryCues);
+    rvy.ask(diger.qb64, queryCues);
     if (cues.length) rvy.cues.extend(cues);
     return acceptReplyDecision();
   }
@@ -1358,7 +1395,7 @@ export class Tevery {
       });
       if (added !== isNew) throw new Error("Credential escrow membership changed before publication");
       disposeIncoming();
-      if (queryCues.length) rvy.cues.extend(queryCues);
+      rvy.ask(diger.qb64, queryCues);
       if (cues.length) rvy.cues.extend(cues);
       return {
         kind: "unverified",
@@ -1405,7 +1442,7 @@ export class Tevery {
     if (proof.kind !== "accept") {
       if (proof.reason === "proofPending") return escrow("credential-mae", false, proof);
       rvy.writeReply(proof);
-      if (queryCues.length) rvy.cues.extend(queryCues);
+      rvy.ask(diger.qb64, queryCues);
       return reject("Unverified credential state attester.");
     }
     const accepted = this.reger.tels.getOn(vci, sn);
@@ -1430,7 +1467,7 @@ export class Tevery {
     rvy.writeReply(proof);
     this.reger.txnsb.updateReply(aid, serder, diger, dater);
     if (previous?.qb64 !== diger.qb64) rvy.removeReply(previous);
-    if (queryCues.length) rvy.cues.extend(queryCues);
+    rvy.ask(diger.qb64, queryCues);
     if (cues.length) rvy.cues.extend(cues);
     return acceptReplyDecision();
   }
@@ -1440,12 +1477,26 @@ export class Tevery {
    * Pages bound materialization; new rows beyond the captured horizon wait for a
    * later sweep. The synchronous turn can outlast an asynchronous caller deadline.
    */
-  processEscrows(): void {
+  processEscrows(nowMs: number = Date.now()): number | null {
     this.processEscrowAnchorless();
     this.processEscrowOutOfOrders();
     this.retryDependencyEscrow("partialWitness", this.reger.twes);
-    if (!this.rvy) return;
+    const rvy = this.rvy;
+    if (!rvy) return null;
+    rvy.beginPass(nowMs);
+    try {
+      return this.retryStateNoticeFamilies(rvy, nowMs);
+    } finally {
+      rvy.endPass();
+    }
+  }
+
+  /** Retry every transaction-state notice family; return the earliest expiry or re-ask among the rows kept. */
+  private retryStateNoticeFamilies(rvy: Revery, nowMs: number): number | null {
+    const now = timestampFromMicros(BigInt(nowMs) * 1000n);
+    let next: number | null = null;
     for (const typ of ["registry-mae", "registry-ooo", "credential-mre", "credential-mae", "credential-ooo"]) {
+      const dropped = new Set<string>();
       let done = false;
       while (!done) {
         const page = this.reger.txnsb.retryStateNotices(typ, (args) => {
@@ -1455,13 +1506,23 @@ export class Tevery {
           if (decision.kind === "accept") return acceptEscrow();
           if (decision.reason === "dependencyPending") {
             // The new family owns the retained evidence; removing this index is not rejection.
-            return decision.family === typ ? keepEscrow("recoverableError") : acceptEscrow();
+            if (decision.family !== typ) return acceptEscrow();
+            next = earliest(next, rvy.askAt(args.diger.qb64), this.noticeExpiry(args.diger));
+            return keepEscrow("recoverableError");
           }
           return dropEscrow("processingError", decision.message);
-        });
+        }, { now, dropped });
         done = page.done;
       }
+      for (const said of dropped) rvy.forgetAsk(said);
     }
+    return next;
+  }
+
+  /** The first millisecond a kept notice is stale (its age must exceed the limit); null when its date is gone. */
+  private noticeExpiry(diger: Diger): number | null {
+    const dater = this.reger.txnsb.daterdb.get([diger.qb64]);
+    return dater ? new Date(dater.dts).getTime() + this.reger.txnsb.timeout * 1000 + 1 : null;
   }
 
   /** Retry out-of-order TEL events; report terminal removal after its index write succeeds. */
@@ -1485,7 +1546,7 @@ export class Tevery {
         continue;
       }
       const [seqner, saider] = couple;
-      const decision = this.processEvent({
+      const decision = this.settleEvent({
         serder: new SerderKERI({ raw }),
         seqner,
         saider,
@@ -1494,6 +1555,7 @@ export class Tevery {
       if (decision.kind === "escrow" && decision.escrow === "outOfOrder") {
         continue;
       }
+      if (decision.kind === "escrow") this.sendEscrowed(decision);
       const removed = this.reger.oots.remOn(pre, sn, dig);
       if (removed && decision.kind === "reject") {
         consoleLogger.warn("Tevery ejected out-of-order TEL event from escrow", {
@@ -1535,7 +1597,7 @@ export class Tevery {
         continue;
       }
       const [seqner, saider] = couple;
-      const decision = this.processEvent({
+      const decision = this.settleEvent({
         serder: new SerderKERI({ raw }),
         seqner,
         saider,
@@ -1544,6 +1606,7 @@ export class Tevery {
       if (decision.kind === "escrow" && decision.escrow === family) {
         continue;
       }
+      if (decision.kind === "escrow") this.sendEscrowed(decision);
       const removed = table.remOn(pre, sn, dig);
       if (removed && decision.kind === "reject") {
         consoleLogger.warn("Tevery ejected TEL dependency escrow", {

@@ -18,13 +18,14 @@ import { call, type Operation, resource } from "npm:effection@^3.6.0";
 import type { QueryCue, QueryInstruction, QueryRequest } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import { consoleLogger } from "../../core/logger.ts";
+import type { WorkPacket } from "../../core/packets.ts";
 import { Roles } from "../../core/roles.ts";
 import { Schemes } from "../../core/schemes.ts";
 import { introduce } from "../delivery/introducing.ts";
 import { type Relay, relayEndpoint, relayRefusal } from "../delivery/relaying.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
-import { PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
+import { packetOrDue, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
@@ -37,18 +38,14 @@ import { TransportError } from "../transport/transport-error.ts";
 /** First eligible role used by KERIpy WitnessInquisitor before random endpoint selection. */
 const QUERY_ROLE_PRIORITY = [Roles.controller, Roles.agent, Roles.witness];
 
-/**
- * Delivery passes an ordinary request may rotate with a ready signer but no reachable attester before it is dropped:
- * about five minutes at the protocol tock. Any remote party can cause such requests (every unverified reply signed by
- * an unknown prefix yields a `query` cue), so without a bound they would rotate in the queue forever.
- */
-export const UNADDRESSED_QUERY_PASS_LIMIT = 9_600;
+/** How long a query that cannot be sent is kept: the five minutes 9,600 one-tock passes used to give. */
+export const UNSENDABLE_QUERY_LIMIT_MS = 300_000;
 
-/**
- * A request as this sender queues it: a copy of the caller's request plus the delivery passes in which its signer could
- * sign but no attester could be addressed. The count lives on the queued record itself; nothing else tracks it.
- */
-type QueuedQueryRequest = QueryRequest & { unaddressedPasses: number };
+/** What can be read of the unsent requests, queued or parked. */
+export type PendingQueries = Pick<Deck<QueryRequest>, "length" | "empty" | "peekHead">;
+
+/** A queued request and when it first could not be sent, on the runtime clock. */
+type QueuedQueryRequest = QueryRequest & { unsendableSince: number | null };
 
 /**
  * Copy only the owned query-body level without erasing its route/payload relationship.
@@ -226,11 +223,22 @@ export class WitnessInquisitor {
   private output?: AbortController;
   /** Joins active request/parser cleanup before owned queues are cleared. */
   private outputJoined?: Promise<void>;
-  /** Unsigned query instructions awaiting an available signer/endpoint. */
-  private readonly requests = new Deck<QueuedQueryRequest>();
+  /** The delivery worker's input: that a request was queued, and what may let a parked one be sent. */
+  readonly work = new Deck<WorkPacket>();
+  /** Unsigned query instructions not yet attempted, oldest first. */
+  private readonly queued: QueuedQueryRequest[] = [];
   /** Inspect deferred work without exposing queue mutation outside its owner. */
-  get pending(): Pick<Deck<QueryRequest>, "length" | "empty" | "peekHead"> {
-    return this.requests;
+  get pending(): PendingQueries {
+    const queued = this.queued, parked = this.parked;
+    return {
+      get length() {
+        return queued.length + parked.length;
+      },
+      get empty() {
+        return queued.length === 0 && parked.length === 0;
+      },
+      peekHead: () => queued[0] ?? parked[0],
+    };
   }
   /** Terminal admission state; closing stops production and delivery. */
   private closed = false;
@@ -238,6 +246,9 @@ export class WitnessInquisitor {
   private hab: Hab | null;
   /** The agent every query is addressed and sent to (an edge); null selects ordinary attesters. */
   readonly relay: Relay | null;
+
+  /** Requests the worker could not send, waiting for a packet that may change that. */
+  private readonly parked: QueuedQueryRequest[] = [];
 
   /**
    * Bind actual protocol and I/O collaborators; acquire no store or network lifetime.
@@ -273,6 +284,7 @@ export class WitnessInquisitor {
    */
   configure({ hab = null }: { hab?: Hab | null } = {}): void {
     this.hab = hab;
+    this.work.append({ kind: "configured" });
   }
 
   /** The explicitly configured default signer, or null when the sole local habitat is used. */
@@ -282,13 +294,13 @@ export class WitnessInquisitor {
 
   /** Whether a queued request names `signer` as its explicit signer. */
   hasRequestsSignedBy(signer: string): boolean {
-    for (const request of this.requests) if (request.signer === signer) return true;
+    for (const request of [...this.queued, ...this.parked]) if (request.signer === signer) return true;
     return false;
   }
 
   /** Deferred instructions and active sends are this sender's only pending work. */
   hasPendingWork(): boolean {
-    return !this.requests.empty || this.hasPendingDelivery;
+    return !this.pending.empty || this.hasPendingDelivery;
   }
 
   /**
@@ -299,12 +311,13 @@ export class WitnessInquisitor {
    */
   enqueue(request: QueryRequest): void {
     if (this.closed) throw new Error("Query sender is closed");
-    this.requests.append({
+    this.queued.push({
       ...request,
       ...copyQuery(request),
       wits: request.wits ? [...request.wits] : undefined,
-      unaddressedPasses: 0,
+      unsendableSince: null,
     });
+    this.work.append({ kind: "queried" });
   }
 
   /**
@@ -335,7 +348,7 @@ export class WitnessInquisitor {
     if (!cue.route || !cue.pre) return;
     const { kin: _, ...request } = cue;
     const key = requestKey({ ...request, signer: request.signer ?? hab?.pre });
-    for (const queued of this.requests) if (requestKey(queued) === key) return;
+    for (const queued of [...this.queued, ...this.parked]) if (requestKey(queued) === key) return;
     this.enqueueCue(cue, hab);
   }
 
@@ -351,7 +364,7 @@ export class WitnessInquisitor {
    * Calling during an active pass or after close performs no work.
    */
   *deliverOnce(): Operation<void> {
-    const failure = yield* this.deliveryPass();
+    const failure = yield* this.deliveryPass(false);
     if (failure) throw failure;
   }
 
@@ -361,7 +374,7 @@ export class WitnessInquisitor {
    * signing failures stay outside that catch even when they use the same error
    * type; joined-scope teardown failures also escape background reporting.
    */
-  private deliveryPass(): Operation<TransportError | CesrHttpRefusal | undefined> {
+  private deliveryPass(park: boolean): Operation<TransportError | CesrHttpRefusal | undefined> {
     // deno-lint-ignore no-this-alias -- The operation owns one finite output pass.
     const self = this;
     return call(function*() {
@@ -380,23 +393,14 @@ export class WitnessInquisitor {
           complete();
         }
       });
-      const count = self.requests.length;
+      const count = self.queued.length;
       for (let index = 0; index < count && !self.closed; index++) {
-        const request = self.requests.peekHead();
+        const request = self.queued[0];
         if (!request) break;
         const packet = self.prepareRequest(request);
-        self.requests.pull();
+        self.queued.shift();
         if (!packet) {
-          // A signer that cannot sign yet, or a relay not yet usable, is local state that waits; a ready signer with no
-          // reachable attester counts toward the bound.
-          if (!self.relay && self.configuredHab(request.signer)?.canSign()) request.unaddressedPasses++;
-          if (request.unaddressedPasses >= UNADDRESSED_QUERY_PASS_LIMIT) {
-            consoleLogger.warn(
-              `Dropping ${request.route} query for ${request.pre}: no reachable attester after ${request.unaddressedPasses} passes.`,
-            );
-          } else {
-            self.requests.append(request);
-          }
+          self.keepUnsendable(request, park);
           continue;
         }
         active.signal.throwIfAborted();
@@ -409,6 +413,22 @@ export class WitnessInquisitor {
         active.signal.throwIfAborted();
       }
     });
+  }
+
+  /** Park or requeue a request that cannot be sent now, or drop it when it has waited too long. */
+  private keepUnsendable(request: QueuedQueryRequest, park: boolean): void {
+    request.unsendableSince ??= this.clock.now();
+    if (this.expired(request)) return;
+    if (park) this.parked.push(request);
+    else this.queued.push(request);
+  }
+
+  /** Whether a request has been unsendable for {@link UNSENDABLE_QUERY_LIMIT_MS}; says so when it has. */
+  private expired(request: QueuedQueryRequest): boolean {
+    if (request.unsendableSince === null) return false;
+    if (this.clock.now() - request.unsendableSince < UNSENDABLE_QUERY_LIMIT_MS) return false;
+    consoleLogger.warn(`Dropping ${request.route} query for ${request.pre}: it could not be sent in time.`);
+    return true;
   }
 
   /**
@@ -447,7 +467,8 @@ export class WitnessInquisitor {
     this.closed = true;
     this.output?.abort();
     if (this.outputJoined) yield* call(() => this.outputJoined!);
-    this.requests.clear();
+    this.queued.length = 0;
+    this.parked.length = 0;
   }
 
   /**
@@ -455,16 +476,40 @@ export class WitnessInquisitor {
    * failure once, then continue remaining requests on a later turn. Unexpected
    * preparation/cleanup faults terminate the worker. Caller cancellation joins
    * the current attempt; it does not close the borrowed state or HTTP service.
+   *
+   * A request that cannot be sent is parked and tried again when a packet says key state, a location, an end role,
+   * a habitat or the default signer changed, or a signer was held. With nothing queued the only timer is the earliest
+   * parked request's expiry. A `started` packet of its own gives requests an earlier run left parked one try.
    */
   *deliverDo(tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
+    this.work.append({ kind: "started" });
+    let dueAt: number | null = null;
     while (true) {
-      // Fixed tock: a pass only when a request is queued; a request waits at most `tockMs` to start.
-      if (!this.requests.empty) {
-        const failure = yield* this.deliveryPass();
-        if (failure) consoleLogger.warn("Query delivery failed", failure);
+      yield* packetOrDue(this.clock, [this.work], dueAt);
+      const changed = this.takePackets();
+      const waiting = this.parked.splice(0).filter((request) => !this.expired(request));
+      // Parked requests are older than anything queued, so a change puts them first.
+      if (changed) this.queued.unshift(...waiting);
+      else this.parked.push(...waiting);
+      const failure = yield* this.deliveryPass(true);
+      if (failure) {
+        consoleLogger.warn("Query delivery failed", failure);
+        // The pass stopped at the failure; the requests behind it have not been tried.
+        if (this.queued.length > 0) this.work.append({ kind: "progressed" });
       }
+      const expiries = this.parked.map((request) => request.unsendableSince! + UNSENDABLE_QUERY_LIMIT_MS);
+      dueAt = expiries.length ? Math.min(...expiries) : null;
       yield* waitOnClock(this.clock, tockMs);
     }
+  }
+
+  /** Empty the input, and say whether anything in it may let a parked request be sent. */
+  private takePackets(): boolean {
+    let changed = false;
+    for (let packet = this.work.pull(); packet !== undefined; packet = this.work.pull()) {
+      if (packet.kind !== "queried" && packet.kind !== "progressed") changed = true;
+    }
+    return changed;
   }
 
   /**

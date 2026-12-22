@@ -1,10 +1,11 @@
 import { Cigar, Dater, Diger, NumberPrimitive, Prefixer, SerderKERI, Siger } from "cesr-ts";
 import { Baser } from "../db/basing.ts";
 import { timestampMicros } from "../time/mod.ts";
-import type { AgentCue } from "./cues.ts";
-import type { QueryCue } from "./cues.ts";
+import { AskSchedule } from "./ask-schedule.ts";
+import type { AgentCue, QueryCue } from "./cues.ts";
 import { Deck } from "./deck.ts";
 import { type DispatchOrdinal, type KeriDispatchEnvelope, TransIdxSigGroup } from "./dispatch.ts";
+import { earliest } from "./due.ts";
 import { ValidationError } from "./errors.ts";
 import {
   acceptEscrow,
@@ -375,6 +376,10 @@ export class Router {
  *   slice does not yet implement the full KERIpy own-attachment policy matrix
  */
 export class Revery {
+  /** When the queries for each waiting reply were last scheduled, by reply SAID. */
+  private readonly asks = new AskSchedule();
+  private passNow: number | null = null;
+
   static readonly TimeoutRPE = 3600_000;
 
   readonly db: Baser;
@@ -437,6 +442,24 @@ export class Revery {
         `Invalid said for reply msg=${JSON.stringify(args.serder.ked)}.`,
       );
     }
+    const decision = this.dispatchReply(args);
+    if (decision.kind === "unverified") {
+      this.db.facts.send({ kind: "escrowed", family: "rpes", id: args.serder.said! });
+    }
+    return decision;
+  }
+
+  /**
+   * Run one verified reply through its route, for an arrival and for an escrow retry alike.
+   *
+   * It does not say that the reply is waiting: a retry that says so would wake the worker that retried it.
+   */
+  private dispatchReply(args: {
+    serder: SerderKERI;
+    cigars?: Cigar[];
+    tsgs?: TransIdxSigGroup[];
+    attachments?: KeriDispatchEnvelope;
+  }): ReplyProcessDecision {
     const said = args.serder.said;
     if (!said) {
       throw new ValidationError("Reply message is missing SAID.");
@@ -478,7 +501,7 @@ export class Revery {
     const plan = this.decideReply(args);
 
     this.writeReply(plan);
-    if (plan.cues.length) this.cues.extend(plan.cues);
+    this.ask(args.saider.qb64, plan.cues);
     if (plan.kind === "accept") return acceptReplyDecision();
     return { kind: plan.kind, reason: plan.reason, message: plan.message };
   }
@@ -788,27 +811,77 @@ export class Revery {
    * - replay the reply through normal verification
    * - remove the escrow row on `accept` and `drop`, keep it on `keep`
    */
-  processEscrowReply(): void {
-    for (const [keys, diger] of this.db.rpes.getTopItemIter()) {
-      const route = keys[0];
-      if (!route) {
-        continue;
-      }
-      const decision = this.reprocessEscrowedReply(diger);
-      switch (decision.kind) {
-        case "accept":
-          this.db.rpes.rem([route], diger);
-          break;
-        case "drop": {
-          const removed = this.db.rpes.rem([route], diger);
-          this.removeReply(diger);
-          if (removed) logEscrowDecision(`Revery RPE said=${diger.qb64} route=${route}`, decision);
-          break;
+  processEscrowReply(nowMs: number = Date.now()): number | null {
+    let next: number | null = null;
+    this.beginPass(nowMs);
+    try {
+      for (const [keys, diger] of this.db.rpes.getTopItemIter()) {
+        const route = keys[0];
+        if (!route) {
+          continue;
         }
-        case "keep":
-          break;
+        const decision = this.reprocessEscrowedReply(diger);
+        switch (decision.kind) {
+          case "accept":
+            this.db.rpes.rem([route], diger);
+            this.asks.forget(diger.qb64);
+            break;
+          case "drop": {
+            const removed = this.db.rpes.rem([route], diger);
+            this.removeReply(diger);
+            this.asks.forget(diger.qb64);
+            if (removed) logEscrowDecision(`Revery RPE said=${diger.qb64} route=${route}`, decision);
+            break;
+          }
+          case "keep":
+            next = earliest(next, this.replyExpiry(diger), this.askAt(diger.qb64));
+            break;
+        }
       }
+    } finally {
+      this.endPass();
     }
+    return next;
+  }
+
+  /** When a waiting reply goes stale, from its signed date; null when the date is gone. */
+  private replyExpiry(diger: Diger): number | null {
+    const dater = this.db.sdts.get([diger.qb64]);
+    return dater ? new Date(dater.dts).getTime() + Revery.TimeoutRPE : null;
+  }
+
+  /** Judge asks and expiries against `nowMs` until {@link Revery.endPass}. */
+  beginPass(nowMs: number): void {
+    this.passNow = nowMs;
+  }
+
+  /** Leave the escrow pass; later asks come from arrivals. */
+  endPass(): void {
+    this.passNow = null;
+  }
+
+  /** When the queries for one waiting reply are due again, or null when none is scheduled. */
+  askAt(said: string): number | null {
+    return this.asks.askAt(said, this.passNow);
+  }
+
+  /** Stop scheduling a reply that was accepted, dropped or expired outside {@link Revery.processEscrowReply}. */
+  forgetAsk(said: string): void {
+    this.asks.forget(said);
+  }
+
+  /**
+   * Queue the queries that look for a waiting reply's signer, unless they were queued recently; see
+   * {@link AskSchedule}. An arrival asks at once, and the wait starts at the first pass, so only the pass clock is
+   * ever compared with it.
+   */
+  ask(said: string, queries: readonly AgentCue[]): void {
+    if (this.passNow !== null) {
+      this.cues.extend(this.asks.retried(said, queries, this.passNow));
+      return;
+    }
+    this.asks.arrived(said, queries, null);
+    this.cues.extend(queries);
   }
 
   /**
@@ -848,11 +921,11 @@ export class Revery {
         `Missing reply escrow artifacts at said=${diger.qb64}: dater=${!!dater}, serder=${!!serder}, tsgs=${tsgs.length}.`,
       );
     }
-    if (Date.now() - new Date(dater.dts).getTime() > Revery.TimeoutRPE) {
+    if ((this.passNow ?? Date.now()) >= new Date(dater.dts).getTime() + Revery.TimeoutRPE) {
       return dropEscrow("stale", `Stale reply escrow at said=${diger.qb64}, route=${serder.route ?? "<unknown>"}.`);
     }
     try {
-      const decision = this.processReply({ serder, tsgs });
+      const decision = this.dispatchReply({ serder, tsgs });
       if (decision.kind === "unverified") {
         return keepEscrow("unverifiedReply", `${decision.message} (said=${diger.qb64}, route=${serder.route})`);
       }
@@ -912,6 +985,8 @@ export class BasicReplyRouteHandler {
     this.rvy.db.eans.pin(keys, saider);
     const existing = this.rvy.db.ends.get(keys);
     this.rvy.db.ends.pin(keys, new EndpointRecord({ ...existing?.asDict(), allowed }));
+    // An identical reply is accepted again; saying so would restart whoever fetched it.
+    if (existing?.allowed !== allowed) this.rvy.db.facts.send({ kind: "endRole", cid: keys[0] });
   }
 
   /**
@@ -925,6 +1000,8 @@ export class BasicReplyRouteHandler {
     this.rvy.db.lans.pin(keys, saider);
     const existing = this.rvy.db.locs.get(keys);
     this.rvy.db.locs.pin(keys, new LocationRecord({ ...existing?.asDict(), url }));
+    // An identical reply is accepted again; saying so would restart whoever fetched it.
+    if (existing?.url !== url) this.rvy.db.facts.send({ kind: "location", eid: keys[0] });
   }
 
   /**
@@ -999,7 +1076,7 @@ export class BasicReplyRouteHandler {
       this.updateEnd(keys, args.diger, allowed);
       return acceptReplyDecision();
     });
-    if (queryCues.length) this.rvy.cues.extend(queryCues);
+    this.rvy.ask(args.diger.qb64, queryCues);
     if (decision.kind === "accept") this.rvy.cues.push({ kin: "endRoleSaved", cid, role, eid, allowed });
     return decision;
   }
@@ -1076,7 +1153,7 @@ export class BasicReplyRouteHandler {
       this.updateLoc(keys, args.diger, url);
       return acceptReplyDecision();
     });
-    if (queryCues.length) this.rvy.cues.extend(queryCues);
+    this.rvy.ask(args.diger.qb64, queryCues);
     return decision;
   }
 }

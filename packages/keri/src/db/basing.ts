@@ -31,11 +31,13 @@ import {
   attachmentOrdinal,
   resolveAttachmentGvrsn,
 } from "../core/attachment-countering.ts";
+import { Deck } from "../core/deck.ts";
 import type { DispatchOrdinal } from "../core/dispatch.ts";
 import { DatabaseNotOpenError, DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import type { KELEventState } from "../core/kel/kever-decisions.ts";
 import { Kever } from "../core/kel/kever.ts";
 import { consoleLogger, type Logger } from "../core/logger.ts";
+import { FactPort } from "../core/packets.ts";
 import {
   BlindedImageTuple,
   BlindedStateQuadrupleTuple,
@@ -77,6 +79,7 @@ import {
   WellKnownAuthN,
   type WellKnownAuthNShape,
 } from "../core/records.ts";
+import type { Schemer } from "../core/scheming.ts";
 import { readEventSeal } from "../core/wire-fields.ts";
 import { encodeDateTimeToDater, makeNowIso8601 } from "../time/mod.ts";
 import type { DBer, ScanOptions, StoreIdentity, Table } from "./core/dber.ts";
@@ -186,6 +189,8 @@ export interface BaserOptions extends LMDBerOptions {
  *   subset is actively driven by `Habery`/CLI in this arc
  */
 export class Baser extends StoreOwner {
+  /** What was committed here that a worker may wait on. The runtime's fact router is its only reader. */
+  readonly facts = new FactPort();
   /** Placement of this store kind. */
   static readonly Family: StoreFamily = { tail: "db", maxTables: 128 };
 
@@ -390,6 +395,12 @@ export class Baser extends StoreOwner {
         { cause: error },
       );
     }
+  }
+
+  /** Store one schema and say so: credentials and exchanges wait for schemas. */
+  pinSchema(schemer: Schemer): void {
+    this.schema.pin(schemer.said, schemer);
+    this.facts.send({ kind: "schema", said: schemer.said });
   }
 
   /** Bind the KERIpy-style named subdbs; `StoreOwner.reopen` runs this in one transaction. */

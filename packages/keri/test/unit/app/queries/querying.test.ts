@@ -6,7 +6,7 @@ import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../s
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { envelopeFromFrame, queryEnvelopeFromDispatch } from "../../../../src/app/protocol/parsering.ts";
 import { AnchorQuerier, KeyStateNoticer, SeqNoQuerier } from "../../../../src/app/queries/querying.ts";
-import { UNADDRESSED_QUERY_PASS_LIMIT, WitnessInquisitor } from "../../../../src/app/queries/witness-inquisitor.ts";
+import { UNSENDABLE_QUERY_LIMIT_MS, WitnessInquisitor } from "../../../../src/app/queries/witness-inquisitor.ts";
 import {
   createAgentRuntime,
   runAgentRuntimeUntil,
@@ -17,6 +17,7 @@ import { runtimeTurn } from "../../../../src/app/runtime/runtime-turn.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { type HttpClient } from "../../../../src/app/transport/http-client.ts";
 import { drainWitnessCues } from "../../../../src/app/witness/ingress.ts";
+import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 import type { AgentCue, QueryCue, QueryInstruction, QueryRequest, TelQueryCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
@@ -646,19 +647,23 @@ Deno.test("query command fails its deadline when accepted evidence never arrives
   }
 });
 
-Deno.test("a query that can never be addressed leaves the queue after a bounded number of passes", async () => {
+Deno.test("a query that can never be addressed leaves the queue after a bounded time", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const signer = hby.makeHab("signer");
     const messages: Uint8Array[] = [];
-    const inquisitor = new WitnessInquisitor(hby, protocolFixture(hby), queryHttp(messages), systemClock, null, signer);
+    const clock = new ManualRuntimeClock(0);
+    const inquisitor = new WitnessInquisitor(hby, protocolFixture(hby), queryHttp(messages), clock, null, signer);
     try {
       // A subject this store has no KEL for has no attester; any remote party can cause such requests.
       const unknown = "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao";
       inquisitor.enqueue({ pre: unknown, route: "logs", q: {} });
       const queued = inquisitor.pending.peekHead();
-      for (let pass = 1; pass < UNADDRESSED_QUERY_PASS_LIMIT; pass++) yield* inquisitor.deliverOnce();
+      yield* inquisitor.deliverOnce();
+      clock.advance(UNSENDABLE_QUERY_LIMIT_MS - 1);
+      yield* inquisitor.deliverOnce();
       assertStrictEquals(inquisitor.pending.peekHead(), queued, "the same record rotates until the bound");
+      clock.advance(1);
       yield* inquisitor.deliverOnce();
       assertEquals([inquisitor.pending.length, messages.length], [0, 0]);
     } finally {

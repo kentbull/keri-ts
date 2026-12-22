@@ -83,7 +83,7 @@ function importHostedSchemas(
   for (const path of schemaFiles(schemaFilesInput, schemaDirsInput)) {
     try {
       const schemer = new Schemer({ raw: Deno.readFileSync(path) });
-      hby.db.schema.pin(schemer.said, schemer);
+      hby.db.pinSchema(schemer);
     } catch (error) {
       throw new ValidationError(
         `Unable to import schema ${path}: ${error instanceof Error ? error.message : String(error)}`,
