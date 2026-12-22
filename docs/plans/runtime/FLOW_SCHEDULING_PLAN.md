@@ -43,11 +43,17 @@ rows; those deadlines are PR 3a.
 Each fact a sweep used to rediscover becomes a packet, and the sweeps go. The owners stay one worker running its five
 steps in order. Deadlines and forgotten entries that the owners hold today are applied before their signer checks.
 
-## PR 2c: cues become typed facts
+## PR 2c-1: requests carry their reply Deck (done)
 
-`runtime.cues` still has several readers (the cue worker, HTTP and witness ingress drains and command noticers) and is
-scheduled for removal. Every cue kind becomes a typed fact on its publisher's output Deck, routed by the wiring table to
-the worker that acts on it, and ingress gets its response through a reply Deck carried with the request.
+An ingress request that returns its own answer claims it with a reply Deck, and no ingress reads `runtime.cues`, which
+now has one reader. `Respondant` is a worker with its own input Deck. A TCP connection sleeps on its reads and on the
+reply Deck of the one query it retains, with a deadline of 30 seconds. This includes the two ingress waits first planned
+for PR 3b.
+
+## PR 2c-2: cues become typed facts
+
+`runtime.cues` is scheduled for removal. Every cue kind becomes a typed fact on its publisher's output Deck, routed by
+the wiring table to the worker that acts on it. The command noticers are the last other readers of cue Decks.
 
 ## PR 3a: waiting-work policy
 

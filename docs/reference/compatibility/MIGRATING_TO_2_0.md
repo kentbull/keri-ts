@@ -78,11 +78,10 @@ The processor borrows a v2 `RegistryObserver`, not a registry-authoring manager.
 
 `runtime.poster` is now `runtime.postman`. `Hab.processCuesIter` yields
 `Uint8Array`, `Hab.interpretCue` and root/runtime `CueEmission`/`CueEmissionKind`
-are removed, and `ReplayCue.messages` becomes `msgs`. Respondant takes
-`(hby, postman)` and publishes via `enqueueCue`/`enqueueMsgs`; it no longer owns
-reply streams, independent workers or `openReply`/`enqueueReply`. Witness ingress
-and `drainWitnessCues` return completion rather than emission arrays; the input
-source helper no longer takes an emission callback.
+are removed, and `ReplayCue.messages` becomes `msgs`. Respondant is a worker: it takes
+`(hby, postman, clock)`, is given work with `owe(cue)` and runs as `respondDo`; it no
+longer owns reply streams or `openReply`/`enqueueReply`. A host dispatches witness input
+as it does any other, with `runtime.protocol.dispatch(frame, { local: true, escrows: true })`.
 
 Update concrete constructors with their actual dependencies: Oobiery takes
 Habery, protocol, Revery, HTTP and cues; Anchorer/Receiptor/WitnessReceiptor take

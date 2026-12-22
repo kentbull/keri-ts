@@ -18,18 +18,16 @@ In the KERIpy fork:
 
 In keri-ts:
 
-1. The HTTP owner submits the signed query through Reactor's buffered intake.
-2. Kevery validates the query; dispatch returns the exact authorization result.
-   Reactor captures correlated protocol replies before publishing ordinary cues.
-3. processCuesOnce / cueDo routes stream records directly to
-   MailboxDirector.retainQueryCue. No Hab interpretation or host sink is involved.
-4. The HTTP response owner uses that correlation and authorization to open the
-   mailbox response. MailboxDirector.streamMailbox reads ordered Mailboxer payloads
-   by topic/cursor and frames SSE on demand.
+1. The HTTP owner makes a reply Deck, claims the query's answer with it, and
+   dispatches the signed query.
+2. Kevery validates the query and emits a stream cue. ProtocolProcessor appends it
+   to the claimed reply Deck before dispatch returns the authorization result.
+3. The HTTP owner closes its claim, takes the stream cue from its Deck and, when
+   dispatch authorized this exact envelope, opens MailboxDirector.streamMailbox,
+   which reads ordered Mailboxer payloads by topic/cursor and frames SSE on demand.
 
-The cue starts/correlates the response; Mailboxer supplies its payloads. Broken
-shared wiring can leave `/fwd` storage working while mailbox queries hang. A
-matching cue alone never proves authorization.
+Nothing waits and no other reader can take the cue. Mailboxer supplies the
+payloads. A matching cue alone never proves authorization.
 
 ## Reply, replay and receipt delivery
 
@@ -90,7 +88,7 @@ in the [query contract](../../design-docs/runtime/QUERY_REPLY.md).
    universal acceptance of every incoming event.
 3. The query command creates one Deck and passes it to both KeyStateNoticer and
    runAgentRuntime as queryCues before I/O starts. The application cue owner
-   transfers keyStateSaved records there once; witness drains leave them for it.
+   transfers keyStateSaved records there once.
 4. The noticer pulls/matches/appends one cue per cooperative turn, retaining
    unrelated cues and matching notices lacking local state. Its first usable
    notice either confirms accepted state is current or selects a LogQuerier target.

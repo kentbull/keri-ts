@@ -48,11 +48,11 @@ GLEIF-IT `b8626e1d`, recorded in the [runtime contract](INGRESS_AND_EGRESS.md).
   - message materialization once a cue already has the source and destination
     information it needs
 - `QueryReplies` owns:
-  - request-SAID correlation slots and ordered captured evidence
-  - independent slots for duplicate requests; correlation does not authorize access
+  - the claims of requests in flight: a request key and the reply Deck its requester made
+  - one Deck for each of several identical requests; correlation does not authorize access
 - `ProtocolProcessor` owns:
   - semantic dispatch and escrow advancement over synchronous domain commits
-  - reply capture before application cue publication
+  - answering claims before application cue publication, as the one producer of every reply Deck
 - `Reactor` and receiving messengers own:
   - input-specific parsers and Kevery instances over shared accepted state
   - source cancellation and cleanup; they borrow the shared ProtocolProcessor
@@ -220,13 +220,12 @@ Query preparation, signing and admission are synchronous operations over accepte
 state published by its processing owner after commit. They do not suspend between
 state lookup and signing. Network waits happen after preparation; failed delivery,
 refusal and cancellation consume the attempt and join cleanup. Unresolved
-instructions remain pending; there is no signed-packet retry backlog. ProtocolProcessor owns protocol dispatch and captures reserved replies before
-publishing ordinary cues to the application Deck. A reservation also claims
-already-published matching replies synchronously; exact dispatch authorization
-still controls whether that request may use them. Request owners consume slots
-for same-socket TCP replies. Ordinary HTTP queries return 204 and replies use
+instructions remain pending; there is no signed-packet retry backlog. ProtocolProcessor owns protocol dispatch and appends claimed answers to their
+requesters' Decks before publishing ordinary cues to the application Deck; exact
+dispatch authorization still controls whether a request may use its answer. TCP
+connections take their answers this way. Ordinary HTTP queries return 204 and replies use
 Respondant/Poster and independent receiving owners. Authorized mailbox requests
-retain SSE; HTTP does not reserve ordinary query output.
+retain SSE; HTTP does not claim ordinary query output.
 CLI and hosts run the same component workers; final composed qualification remains
 separate from these ownership contracts.
 
