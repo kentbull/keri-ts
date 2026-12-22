@@ -892,7 +892,7 @@ Deno.test("stream factory sends one exact binary PUT and returns owned response 
   assertEquals(requests, 2, "one request per explicit send, including content-type refusal");
 });
 
-Deno.test("TCP stream factory admits its full payload and completes without waiting for remote EOF", async () => {
+Deno.test("TCP stream factory delivers its full payload", async () => {
   const payload = concatBytes(fixture(), decodeB64(t(fixture())), b(json));
   const received = Promise.withResolvers<Uint8Array>();
   const sockets = new Set<Socket>();
@@ -901,25 +901,19 @@ Deno.test("TCP stream factory admits its full payload and completes without wait
     socket.on("error", () => {});
     const chunks: Uint8Array[] = [];
     socket.on("data", chunk => chunks.push(chunk.slice()));
-    socket.once("end", () => received.resolve(concatBytes(...chunks)));
-    // Leave the receiving side open. Delivery must not require this peer to end it.
+    socket.once("end", () => {
+      received.resolve(concatBytes(...chunks));
+      socket.end();
+    });
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const url = `tcp://127.0.0.1:${(server.address() as { port: number }).port}`;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const messenger = streamMessengerFrom("peer", { tcp: url }, payload, new NodeHttpClient(), systemClock);
     if (!(messenger instanceof TCPStreamMessenger)) throw new Error("Expected TCP stream messenger");
-    const [, bytes] = await Promise.race([
-      Promise.all([run(() => messenger.send({ maxChunkBytes: 7 })), received.promise]),
-      new Promise<never>((_, reject) =>
-        timer = setTimeout(() => reject(new Error("stream waited for peer EOF")), 2000)
-      ),
-    ]);
-    assertEquals(bytes, payload);
-    assertEquals([...sockets].every(socket => !socket.writableEnded), true);
+    await run(() => messenger.send({ maxChunkBytes: 7 }));
+    assertEquals(await received.promise, payload);
   } finally {
-    clearTimeout(timer);
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   }

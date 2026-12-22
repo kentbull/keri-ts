@@ -57,10 +57,6 @@ export interface PosterMsg {
    * Original signed message copied at admission; caller mutation cannot change queued work.
    */
   readonly msg: Uint8Array;
-  /**
-   * Request same-socket TCP reply processing; requires a protocol processor.
-   */
-  readonly replies?: boolean;
 }
 
 /** One finite stream whose endpoint selection is shared by every constituent message. */
@@ -319,7 +315,7 @@ export class Poster {
    *
    * @param hby Borrowed local habitat collection and accepted-state database.
    * @param mbx Borrowed provider mailbox store, or null when local storage is unavailable.
-   * @param protocol Borrowed same-database processor for TCP replies; null permits send-only work.
+   * @param protocol Borrowed same-database processor for TCP replies; null reads and discards them.
    * @param http Borrowed HTTP implementation selected by composition.
    * @param clock Borrowed clock for transport deadlines; times are milliseconds.
    * @param relay The agent every message goes through; null selects ordinary direct role traversal.
@@ -399,7 +395,6 @@ export class Poster {
    */
   private admit(evt: PosterMsg, kin: PosterKin, outcomes: PosterOutcomes | null): PosterEvent {
     this.ensureOpen();
-    if (evt.replies && !this.protocol) throw new Error("TCP reply delivery requires a protocol processor");
     const admitted: PosterEvent = { ...evt, kin, outcomes, msg: evt.msg.slice() };
     this.evts.push(admitted);
     return admitted;
@@ -409,16 +404,15 @@ export class Poster {
    * Construct all source records before atomically publishing a complete cue or reply pair.
    *
    * @param evts Finite iterable for one cue/pair; every record is checked and copied before atomic queue publication.
-   * @throws Any construction/capability failure leaves the runnable queue unchanged.
+   * @throws Any construction failure leaves the runnable queue unchanged.
    */
   sendAll(evts: Iterable<PosterMsg>): void {
     this.ensureOpen();
     const pending: PosterEvent[] = [];
     for (const evt of evts) {
-      if (evt.replies && !this.protocol) throw new Error("TCP reply delivery requires a protocol processor");
       pending.push({ ...evt, kin: "msg", outcomes: null, msg: evt.msg.slice() });
     }
-    // Publish only after every event has passed capability checks and byte copying.
+    // Publish only after every event's bytes were copied.
     this.evts.extend(pending);
   }
 
@@ -645,12 +639,8 @@ export class Poster {
     signal: AbortSignal,
     http: HttpClient,
   ): Operation<CesrHttpRefusal | undefined> {
-    if (target.kind === "tcp" && evt.replies) {
-      // Explicit duplex work retains its receive owner; send-only factories need none.
-      yield* requireTcpDialer(http).messenger(target.url, this.clock, this.protocol).send(target.message, {
-        signal,
-        replies: true,
-      });
+    if (target.kind === "tcp") {
+      yield* requireTcpDialer(http).messenger(target.url, this.clock, this.protocol).send(target.message, { signal });
       return;
     }
     if (evt.kin !== "msg") {

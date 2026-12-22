@@ -16,6 +16,7 @@ import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.t
 import { socketBytes } from "../../../../src/app/transport/socket-source.ts";
 import {
   openTcpConnection,
+  receivedTcpBytes,
   sendCesrTcp,
   sendCesrTcpSocket,
   streamCesrTcp,
@@ -189,8 +190,8 @@ Deno.test("TCP-only witness submission requires a verified persisted receipt, no
     sockets.add(socket);
     socket.on("error", () => {});
     socket.once("close", () => sockets.delete(socket));
-    socket.resume();
-    socket.once("end", () => socket.end(reply));
+    // A witness answers while the sender's output is still open.
+    socket.once("data", () => socket.end(reply));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `tcp://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -754,7 +755,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
             run(() =>
               new TCPMessenger(url, options.clock, runtime.protocol).sendSource(async function*() {
                 opened++;
-              }, { ...options, replies: true, signal: preAborted.signal })
+              }, { ...options, signal: preAborted.signal })
             )
           )
         ),
@@ -802,10 +803,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
           return null;
         };
         const task = run(function*() {
-          yield* new TCPMessenger(url, options.clock, runtime.protocol).sendSource(source, {
-            ...options,
-            replies: true,
-          });
+          yield* new TCPMessenger(url, options.clock, runtime.protocol).sendSource(source, options);
           continued = true;
         });
         // Bound every deliberately blocked peer/source fixture without keeping a timer after it resolves.
@@ -838,8 +836,8 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
             if (mode === "txFault" || mode === "rxFault") {
               assertStrictEquals(yield* call(() => assertRejects(() => Promise.resolve(task))), fault);
             } else if (mode === "deadline") {
-              yield* call(() => assertRejects(() => Promise.resolve(task), Error, "drain deadline exceeded"));
-              assertEquals(replies, 10, "a peer that keeps replying is waited for; one that stops is not");
+              yield* call(() => Promise.resolve(task));
+              assertEquals(replies, 10, "a peer that keeps replying is waited for; one that stops is left");
             } else {
               yield* call(() => Promise.resolve(task));
               assertEquals(continued, true);
@@ -948,10 +946,9 @@ Deno.test("TCP streamed output stops pulling under socket pressure and joins sou
 
 Deno.test("TCP output freezes its drain deadline and preserves source and cleanup failures", async () => {
   const sockets = new Set<Socket>();
-  let received = 0, finish = false;
+  let received = 0, endsAtOnce = true;
   const receivedBytes: number[] = [];
   let receivedEnough: (() => void) | undefined;
-  const peerEOF = Promise.withResolvers<void>();
   const waitForReceived = (total: number) =>
     new Promise<void>((resolve) => {
       receivedEnough = () => {
@@ -968,10 +965,8 @@ Deno.test("TCP output freezes its drain deadline and preserves source and cleanu
       receivedBytes.push(...bytes);
       receivedEnough?.();
     });
-    socket.once("end", () => {
-      if (finish) socket.end(Uint8Array.of(11, 12));
-      else peerEOF.resolve();
-    });
+    // A peer that ended its output is not waited for before this side ends its own.
+    if (endsAtOnce) socket.end(Uint8Array.of(11, 12));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `tcp://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -988,13 +983,9 @@ Deno.test("TCP output freezes its drain deadline and preserves source and cleanu
         { drainTimeoutMs: 10 },
       )
     );
-    await peerEOF.promise;
+    await waitForReceived(2);
     assertEquals(receivedBytes, [1, 2], "active production outlives the later drain deadline");
-    assertEquals(
-      [...sockets].some((socket) => !socket.writableEnded),
-      true,
-      "peer EOF is not transmit-only completion",
-    );
+    endsAtOnce = false;
     let eofCleanup = false;
     await assertRejects(
       () =>
@@ -1126,7 +1117,7 @@ Deno.test("TCP output freezes its drain deadline and preserves source and cleanu
         await task.halt().catch(() => {});
       }
     }
-    finish = true;
+    endsAtOnce = true;
     await run(() => sendCesrTcp(url, Uint8Array.of(3, 4), clock));
     await waitForReceived(4);
     assertEquals(receivedBytes, [1, 2, 3, 4]);
@@ -1187,7 +1178,7 @@ Deno.test("TCP application composes raw duplex siblings over a real borrowed con
       const read = yield* spawn(() =>
         abortable(async (signal) => {
           try {
-            for await (const bytes of socketBytes(connection.socket, { signal, maxChunkBytes: 4 })) {
+            for await (const bytes of receivedTcpBytes(connection, clock, signal)) {
               incoming.push(...bytes);
             }
           } finally {

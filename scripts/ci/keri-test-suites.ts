@@ -21,6 +21,7 @@ export const suites: Record<string, TestSuite> = {
     files: [
       "test/unit/app/transport/attempt.test.ts",
       "test/unit/app/transport/silent-peers.test.ts",
+      "test/unit/app/transport/tcp-send.test.ts",
       "test/unit/app/transport/byte-source.test.ts",
       "test/unit/app/transport/cesr-egress.test.ts",
       "test/unit/app/delivery/replay-source.test.ts",
@@ -218,6 +219,7 @@ export const suites: Record<string, TestSuite> = {
     files: [
       "test/integration/app/interop-witness-kli-tufa.test.ts",
       "test/integration/app/interop-hosted-witness-kli-tufa.test.ts",
+      "test/integration/app/interop-witness-tcp.test.ts",
     ],
   },
   "runtime-medium": {

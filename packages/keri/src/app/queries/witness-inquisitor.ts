@@ -435,7 +435,8 @@ export class WitnessInquisitor {
   /**
    * Use ordinary POST delivery for HTTP, draining successful bytes without
    * parsing them. The independent mailbox/direct receiver accepts HTTP replies.
-   * TCP explicitly enables same-connection reply processing before completion.
+   * TCP answers are processed on the same connection. A query may go unanswered there, so none is waited for beyond
+   * the quiet time of the connection.
    *
    * @param delivery Retained signed packet including introduction and destination.
    * @param controller Sender attempt cancellation; its signal covers response parsing and cleanup.
@@ -451,7 +452,6 @@ export class WitnessInquisitor {
     if (new URL(delivery.url).protocol === "tcp:") {
       yield* requireTcpDialer(http).messenger(delivery.url, clock, this.protocol).send(delivery.body, {
         signal: controller.signal,
-        replies: true,
         local: true,
       });
       return;

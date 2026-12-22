@@ -14,12 +14,17 @@ export {
 } from "../app/transport/socket-source.ts";
 export {
   openTcpConnection,
+  receivedTcpBytes,
   sendCesrTcp,
   sendCesrTcpFrame,
   sendCesrTcpSocket,
   streamCesrTcp,
+  TCP_QUIET_LIMIT_MS,
   type TcpConnection,
+  type TcpReading,
+  type TcpReadPacket,
   type TcpSendOptions,
+  type TcpSocketSendOptions,
   type TcpSocketWriteOptions,
   type TcpSourceFactory,
   TcpStallError,

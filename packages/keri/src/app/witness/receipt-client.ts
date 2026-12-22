@@ -1,4 +1,4 @@
-/** Controller-side witness transport: HTTP receipts, explicit media fallback and optional duplex TCP intake. */
+/** Controller-side witness transport: HTTP receipts, explicit media fallback and TCP delivery with reply intake. */
 import { Cigar, concatBytes, Counter, type Siger, type Versionage, Vrsn_1_0 } from "cesr-ts";
 import { type Operation, race } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
@@ -101,17 +101,17 @@ export type WitnessDelivery =
 /**
  * Deliver one message to a witness, reporting remote failure as data.
  *
- * Send via HTTP first; an explicit protocol processor processes same-socket TCP replies.
- * Without a protocol processor TCP reports local transmission only. Actual socket/parser
- * cleanup finishes before this borrowed protocol processor can be released.
+ * Send via HTTP first; the protocol processor receives what a TCP witness answers on the same socket.
+ * Actual socket/parser cleanup finishes before this borrowed protocol processor can be released.
  *
  * @param hab Local signing habitat; its state/store lifetime remains with the caller.
  * @param witness Target witness AID whose accepted locations choose HTTP-first/TCP fallback.
  * @param bytes Complete signed event/introduction wire.
  * @param http Borrowed HTTP implementation selected by composition.
  * @param clock Borrowed clock with epoch-millisecond now and millisecond timer delays.
- * @param protocol Optional same-socket reply processor; null selects transmit-only TCP.
+ * @param protocol Processor of same-socket TCP answers; null reads and discards them.
  * @param auth Optional HTTP Authorization header value.
+ * @param receiptOf SAID of a sent event whose receipt a TCP witness is expected to answer with; requires `protocol`.
  * @returns `unreachable` when the witness advertises no endpoint, refuses over HTTP, or the connection fails
  * (`TransportError`); the caller decides whether to retry later. Parser, storage, programmer and cleanup
  * failures still throw.
@@ -124,6 +124,7 @@ export function* deliverWitnessMessage(
   clock: RuntimeClock,
   protocol: ProtocolProcessor | null,
   auth?: string,
+  receiptOf?: string,
 ): Operation<WitnessDelivery> {
   const url = preferredWitnessTransportUrl(hab, witness);
   if (!url) {
@@ -138,7 +139,7 @@ export function* deliverWitnessMessage(
     const parsed = new URL(url);
     if (parsed.protocol === "tcp:") {
       yield* requireTcpDialer(http).messenger(url, clock, protocol).send(bytes, {
-        replies: Boolean(protocol),
+        receiptOf,
         local: true,
       });
       return { kind: "delivered" };

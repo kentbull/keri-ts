@@ -171,7 +171,7 @@ export class Respondant {
     const msgs = this.produce(cue, signer);
     if (!deliverable) return;
     // Every message is built before any is admitted, so a replay that fails half way sends nothing.
-    this.postman.sendAll(msgs.map((msg) => ({ src: signer.pre, dest, topic, msg, replies: true })));
+    this.postman.sendAll(msgs.map((msg) => ({ src: signer.pre, dest, topic, msg })));
   }
 
   /** Build the messages; one that cannot be built costs only this response, not the worker. */

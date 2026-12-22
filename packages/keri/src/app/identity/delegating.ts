@@ -12,7 +12,7 @@
  * - proxy communication is a selected local habitat, not an implicit runtime
  *   side effect
  */
-import { Diger, type SerderKERI } from "cesr-ts";
+import { concatBytes, Diger, type SerderKERI } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
 import type { QueryRequest } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
@@ -521,7 +521,7 @@ export class Anchorer {
   readonly http: HttpClient;
   /** Borrowed clock for this owner's actual network deadlines. */
   readonly clock: RuntimeClock;
-  /** Borrowed receive processing for witness sends; absent explicitly permits transmit-only delivery. */
+  /** Borrowed processor of what TCP witnesses answer; null reads and discards it. */
   readonly protocol: ProtocolProcessor | null;
   /** Process-local proxy selection per delegated event; cleared when the workflow ends. */
   readonly communicationHabPins = new Map<string, string>();
@@ -1193,18 +1193,18 @@ export class Anchorer {
     // A replay that was sent already means that the chain was.
     const approvedEvent = eventReplayMessage(this.hby, kever.serder);
     if (!kever.delpre || this.needsSending(serder, "replay")) {
-      for (const msg of this.hby.db.cloneDelegation(kever)) {
-        for (const witness of kever.wits) {
-          const delivery = yield* deliverWitnessMessage(
-            transportHab,
-            witness,
-            msg,
-            this.http,
-            this.clock,
-            this.protocol,
-          );
-          if (delivery.kind === "unreachable") return delivery;
-        }
+      const chain = concatBytes(...this.hby.db.cloneDelegation(kever));
+      const witnesses = chain.length ? kever.wits : [];
+      for (const witness of witnesses) {
+        const delivery = yield* deliverWitnessMessage(
+          transportHab,
+          witness,
+          chain,
+          this.http,
+          this.clock,
+          this.protocol,
+        );
+        if (delivery.kind === "unreachable") return delivery;
       }
       if (kever.delpre) {
         this.postman.send({
