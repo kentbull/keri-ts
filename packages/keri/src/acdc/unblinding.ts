@@ -502,13 +502,27 @@ export class Unblind implements AuxiliaryQueryProcessor {
       const wire = this.queryWire(envelope);
       this.hab.db.heldu.pin([this.hab.pre!, op.xid], wire);
       this.owed.add(op.xid);
-      // Without its signer the request stays owed, and the operation that takes it up answers.
-      if (!this.group && this.hab.canSign()) this.respond(op.xid);
       op.accepted = wire;
+      this.answerNow(op.xid);
       return { kind: "accept" };
     } catch (error) {
       if (error instanceof ValidationError) return { kind: "drop", reason: "invalidQuery" };
       throw error;
+    }
+  }
+
+  /**
+   * Answer an accepted request at once where one signature does it.
+   *
+   * What cannot be answered yet stays owed: the request was accepted either way, so the operation that takes it up
+   * tries again and reports why it fails.
+   */
+  private answerNow(xid: string): void {
+    if (this.group || !this.hab.canSign()) return;
+    try {
+      this.respond(xid);
+    } catch (error) {
+      if (!(error instanceof ValidationError)) throw error;
     }
   }
 

@@ -12,7 +12,8 @@ import {
   type UnblindingOperations,
   unblindingStatus,
 } from "../../../../src/app/ipex/unblinding-workflow.ts";
-import { PacketBatch } from "../../../../src/core/packets.ts";
+import { Deck } from "../../../../src/core/deck.ts";
+import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
 import { withholdSigners } from "../../../support/packet-runtime.ts";
 import { pastDeadline } from "./issuance-fixtures.ts";
 import { presentation, STATES } from "./unblinding-fixtures.ts";
@@ -92,6 +93,7 @@ for (const signer of ["held", "not held"]) {
       assert(status.state === "expired" && status.reason.includes("never received"), "it names the missing event");
       assertForgotten(f, xid);
       assertEquals(dueAt, null);
+      assertEquals(f.asked(), 1, "the issuer's KEL is not asked for past the deadline");
       // The event arrives too late: nothing takes the request up again.
       f.arrive();
       yield* f.responder.processOnce();
@@ -154,5 +156,24 @@ Deno.test("an owner forgets a finished operation once its Grant has ended", asyn
     f.s.clock.skew = pastDeadline(f.presenter, f.grant);
     yield* f.responder.processOnce();
     assertEquals(remembered(), 0);
+  });
+});
+
+Deno.test("a request that cannot be answered when it arrives is told to the owners, who end it with the reason", async () => {
+  await run(function*() {
+    const f = yield* presentation(), grant = f.grant.said!, requester = f.mk(f.observer), responder = f.mk(f.presenter);
+    // The discloser holds neither the root nor an opening of the later updates, so it cannot prove their state.
+    f.sender.mgr.ks.rroots.rem([f.sender.pre, f.rip.said!]);
+    const told = new Deck<WorkPacket>();
+    f.presenter.runtime.ownerWork.connect(told);
+    requestUnblind(requester, grant, { states: STATES });
+    yield* requester.processOnce();
+    assertEquals([...f.presenter.hby.db.heldu.getTopItemIter()].length, 1, "the request is stored");
+    const packets = told.toArray();
+    assertEquals(packets.filter(({ kind }) => kind === "answered").length, 1);
+    yield* responder.processOnce(new PacketBatch(packets));
+    const status = unblindingStatus(responder, grant, { role: "responder" });
+    assertEquals(status.state, "failed");
+    assertEquals([...f.presenter.hby.db.heldu.getTopItemIter()].length, 0, "nothing is owed any more");
   });
 });
