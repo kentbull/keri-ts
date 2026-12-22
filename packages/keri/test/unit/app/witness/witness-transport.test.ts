@@ -24,10 +24,16 @@ import {
 import { TCPMessenger } from "../../../../src/app/transport/tcp-messenger.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
-import { sendWitnessMessage } from "../../../../src/app/witness/receipt-client.ts";
+import {
+  pollWitnessReceipt,
+  sendWitnessMessage,
+  WITNESS_RECEIPT_LIMIT_MS,
+} from "../../../../src/app/witness/receipt-client.ts";
 import { Receiptor, WitnessReceiptor } from "../../../../src/app/witness/receipting.ts";
 import { receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import { elapse, flush } from "../../../support/packet-runtime.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Seed accepted local identifiers and the remote HTTP location used by witness transport. */
 function fixture(hby: Habery, url: string) {
@@ -36,6 +42,31 @@ function fixture(hby: Habery, url: string) {
   hby.db.locs.pin([witness.pre, "http"], { url });
   return { witness, controller };
 }
+
+Deno.test("a receipt a witness still escrows is asked for until the limit, ever less often", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const { witness, controller } = fixture(hby, "http://witness.test/");
+      const http = new FakeRuntimeHttpClient(), clock = new ManualRuntimeClock();
+      http.registerOrigin("http://witness.test", () => new Response(null, { status: 404 }));
+      const said = controller.kever!.said;
+      const poll = yield* spawn(() =>
+        pollWitnessReceipt(controller, witness.pre, controller.pre, 0, said, http, clock)
+      );
+      yield* flush();
+      for (const [delayMs, asked] of [[100, 2], [200, 3], [400, 4], [800, 5], [1000, 6], [1000, 7]]) {
+        yield* elapse(clock, delayMs);
+        assertEquals(http.requests.length, asked);
+      }
+      while (clock.now() < WITNESS_RECEIPT_LIMIT_MS) yield* elapse(clock, 1000);
+      const outcome = yield* poll;
+      assertEquals([outcome.kind, outcome.status, clock.pendingTimers], ["reject", 408, 0]);
+    } finally {
+      yield* hby.close(true);
+    }
+  });
+});
 
 Deno.test("witness delivery preserves authorization and retries the media type for each frame", async () => {
   const requests: Array<{ authorization: string | null; destination: string | null; type: string | null }> = [];

@@ -1,7 +1,7 @@
 /** Status-only consumers must still finish response cleanup before recording HTTP success. */
 import { resource, run } from "effection";
 import { assertEquals, assertRejects, assertStrictEquals } from "jsr:@std/assert";
-import { FetchHttpClient, type HttpStreamResponse, TransportError } from "keri-ts/runtime";
+import { FetchHttpClient, type HttpStreamResponse, systemClock, TransportError } from "keri-ts/runtime";
 import { postWebhook } from "../src/webhook.ts";
 
 Deno.test("webhook HTTP success cannot hide response cleanup failure", async () => {
@@ -17,7 +17,7 @@ Deno.test("webhook HTTP success cannot hide response cleanup failure", async () 
     });
   const error = await assertRejects(() =>
     run(() =>
-      postWebhook(http, () => 0, "http://unused.test/", {
+      postWebhook(http, systemClock, "http://unused.test/", {
         action: "iss",
         actor: "issuer",
         data: { schema: "schema" },
@@ -30,7 +30,9 @@ Deno.test("webhook HTTP success cannot hide response cleanup failure", async () 
       throw new TransportError("webhook socket unavailable");
     });
   assertEquals(
-    await run(() => postWebhook(http, () => 0, "http://unused.test/", { action: "iss", actor: "issuer", data: {} })),
+    await run(() =>
+      postWebhook(http, systemClock, "http://unused.test/", { action: "iss", actor: "issuer", data: {} })
+    ),
     false,
   );
 });

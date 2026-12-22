@@ -162,7 +162,7 @@ async function assertIssuanceWebhook(gvrsn: Versionage): Promise<void> {
         runtime.protocol,
         runtime.cues,
         runtime.http,
-        () => runtime.clock.now(),
+        runtime.clock,
         {},
         { hook: "http://example.test/hook", gvrsn },
       );
@@ -176,7 +176,7 @@ async function assertIssuanceWebhook(gvrsn: Versionage): Promise<void> {
           runtime.protocol,
           runtime.cues,
           runtime.http,
-          () => runtime.clock.now(),
+          runtime.clock,
           { [schema]: () => false },
           { hook: "http://example.test/hook", gvrsn },
         );
@@ -262,7 +262,7 @@ Deno.test("VerifierAgent queues revocation cues and sends revocation webhook", a
         runtime.protocol,
         runtime.cues,
         runtime.http,
-        () => runtime.clock.now(),
+        runtime.clock,
         {},
         { hook: "http://example.test/hook" },
       );
@@ -380,7 +380,7 @@ Deno.test("VerifierAgent rescans persisted revoked credentials after cue loss", 
         runtime.protocol,
         runtime.cues,
         runtime.http,
-        () => runtime.clock.now(),
+        runtime.clock,
         {},
         { hook: "http://example.test/hook" },
       );
@@ -462,7 +462,7 @@ Deno.test("VerifierAgent uses one wall clock for webhook admission, headers and 
         runtime.protocol,
         runtime.cues,
         http,
-        () => clock.now(),
+        clock,
         {},
         { hook: "https://hook.test/", timeoutMs },
       );

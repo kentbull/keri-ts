@@ -7,9 +7,11 @@
 import type { HttpStreamResponse } from "../../app/transport/http-client.ts";
 import { TransportError } from "../../app/transport/transport-error.ts";
 
-import { call, type Operation, resource, scoped } from "effection";
+import { call, type Operation } from "effection";
 import type { Reactor } from "../../app/protocol/reactor.ts";
 import { abortable } from "../../app/runtime/abortable.ts";
+import type { RuntimeClock } from "../../app/runtime/runtime-clock.ts";
+import { withinAttempt } from "../../app/transport/attempt.ts";
 import { collectBytes } from "../../app/transport/byte-source.ts";
 import { type HttpClient } from "../../app/transport/http-client.ts";
 import { ValidationError } from "../../core/errors.ts";
@@ -41,6 +43,7 @@ export interface ResolveDidWebsResult {
  * @param rgy Borrowed registry owner used to regenerate DID state.
  * @param reactor Borrowed ingress owner for fetched KERI/VDR artifacts.
  * @param http Borrowed HTTP implementation selected by composition.
+ * @param clock Borrowed runtime clock that limits each artifact fetch.
  * @param options DID, resolution metadata and HTTP preference choices.
  * @returns DID document verified against accepted artifact-derived state, plus resolution metadata.
  */
@@ -48,9 +51,10 @@ export function resolveDidWebs(
   rgy: Regery,
   reactor: Reactor,
   http: HttpClient,
+  clock: RuntimeClock,
   options: ResolveDidWebsOptions,
 ): Operation<ResolveDidWebsResult> {
-  return call(() => resolveArtifacts(rgy, reactor, http, options));
+  return call(() => resolveArtifacts(rgy, reactor, http, clock, options));
 }
 
 /**
@@ -59,6 +63,7 @@ export function resolveDidWebs(
  * @param rgy Borrowed registry owner used to regenerate DID state.
  * @param reactor Borrowed ingress owner for fetched KERI/VDR artifacts.
  * @param http Borrowed HTTP implementation selected by composition.
+ * @param clock Borrowed runtime clock that limits each artifact fetch.
  * @param options DID, resolution metadata and HTTP preference choices.
  * @returns DID document verified against accepted artifact-derived state, plus resolution metadata.
  */
@@ -66,6 +71,7 @@ function* resolveArtifacts(
   rgy: Regery,
   reactor: Reactor,
   http: HttpClient,
+  clock: RuntimeClock,
   options: ResolveDidWebsOptions,
 ): Operation<ResolveDidWebsResult> {
   const parsed = parseDidWebs(options.did);
@@ -73,19 +79,24 @@ function* resolveArtifacts(
   const fallbackUrls = didWebsArtifactUrls(parsed, { scheme: "http" });
   pinDesignatedAliasesSchema(rgy.hby.db);
   const preferHttp = options.insecureHttp ?? false;
-  yield* call(function*() {
-    const response = yield* artifactResponse(http, urls.keriCesr, fallbackUrls.keriCesr, preferHttp);
-    yield* reactor.process((signal) => response.body(signal), { local: false });
-  });
+  const ordered = (httpsUrl: string, httpUrl: string) => preferHttp ? [httpUrl, httpsUrl] : [httpsUrl, httpUrl];
+  yield* fetchArtifact(
+    http,
+    clock,
+    ordered(urls.keriCesr, fallbackUrls.keriCesr),
+    (response) => reactor.process((signal) => response.body(signal), { local: false }),
+  );
   // EOF and parser cleanup precede convergence and any claim of a complete DID.
   yield* reactor.protocol.processEscrowsOnce();
   // Preserve the second convergence turn previously run after settleRuntimeIngress's own pass.
   yield* reactor.protocol.processEscrowsOnce();
   const expected = generateBareDidDocument(rgy.hby, rgy, parsed.canonical);
-  const bytes = yield* call(function*() {
-    const response = yield* artifactResponse(http, urls.didJson, fallbackUrls.didJson, preferHttp);
-    return yield* abortable((signal) => collectBytes(response.body(signal)));
-  });
+  const bytes = yield* fetchArtifact(
+    http,
+    clock,
+    ordered(urls.didJson, fallbackUrls.didJson),
+    (response) => abortable((signal) => collectBytes(response.body(signal))),
+  );
   let hosted: unknown;
   try {
     hosted = JSON.parse(new TextDecoder().decode(bytes));
@@ -104,49 +115,49 @@ function* resolveArtifacts(
   };
 }
 
+/** Reads one artifact's body while its response is open. */
+type ArtifactReader<T> = (response: HttpStreamResponse) => Operation<T>;
+
 /**
- * Try alternate artifact URLs only while opening headers; a borrowed body never starts another attempt.
+ * Fetch one artifact, trying its URLs in order, each within the limit of one network attempt.
+ *
+ * Another URL is tried only while no answer has started: a body that fails or stalls never starts another attempt.
  *
  * @param http Borrowed HTTP implementation selected by composition.
- * @param httpsUrl HTTPS artifact candidate.
- * @param httpUrl HTTP artifact candidate.
- * @param preferHttp Try HTTP first when explicitly requested.
- * @returns Scoped response borrowed until its enclosing operation closes.
- * @throws Only opening TransportError/non-ok status permits alternate URL selection; body/parser/cleanup failures propagate.
+ * @param clock Borrowed runtime clock that limits each attempt.
+ * @param urls Artifact URLs in order of preference.
+ * @param read Consumes the body of the first successful response.
+ * @returns What `read` returned.
+ * @throws The last opening TransportError or refused status when no URL answers; body, parser and cleanup failures.
  */
-function artifactResponse(
+function* fetchArtifact<T>(
   http: HttpClient,
-  httpsUrl: string,
-  httpUrl: string,
-  preferHttp: boolean,
-): Operation<HttpStreamResponse> {
-  return resource<HttpStreamResponse>(function*(provide) {
-    const urls = preferHttp ? [httpUrl, httpsUrl] : [httpsUrl, httpUrl];
-    let lastError: unknown;
-    for (const url of urls) {
-      let receivedHeaders = false;
-      // Each unsuccessful request finishes cleanup before another URL may be attempted.
-      try {
-        const delivered = yield* scoped(function*() {
-          const response = yield* http.open(url);
-          receivedHeaders = true;
-          if (!response.ok) {
-            lastError = new ValidationError(`Unable to fetch ${url}: HTTP ${response.status}.`);
-            return false;
-          }
-          // Keep the request open for protocol/JSON consumption, after the fallback decision.
-          yield* provide(response);
-          return true;
-        });
-        if (delivered) return;
-      } catch (error) {
-        if (receivedHeaders || !(error instanceof TransportError)) throw error;
-        lastError = error;
-      }
+  clock: RuntimeClock,
+  urls: readonly string[],
+  read: ArtifactReader<T>,
+): Operation<T> {
+  let lastError: unknown;
+  for (const url of urls) {
+    let answered = false;
+    // Each unsuccessful attempt finishes cleanup before another URL is tried.
+    try {
+      return yield* withinAttempt(clock, function*() {
+        const response = yield* http.open(url);
+        if (!response.ok) throw new ArtifactRefusal(`Unable to fetch ${url}: HTTP ${response.status}.`);
+        answered = true;
+        return yield* read(response);
+      });
+    } catch (error) {
+      const tryNext = !answered && (error instanceof TransportError || error instanceof ArtifactRefusal);
+      if (!tryNext) throw error;
+      lastError = error;
     }
-    throw lastError;
-  });
+  }
+  throw lastError;
 }
+
+/** An artifact host answered with a status other than success. */
+class ArtifactRefusal extends ValidationError {}
 
 function hostedDidDocument(value: unknown): DidDocument {
   if (!isRecord(value)) {

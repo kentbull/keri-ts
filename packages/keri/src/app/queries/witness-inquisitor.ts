@@ -28,6 +28,7 @@ import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { packetOrDue, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
 import { type HttpClient, isRequestableHttpUrl } from "../transport/http-client.ts";
 import { HTTPMessenger } from "../transport/http-messenger.ts";
@@ -405,7 +406,7 @@ export class WitnessInquisitor {
         }
         active.signal.throwIfAborted();
         try {
-          yield* call(() => self.postQueryMessage(packet, active));
+          yield* withinAttempt(self.clock, () => self.postQueryMessage(packet, active));
         } catch (error) {
           if (!(error instanceof TransportError || error instanceof CesrHttpRefusal)) throw error;
           return error;

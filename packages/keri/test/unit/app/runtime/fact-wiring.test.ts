@@ -803,8 +803,8 @@ function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Ope
   const tock = PROTOCOL_TOCK_MS;
   const workers: Record<WorkerName, () => Operation<unknown>> = {
     escrows: () => runtime.protocol.escrowDo(clock, tock),
-    oobis: () => runtime.oobiery.oobiDo(clock, tock),
-    auth: () => runtime.authenticator.authDo(clock, tock),
+    oobis: () => runtime.oobiery.oobiDo(tock),
+    auth: () => runtime.authenticator.authDo(tock),
     delegation: () => runtime.delegating.delegateDo(tock),
     multisig: () => runtime.counselor.counselDo(clock, tock),
     tel: () =>

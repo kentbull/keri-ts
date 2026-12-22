@@ -1,4 +1,4 @@
-import { systemClock } from "keri-ts/runtime";
+import { systemClock, withinAttempt } from "keri-ts/runtime";
 import { NodeHttpClient } from "keri-ts/runtime/node";
 /**
  * Mailbox operator debug report collection.
@@ -116,7 +116,7 @@ export function normalizeMailboxTopic(topic: string): string {
  * @param destination Remote mailbox endpoint AID.
  * @returns Raw SSE text collected for at most five seconds, with a 500 ms idle window after the first event.
  */
-function* fetchMailboxDebug(
+function fetchMailboxDebug(
   url: string,
   query: Uint8Array,
   destination: string,
@@ -125,19 +125,20 @@ function* fetchMailboxDebug(
     destination,
   });
   const controller = new AbortController();
-  const response = yield* new NodeHttpClient().open(url, {
-    method: "POST",
-    headers: request.headers,
-    body: request.body,
-    signal: controller.signal,
+  return withinAttempt(systemClock, function*() {
+    const response = yield* new NodeHttpClient().open(url, {
+      method: "POST",
+      headers: request.headers,
+      body: request.body,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new ValidationError(
+        `Mailbox debug query failed with HTTP ${response.status}.`,
+      );
+    }
+    return yield* readMailboxSseBody(response, controller, systemClock, { idleTimeoutMs: 500, maxDurationMs: 5_000 });
   });
-  if (!response.ok) {
-    throw new ValidationError(
-      `Mailbox debug query failed with HTTP ${response.status}.`,
-    );
-  }
-
-  return yield* readMailboxSseBody(response, controller, systemClock, { idleTimeoutMs: 500, maxDurationMs: 5_000 });
 }
 
 function parseMailboxSse(text: string): MailboxSseRow[] {

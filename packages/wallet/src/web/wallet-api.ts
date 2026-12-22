@@ -467,6 +467,7 @@ export class Mailboxes {
       const deps = {
         hby,
         http: runtime.http,
+        clock: runtime.clock,
         reactor: runtime.reactor,
         protocol: runtime.protocol,
         publisher: runtime.kelPublisher,

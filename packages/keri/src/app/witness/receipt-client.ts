@@ -1,12 +1,14 @@
 /** Controller-side witness transport: HTTP receipts, explicit media fallback and optional duplex TCP intake. */
 import { Cigar, concatBytes, Counter, type Siger, type Versionage, Vrsn_1_0 } from "cesr-ts";
-import { action, call, type Operation, scoped } from "npm:effection@^3.6.0";
+import { call, type Operation } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
 import { Schemes } from "../../core/schemes.ts";
 import { type Hab } from "../identity/habbing.ts";
 import { type ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import { buildCesrRequest, CESR_CONTENT_TYPE, KERIPY_CESR_JSON_CONTENT_TYPE } from "../transport/cesr-http.ts";
 import type { HttpClient, HttpStreamResponse } from "../transport/http-client.ts";
@@ -15,9 +17,11 @@ import { requireTcpDialer } from "../transport/tcp-dialer.ts";
 import { TransportError } from "../transport/transport-error.ts";
 import { inspectReceiptMessage } from "./receipt-messages.ts";
 
-const WitnessReceiptPollAttempts = 20;
-
-const WitnessReceiptPollDelayMs = 100;
+/** How long a witness that answered 202 is asked for its receipt before the request is reported as timed out. */
+export const WITNESS_RECEIPT_LIMIT_MS = 30_000;
+/** Milliseconds before the second ask; each later delay doubles up to the last. */
+const FIRST_POLL_DELAY_MS = 100;
+const LAST_POLL_DELAY_MS = 1_000;
 
 const KERIPY_CONTENT_TYPE_ERROR = "content type";
 
@@ -46,14 +50,6 @@ export type WitnessReceiptEndpointResponse =
  */
 function* readResponseBytes(response: HttpStreamResponse): Operation<Uint8Array> {
   return yield* abortable((signal) => collectBytes(response.body(signal)));
-}
-
-/** Sleep for one short polling interval while staying cancellable. */
-function* sleepMs(ms: number): Operation<void> {
-  yield* action((resolve) => {
-    const timeoutId = setTimeout(() => resolve(undefined), ms);
-    return () => clearTimeout(timeoutId);
-  });
 }
 
 /** Return the full advertised scheme map for one witness endpoint. */
@@ -88,6 +84,13 @@ function preferredWitnessTransportUrl(
   witness: string,
 ): string | null {
   return witnessHttpUrl(hab, witness) ?? witnessTcpUrl(hab, witness);
+}
+
+/** The event whose stored receipt is asked for; without a sequence number or SAID the witness answers for its latest. */
+export interface WitnessReceiptQuery {
+  pre: string;
+  sn?: number;
+  said?: string;
 }
 
 /** Terminal state of one witness delivery; `unreachable` carries only failures a remote party can cause. */
@@ -134,17 +137,19 @@ export function* deliverWitnessMessage(
   try {
     const parsed = new URL(url);
     if (parsed.protocol === "tcp:") {
-      yield* requireTcpDialer(http).messenger(url, clock, protocol).send(bytes, {
-        replies: Boolean(protocol),
-        local: true,
-      });
+      yield* withinAttempt(clock, () =>
+        requireTcpDialer(http).messenger(url, clock, protocol).send(bytes, {
+          replies: Boolean(protocol),
+          local: true,
+        }));
       return { kind: "delivered" };
     }
 
-    const outcome = yield* new HTTPMessenger(url, http, {
+    const messenger = new HTTPMessenger(url, http, {
       destination: witness,
       headers: auth ? { Authorization: auth } : undefined,
-    }).send(bytes);
+    });
+    const outcome = yield* withinAttempt(clock, () => messenger.send(bytes));
     if (outcome.kind === "refuse") return { kind: "unreachable", witness, error: outcome.error };
     return { kind: "delivered" };
   } catch (error) {
@@ -182,7 +187,8 @@ function isKeripyContentTypeRejection(
 }
 
 /**
- * Poll one witness `GET /receipts` endpoint until the receipt becomes available.
+ * Poll one witness `GET /receipts` endpoint until the receipt becomes available, or {@link WITNESS_RECEIPT_LIMIT_MS}
+ * has passed. KERIpy asks without a limit.
  *
  * @param hab Local signing habitat; its state/store lifetime remains with the caller.
  * @param witness Witness AID whose HTTP receipt endpoint is selected.
@@ -190,6 +196,7 @@ function isKeripyContentTypeRejection(
  * @param sn Event sequence number.
  * @param said Exact event SAID to verify against returned proof.
  * @param http Borrowed HTTP implementation selected by composition.
+ * @param clock Runtime clock that limits each request.
  * @param gvrsn Configured endpoint's reply attachment genus, selected before its complete response body.
  * @returns Receipt endpoint status and wire result for later verification; HTTP success alone is not accepted witness state.
  */
@@ -200,6 +207,7 @@ export function* pollWitnessReceipt(
   sn: number,
   said: string,
   http: HttpClient,
+  clock: RuntimeClock,
   gvrsn: Versionage = Vrsn_1_0,
 ): Operation<WitnessReceiptEndpointResponse> {
   const httpUrl = witnessHttpUrl(hab, witness);
@@ -211,7 +219,9 @@ export function* pollWitnessReceipt(
     };
   }
 
-  for (let attempt = 0; attempt < WitnessReceiptPollAttempts; attempt += 1) {
+  const dueAt = clock.now() + WITNESS_RECEIPT_LIMIT_MS;
+  let delayMs = FIRST_POLL_DELAY_MS;
+  while (true) {
     const response = yield* call(() =>
       getWitnessReceiptEndpoint(
         hab,
@@ -222,6 +232,7 @@ export function* pollWitnessReceipt(
           said,
         },
         http,
+        clock,
         gvrsn,
       )
     );
@@ -231,7 +242,10 @@ export function* pollWitnessReceipt(
     if (response.kind === "reject" && response.status !== 404) {
       return response;
     }
-    yield* sleepMs(WitnessReceiptPollDelayMs);
+    const remainingMs = dueAt - clock.now();
+    if (remainingMs <= 0) break;
+    yield* waitOnClock(clock, Math.min(delayMs, remainingMs));
+    delayMs = Math.min(delayMs * 2, LAST_POLL_DELAY_MS);
   }
 
   return {
@@ -248,6 +262,7 @@ export function* pollWitnessReceipt(
  * @param witness Witness AID whose HTTP receipt endpoint is selected.
  * @param message Complete signed event wire requesting a witness receipt.
  * @param http Borrowed HTTP implementation selected by composition.
+ * @param clock Runtime clock that limits each request.
  * @param auth Optional witness HTTP Authorization value.
  * @param gvrsn Reply attachment genus; the caller already encoded request proofs with this endpoint's selection.
  * @returns Receipt endpoint status and wire result for later verification; HTTP success alone is not accepted witness state.
@@ -257,6 +272,7 @@ export function* postWitnessReceiptEndpoint(
   witness: string,
   message: Uint8Array,
   http: HttpClient,
+  clock: RuntimeClock,
   auth?: string,
   gvrsn: Versionage = Vrsn_1_0,
 ): Operation<WitnessReceiptEndpointResponse> {
@@ -278,7 +294,7 @@ export function* postWitnessReceiptEndpoint(
       contentType,
       destination: witness,
     });
-    const response = yield* scoped(function*() {
+    const response = yield* withinAttempt(clock, function*() {
       const response = yield* http.open(responseUrl.toString(), {
         method: "POST",
         headers: { ...request.headers, ...(auth ? { Authorization: auth } : {}) },
@@ -324,14 +340,16 @@ export function* postWitnessReceiptEndpoint(
  * @param witness Witness AID whose HTTP receipt endpoint is selected.
  * @param query Receipt lookup subject, sequence and digest fields.
  * @param http Borrowed HTTP implementation selected by composition.
+ * @param clock Runtime clock that limits each request.
  * @param gvrsn Explicit response attachment genus; preserve v1 by default.
  * @returns Receipt endpoint status and wire result for later verification; HTTP success alone is not accepted witness state.
  */
 export function* getWitnessReceiptEndpoint(
   hab: Hab,
   witness: string,
-  query: { pre: string; sn?: number; said?: string },
+  query: WitnessReceiptQuery,
   http: HttpClient,
+  clock: RuntimeClock,
   gvrsn: Versionage = Vrsn_1_0,
 ): Operation<WitnessReceiptEndpointResponse> {
   const url = witnessHttpUrl(hab, witness);
@@ -352,9 +370,7 @@ export function* getWitnessReceiptEndpoint(
     endpoint.searchParams.set("said", query.said);
   }
 
-  const response = yield* http.request(endpoint.toString(), {
-    method: "GET",
-  });
+  const response = yield* withinAttempt(clock, () => http.request(endpoint.toString(), { method: "GET" }));
   if (response.status !== 200) {
     const body = response.body;
     return {

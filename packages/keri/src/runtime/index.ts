@@ -57,6 +57,7 @@ export {
 export {
   cueDo,
 } from "../app/runtime/cue-runtime.ts";
+export { NETWORK_ATTEMPT_LIMIT_MS, withinAttempt } from "../app/transport/attempt.ts";
 export {
   chunkBytes,
   collectBytes,
@@ -541,6 +542,7 @@ export {
 export {
   registerWithWitness,
   type WitnessRegistration,
+  type WitnessRegistrationOptions,
   type WitnessRegistrationTarget,
 } from "../app/witness/registration.ts";
 export {

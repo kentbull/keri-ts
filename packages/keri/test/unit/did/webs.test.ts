@@ -208,7 +208,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       }, { highWaterMark: 0 });
       let complete = false;
       const task = yield* spawn(function*() {
-        const result = yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        const result = yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, runtime.clock, { did });
         complete = true;
         return result;
       });
@@ -244,7 +244,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
         },
       }, { highWaterMark: 0 });
       const stopped = yield* spawn(function*() {
-        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, runtime.clock, { did });
       });
       for (let i = 0; i < 100 && !fetches.length; i++) yield* sleep(1);
       yield* sleep(5);
@@ -268,7 +268,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       }, { highWaterMark: 0 });
       const failed = yield* spawn(function*() {
         try {
-          yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+          yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, runtime.clock, { did });
         } catch (error) {
           return error;
         }
@@ -291,7 +291,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
         throw fault;
       };
       try {
-        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, runtime.clock, { did });
         throw new Error("Expected escrow infrastructure failure");
       } catch (error) {
         assertEquals(error, fault);
@@ -310,7 +310,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       });
       let truncated: unknown;
       try {
-        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, runtime.clock, { did });
       } catch (error) {
         truncated = error;
       }
@@ -320,7 +320,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       fetches = [];
       mode = "injected";
       try {
-        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+        yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, runtime.clock, { did });
         throw new Error("Expected injected failure");
       } catch (error) {
         assertEquals(error, injected);
@@ -336,7 +336,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
           },
         });
         assertEquals(
-          (yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did })).document.id,
+          (yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, runtime.clock, { did })).document.id,
           did,
         );
         assertEquals(fetches.slice(0, 2).map((url) => new URL(url).protocol), ["https:", "http:"]);
@@ -354,7 +354,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
         });
         let rejected: unknown;
         try {
-          yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, { did });
+          yield* resolveDidWebs(runtime.vdr!, runtime.reactor, runtime.http, runtime.clock, { did });
         } catch (error) {
           rejected = error;
         }

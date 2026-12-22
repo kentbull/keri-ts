@@ -573,12 +573,13 @@ export function* createAgentRuntime(
     protocol,
     revery,
     http,
+    clock,
     cues,
-    options.relay ? { relay: options.relay, postman, clock } : null,
+    options.relay ? { relay: options.relay, postman } : null,
   );
   oobiery.registerReplyRoutes(revery.rtr);
   if (options.relay && !relayEndpoint(hby, options.relay)) oobiery.resolve(options.relay.oobi);
-  const authenticator = new Authenticator(hby, http);
+  const authenticator = new Authenticator(hby, http, clock);
   return {
     hby,
     mailboxer,
@@ -1071,8 +1072,8 @@ export function* runAgentRuntime(
     yield* spawn(() => cueDo(runtime, options, runtime.protocolPacing)),
     yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null, tockMs)),
     yield* spawn(() => runtime.protocol.escrowDo(runtime.clock, tockMs)),
-    yield* spawn(() => runtime.oobiery.oobiDo(runtime.clock, tockMs)),
-    yield* spawn(() => runtime.authenticator.authDo(runtime.clock, tockMs)),
+    yield* spawn(() => runtime.oobiery.oobiDo(tockMs)),
+    yield* spawn(() => runtime.authenticator.authDo(tockMs)),
     ...(kramer ? [yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock, tockMs))] : []),
     ...(runtime.signaler
       ? [

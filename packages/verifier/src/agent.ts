@@ -24,6 +24,7 @@ import {
   makeNowIso8601,
   processCredentialPresentationArtifacts,
   type ProtocolProcessor,
+  type RuntimeClock,
   storedGrantArtifacts,
   ValidationError,
   type VcStateRecordShape,
@@ -76,8 +77,8 @@ export class VerifierAgent {
   readonly cues: Deck<AgentCue>;
   /** Borrowed scoped HTTP client used for webhook attempts. */
   readonly http: HttpClient;
-  /** Borrowed epoch-millisecond source used for webhook timestamps and expiry. */
-  readonly now: () => number;
+  /** Borrowed runtime clock used for webhook timestamps, request limits and expiry. */
+  readonly clock: RuntimeClock;
   /** Configured webhook destination, independent of protocol peer routing. */
   readonly hook: string;
   /** Attachment genus used when settling accepted grant artifacts. */
@@ -99,7 +100,7 @@ export class VerifierAgent {
    * @param protocol Borrowed shared processor for grant prerequisites and scheduled escrow advancement.
    * @param cues Application cue Deck; only matching revocation cues are consumed.
    * @param http Borrowed HTTP implementation selected by composition.
-   * @param now Required epoch-millisecond function, bound to its clock; used for local admission, webhook headers and expiry.
+   * @param clock Borrowed runtime clock for local admission, webhook headers and limits, and expiry.
    * @param validators Schema-SAID-to-business-validator table, shallow-copied at construction.
    * @param options Webhook URL, child genus, expiry window (default ten minutes), and known-schema policy.
    */
@@ -110,7 +111,7 @@ export class VerifierAgent {
     protocol: ProtocolProcessor,
     cues: Deck<AgentCue>,
     http: HttpClient,
-    now: () => number,
+    clock: RuntimeClock,
     validators: Record<string, VerifierBusinessValidator>,
     options: VerifierAgentOptions,
   ) {
@@ -120,7 +121,7 @@ export class VerifierAgent {
     this.protocol = protocol;
     this.cues = cues;
     this.http = http;
-    this.now = now;
+    this.clock = clock;
     this.hook = options.hook;
     this.gvrsn = options.gvrsn ?? Vrsn_1_0;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -185,7 +186,7 @@ export class VerifierAgent {
       }
       const issuer = requireString(creder.issuer, "credential issuer");
       this.cdb.snd.pin([credentialSaid], new Prefixer({ qb64: issuer }));
-      this.cdb.iss.pin([credentialSaid], nowDater(this.now()));
+      this.cdb.iss.pin([credentialSaid], nowDater(this.clock.now()));
       queued += 1;
     }
     return queued;
@@ -199,7 +200,7 @@ export class VerifierAgent {
       const said = grant.said;
       if (this.cdb.rack.get([said])) continue;
       if (!this.hasQueuedOrSent(said)) {
-        this.cdb.iss.pin([said], nowDater(this.now()));
+        this.cdb.iss.pin([said], nowDater(this.clock.now()));
         result.grantsQueued++;
       }
       const verification = yield* this.acdcV2.verifyCurrent(said), creder = verification.credential;
@@ -228,7 +229,8 @@ export class VerifierAgent {
       }
       const ready = action === "iss" ? this.cdb.recv : this.cdb.revk;
       const waiting = [...ready.getTopItemIter([said, ""])][0];
-      const dater = this.cdb.iss.get([said]) ?? (waiting ? new Dater({ qb64: waiting[0][1] }) : nowDater(this.now()));
+      const dater = this.cdb.iss.get([said])
+        ?? (waiting ? new Dater({ qb64: waiting[0][1] }) : nowDater(this.clock.now()));
       if (this.expired(dater)) {
         this.cdb.iss.rem([said]);
         ready.trim([said]);
@@ -244,7 +246,7 @@ export class VerifierAgent {
       payload.data.presenter = grant.pre;
       payload.data.verifier = this.acdcV2.hab.pre;
       payload.data.observations = verification.observations;
-      if (yield* postWebhook(this.http, this.now, this.hook, payload)) {
+      if (yield* postWebhook(this.http, this.clock, this.hook, payload)) {
         ready.rem([said, dater.qb64]);
         (action === "iss" ? this.cdb.ack : this.cdb.rack).pin([said], creder);
         result.webhooksSent++;
@@ -288,7 +290,7 @@ export class VerifierAgent {
     if (!said || this.hasRevocationQueuedOrSent(said)) return 0;
     const creder = this.reger.creds.get([said]);
     if (creder?.issuer) this.cdb.snd.pin([said], new Prefixer({ qb64: creder.issuer }));
-    this.cdb.rev.pin([said], nowDater(this.now()));
+    this.cdb.rev.pin([said], nowDater(this.clock.now()));
     return 1;
   }
 
@@ -315,7 +317,7 @@ export class VerifierAgent {
       if (creder.issuer) {
         this.cdb.snd.pin([said], new Prefixer({ qb64: creder.issuer }));
       }
-      this.cdb.rev.pin([said], nowDater(this.now()));
+      this.cdb.rev.pin([said], nowDater(this.clock.now()));
       queued += 1;
     }
     return queued;
@@ -416,7 +418,7 @@ export class VerifierAgent {
       let state: VcStateRecordShape | null = null;
       if (action === "rev") state = credentialState(this.reger, creder);
       const payload = webhookBody(creder, action, state);
-      const accepted = yield* postWebhook(this.http, this.now, this.hook, payload);
+      const accepted = yield* postWebhook(this.http, this.clock, this.hook, payload);
       if (accepted) {
         db.rem([said, daterQb64]);
         if (action === "iss") {
@@ -483,7 +485,7 @@ export class VerifierAgent {
    * @returns True only when elapsed injected wall time is strictly greater than timeoutMs.
    */
   private expired(dater: Dater): boolean {
-    return this.now() - new Date(dater.dts).getTime() > this.timeoutMs;
+    return this.clock.now() - new Date(dater.dts).getTime() > this.timeoutMs;
   }
 }
 

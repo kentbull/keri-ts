@@ -402,6 +402,7 @@ Deno.test("well-known auth converges through rmfa and wkas with honest pending s
               ),
             );
           }),
+          systemClock,
         );
         hby.db.mfa.pin(cleanupUrl, { cid: pre, state: "auth-pending" });
         const task = run(() => auth.processOnce());

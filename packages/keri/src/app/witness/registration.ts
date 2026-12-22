@@ -3,6 +3,8 @@ import { concatBytes, Matter } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
 import { type Hab } from "../identity/habbing.ts";
+import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { CESR_DESTINATION_HEADER } from "../transport/cesr-http.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 
@@ -10,6 +12,12 @@ import type { HttpClient } from "../transport/http-client.ts";
 export interface WitnessRegistrationTarget {
   eid: string;
   url: string;
+}
+
+/** Choices for `registerWithWitness`. */
+export interface WitnessRegistrationOptions {
+  /** Batch secret shared by several witnesses; omitted, the witness chooses one. */
+  secret?: string;
 }
 
 /** Plaintext TOTP secret and the witness's controller OOBI from one registration. */
@@ -32,7 +40,8 @@ export function* registerWithWitness(
   hab: Hab,
   witness: WitnessRegistrationTarget,
   http: HttpClient,
-  { secret }: { secret?: string } = {},
+  clock: RuntimeClock,
+  { secret }: WitnessRegistrationOptions = {},
 ): Operation<WitnessRegistration> {
   const kever = hab.kever;
   if (!kever) throw new ValidationError(`Missing accepted key state for ${hab.pre}.`);
@@ -43,12 +52,13 @@ export function* registerWithWitness(
   if (kever.delegated) form.set("delkel", text.decode(concatBytes(...hab.db.cloneDelegation(kever, genus))));
   const encoded = new Response(form);
   const body = new Uint8Array(yield* call(() => encoded.arrayBuffer()));
-  const response = yield* http.request(new URL("/aids", witness.url).href, {
-    method: "POST",
-    redirect: "error",
-    headers: { "Content-Type": encoded.headers.get("Content-Type")!, [CESR_DESTINATION_HEADER]: witness.eid },
-    body,
-  });
+  const response = yield* withinAttempt(clock, () =>
+    http.request(new URL("/aids", witness.url).href, {
+      method: "POST",
+      redirect: "error",
+      headers: { "Content-Type": encoded.headers.get("Content-Type")!, [CESR_DESTINATION_HEADER]: witness.eid },
+      body,
+    }));
   if (!response.ok) throw new ValidationError(`Witness registration failed with HTTP ${response.status}.`);
   const data = JSON.parse(text.decode(response.body));
   if (typeof data?.totp !== "string") throw new ValidationError("Witness registration response lacks totp.");

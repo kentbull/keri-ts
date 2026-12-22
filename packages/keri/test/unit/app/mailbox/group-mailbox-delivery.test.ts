@@ -176,6 +176,7 @@ function* authorizeGroupMailbox(fixture: Fixture, group: Group): Operation<void>
     {
       hby: proposer.hby,
       http: fixture.http,
+      clock: proposer.runtime.clock,
       reactor: proposer.runtime.reactor,
       protocol: proposer.runtime.protocol,
     },
@@ -239,6 +240,7 @@ function* recipientWithMailbox(fixture: Fixture, name: string): Operation<Party>
     {
       hby: recipient.hby,
       http: fixture.http,
+      clock: recipient.runtime.clock,
       reactor: recipient.runtime.reactor,
       protocol: recipient.runtime.protocol,
     },

@@ -1,6 +1,6 @@
 /** KF provisioning client; the boot service owns allocations and the caller owns keys and consent. */
 import { type CesrFrame, concatBytes, parseBytes, SerderKERI, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, scoped } from "effection";
+import { call, type Operation } from "effection";
 import {
   acceptedEventReplayMessage,
   collectBytes,
@@ -10,7 +10,9 @@ import {
   type HttpClient,
   type ProtocolProcessor,
   requestFrame,
+  systemClock,
   ValidationError,
+  withinAttempt,
 } from "keri-ts/runtime";
 
 /** Discovery describes available profiles, not authenticated account access. */
@@ -68,7 +70,10 @@ function endpoint(value: string): string {
 /** Read the existing JSON bootstrap contract; service identity is authenticated on the signed exchange. */
 export function* discoverKfBoot(http: HttpClient, provider: string): Operation<KfBootDiscovery> {
   const base = endpoint(provider);
-  const response = yield* http.request(new URL("/bootstrap/config", base).href, { redirect: "error" });
+  const response = yield* withinAttempt(
+    systemClock,
+    () => http.request(new URL("/bootstrap/config", base).href, { redirect: "error" }),
+  );
   if (!response.ok) throw new ValidationError(`KF boot discovery failed with HTTP ${response.status}.`);
   const body = bootObject(JSON.parse(new TextDecoder().decode(response.body)), "discovery");
   const bootstrap = bootObject(body.bootstrap, "bootstrap"), surfaces = bootObject(body.surfaces, "surfaces");
@@ -122,11 +127,14 @@ export class KfBootClient {
     return this.server;
   }
 
-  /** Consume the complete HTTP response inside the caller's scope; protocol acceptance happens separately. */
-  private *post(frame: CesrFrame): Operation<Uint8Array> {
-    const response = yield* requestFrame(this.discovery[this.surface], frame, this.http, { destination: this.server });
-    const body = yield* call(() => collectBytes(response.body()));
-    return concatBytes(body, new TextEncoder().encode(response.headers.get("CESR-ATTACHMENT") ?? ""));
+  /** Send one frame and consume its complete HTTP response within one network attempt; protocol acceptance happens separately. */
+  private post(frame: CesrFrame): Operation<Uint8Array> {
+    const { http, server } = this, url = this.discovery[this.surface];
+    return withinAttempt(systemClock, function*() {
+      const response = yield* requestFrame(url, frame, http, { destination: server });
+      const body = yield* call(() => collectBytes(response.body()));
+      return concatBytes(body, new TextEncoder().encode(response.headers.get("CESR-ATTACHMENT") ?? ""));
+    });
   }
 
   /** Publish the current accepted KEL before business requests; no synthetic keystate is inserted. */
@@ -136,7 +144,7 @@ export class KfBootClient {
     if (this.introduced === current.said) return;
     for (let sn = 0; sn <= current.sn; sn++) {
       const { message } = acceptedEventReplayMessage(this.hby, this.hab.pre, sn, Vrsn_2_0);
-      yield* scoped(() => this.post(parseBytes(message)[0]));
+      yield* this.post(parseBytes(message)[0]);
     }
     this.introduced = current.said;
   }
@@ -157,7 +165,7 @@ export class KfBootClient {
       gvrsn: Vrsn_2_0,
     });
     const frame = parseBytes(this.hab.endorse(request, { gvrsn: Vrsn_2_0 }))[0];
-    const bytes = yield* scoped(() => this.post(frame));
+    const bytes = yield* this.post(frame);
     const frames = parseBytes(bytes), reply = frames.at(-1)?.body;
     if (
       !(reply instanceof SerderKERI) || reply.pvrsn.major !== 2 || reply.ilk !== "exn"

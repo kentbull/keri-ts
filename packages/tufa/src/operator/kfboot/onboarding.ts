@@ -7,7 +7,9 @@ import {
   type Receiptor,
   registerWithWitness,
   reply,
+  systemClock,
   ValidationError,
+  withinAttempt,
   type WitnessAuthMap,
 } from "keri-ts/runtime";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -221,7 +223,10 @@ function* onboard(
     for (const frame of parseBytes(bytes)) yield* client.protocol.dispatch(frame, { local: false, escrows: true });
   };
   for (const resource of [...witnesses, ...(watcher ? [watcher] : [])]) {
-    const evidence = yield* client.http.request(resource.oobis[0], { redirect: "error" });
+    const evidence = yield* withinAttempt(
+      systemClock,
+      () => client.http.request(resource.oobis[0], { redirect: "error" }),
+    );
     if (!evidence.ok) throw new ValidationError("Allocated OOBI is unavailable.");
     yield* ingest(evidence.body);
     if (
@@ -234,7 +239,7 @@ function* onboard(
   for (const witness of witnesses) {
     if (saved.witnesses.some(row => row.eid === witness.eid)) continue;
     // Locksmith's registration: the full KEL, so a rotated account whose file lacks this row re-registers.
-    const { secret } = yield* registerWithWitness(account, witness, client.http);
+    const { secret } = yield* registerWithWitness(account, witness, client.http, systemClock);
     saved.witnesses.push({ eid: witness.eid, url: witness.url, secret });
     saveCredentials(credentialFile, saved);
   }
@@ -251,13 +256,14 @@ function* onboard(
   }
   if (watcher) {
     const post = function*(bytes: Uint8Array): Operation<void> {
-      const result = yield* client.http.request(new URL("/", watcher.url).href, {
-        // Python watcher-hk accepts raw CESR streams only on PUT /; POST is its single-event route.
-        method: "PUT",
-        redirect: "error",
-        headers: { "Content-Type": "application/cesr", "CESR-DESTINATION": watcher.eid },
-        body: bytes,
-      });
+      const result = yield* withinAttempt(systemClock, () =>
+        client.http.request(new URL("/", watcher.url).href, {
+          // Python watcher-hk accepts raw CESR streams only on PUT /; POST is its single-event route.
+          method: "PUT",
+          redirect: "error",
+          headers: { "Content-Type": "application/cesr", "CESR-DESTINATION": watcher.eid },
+          body: bytes,
+        }));
       if (!result.ok) throw new ValidationError(`Watcher introduction failed with HTTP ${result.status}.`);
     };
     const endorsed = (route: string, data: Record<string, unknown>) =>

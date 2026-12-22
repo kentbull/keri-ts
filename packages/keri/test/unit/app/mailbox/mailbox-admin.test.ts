@@ -13,6 +13,7 @@ import {
 } from "../../../../src/app/mailbox/mailbox-admin.ts";
 import { createProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import type { HttpClient, HttpRequestInit, HttpResponse } from "../../../../src/app/transport/http-client.ts";
 
 const MAILBOX = `E${"MailboxProvider".padEnd(43, "A")}`;
@@ -58,7 +59,11 @@ function* withDeps(
     const protocol = createProtocolProcessor(hby);
     const requests: Recorded[] = [];
     hby.db.locs.pin([MAILBOX, "http"], { url: PROVIDER_URL });
-    yield* use({ hby, http: fakeHttp(statuses, requests), reactor: new Reactor(protocol), protocol }, hby, requests);
+    yield* use(
+      { hby, http: fakeHttp(statuses, requests), clock: systemClock, reactor: new Reactor(protocol), protocol },
+      hby,
+      requests,
+    );
   } finally {
     yield* hby.close(true);
   }

@@ -305,11 +305,18 @@ Deno.test("an edge with a relay never requests a third-party origin while resolv
       // The edge runtime's Poster carries the requests; this Oobiery's client has no relay guard, so any
       // third-party fetch would reach the recording client instead of being refused.
       const cues = new Deck<AgentCue>();
-      const oobiery = new Oobiery(scene.edgeHby, runtime.protocol, runtime.protocol.rvy, http, cues, {
-        relay: scene.relay,
-        postman: runtime.postman,
-        clock: new ManualRuntimeClock(),
-      });
+      const oobiery = new Oobiery(
+        scene.edgeHby,
+        runtime.protocol,
+        runtime.protocol.rvy,
+        http,
+        new ManualRuntimeClock(),
+        cues,
+        {
+          relay: scene.relay,
+          postman: runtime.postman,
+        },
+      );
       const third = scene.third.pre!, wit = scene.agent.pre!;
       const urls = [
         `http://third.test/oobi/${third}/controller`,
