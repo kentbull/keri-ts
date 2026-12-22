@@ -1,5 +1,5 @@
 /**
- * How a background loop waits. There are two kinds.
+ * How a background loop waits.
  *
  * A store worker is a component with one input Deck of packets, wired at composition. A packet says what happened;
  * the store stays the source of truth and the pass reads it again. The worker sleeps in {@link packetOrDue} until a
@@ -11,13 +11,11 @@
  * - facts are sent where state is committed, on a change only, and the fact router carries them to the workers
  * - a missing packet is a bug for a test to catch, not something a periodic sweep hides
  *
- * The loops whose inputs are not all packets yet (the KEL publisher, the mailbox poller, the operation owners and
- * signal expiry) are fixed-tock doers, as a HIO `Doer` is re-run every `tock` (`hio/base/doing.py`): a pass, then a
- * wait of one tock on the runtime clock. The wait follows the pass, not a fixed rate, because a pass awaits network
- * I/O.
+ * A worker that one-shot hosts leave unstarted takes its packets through a `WorkPort`, and {@link workerDo} is its loop.
  */
 import { type Operation, race } from "npm:effection@^3.6.0";
-import type { Deck } from "../../core/deck.ts";
+import { Deck } from "../../core/deck.ts";
+import { PacketBatch, type WorkPacket, type WorkPort } from "../../core/packets.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
 import { waitOnClock } from "./workflow-contract.ts";
 
@@ -52,32 +50,59 @@ export function* packetOrDue(
   }
 }
 
-/** One pass of a doer; `tock` counts passes from 0, so a doer can do heavier work on tock 0 and every Nth. */
-export type DoerPass = (tock: number) => Operation<unknown>;
+/** Sleep until the clock reaches `dueAt` (epoch milliseconds), however far off it is. */
+export function* waitUntil(clock: RuntimeClock, dueAt: number): Operation<void> {
+  yield* packetOrDue(clock, [], dueAt);
+}
+
+/** What a pass leaves its loop to do. */
+export interface PassResult {
+  /** The earliest time at which there is something to do that no packet announces; null when there is none. */
+  dueAt: number | null;
+  /** The pass changed something it may be able to continue from, so another pass follows after one tock. */
+  progressed: boolean;
+}
+
+/** One pass of a worker, given the packets that arrived since the last one; none when a deadline came due. */
+export type WorkerPass = (packets: PacketBatch) => Operation<PassResult>;
 
 /**
- * How often a doer runs, in milliseconds, and how many tocks apart its full sweeps are. A host that must be
- * gentler (a browser wallet in a background tab, a mobile wallet on battery) supplies longer values.
+ * Run a worker until halted: connect its Deck to `input`, look at everything once, then sleep until a packet or the
+ * earliest deadline of the last pass. At most one pass runs per `tockMs`. A thrown error ends the worker.
+ */
+export function* workerDo(
+  input: WorkPort,
+  clock: RuntimeClock,
+  tockMs: number,
+  pass: WorkerPass,
+): Operation<never> {
+  const work = new Deck<WorkPacket>([{ kind: "started" }]);
+  input.connect(work);
+  try {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(clock, [work], dueAt);
+      const packets = new PacketBatch(work.toArray());
+      work.clear();
+      const result = yield* pass(packets);
+      if (result.progressed) work.append({ kind: "progressed" });
+      dueAt = result.dueAt;
+      yield* waitOnClock(clock, tockMs);
+    }
+  } finally {
+    input.disconnect();
+  }
+}
+
+/**
+ * How often a background loop may run, in milliseconds. A host that must be gentler (a browser wallet in a
+ * background tab, a mobile wallet on battery) supplies a longer value.
  */
 export interface DoerPacing {
   tockMs: number;
-  sweepTocks: number;
 }
 
 /** Milliseconds between passes of the protocol-facing background loops: KERIpy's Doist cycle, as the escrow loop uses. */
 export const PROTOCOL_TOCK_MS = 31.25;
-/** Tocks between full sweeps of a loop that has one: 1920 tocks of 31.25 ms is a minute. */
-export const PROTOCOL_SWEEP_TOCKS = 1920;
 /** The production pacing of the protocol-facing background loops. */
-export const PROTOCOL_PACING: Readonly<DoerPacing> = Object.freeze({
-  tockMs: PROTOCOL_TOCK_MS,
-  sweepTocks: PROTOCOL_SWEEP_TOCKS,
-});
-
-/** Run `pass` forever: pass 0, wait `tockMs` on `clock`, pass 1, and so on. A thrown error ends the doer. */
-export function* doEvery(clock: RuntimeClock, tockMs: number, pass: DoerPass): Operation<never> {
-  for (let tock = 0;; tock++) {
-    yield* pass(tock);
-    yield* waitOnClock(clock, tockMs);
-  }
-}
+export const PROTOCOL_PACING: Readonly<DoerPacing> = Object.freeze({ tockMs: PROTOCOL_TOCK_MS });

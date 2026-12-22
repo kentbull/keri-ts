@@ -3,7 +3,7 @@
  */
 import { createProtocolHandler } from "@keri-ts/hosting";
 import { selectNewcomerCopies } from "@keri-ts/multisync/v2";
-import { Wallet, WalletAuthor } from "@keri-ts/wallet";
+import { Wallet, WalletAuthor, WalletDerivedUpdates } from "@keri-ts/wallet";
 import { createWalletBaser } from "@keri-ts/wallet/lmdb";
 import {
   bytesEqual,
@@ -284,13 +284,14 @@ Deno.test("v2 KERI/ACDC bilateral group DH keeps custody with approved elected m
       message: "Exact group issuance",
     }, coordinator.said!);
     const grant = parseBytes(preparedGrant.proposal)[0].nests![0].body as SerderKERI;
-    // Observe the completion cues the drainer consumes: only the retaining custodians emit one.
+    // Only the custodians retain a root by their own exchange.
     const replicate = new Map<(typeof actors)[number], unknown[]>();
     for (const side of actors) {
-      const push = side.dh.replicated.push.bind(side.dh.replicated);
-      side.dh.replicated.push = item => {
-        replicate.set(side, [...(replicate.get(side) ?? []), item]);
-        return push(item);
+      const retain = side.hab.mgr.putRegistryRoot.bind(side.hab.mgr);
+      side.hab.mgr.putRegistryRoot = (aid, regid, root, overwrite) => {
+        const isRetained = retain(aid, regid, root, overwrite);
+        if (isRetained) replicate.set(side, [...(replicate.get(side) ?? []), { gid: aid, registries: [regid] }]);
+        return isRetained;
       };
     }
     // Every sent root copy writes one marker through the runtime's single replicator: count them per recipient.
@@ -894,13 +895,14 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     for (const party of parties) {
       yield* party.runtime.close();
       const rgy = new Regery(party.hby, party.store.baser);
+      const db = yield* createWalletBaser({ name: crypto.randomUUID(), temp: true });
+      yield* ensure(() => db.close(true));
       const runtime = yield* createAgentRuntime(party.hby, new FetchHttpClient(), systemClock, {
         acdc: rgy,
         kram: { enabled: true },
+        operationStores: { derived: new WalletDerivedUpdates(db) },
       });
       yield* ensure(() => runtime.close());
-      const db = yield* createWalletBaser({ name: crypto.randomUUID(), temp: true });
-      yield* ensure(() => db.close(true));
       const wallet = new Wallet({ hby: party.hby, registry: rgy.store, exc: runtime.exc, db });
       const receiptor = new Receiptor(party.hby, runtime.protocol, runtime.http, runtime.clock);
       finite.push({ runtime, wallet, hab: party.hab, author: new WalletAuthor(wallet, rgy, receiptor) });

@@ -368,7 +368,6 @@ export class Router {
  * - persist accepted reply artifacts into `sdts.`, `rpys.`, `scgs.`, `ssgs.`
  * - escrow partially verifiable transferable replies into `rpes.`
  * - emit `query` cues when missing signer state blocks verification
- * - emit an `endRoleSaved` cue after an accepted `/end/role` reply commits (TypeScript-only; KERIpy has no consumer)
  *
  * Current `keri-ts` differences:
  * - only the Gate E bootstrap reply families are currently routed
@@ -1012,8 +1011,7 @@ export class BasicReplyRouteHandler {
    * - derives the BADA route base `/end/role`
    * - applies same-SAID idempotence before acceptance
    * - evaluates proof and updates proof/`eans.`/`ends.` in its own transaction
-   * - publishes queries, then an `endRoleSaved` cue for an accepted reply, only after that commit; caller-owned
-   *   writers are refused
+   * - publishes queries only after that commit; caller-owned writers are refused
    */
   processReplyEndRole(args: {
     serder: SerderKERI;
@@ -1077,7 +1075,6 @@ export class BasicReplyRouteHandler {
       return acceptReplyDecision();
     });
     this.rvy.ask(args.diger.qb64, queryCues);
-    if (decision.kind === "accept") this.rvy.cues.push({ kin: "endRoleSaved", cid, role, eid, allowed });
     return decision;
   }
 

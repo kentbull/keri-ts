@@ -267,8 +267,7 @@ Deno.test("signed mailbox queries retrieve and accept Python replies across refe
           // These are recipient-owned endpoint choices, never seeded foreign accepted evidence.
           hby.db.locs.pin([witness.pre, "http"], { url: witness.httpOrigin });
           hby.db.ends.pin([recipient.pre, Roles.mailbox, witness.pre], { allowed: true });
-          runtime.mailboxDirector.topics.clear();
-          runtime.mailboxDirector.registerTopic("/reply");
+          runtime.mailboxDirector.setTopics(["/reply"]);
           const received: Uint8Array[] = [];
           const worker = yield* spawn(() =>
             runtime.mailboxPoller.pollDo(function*(batch) {

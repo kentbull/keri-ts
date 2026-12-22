@@ -17,6 +17,7 @@
  */
 import { ValidationError } from "../../core/errors.ts";
 import type { MbxTopicCursor } from "../../core/mailbox/mailbox-topics.ts";
+import type { PacketPort, WorkPacket } from "../../core/packets.ts";
 import type { Mailboxer } from "../../db/mailbox/mailboxing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { mailboxQueryTopics, mailboxTopicKey, updateMailboxRemoteCursor } from "./mailboxing.ts";
@@ -75,7 +76,9 @@ export class MailboxDirector {
   /**
    * Registered protocol topics, copied from construction input and extended by registerTopic.
    */
-  readonly topics: Set<string>;
+  private readonly topics: Set<string>;
+  /** Told when the topics to poll for change. */
+  private readonly poller: PacketPort<WorkPacket> | undefined;
   /**
    * Live response finalizers joined before the provider store can close.
    */
@@ -90,21 +93,24 @@ export class MailboxDirector {
    * Absent mailboxer disables storage/serving; topic registration remains available.
    *
    * @param hby Borrowed local identities and accepted-state stores.
-   * @param options Optional borrowed mailbox store and initial topics; no store is opened.
+   * @param options Optional borrowed mailbox store, initial topics and the input of the poller to tell of a change; no store is opened.
    */
   constructor(
     hby: Habery,
     {
       mailboxer,
       topics = [],
+      poller,
     }: {
       mailboxer?: Mailboxer;
       topics?: readonly string[];
+      poller?: PacketPort<WorkPacket>;
     } = {},
   ) {
     this.hby = hby;
     this.mailboxer = mailboxer ?? null;
     this.topics = new Set(topics);
+    this.poller = poller;
   }
 
   /**
@@ -113,9 +119,16 @@ export class MailboxDirector {
    * @param topic Protocol mailbox topic; leading slash is normalized where required.
    */
   registerTopic(topic: string): void {
-    if (topic.length > 0) {
-      this.topics.add(topic);
-    }
+    if (topic.length === 0 || this.topics.has(topic)) return;
+    this.topics.add(topic);
+    this.poller?.append({ kind: "topics" });
+  }
+
+  /** Replace the mailbox topics this runtime polls and streams, as a command that waits for one kind of message does. */
+  setTopics(topics: readonly string[]): void {
+    this.topics.clear();
+    for (const topic of topics) if (topic.length > 0) this.topics.add(topic);
+    this.poller?.append({ kind: "topics" });
   }
 
   /**

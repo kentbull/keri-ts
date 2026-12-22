@@ -9,11 +9,9 @@
  * host's runtime has learned the delegator's anchor. Begin is separate from
  * wait so that a host without a blocking caller can begin, return to its user
  * interface and read `delegationStatus` later. `completeEvent` is the
- * convenience that runs both steps in order. A completed rotation (`rot` or `drt`) is then announced with a
- * {@link RotatedCue} to the host's `KelPublisher`, which tells the identifier's mailboxes (a mailbox
- * authenticates the identifier's polls against the key state it holds). The announcement is a prompt:
- * the publisher derives what is owed from state, so a host without one loses nothing durable. An interaction
- * event changes no keys, so it announces nothing.
+ * convenience that runs both steps in order. Neither tells the identifier's mailboxes
+ * about new keys: a runtime's `KelPublisher` sees the accepted event itself, and a host without a running one
+ * runs a publisher pass after a rotation.
  *
  * Boundaries:
  * - Dependencies are narrow collaborators, not an AgentRuntime (ADR-0013). The
@@ -25,9 +23,7 @@
  * - Delegation state is the Anchorer's durable escrow membership; this module
  *   adds none.
  */
-import { Ilks } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
-import type { RotatedCue } from "../../core/cues.ts";
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
@@ -74,8 +70,6 @@ export interface EventCompletionDeps extends ReceiptingDeps {
    * workers (signing as `hab`) for that scope. Called only for delegated events.
    */
   withDelegation<T>(hab: Hab, use: (delegation: DelegationCollaborator) => Operation<T>): Operation<T>;
-  /** Where a completed rotation is announced; the runtime's `kelPublisher.rotated` fits. */
-  readonly rotated?: { push(cue: RotatedCue): unknown };
 }
 
 /** Witness receipting choices for one event. */
@@ -191,14 +185,6 @@ export type EventCompletion =
   & WaitResult<EventStatus>
   & { readonly delegationPhase: DelegationWorkflowStatus["phase"] | null };
 
-/** Announce a completed rotation so its mailboxes are told; any other event announces nothing. */
-function announceRotation(deps: EventCompletionDeps, pre: string, sn: number, status: EventStatus): void {
-  if (status.state !== "complete" || !deps.rotated) return;
-  const said = deps.hby.db.kels.getLast(pre, sn);
-  const ilk = said ? deps.hby.db.getEvtSerder(pre, said)?.ilk : null;
-  if (said && (ilk === Ilks.rot || ilk === Ilks.drt)) deps.rotated.push({ kin: "rotated", pre, sn, said });
-}
-
 /**
  * Complete a freshly authored event: witness receipts, then, for delegated
  * events, delegation begin and wait.
@@ -214,7 +200,6 @@ export function* completeEvent(
   yield* receiptEvent(deps, hab.pre, { ...receipt, sn });
   if (!delegation) {
     const status = eventStatus(deps.hby, hab.pre, sn);
-    announceRotation(deps, hab.pre, sn, status);
     return { outcome: "settled", status, delegationPhase: null };
   }
 
@@ -231,7 +216,6 @@ export function* completeEvent(
         delegationPhase: result.status.phase,
       };
     }
-    announceRotation(deps, hab.pre, sn, status);
     return { outcome: "settled", status, delegationPhase: result.status.phase };
   });
 }

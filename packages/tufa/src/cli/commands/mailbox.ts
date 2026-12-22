@@ -312,7 +312,6 @@ function* withMailboxWorkflow(
         clock: runtime.clock,
         reactor: runtime.reactor,
         protocol: runtime.protocol,
-        publisher: runtime.kelPublisher,
       };
 
       if (isLocalGroupHab(hby, hab)) {

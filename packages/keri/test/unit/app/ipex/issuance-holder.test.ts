@@ -192,6 +192,16 @@ Deno.test("approveIssuanceExchange after the deadline throws KramRefusedError wi
   });
 });
 
+Deno.test("a DH query nobody consented to leaves the store once its Grant has ended", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { holderHab, grant } = yield* started(s), { heldq } = s.holder.hby.db;
+    assertEquals([...heldq.getTopItemIter()].length, 1, "the query is kept until the holder consents");
+    s.clock.skew = pastDeadline(s.holder, grant);
+    assertThrows(() => s.holder.runtime.ipex!.dhke(holderHab).approve(grant), ValidationError);
+    assertEquals([...heldq.getTopItemIter()].length, 0);
+  });
+});
+
 Deno.test("holder refusals: another party's Grant, a repeat, an unaccepted Grant and an unknown Grant", async () => {
   await run(function*() {
     const s = yield* scenario(), { issuerOps, holderOps, grant, issuerHab, holderHab } = yield* started(s);

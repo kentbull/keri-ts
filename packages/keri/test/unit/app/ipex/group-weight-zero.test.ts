@@ -39,13 +39,12 @@ import {
 } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   approveGroupIpex,
-  GROUP_IPEX_COLLECT_MS,
   groupIpexProposals,
   groupIpexStatus,
   waitForGroupIpex,
 } from "../../../../src/app/ipex/group-ipex.ts";
 import { followGroupIssuanceProof } from "../../../../src/app/ipex/group-issuance.ts";
-import { ISSUANCE_SWEEP_MS, IssuanceOperations, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
+import { IssuanceOperations, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
 import { proposeGroupNegotiation } from "../../../../src/app/ipex/presenting.ts";
 import { groupSigningMembers } from "../../../../src/app/multisig/group-members.ts";
 import { proposeGroupRotation } from "../../../../src/app/multisig/proposing.ts";
@@ -57,10 +56,12 @@ import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import type { AgentCue } from "../../../../src/core/cues.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
 import { isKramLateReason } from "../../../../src/core/mailbox/kram-time.ts";
+import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
+import { counted } from "../../../support/packet-runtime.ts";
 import { refuses, saidsOf } from "./issuance-fixtures.ts";
 import {
   assertCustodianHolds,
@@ -101,10 +102,10 @@ Deno.test("a member that is expected to contribute is not followed automatically
     const { edge, custodian } = g;
     yield* grantToGroup(g, {
       *beforeConsent(grant) {
-        // Every owner sweeps the pending Grants after both members hold this one. The edge member is the elected
+        // Every owner looks at the pending Grant when it is stored. The edge member is the elected
         // custodian, whose keys and signature the exchange needs, and no member holds a proof or a root copy yet, so
         // neither is followed: each still reads that its consent is wanted.
-        yield* sleep(ISSUANCE_SWEEP_MS + 1_000);
+        yield* sleep(500);
         for (const side of [edge, custodian]) {
           const ops = side.runtime.operations!.issuance;
           assertEquals(ops.liveOf(grant), undefined, `${side.name} has no operation it did not consent to`);
@@ -140,6 +141,50 @@ Deno.test("an automatic follow resumes after a reload", async () => {
         }
         assertEquals(reloaded.liveOf(grant), undefined, "the follow finished");
         assertEquals(shape(issuanceStatus(reloaded, grant)), ["active", "awaitingAdmitConsent", "admit"]);
+      },
+    });
+    for (const task of g.hosts) yield* task.halt();
+  });
+});
+
+Deno.test("a pending group Grant is looked at again only for what it waits for, and at start past the index", async () => {
+  await run(function*() {
+    const g = yield* weightZeroGroup(false);
+    const { custodian, edge, issuer, group } = g, { db } = custodian.hby;
+    yield* grantToGroup(g, {
+      *beforeConsent() {
+        yield* g.hosts[2].halt();
+      },
+      *follow(grant) {
+        // The process ended after storing the proof and before indexing it.
+        const [proof] = db.meids.get([grant]);
+        assertExists(proof, "the custodian indexed the proof");
+        db.meids.rem([grant]);
+        const reloaded = new IssuanceOperations(custodian.runtime.operations!.issuance.deps);
+        const considered = counted(reloaded, "consider");
+        /** How many times a pass over one packet looks at the Grant. */
+        function* looksOn(packet: WorkPacket): Operation<number> {
+          const before = considered();
+          yield* reloaded.processOnce(new PacketBatch([packet]));
+          return considered() - before;
+        }
+        assertEquals(yield* looksOn({ kind: "escrowed", family: "epse", id: grant }), 1);
+        const unrelated: WorkPacket[] = [
+          { kind: "kel", pre: "EStranger", said: "" },
+          { kind: "registry", regk: "EStranger" },
+          { kind: "exn", said: "EStranger" },
+        ];
+        for (const packet of unrelated) assertEquals(yield* looksOn(packet), 0, `an unrelated ${packet.kind}`);
+        const related: WorkPacket[] = [
+          { kind: "kel", pre: group, said: "" },
+          { kind: "kel", pre: edge.member.pre!, said: "" },
+          { kind: "receipt", pre: issuer.hab.pre!, said: "" },
+          { kind: "exn", said: proof.qb64 },
+        ];
+        for (const packet of related) assertEquals(yield* looksOn(packet), 1, `a related ${packet.kind}`);
+        assertFalse(custodian.runtime.exc.complete(grant), "the index does not name the proof");
+        yield* reloaded.processOnce(new PacketBatch([{ kind: "started" }]));
+        assert(custodian.runtime.exc.complete(grant), "the owner that starts follows the unindexed proof");
       },
     });
     for (const task of g.hosts) yield* task.halt();
@@ -207,7 +252,7 @@ Deno.test("a member does not accept a group message below threshold", async () =
     const said = yield* proposeApply(g, custodian);
     const edgeOps = edge.runtime.operations!.groupIpex, custodianOps = custodian.runtime.operations!.groupIpex;
     yield* until(() => edge.hby.db.meids.get([said]).length > 0, "the edge member to index the weight-0 proposal");
-    yield* sleep(GROUP_IPEX_COLLECT_MS * 4);
+    yield* sleep(500);
     assertFalse(edge.runtime.exc.complete(said), "a proposal below the threshold is not accepted");
     assertEquals(groupIpexStatus(edgeOps, said), { state: "active", phase: "awaitingConsent", needs: "approve" });
     assertFalse(custodian.runtime.exc.complete(said), "the proposer's own weight-0 signature does not complete it");

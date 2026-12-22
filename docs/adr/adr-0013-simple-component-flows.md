@@ -60,6 +60,10 @@ input Decks of the workers that depend on it.
   comment beside the table; a worker added "just in case" is a defect.
 - Publishers append only to their own output Deck, workers read only their own input Deck, and the wiring table is the
   only place the two meet. No Deck has more than one reader.
+- A worker's pass scans stored rows only for what its packets name, and everything on `started`. What it holds in memory
+  it looks at on every packet: an index from packet to held item is a second place to forget an input.
+- What a pass cannot do now is parked with the reason it waits for: a packet kind, or its own retry or expiry time. An
+  expiry is applied before the check that parks the item, so an item waiting for a signer still ends in time.
 
 `runtime.cues` has one reader, the cue router. It is still scheduled for removal, with each cue kind becoming a typed
 fact ([flow scheduling](../plans/runtime/FLOW_SCHEDULING_PLAN.md)).

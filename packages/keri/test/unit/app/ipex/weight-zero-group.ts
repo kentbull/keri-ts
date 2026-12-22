@@ -401,11 +401,11 @@ export function* grantToGroup(g: WeightZeroGroup, steps: GrantSteps = {}): Opera
   yield* until(() => !!custodian.hab.mgr.getRegistryRoot(group, regk), "the custodian to retain its root copy");
   assertEquals(custodian.hab.mgr.getRegistryRoot(group, regk)?.qb64, root.qb64);
   // The group completed the key exchange without the weight-0 member, so it is too late for it to consent. Its
-  // runtime follows the lead's final proof on its own, signing nothing; meanwhile it reads active, never interrupted.
+  // runtime follows the lead's final proof as soon as it is stored, signing nothing; it never reads interrupted.
   if (steps.follow) yield* steps.follow(grant);
   else {
     const during = issuanceStatus(custodian.runtime.operations!.issuance, grant);
-    assertEquals(during.state, "active", JSON.stringify(during));
+    assert(["active", "done"].includes(during.state), JSON.stringify(during));
     const followed = yield* waitForIssuance(custodian.runtime.operations!.issuance, grant, {
       timeoutMs: BUDGET_MS,
       until: (status) => status.state !== "active" || status.needs === "admit",

@@ -120,7 +120,6 @@ export {
   type DhkeApproval,
   type DhkeContext,
   type DhkeOutgoing,
-  type DhkeReplicate,
   generateKeyPair,
   grantTransactionId,
 } from "../acdc/dhking.ts";
@@ -361,8 +360,9 @@ export {
 export { keepRawArrival, type RawArrival } from "../app/mailbox/agent-inbox.ts";
 export {
   KEL_PUBLISHER_PACING,
-  KEL_PUBLISHER_SWEEP_TOCKS,
   KEL_PUBLISHER_TOCK_MS,
+  type KelPassOptions,
+  type KelPassResult,
   type KelPublicationStatus,
   KelPublisher,
   type KelPublisherDeps,
@@ -515,6 +515,7 @@ export {
 export {
   Signal,
   Signaler,
+  type SignalerOptions,
 } from "../app/notifications/signaling.ts";
 export { RawRecord } from "../core/records.ts";
 
@@ -621,6 +622,8 @@ export {
 } from "../app/credentials/root-replicating.ts";
 export {
   type OwedCopyStatus,
+  type RootPassOptions,
+  type RootPassResult,
   RootReplicator,
   type RootReplicatorDeps,
   type RootReplicatorStatus,
@@ -630,12 +633,10 @@ export {
   type AgentCue,
   type CredentialRevokedCue,
   type CredentialSavedCue,
-  type EndRoleSavedCue,
   type InvalidCue,
   type KelQueryFields,
   type KeyStateSavedCue,
   type KramRefusedCue,
-  type MailboxPollCue,
   type NoticeBadCloneFNCue,
   type NoticeCue,
   type OobiFailedCue,
@@ -650,7 +651,6 @@ export {
   type RemoteMemberedSigCue,
   type ReplayCue,
   type ReplyCue,
-  type RotatedCue,
   type StreamCue,
   type TelQueryCue,
   type TransactionStateSavedCue,
@@ -948,7 +948,7 @@ export {
 export {
   abandonGroupIpex,
   approveGroupIpex,
-  GROUP_IPEX_COLLECT_MS,
+  GROUP_IPEX_ABANDON_MS,
   GROUP_IPEX_RETRY_BOUND_MS,
   type GroupIpexAfterInput,
   type GroupIpexBegun,
@@ -1001,7 +1001,6 @@ export {
   deliverIssuanceAdmit,
   type GrantDraft,
   ISSUANCE_RETRY_BOUND_MS,
-  ISSUANCE_SWEEP_MS,
   type IssuanceAdmit,
   type IssuanceBegun,
   type IssuanceDelivery,
@@ -1121,15 +1120,31 @@ export {
   waitForUnblinding,
 } from "../app/ipex/unblinding-workflow.ts";
 
-// How background loops wait: on packets and due times, or at a fixed tock.
-export { type DoerPacing, type DoerPass, doEvery, packetOrDue, type PacketSource } from "../app/runtime/doing.ts";
+// Packets and the loop of a worker that sleeps on them.
+export {
+  type DoerPacing,
+  packetOrDue,
+  type PacketSource,
+  type PassResult,
+  workerDo,
+  type WorkerPass,
+} from "../app/runtime/doing.ts";
+export {
+  type Fact,
+  PacketBatch,
+  type PacketPort,
+  type PolledPacket,
+  type PromptedPacket,
+  type Requested,
+  type WorkPacket,
+  WorkPort,
+} from "../core/packets.ts";
 
 // Operations owners composed by the runtime.
 export {
   type ComposedOwners,
   type OperationStores,
   OWNER_PACING,
-  OWNER_SWEEP_TOCKS,
   OWNER_TOCK_MS,
   type OwnerLoopParts,
   type RuntimeOperations,

@@ -1,5 +1,5 @@
 /** Scaffolding for tests of workers that sleep on packets: a manual clock that never reaches a deadline by itself. */
-import { type Operation, scoped, sleep } from "effection";
+import { ensure, type Operation, scoped, sleep, spawn } from "effection";
 import { MtrDex, type Siger, Signer, Vrsn_2_0 } from "../../../cesr/mod.ts";
 import type { Hab, Habery } from "../../src/app/identity/habbing.ts";
 import { createHabery } from "../../src/app/identity/lmdb-habery.ts";
@@ -7,9 +7,13 @@ import {
   type AgentRuntime,
   type AgentRuntimeOptions,
   createAgentRuntime,
+  factWiring,
 } from "../../src/app/runtime/agent-runtime.ts";
 import { PROTOCOL_TOCK_MS } from "../../src/app/runtime/doing.ts";
+import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "../../src/app/runtime/fact-router.ts";
 import type { AgentCue } from "../../src/core/cues.ts";
+import { Deck } from "../../src/core/deck.ts";
+import type { Fact, FactPort } from "../../src/core/packets.ts";
 import { incept, reply } from "../../src/core/protocol-eventing.ts";
 import { Roles } from "../../src/core/roles.ts";
 import { Schemes } from "../../src/core/schemes.ts";
@@ -75,6 +79,27 @@ export function* composeRuntime(options?: AgentRuntimeOptions): Operation<Packet
   return { hby, runtime, clock };
 }
 
+/** The fact ports of the stores `runtime` was composed over. */
+export function factPortsOf(runtime: AgentRuntime): FactPort[] {
+  const ports = [runtime.hby.db.facts, runtime.hby.mgr.facts];
+  if (runtime.vdr) ports.push(runtime.vdr.reger.facts);
+  if (runtime.acdc) ports.push(runtime.acdc.store.baser.facts);
+  return ports;
+}
+
+/** Carry the facts committed through `ports` to the receivers of `wiring` until the scope ends. */
+export function* routeStores(ports: readonly FactPort[], wiring: FactWiring): Operation<void> {
+  const facts = new Deck<Fact>();
+  connectFacts(ports, facts);
+  yield* ensure(() => disconnectFacts(ports));
+  yield* spawn(() => factRouterDo(facts, wiring));
+}
+
+/** Carry the runtime's committed facts to its workers until the scope ends; `wiring` replaces the runtime's table. */
+export function* routeFacts(runtime: AgentRuntime, wiring: FactWiring = factWiring(runtime)): Operation<void> {
+  yield* routeStores(factPortsOf(runtime), wiring);
+}
+
 /** Count calls of `target[method]`, keeping its behavior. */
 export function counted(target: object, method: string): () => number {
   let calls = 0;
@@ -111,4 +136,17 @@ export function keylessReply(hby: Habery) {
   const body = reply("/ksn", { i: keyless.pre }, { pre: keyless.pre, pvrsn: Vrsn_2_0 });
   const cue: AgentCue = { kin: "reply", serder: body, src: keyless.pre, dest: peer.pre };
   return { keyless, signer, cue };
+}
+
+/**
+ * Take the current private keys of `hab` out of its keeper, as a store opened without them has none. The returned
+ * call holds them, as a host that unlocks does.
+ */
+export function withholdSigners(hab: Hab): () => void {
+  const pubs = hab.kever!.verfers.map((verfer) => verfer.qb64);
+  // deno-lint-ignore no-explicit-any
+  const mgr = hab.mgr as any;
+  const signers: Signer[] = pubs.map((pub) => mgr.getSignerByPub(pub));
+  for (const pub of pubs) hab.mgr.ks.pris.rem(pub);
+  return () => hab.mgr.hold(signers);
 }

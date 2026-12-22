@@ -214,7 +214,6 @@ function adminDeps(runtime: AgentRuntime): MailboxAdminDeps {
     clock: runtime.clock,
     reactor: runtime.reactor,
     protocol: runtime.protocol,
-    publisher: runtime.kelPublisher,
   };
 }
 

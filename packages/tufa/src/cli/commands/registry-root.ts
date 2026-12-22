@@ -270,7 +270,8 @@ export function* sendRootCopies(
     yield* spawn(() => runtime.postman.deliverDo());
     replicator.prompt(gid);
     for (let pass = 0; pass <= wanted.length; pass++) {
-      for (const result of yield* replicator.processOnce({ timeoutMs: Math.max(stop - runtime.clock.now(), 0) })) {
+      const { sends } = yield* replicator.processOnce({ timeoutMs: Math.max(stop - runtime.clock.now(), 0) });
+      for (const result of sends) {
         if (result.group === gid) attempted.set(id(result), result);
       }
       if (wanted.every(copy => sent(copy) || attempted.has(id(copy))) || runtime.clock.now() >= stop) break;

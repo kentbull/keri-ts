@@ -27,10 +27,7 @@ import { ValidationError } from "../../core/errors.ts";
 import type { Baser } from "../../db/basing.ts";
 import { beginOobi, type OobiStatus, oobiStatus } from "../bootstrap/oobi-resolving.ts";
 import type { Oobiery } from "../bootstrap/oobiery.ts";
-import type { RootReplicator } from "../credentials/root-replicator.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
-import type { KelPublisher } from "../mailbox/kel-publisher.ts";
-import type { MailboxPoller } from "../mailbox/mailbox-poller.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { type ChangeSink, observeUntil } from "../runtime/workflow-contract.ts";
 import { type AcceptedGroupMembers, acceptedGroupMembers, isAcceptedGroupMember } from "./group-members.ts";
@@ -43,12 +40,6 @@ export interface RejoinDeps {
   readonly oobiery: Pick<Oobiery, "resolve">;
   /** The runtime clock that bounds the wait. */
   readonly clock: Pick<RuntimeClock, "now">;
-  /** Prompted for the group after a join, so the poller selects the group's mailboxes on its next tock. */
-  readonly mailboxPoller: Pick<MailboxPoller, "prompt">;
-  /** Prompted for the group after a join, so the group's KEL is posted to its mailboxes on the next tock. */
-  readonly kelPublisher: Pick<KelPublisher, "prompt">;
-  /** Prompted for the group after a join, or null for a runtime without one. */
-  readonly rootReplicator: Pick<RootReplicator, "prompt"> | null;
   /** Told `{kind:"oobi"}` when the OOBI is queued and `{kind:"group"}` after a join. */
   readonly changes?: ChangeSink;
 }
@@ -113,9 +104,8 @@ type RejoinReading =
 
 /**
  * Resolve `input.oobi`, wait for the group's accepted key state, and record the group with `input.member` as
- * its local member, using the accepted members. Then the mailbox poller, the KEL publisher and the root
- * replicator are prompted for the group, so each acts for it on its next tock. Creates no event and signs
- * nothing. Observe-only: the host must already run the runtime's workers (see `workflow-contract.ts`).
+ * its local member, using the accepted members. The new record is what makes the mailbox poller, the KEL publisher and
+ * the root replicator act for the group. Creates no event and signs nothing. Observe-only: the host must already run the runtime's workers (see `workflow-contract.ts`).
  *
  * A record that already names `member` returns `joined` at once with `written: false`, with no OOBI and no write.
  *
@@ -144,9 +134,6 @@ export function* rejoinGroup(deps: RejoinDeps, input: RejoinInput): Operation<Re
     return { outcome: "not-member", group, member: member.pre! };
   }
   hby.joinGroupHab(group, alias, member, smids, rmids, domain);
-  deps.mailboxPoller.prompt(group);
-  deps.kelPublisher.prompt(group);
-  deps.rootReplicator?.prompt(group);
   deps.changes?.push({ kind: "group", id: group });
   return { outcome: "joined", group, alias, smids, rmids, written: true };
 }

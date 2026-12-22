@@ -30,15 +30,19 @@ A packet says what happened; the store stays the source of truth. No worker wait
 - A retry never goes through the public arrival method, or it would feed itself.
 - A pass that changes nothing writes nothing.
 
-## PR 1: queue and store workers (this change)
+## PR 1: queue and store workers
 
 Cue routing, Poster delivery, the query sender, KEL/reply/TEL/credential/exchange escrows, OOBI resolution,
 authentication, delegation, group counseling, TEL publication and KRAM pruning run on packets and due times.
 
 ## PR 2: mailbox poller, KEL publisher, operation owners
 
-Each fact a sweep used to rediscover becomes a packet, and the sweeps go. The owners stay one worker running its five
-steps in order. Deadlines and forgotten entries that the owners hold today are applied before their signer checks.
+Each fact a sweep used to rediscover is a packet, and the sweeps are gone. The owners stay one worker running its five
+steps in order: every live operation is stepped on every packet, and only scans of stored rows and repeated writes are
+limited to what a packet names. Deadlines and forgotten entries that the owners hold are applied before their signer
+checks. `Signaler` sleeps until its oldest signal expires.
+
+`doEvery` and `sweepTocks` went with the last loop that used them.
 
 ## PR 2c-1: requests carry their reply Deck (done)
 
@@ -65,5 +69,5 @@ watcher wired from the fact router.
 
 ## PR 4: remove the tock API
 
-Remove `doEvery`, the pacing options and the tock constants from the public API, amend ADR-0013 and the guides, and
+Remove the pacing options and the tock constants from the public API, amend ADR-0013 and the guides, and
 release as 2.3.0.

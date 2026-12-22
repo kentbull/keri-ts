@@ -23,8 +23,12 @@ import {
   Siger,
   Signer,
 } from "../../../../../cesr/mod.ts";
+import { regcept } from "../../../../src/acdc/messaging.ts";
 import { telPublicationDo } from "../../../../src/app/credentials/tel-publishing.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
+import { groupIpexStatus, proposeGroupIpexAfter } from "../../../../src/app/ipex/group-ipex.ts";
+import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
+import { kelPublisherDo } from "../../../../src/app/mailbox/kel-publisher.ts";
 import {
   type AgentRuntime,
   type AgentRuntimeOptions,
@@ -34,13 +38,14 @@ import {
 import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo, type FactWiring } from "../../../../src/app/runtime/fact-router.ts";
 import { kramPruneDo } from "../../../../src/app/runtime/kram-pruner.ts";
+import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
 import { Receiptor } from "../../../../src/app/witness/receipting.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { KeriDispatchEnvelope, TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { KramPolicy } from "../../../../src/core/mailbox/kram-policy.ts";
 import { stageKram } from "../../../../src/core/mailbox/kram-staging.ts";
-import type { Fact, FactPort, PacketPort } from "../../../../src/core/packets.ts";
+import type { Fact, PacketPort } from "../../../../src/core/packets.ts";
 import { delcept, receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
@@ -50,7 +55,14 @@ import { dgKey } from "../../../../src/db/core/keys.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import signatureFixture from "../../../fixtures/kram-signatures-927.json" with { type: "json" };
 import sourceFixture from "../../../fixtures/kram-source-auth-927.json" with { type: "json" };
-import { composeRuntime, counted, keylessReply, temporaryHabery, tocks } from "../../../support/packet-runtime.ts";
+import {
+  composeRuntime,
+  counted,
+  factPortsOf,
+  keylessReply,
+  temporaryHabery,
+  tocks,
+} from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 type FactKind = Fact["kind"];
@@ -63,7 +75,10 @@ type WorkerName =
   | "tel"
   | "responder"
   | "query"
-  | "kram";
+  | "kram"
+  | "poller"
+  | "publisher"
+  | "owners";
 
 /** The runtime under test and a second store that authors what arrives from elsewhere. */
 interface World {
@@ -327,6 +342,83 @@ function relayWokenBy(kind: FactKind, act: (world: World) => Operation<() => Ope
       const action = yield* act(world);
       const done = yield* relayWaiting(world);
       return { act: action, done };
+    },
+  };
+}
+
+/** A remote mailbox host, or a witness when `isWitness`, known by its KEL, that answers every request with 204. */
+function* mailboxHost(world: World, isWitness = false) {
+  const host = isWitness ? yield* knownWitness(world) : yield* knownRemote(world, "mailbox");
+  const http = world.runtime.http as FakeRuntimeHttpClient;
+  http.registerOrigin("http://mailbox.test/", () => new Response(null, { status: 204 }));
+  const location = host.makeLocScheme("http://mailbox.test/", host.pre, Schemes.http);
+  return {
+    host,
+    locate: () => world.runtime.reactor.processBytes(location),
+    authorize: (hab: Hab) => world.runtime.reactor.processBytes(hab.makeEndRole(host.pre, Roles.mailbox, true)),
+    reached: () => http.requests.length > 0,
+  };
+}
+
+/** Poller cells: a subject whose mail is not fetched until the action; a topic is registered. */
+function pollerWokenBy(kind: FactKind, arrange: Cell["arrange"]): Cell {
+  return {
+    kind,
+    worker: "poller",
+    *arrange(world) {
+      world.runtime.mailboxPoller.registerTopic("/challenge");
+      return yield* arrange(world);
+    },
+  };
+}
+
+/**
+ * A group message that waits for a registry update another event has taken the place of: one step of its operation
+ * ends it `failed`. The group's KEL holds the other event once `supersede` ran, `regid`'s registry once its inception
+ * is accepted.
+ */
+function* groupMessageWaiting(world: World, regid: string) {
+  const { member, group, remoteInteraction } = yield* localGroup(world);
+  const ops = world.runtime.operations!.groupIpex;
+  const exn = ipexExnBody(group.pre, "/ipex/apply", [], { message: "Apply", recipient: member.pre, plan: [] });
+  const awaited = { regid, sn: 0, said: exn.said!, anchor: { pre: group.pre, sn: 1, said: exn.said! } };
+  const { said } = proposeGroupIpexAfter(ops, {
+    hab: group,
+    exn,
+    // Read only once the update is accepted, which never happens here.
+    prerequisite: { anchor: awaited, grant: null as never, opening: null as never },
+  });
+  remoteInteraction();
+  return {
+    member,
+    group,
+    supersede: () => deliver(world.source, group.pre, 1, world.hby),
+    done: () => groupIpexStatus(ops, said).state === "failed",
+  };
+}
+
+/** Owners cells whose operation could go on but cannot sign until the action. */
+function ownersReleasedBy(
+  kind: FactKind,
+  commit: (world: World) => Operation<() => Operation<void> | void>,
+): Cell {
+  return {
+    kind,
+    worker: "owners",
+    *arrange(world) {
+      const action = yield* commit(world);
+      const { group, supersede, done } = yield* groupMessageWaiting(world, "ENone");
+      supersede();
+      let held = false;
+      group.canSign = () => held;
+      return {
+        *act() {
+          held = true;
+          const acting = action();
+          if (acting) yield* acting;
+        },
+        done,
+      };
     },
   };
 }
@@ -776,6 +868,141 @@ const cells: Cell[] = [
       };
     },
   },
+  pollerWokenBy("kel", function*(world) {
+    const mailbox = yield* mailboxHost(world, true);
+    yield* mailbox.locate();
+    const hab = world.hby.makeHab("subject");
+    return { act: () => void hab.rotate({ adds: [mailbox.host.pre], toad: 1 }), done: mailbox.reached };
+  }),
+  pollerWokenBy("endRole", function*(world) {
+    const mailbox = yield* mailboxHost(world);
+    yield* mailbox.locate();
+    const hab = world.hby.makeHab("subject");
+    return { act: () => mailbox.authorize(hab), done: mailbox.reached };
+  }),
+  pollerWokenBy("location", function*(world) {
+    const mailbox = yield* mailboxHost(world);
+    yield* mailbox.authorize(world.hby.makeHab("subject"));
+    return { act: mailbox.locate, done: mailbox.reached };
+  }),
+  pollerWokenBy("habitat", function*(world) {
+    const mailbox = yield* mailboxHost(world, true);
+    yield* mailbox.locate();
+    return {
+      act: () => void world.hby.makeHab("subject", undefined, { wits: [mailbox.host.pre], toad: 1 }),
+      done: mailbox.reached,
+    };
+  }),
+  pollerWokenBy("signerHeld", function*(world) {
+    const mailbox = yield* mailboxHost(world);
+    yield* mailbox.locate();
+    const { keyless, signer } = keylessReply(world.hby);
+    // The keyless identifier cannot sign its own role reply, so the accepted row is stored directly.
+    world.hby.db.ends.pin([keyless.pre, Roles.mailbox, mailbox.host.pre], { allowed: true, name: "" });
+    return { act: () => world.hby.mgr.hold([signer]), done: mailbox.reached };
+  }),
+  {
+    kind: "kel",
+    worker: "publisher",
+    *arrange(world) {
+      const mailbox = yield* mailboxHost(world);
+      yield* mailbox.locate();
+      const hab = world.hby.makeHab("subject");
+      yield* mailbox.authorize(hab);
+      const published = () => world.hby.db.kpub.get([hab.pre, mailbox.host.pre])?.d;
+      return {
+        act: () => void hab.rotate(),
+        done: () => hab.kever!.sn === 1 && published() === hab.kever!.lastEst.d,
+      };
+    },
+  },
+  {
+    kind: "receipt",
+    worker: "publisher",
+    *arrange(world) {
+      const mailbox = yield* mailboxHost(world);
+      yield* mailbox.locate();
+      const { hab, receipt } = yield* witnessedHab(world);
+      // A role reply waits for the witnessed key state it is signed under, so the accepted row is stored directly.
+      world.hby.db.ends.pin([hab.pre, Roles.mailbox, mailbox.host.pre], { allowed: true, name: "" });
+      return { act: () => receipt(hab.kever!.said), done: mailbox.reached };
+    },
+  },
+  {
+    kind: "location",
+    worker: "publisher",
+    *arrange(world) {
+      const mailbox = yield* mailboxHost(world);
+      yield* mailbox.authorize(world.hby.makeHab("subject"));
+      return { act: mailbox.locate, done: mailbox.reached };
+    },
+  },
+  {
+    kind: "endRole",
+    worker: "publisher",
+    *arrange(world) {
+      const mailbox = yield* mailboxHost(world);
+      yield* mailbox.locate();
+      const hab = world.hby.makeHab("subject");
+      return { act: () => mailbox.authorize(hab), done: mailbox.reached };
+    },
+  },
+  {
+    kind: "anchored",
+    worker: "publisher",
+    *arrange(world) {
+      const mailbox = yield* mailboxHost(world);
+      yield* mailbox.locate();
+      const { delegator, delegate, serder } = yield* delegationWaiting(world);
+      world.hby.db.ends.pin([delegate.pre, Roles.mailbox, mailbox.host.pre], { allowed: true, name: "" });
+      return { act: () => approve(world, delegator, serder), done: mailbox.reached };
+    },
+  },
+  {
+    kind: "habitat",
+    worker: "publisher",
+    *arrange(world) {
+      const mailbox = yield* mailboxHost(world);
+      yield* mailbox.locate();
+      // An identifier restored here after its mailbox role was accepted.
+      const author = world.source.makeHab("author"), serder = author.kever!.serder;
+      world.hby.db.ends.pin([author.pre, Roles.mailbox, mailbox.host.pre], { allowed: true, name: "" });
+      const sigers = author.sign(serder.raw, true) as Siger[];
+      return {
+        act: () => void world.hby.makeSignedHab("restored", undefined, { serder, sigers }),
+        done: mailbox.reached,
+      };
+    },
+  },
+  {
+    kind: "kel",
+    worker: "owners",
+    *arrange(world) {
+      const { supersede, done } = yield* groupMessageWaiting(world, "ENone");
+      return { act: supersede, done };
+    },
+  },
+  {
+    kind: "registry",
+    worker: "owners",
+    *arrange(world) {
+      const issuer = world.hby.makeHab("issuer");
+      const rip = regcept(issuer.pre, { stamp: makeNowIso8601(new Date(world.clock.now())) });
+      issuer.interact({ data: [{ i: rip.said!, s: "0", d: rip.said! }] });
+      const { done } = yield* groupMessageWaiting(world, rip.said!);
+      return { act: () => world.runtime.reactor.processBytes(rip.raw), done };
+    },
+  },
+  ownersReleasedBy("receipt", function*(world) {
+    const { hab, receipt } = yield* witnessedHab(world);
+    return () => receipt(hab.kever!.said);
+  }),
+  ownersReleasedBy("habitat", function*(world) {
+    return () => void world.hby.makeHab("later");
+  }),
+  ownersReleasedBy("signerHeld", function*(world) {
+    return () => world.hby.mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
+  }),
 ];
 
 /** The input of `worker` among the receivers the runtime's own table gives `kind`. */
@@ -790,6 +1017,9 @@ function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): 
     tel: runtime.vdr?.publication.work,
     query: runtime.querying.work,
     kram: runtime.kramWork,
+    poller: runtime.mailboxPoller.work,
+    publisher: runtime.kelPublisher.work,
+    owners: runtime.ownerWork,
   };
   const receivers = factWiring(runtime)[kind] ?? [];
   const input = receivers.find((receiver) => receiver === inputs[worker]);
@@ -819,6 +1049,15 @@ function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Ope
     responder: () => runtime.respondant.respondDo(waiting.signer ?? null, tock),
     query: () => runtime.querying.deliverDo(tock),
     kram: () => kramPruneDo(runtime.protocol.kvy.kramer!, runtime.kramWork, clock, tock),
+    poller: () => runtime.mailboxPoller.pollDo(() => {}, tock),
+    publisher: () => kelPublisherDo(runtime.kelPublisher, clock, tock),
+    owners: () =>
+      operationOwnersDo({
+        operations: runtime.operations!,
+        rootReplicator: runtime.rootReplicator,
+        work: runtime.ownerWork,
+        clock,
+      }, tock),
   };
   return workers[worker];
 }
@@ -833,14 +1072,11 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
     const waiting = yield* cell.arrange(world);
     const input = wiredInput(runtime, cell.kind, cell.worker);
     const wiring: FactWiring = routed ? { [cell.kind]: [input] } : {};
-    const ports: FactPort[] = [hby.db.facts, hby.mgr.facts, runtime.vdr!.reger.facts];
     const facts = new Deck<Fact>();
-    connectFacts(ports, facts);
+    connectFacts(factPortsOf(runtime), facts);
     yield* spawn(() => factRouterDo(facts, wiring));
     const worker = yield* spawn(workerOf(world, cell.worker, waiting));
-    if (cell.worker !== "responder" && cell.worker !== "query") {
-      wiredStart(runtime, cell.worker);
-    }
+    if (!startsItself(cell.worker)) wiredStart(runtime, cell.worker);
     yield* tocks(clock);
     assertEquals(waiting.done(), false, "the work waits before the action");
     const acting = waiting.act();
@@ -854,6 +1090,11 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
     yield* source.close(true);
     yield* hby.close(true);
   }
+}
+
+/** Workers whose own loop gives them their first look. */
+function startsItself(worker: WorkerName): boolean {
+  return ["responder", "query", "poller", "publisher", "owners"].includes(worker);
 }
 
 /** Give a store worker its one look at rows already stored, as composition does. */
