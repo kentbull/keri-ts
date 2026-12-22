@@ -5,6 +5,7 @@
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { Diger, type Siger, TraitDex, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
+import { Exchanger } from "../../../../src/app/exchanges/exchanging.ts";
 import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { MAX_TIMER_MS, packetOrDue } from "../../../../src/app/runtime/doing.ts";
@@ -282,6 +283,36 @@ Deno.test("a pending exchange asks again for what it lacks, on a widening schedu
       assertEquals(asked(), 2, "asked again when the wait is over, by the worker's own timer");
     } finally {
       yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("an exchange whose deadline passes during its own retry still arms the worker's timer", async () => {
+  await run(function*() {
+    const clock = new ManualRuntimeClock(Date.now());
+    const hby = yield* temporaryHabery();
+    try {
+      const exc = new Exchanger(hby, { now: () => clock.now() });
+      const sender = hby.makeHab("sender");
+      const [serder] = exchangeMessage("/challenge/response", { i: sender.pre, words: ["dede"] }, {
+        sender: sender.pre,
+      });
+      // With no signature there is nothing to ask for, so expiry is the only time this exchange holds.
+      assertEquals((yield* exc.processEvent({ serder })).kind, "escrow");
+      // deno-lint-ignore no-explicit-any
+      const owner = exc as any, admit = owner.admit.bind(owner);
+      owner.admit = function*(...args: unknown[]) {
+        const attempt = yield* admit(...args);
+        clock.advance(60_000);
+        return attempt;
+      };
+      const due = yield* exc.processEscrows();
+      assert(due !== null && due <= clock.now(), "the worker is told the deadline, now past");
+      owner.admit = admit;
+      assertEquals(yield* exc.processEscrows(), null);
+      assertEquals(hby.db.epse.cnt(), 0);
+    } finally {
       yield* hby.close(true);
     }
   });

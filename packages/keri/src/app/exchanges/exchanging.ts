@@ -312,7 +312,8 @@ type EscrowStatus =
   | { kind: "accepted" }
   | { kind: "absent" }
   | { kind: "pending"; family: "epse" | "emse"; expiresAt: number }
-  | { kind: "expired" | "missingTimestamp"; family: "epse" | "emse" };
+  | { kind: "expired"; family: "epse" | "emse"; expiresAt: number }
+  | { kind: "missingTimestamp"; family: "epse" | "emse" };
 
 /** One completed input attempt; an obsolete escrow retry returns no attempt. */
 interface ExchangeAttempt {
@@ -960,10 +961,14 @@ export class Exchanger {
     return next;
   }
 
-  /** When a still pending exchange expires, or null when it no longer waits. */
+  /**
+   * When a stored exchange expires, or null when it no longer waits. One whose deadline passed during the pass is
+   * still stored, so its past deadline is reported and the next pass removes it.
+   */
   private pendingExpiry(said: string): number | null {
     const status = this.escrowStatus(said);
-    return status.kind === "pending" ? status.expiresAt : null;
+    const isStored = status.kind === "pending" || status.kind === "expired";
+    return isStored ? status.expiresAt : null;
   }
   /**
    * Reconstruct accepted signed wire from ordinary Baser evidence, preserving
@@ -1848,9 +1853,10 @@ export class Exchanger {
     for (const other of [partialExpiry, absolute]) {
       if (other !== null && other !== undefined && other < first) first = other;
     }
-    if (now > first) return { kind: "expired", family };
     // The deadline itself is still eligible, so the due time is the first whole millisecond after it.
-    return { kind: "pending", family, expiresAt: Number(first / 1000n) + 1 };
+    const expiresAt = Number(first / 1000n) + 1;
+    if (now > first) return { kind: "expired", family, expiresAt };
+    return { kind: "pending", family, expiresAt };
   }
 
   /** Describe only the terminal decision that the owning writer actually commits. */
