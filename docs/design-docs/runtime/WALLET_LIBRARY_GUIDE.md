@@ -280,8 +280,8 @@ Defined in `app/runtime/workflow-contract.ts` and followed by every library work
 
 ### Refused remote messages
 
-When this receiver's KRAM refuses a message another party sent, in a mailbox poll or on ingress, the cue worker pushes a
-`KramRefusedChange` (`kind: "kramRefused"`, `id` the message SAID, `refusal` a `KramRefusedCue`) to the same
+When this receiver's KRAM refuses a message another party sent, in a mailbox poll or on ingress, the runtime pushes a
+`KramRefusedChange` (`kind: "kramRefused"`, `id` the message SAID, `refusal` a `KramRefused`) to the same
 `ChangeSink`. Unlike a workflow change there is no status to re-read, so `refusal` carries `sender`, `ilk`, `route`,
 `reason`, the message `stamp`, a `deadline` (absent for `unknownThread`) and the exchange id `xid` when the message
 has one. With the Signaler sink it appears as a signal on `/workflow/kramRefused`, collapsed per SAID. A local caller
@@ -294,7 +294,7 @@ was pruned produce it too. Match `xid` against the exchange the user is waiting 
 informational: an application that re-reads mailbox history gets a burst of them.
 
 Only these three reasons are signalled. `timestamp`, `replay` and `authentication` are reachable by anyone who can post
-bytes, so they appear only in the log. The change is transient: it is lost on restart like any cue, and nothing
+bytes, so they appear only in the log. The change is transient: it is lost on restart, and nothing
 durable backs it.
 
 ## Operation owners
@@ -350,13 +350,13 @@ a packet or at the earliest retry or expiry time it holds, runs one pass, then w
 clock. There is no sweep. A `DoerPacing` is `{ tockMs }`: the rest after each pass, so packets that keep arriving cost
 at most one pass per tock.
 
-| Loop                                                                                           | Rest after a pass       | Runtime option    |
-| ---------------------------------------------------------------------------------------------- | ----------------------- | ----------------- |
-| Cue routing, responses, escrows, OOBI, authentication, delegation, counseling, TEL publication | 31.25 ms                | `protocolPacing`  |
-| Delivery workers (`Poster.deliverDo`, the query sender) and KRAM pruning                       | 31.25 ms                | `protocolPacing`  |
-| Operation owners (and the root replicator)                                                     | 50 ms (`OWNER_TOCK_MS`) | `ownerPacing`     |
-| `KelPublisher`                                                                                 | 250 ms                  | `publisherPacing` |
-| Mailbox poller worker selection                                                                | 31.25 ms                | `pollerPacing`    |
+| Loop                                                                              | Rest after a pass       | Runtime option    |
+| --------------------------------------------------------------------------------- | ----------------------- | ----------------- |
+| Responses, escrows, OOBI, authentication, delegation, counseling, TEL publication | 31.25 ms                | `protocolPacing`  |
+| Delivery workers (`Poster.deliverDo`, the query sender) and KRAM pruning          | 31.25 ms                | `protocolPacing`  |
+| Operation owners (and the root replicator)                                        | 50 ms (`OWNER_TOCK_MS`) | `ownerPacing`     |
+| `KelPublisher`                                                                    | 250 ms                  | `publisherPacing` |
+| Mailbox poller worker selection                                                   | 31.25 ms                | `pollerPacing`    |
 
 A host that must be gentler (a browser wallet in a background tab, a mobile wallet on battery) passes longer
 `DoerPacing` values; a test passes small ones.
@@ -366,8 +366,8 @@ store objects (`Baser.facts`, `Manager.facts`, `Reger.facts`, the registry store
 sends `started` to each store worker, which gives it one look at rows already stored. A port takes one reader, so run
 one `runAgentRuntime` per store at a time. After a write that bypasses the protocol processors, the writer sends the
 matching fact (`db.pinSchema` does this for schemas). A second process writing the same keystore is not supported: its
-writes are never noticed. An embedder that runs `cueDo` itself must also run `runtime.respondant.respondDo` and route
-`kel` and `signerHeld` facts to `runtime.respondant.work`, or nothing `cueDo` hands it is signed or sent.
+writes are never noticed. An embedder that composes the workers itself must run `runtime.respondant.respondDo` and route
+`kel` and `signerHeld` facts to `runtime.respondant.work`, or no receipt or answer is signed or sent.
 
 Time-driven behavior: an unsignable receipt or reply waits 1 hour and an unsendable query 5 minutes; a reply or
 TEL query that found no signer key state is asked again after 8 s, doubling to 60 s, on a later escrow pass; a relay
@@ -436,7 +436,7 @@ Unblind before any response opens it). The group path is the same builder, so it
 A discloser whose presentation closed before it was asked (the verifier already held the opening, settled with no query, and
 answered) ends its Unblind `unneeded`, which is not a failure; `answerUnblind` after the close returns at once with that
 status. A query whose registry updates are anchored by an issuer event the discloser has not received is held (`heldu`, the
-durable record of an owed reply), the issuer's KEL is requested through the ordinary missing-state query cue, and the query is
+durable record of an owed reply), the issuer's KEL is requested through an ordinary missing-state query, and the query is
 answered when the event arrives; if it never does, the Unblind ends at the Grant deadline with a reason naming the missing
 anchor.
 

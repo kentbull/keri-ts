@@ -46,15 +46,16 @@ checks. `Signaler` sleeps until its oldest signal expires.
 
 ## PR 2c-1: requests carry their reply Deck (done)
 
-An ingress request that returns its own answer claims it with a reply Deck, and no ingress reads `runtime.cues`, which
-now has one reader. An answer its claimant does not use goes back to `Respondant`. `Respondant` is a worker with its own input Deck. A TCP connection sleeps on its reads and on the
+An ingress request that returns its own answer claims it with a reply Deck, and no ingress reads a shared Deck. An answer its claimant does not use goes back to `Respondant`. `Respondant` is a worker with its own input Deck. A TCP connection sleeps on its reads and on the
 reply Deck of the one query it retains, with a deadline of 30 seconds. This includes the two ingress waits first planned
 for PR 3b.
 
-## PR 2c-2: cues become typed facts
+## PR 2c-2: cues become typed facts and requests (done)
 
-`runtime.cues` is scheduled for removal. Every cue kind becomes a typed fact on its publisher's output Deck, routed by
-the wiring table to the worker that acts on it. The command noticers are the last other readers of cue Decks.
+There are no cues and no shared Deck. A committed change is a fact, work for somebody is a typed request with one
+consumer that holds it from birth, and what only the host may want to know is a report
+([facts and requests](../../design-docs/runtime/FACTS_AND_REQUESTS.md)). Cues nobody read are gone. The command noticers
+wait through the result watcher, for the `keyState` fact.
 
 ## PR 3a: waiting-work policy (done)
 

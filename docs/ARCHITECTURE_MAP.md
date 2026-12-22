@@ -18,7 +18,7 @@ reference material and historical reports.
 - `docs/design-docs/cesr/ATTACHMENT_COUNTER_GVRSN.md`
 - `docs/design-docs/credentials/ACDC_TEL_VERIFIER.md`
 - `docs/design-docs/kel/DELEGATION_AND_ENDPOINTS.md`
-- `docs/design-docs/runtime/CUES.md`
+- `docs/design-docs/runtime/FACTS_AND_REQUESTS.md`
 - `docs/design-docs/mailbox/MAILBOX.md`
 - `docs/design-docs/runtime/QUERY_REPLY.md`
 

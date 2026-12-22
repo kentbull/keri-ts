@@ -23,7 +23,7 @@ acceptance live in [plans](../plans/README.md); dated evidence lives in [reports
 ## Runtime and storage
 
 - [Accounting prohibition](../adr/adr-0013-simple-component-flows.md),
-  [ingress/egress](runtime/INGRESS_AND_EGRESS.md), [cues](runtime/CUES.md),
+  [ingress/egress](runtime/INGRESS_AND_EGRESS.md), [facts and requests](runtime/FACTS_AND_REQUESTS.md),
   [query/reply](runtime/QUERY_REPLY.md), [witness HTTP](runtime/WITNESS_HTTP.md).
 - [Wallet developer guide](runtime/WALLET_LIBRARY_GUIDE.md): the `openWebWallet` surface, workflow
   contract, operation owners, groups, mailbox behavior after rotation, Worker hosting and known limits.

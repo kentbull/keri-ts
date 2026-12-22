@@ -112,21 +112,21 @@ autonomous legacy TEL signing/hosting and backed-registry application authoring.
 Keep externally received backed TEL verification, canonical proof tables, historical
 cohorts and observer escrows; do not restore an active producer to support them.
 Tevery owns the synchronous Reger writer, using a private admission candidate from
-accepted storage. Tever retains no input policy/cue Deck; Tevery supplies policy
-and publishes cache changes/revocation cues after commit. Caller-owned writers
+accepted storage. Tever retains no input policy or output; Tevery supplies policy
+and publishes cache changes, facts and requests after commit. Caller-owned writers
 are refused so an outer rollback cannot invalidate already-published live state.
 Tevery also owns registry/credential TSN routes, independent reply admission and
 Broker dependency retries. Record-only validators do not import processors.
 Broker keys endorsement proofs by numeric establishment ordinal, matching both
 Python references; primitive wrappers are not version selectors. The compatibility
 inventory's COMP-12 owns this storage convention and its cross-version limits.
-Revocation evidence persists before its ordinary cue is published. Storage or
+Revocation evidence persists before its `credential` fact is sent. Storage or
 publication failures retain their exact identity through router catches. TSN
 pairs are appended in registry/credential order; captured replay stays lazy.
 Verifier owns cached schemas, registry/schema/chain dependencies and saved indexes;
-direct revoked saves and revoked-chain rejection are distinct. Publish ordinary
-dependency/saved cues after writes. Registry/schema cues follow new escrow
-membership; chain retries emit again. Storage failure preserves the retry family.
+direct revoked saves and revoked-chain rejection are distinct. A saved credential is the
+`credential` fact, sent after the write; nobody is asked for a missing registry, schema or chain, and the fact that
+brings it wakes the escrow. Storage failure preserves the retry family.
 Escrow ejection warnings belong after actual owner removal/commit and include the
 message identity and refusal detail. Acceptance cleanup, dependency migration and
 EXN `preserveEscrow` are not rejection ejections; unexpected failures propagate.
@@ -347,9 +347,9 @@ from stored inception. Exact seal/quorum authentication does not establish globa
 registry freshness. Source couples/triples remain unsigned per-intake hints:
 reject resolvable false locators before writes or duplicate success, but never
 persist their conditions or prevent a later clean replay.
-An event first entering the anchor escrow of a known issuer publishes one issuer-KEL `logs` query cue
+An event first entering the anchor escrow of a known issuer asks once for the issuer's KEL with a `logs` query
 (`missingAnchorQuery`: `fn` one past the accepted sn, `s` the highest source-seal sn when one is supplied) to the
-observer's cue flow after commit; retries and repeats never ask, and an update for an unknown registry has no issuer to ask.
+observer's output after commit; retries and repeats never ask, and an update for an unknown registry has no issuer to ask.
 Duplicate replay is read-only and cannot move the head backward. Missing anchors
 precede ordering escrow; unsafe numeric storage ordinals require explicit refusal.
 Retry arbitrates anchored siblings as a set, using earliest anchor then digest

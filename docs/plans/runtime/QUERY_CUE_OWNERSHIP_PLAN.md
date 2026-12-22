@@ -1,5 +1,7 @@
 # Command-owned query cues and saved-KSN semantics
 
+> Finished, and replaced since: keri-ts has no cues. See [facts and requests](../../design-docs/runtime/FACTS_AND_REQUESTS.md).
+
 Status: approved release scope, queued as 13h1–13h2 after maintainer docs (13h), before CLI bootstrap ownership (13i).
 Owner: [release completion plan](../V2_RELEASE_COMPLETION_PLAN.md).
 

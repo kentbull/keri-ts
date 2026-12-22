@@ -20,9 +20,8 @@ current key list, so it needs nothing but the group's KEL. A signature by anothe
 key outside the list and a member whose key has left the list are refused. Forwarded mail is plaintext
 CESR unless ESSR is used, so these checks are the read protection. KERIpy hosts do no read authorization at all.
 
-Tufa authenticates the exact incoming envelope before consulting shared stream
-cues. Attachments are outside the query SAID: a previously accepted body/cue cannot
-authorize forged or old signatures. It then correlates the accepted stream cue and
+Tufa authenticates the exact incoming envelope itself. Attachments are outside the query SAID: a previously accepted copy cannot
+authorize forged or old signatures. It then takes the stream permission it claimed and
 checks the addressed mailbox's accepted recipient role before opening SSE.
 Invalid/unverifiable HTTP reads return 403; callers can supply missing accepted
 state and retry. Core query-not-found continuation remains available elsewhere.

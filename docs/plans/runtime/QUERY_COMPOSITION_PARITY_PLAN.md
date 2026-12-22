@@ -1,5 +1,7 @@
 # Query composition parity with KERIpy
 
+> Written when keri-ts had cues. It has none now: see [facts and requests](../../design-docs/runtime/FACTS_AND_REQUESTS.md).
+
 Status: approved release-goal supplement. Cuts 13e–13g are implemented; their
 scoped evidence does not replace final qualification. The approved
 [command-owned query cue redirect](QUERY_CUE_OWNERSHIP_PLAN.md) supersedes

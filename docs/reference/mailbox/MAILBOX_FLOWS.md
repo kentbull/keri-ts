@@ -82,8 +82,8 @@ build qry route=mbx
         |-------------------------------------------->|
         |                                             | accept query
         |                                             | Kevery.processQuery("mbx")
-        |                                             | emits stream cue
-        |                                             | cue routing connects query to SSE responder
+        |                                             | makes a stream request
+        |                                             | the HTTP request that claimed it opens the SSE response
         |                                             |---------------------------------> read unread payloads under C/topic
         |<============================================|
         |        SSE stream of stored inner payloads

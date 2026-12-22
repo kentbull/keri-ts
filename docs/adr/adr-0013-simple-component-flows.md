@@ -9,7 +9,7 @@
 
 ## Governing model
 
-Use recognizable KERIpy composition: concrete components, ordinary records, cues,
+Use recognizable KERIpy composition: concrete components, ordinary records, facts, requests,
 Decks, receive buffers and explicit local operations. KERIpy also shares domain
 objects and calls subordinates directly; this is not a pure actor architecture.
 Choose the design that cuts future cost in this codebase. Refactor responsibility
@@ -65,8 +65,18 @@ input Decks of the workers that depend on it.
 - What a pass cannot do now is parked with the reason it waits for: a packet kind, or its own retry or expiry time. An
   expiry is applied before the check that parks the item, so an item waiting for a signer still ends in time.
 
-`runtime.cues` has one reader, the cue router. It is still scheduled for removal, with each cue kind becoming a typed
-fact ([flow scheduling](../plans/runtime/FLOW_SCHEDULING_PLAN.md)).
+### Work requests are not facts
+
+A processor that decides somebody must do something makes a typed request (`core/requests.ts`). Nothing stored says that
+it is owed, so it differs from a fact in three ways.
+
+- It has exactly one consumer, named once at composition (`RequestOutlets`), and never goes through the fact router.
+- It is held from the moment it is made: the consumer's input Deck exists before the processor does.
+- One decision makes one packet with everything it calls for.
+
+Work is not derived from a fact that happens to come with it: `kel` is also sent for replayed and local events, which owe
+nobody a receipt. What only the host may want to know is a report, told to it directly after the commit. An output with
+no reader is not made ([facts and requests](../design-docs/runtime/FACTS_AND_REQUESTS.md)).
 
 ### A request carries its reply Deck
 
@@ -110,7 +120,7 @@ verifier is the example.
 ## Decisions, contracts and commits
 
 State machines decide with plain domain data. Processing owners apply decisions,
-persist in their own transactions and publish live state/cues after commit. A
+persist in their own transactions and publish live state, facts and requests after commit. A
 helper returning inside a caller's transaction does not prove commit completion.
 Independent Baser/Reger environments are not one atomic transaction.
 
@@ -118,7 +128,7 @@ Keep state-sensitive evaluation/application in a synchronous owner transaction.
 Prepare asynchronous evidence first, then revalidate current state at commit.
 ProtocolProcessor dispatches to those owners without a global lock; independent
 inputs and escrow scans may progress during EXN durability or handler cleanup. It
-captures committed replies before application publication and returns decision data.
+hands claimed answers to their requesters before any worker and returns decision data.
 Output owners sign, route and consume request slots directly.
 
 Tevery owns registry/credential TSN admission, route registration and dependency
@@ -158,7 +168,7 @@ belong to actual transport/workflow owners. Incoming bytes use the separately
 composed protocol intake. Reuse existing pull streams; do not add buffering merely
 to make every flow look uniform.
 
-Requests ask for work; cues convey facts or follow-up work; outcomes say what
+Requests ask for work; facts say what changed; outcomes say what
 completed. Queued, locally transmitted, stream-processed, protocol-accepted and
 remotely acknowledged are different claims. Add correlation only for actual
 concurrency. Preserve existing completion semantics without a general RPC layer.
@@ -236,7 +246,7 @@ does not authorize changes to unrelated live databases.
 ## Grounding and acceptance
 
 Recorded protocol reference: KERIpy `7143832813cac6a394ab1faf9be83bb3372be87c`.
-Directing composes parser/connection/processors; Hab owns cue interpretation;
+Directing composes parser/connection/processors; the responder signs what processors ask for;
 Respondant composes reply output; query doers and Decks carry correspondence.
 The separately declared mailbox fork adds its own mailbox host. Verify current
 imports/pins using [reference environments](../plans/qualification/REFERENCE_ENVIRONMENTS.md).

@@ -6,7 +6,7 @@ The [v1/v2 compatibility inventory](reference/compatibility/KERI_V1_V2_COMPATIBI
 maps implemented bridges, supported version boundaries and remaining gaps; its
 [KERIpy porting backlog](plans/compatibility/KERIPY_COMPATIBILITY_PORTS.md) tracks
 future 1.x/2.x branch assessments and acceptance work.
-The [runtime contract](design-docs/runtime/INGRESS_AND_EGRESS.md) owns current cue,
+The [runtime contract](design-docs/runtime/INGRESS_AND_EGRESS.md) owns current request,
 protocol, messenger, routing and lifetime behavior. The
 [waiting-work policy](design-docs/runtime/WAITING_WORK_POLICY.md) lists every wait with its deadline and its end. The
 [reliability roadmap](plans/runtime/cue-reliability-roadmap.md) records deferred

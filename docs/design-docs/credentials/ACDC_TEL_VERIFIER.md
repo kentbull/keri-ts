@@ -58,21 +58,20 @@ responsibilities into one vague "VC" layer.
   across retries. Unexpected processing or storage failures propagate without
   turning that retained evidence into a peer rejection.
   Expected retry paths are not exception control flow. Revocation evidence writes
-  precede ordinary cue publication. Infrastructure failures propagate unchanged;
-  cue records have no reservation, credit or capacity lifetime.
+  precede the `credential` fact. Infrastructure failures propagate unchanged.
 - Tevery owns each synchronous TEL transaction and refuses a caller-owned writer.
   It evaluates a private Tever from accepted storage; cached Tevers retain neither
-  input policy nor a cue Deck. Publish registry cache changes and revocation cues
+  input policy nor an output. Publish registry cache changes, facts and requests
   only after commit, so failed writes/commit leave accepted live state unchanged.
 - IPEX is EXN conversation state. It should not own TEL acceptance or wallet
   persistence.
 - Verifier webhooks are not notifier state. `Notifier` gives operator
   visibility; durable verifier work is driven from accepted grants, TEL state,
-  saved credential indexes, and verifier cue sidecars.
+  saved credential indexes, and verifier sidecars.
 - VerifierAgent sleeps on its own Deck, which the host connects to
   `runtime.applicationWork`: an accepted exchange, a registry event or a saved
   credential makes it look at accepted state. It also wakes when a webhook is due
-  again or an ACDC v2 observer may be asked again. It reads no cues. Webhook waits
+  again or an ACDC v2 observer may be asked again. Webhook waits
   occur in its concrete I/O operation. Verifier sidecars do not borrow Reactor's
   protocol serialization. Duplicate revocations produce no second webhook.
 
@@ -92,7 +91,7 @@ quorum. Issuer multisig approval and KEL witnessing remain separate obligations.
 `BlindState`/`BoundState` values. They return `verified` with complete state,
 `missing` with issuer/event coordinates for a retryable absent anchor, or `reject`
 with a reason. The owning workflow decides whether/how to persist and retry;
-these helpers emit no cues and do no writes. Database and programming failures
+these helpers send nothing and do no writes. Database and programming failures
 propagate. They are exported from `keri-ts/runtime` as `vet` and `vetBinds`, matching the
 reference module names. Pure verification does not acquire or dispose resources.
 The [verified-import preservation record](../../reference/credentials/VERIFIED_IMPORT_SNAPSHOT.md)

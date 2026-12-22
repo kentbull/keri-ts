@@ -101,7 +101,7 @@ chronology unless they are themselves durable operational knowledge.
 - Independently progressing siblings exchange concrete records through flows
   wired by composition; do not pass runtime-shaped component bundles.
 - Decisions carry data. Owners persist within their transaction and publish
-  live state/cues after commit. Reactor is not a general callback scheduler.
+  live state, facts and requests after commit. Reactor is not a general callback scheduler.
 - Open metadata bags require a specific local justification. Never drive domain
   behavior from diagnostic keys; validate unknown input and preserve known types.
 - No application memory budgeting: parsers, codecs, domain, queues, storage,
