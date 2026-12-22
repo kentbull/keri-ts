@@ -1,5 +1,6 @@
 /** Group IPEX operations between packets: what they look at, what they keep, and when they give up. */
-import { run, spawn } from "effection";
+import { parseBytes, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
+import { type Operation, run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import {
   approveGroupIpex,
@@ -8,11 +9,13 @@ import {
   proposeGroupIpex,
   proposeGroupIpexAfter,
 } from "../../../../src/app/ipex/group-ipex.ts";
+import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
-import { PacketBatch } from "../../../../src/core/packets.ts";
+import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
+import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { counted, routeFacts, tocks } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
-import { carry, type GroupPartyWorld, openGroup } from "./group-ipex-fixtures.ts";
+import { carry, type GroupPartyWorld, type GroupWorld, openGroup } from "./group-ipex-fixtures.ts";
 
 /** A clock a KRAM receiver accepts fresh stamps by: it runs a little ahead of the messages' own. */
 const stillClock = () => new ManualRuntimeClock(Date.now() + 1_000);
@@ -129,5 +132,96 @@ Deno.test("a packet that arrives while another caller steps the operation is ans
     turn.release();
     yield* tocks(clock);
     assertEquals(groupIpexStatus(one.ops, said).state, "done");
+  });
+});
+
+/** The proposer's and the approver's copies of `exn`, whose two signatures complete it, handed to a member who signed nothing. */
+function* signedByOthers({ parties: [one, two, three] }: GroupWorld, exn: SerderKERI): Operation<void> {
+  yield* proposeGroupIpex(two.ops, { hab: two.group, exn });
+  yield* two.ops.processOnce();
+  yield* approving(three, two, exn.said!);
+  yield* carry(two, one);
+  yield* carry(three, one);
+}
+
+/** Hand `wire`, key events this member's group coordination made or received, to `party`. */
+function* learn({ hby }: GroupPartyWorld, wire: Uint8Array, local = false): Operation<void> {
+  for (const frame of parseBytes(wire)) {
+    yield* dispatchEnvelope(envelopeFromFrame(frame, local), hby.rvy, hby.kevery);
+  }
+}
+
+Deno.test("a member who did not sign takes a completed answer when the message it answers arrives last", async () => {
+  await run(function*() {
+    const clock = stillClock(), world = yield* openGroup(clock, 3, WIDE, "2"), [one, two, three] = world.parties;
+    const { offer, asked } = world;
+    yield* owning(one, clock);
+    for (const { runtime } of [two, three]) yield* runtime.reactor.processBytes(asked);
+    yield* signedByOthers(world, offer);
+    yield* tocks(clock);
+    assertEquals(one.runtime.exc.complete(offer.said!), false, "it answers an Apply this member does not hold");
+    yield* one.runtime.reactor.processBytes(asked);
+    yield* tocks(clock);
+    assertEquals(groupIpexStatus(one.ops, offer.said!), { state: "done", phase: "accepted" });
+    assertEquals(one.ops.live.size, 0, "nothing was signed or begun");
+  });
+});
+
+Deno.test("a member who did not sign takes a completed message when the group's rotation arrives last", async () => {
+  await run(function*() {
+    // Without KRAM, which would drop a message signed at an event this member lacks.
+    const clock = stillClock(), world = yield* openGroup(clock, 3, { enabled: false }, "2");
+    const { parties, apply } = world, [one, two, three] = parties, said = apply.said!;
+    yield* owning(one, clock);
+    for (const rotating of [two, three]) {
+      const rotation = rotating.member.rotate();
+      for (const party of parties) if (party !== rotating) yield* learn(party, rotation);
+    }
+    const mids = parties.map(({ member }) => member.pre!);
+    const [first, second] = [two, three].map(({ hby }) =>
+      hby.rotateGroupHab("group", mids, mids, { isith: "2", nsith: "2", toad: 0, version: Vrsn_2_0 })
+    );
+    const rotation = messagize(first.serder, { sigers: [...first.sigers, ...second.sigers], gvrsn: Vrsn_2_0 });
+    for (const party of [two, three]) yield* learn(party, rotation, true);
+    yield* signedByOthers(world, apply);
+    yield* tocks(clock);
+    assertEquals(one.runtime.exc.complete(said), false, "it is signed with keys this member does not know");
+    // Long after a partially signed exchange leaves the escrow.
+    clock.advance(60_000);
+    yield* one.runtime.protocol.processEscrowsOnce();
+    yield* learn(one, rotation, true);
+    yield* tocks(clock);
+    assertEquals(groupIpexStatus(one.ops, said), { state: "done", phase: "accepted" });
+  });
+});
+
+Deno.test("a message nobody here consented to is verified again only for what it waits for", async () => {
+  await run(function*() {
+    const clock = stillClock(), world = yield* openGroup(clock, 3, WIDE, "3"), { apply } = world;
+    const [one] = world.parties, { ops, group, member, runtime } = one;
+    yield* signedByOthers(world, apply);
+    yield* ops.processOnce();
+    const verified = counted(runtime.exc, "verifyAccepted");
+    /** How many copies a pass over one packet verifies. */
+    function* looksOn(packet: WorkPacket): Operation<number> {
+      const before = verified();
+      yield* ops.processOnce(new PacketBatch([packet]));
+      return verified() - before;
+    }
+    const strangers: WorkPacket[] = [
+      { kind: "kel", pre: "EStranger", said: "" },
+      { kind: "habitat", pre: "EStranger" },
+      { kind: "exn", said: "EStranger" },
+    ];
+    for (const packet of strangers) assertEquals(yield* looksOn(packet), 0, `an unrelated ${packet.kind}`);
+    const related: WorkPacket[] = [
+      { kind: "kel", pre: group.pre, said: "" },
+      { kind: "kel", pre: member.pre, said: "" },
+      { kind: "habitat", pre: group.pre },
+      { kind: "exn", said: [...one.hby.db.meids.get([apply.said!])][0].qb64 },
+      { kind: "signerHeld", pubs: [] },
+      { kind: "started" },
+    ];
+    for (const packet of related) assertEquals(yield* looksOn(packet), 2, `a related ${packet.kind}`);
   });
 });

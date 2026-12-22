@@ -1,5 +1,5 @@
 /** An n-of-n group whose members each run their own group IPEX operations in process, on KRAM and one clock. */
-import { Dater, parseBytes, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
+import { concatBytes, Dater, parseBytes, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
 import { call, type Operation } from "effection";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import { Poster, type PosterEvent, type PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
@@ -36,6 +36,8 @@ export interface GroupWorld {
   offer: SerderKERI;
   /** An Apply the group authored; it answers nothing, so its members' signatures alone complete it. */
   apply: SerderKERI;
+  /** The Apply the offer answers, signed by the peer, behind the peer's key state. */
+  asked: Uint8Array;
   /** Pin when the offer's exchange opened, as accepting its Apply would have, at the first member. */
   openedAt(timestampMs: number): void;
 }
@@ -59,8 +61,13 @@ export function* carry(from: GroupPartyWorld, to: GroupPartyWorld): Operation<vo
   }
 }
 
-/** A group of `size` members that all have to sign, each member knowing the others' key state. */
-export function* openGroup(clock: RuntimeClock, size = 2, kram: KramConfig = KRAM): Operation<GroupWorld> {
+/** A group of `size` members, `threshold` of which have to sign, each member knowing the others' key state. */
+export function* openGroup(
+  clock: RuntimeClock,
+  size = 2,
+  kram: KramConfig = KRAM,
+  threshold = String(size),
+): Operation<GroupWorld> {
   const members: { hby: Habery; runtime: AgentRuntime; hab: Hab }[] = [];
   for (const name of ["one", "two", "three"].slice(0, size)) {
     const hby = yield* createHabery({
@@ -86,7 +93,7 @@ export function* openGroup(clock: RuntimeClock, size = 2, kram: KramConfig = KRA
       }
     }
   }
-  const signing = members.map((member) => member.hab.pre!), threshold = String(size);
+  const signing = members.map((member) => member.hab.pre!);
   const creations = members.map((member) =>
     member.hby.makeGroupHab("group", member.hab, signing, signing, undefined, { isith: threshold, nsith: threshold })
   );
@@ -116,6 +123,7 @@ export function* openGroup(clock: RuntimeClock, size = 2, kram: KramConfig = KRA
     parties,
     offer: ipexExnBody(group.pre!, "/ipex/offer", [], { message: "Offer", prior: asked, plan: [] }),
     apply: ipexExnBody(group.pre!, "/ipex/apply", [], { message: "Apply", recipient: peer.pre!, plan: [] }),
+    asked: concatBytes(...first.hby.db.clonePreIter(peer.pre!, 0), peer.endorse(asked, { gvrsn: Vrsn_2_0 })),
     openedAt: (timestampMs) =>
       first.hby.db.xdt.pin(
         asked.said!,

@@ -37,7 +37,7 @@ import { type RegistryEventRef, registryEventStatus } from "../credentials/regis
 import type { Poster } from "../delivery/forwarding.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
-import { isLocalGroupHab } from "../multisig/group-members.ts";
+import { groupSigningMembers, isLocalGroupHab } from "../multisig/group-members.ts";
 import { groupIpexFollowable, MULTISIG_EXN_ROUTE } from "../multisig/grouping.ts";
 import type { GroupSendResult } from "../multisig/multisig-messaging.ts";
 import { type RegistryProposeDeps } from "../multisig/proposing.ts";
@@ -79,14 +79,14 @@ export const GROUP_IPEX_ABANDON_MS = 7 * 24 * 60 * 60 * 1000;
 
 const ABANDONED = "The other members did not complete the message in time";
 
-/**
- * The packets after which a message this member did not sign may have become acceptable.
- *
- * - `exn`: another copy, or the exchange the message answers, was stored
- * - `kel`: a signer's key state arrived
- * - `habitat`: the group became local
- */
-const FOLLOW_INPUTS = ["exn", "kel", "habitat"] as const;
+/** A group message this member did not sign and has not accepted. */
+interface UnacceptedMessage {
+  readonly body: SerderKERI;
+  /** When it is no longer looked at (epoch ms). */
+  readonly giveUpAt: number;
+  /** The identifiers and messages whose packets may make it acceptable ({@link followedBy}). */
+  awaits: ReadonlySet<string>;
+}
 
 /**
  * Terminal states that are not completion; each carries a reason. `expired` means this member's own KRAM refused the
@@ -226,6 +226,21 @@ function* contribute(
   return own;
 }
 
+/**
+ * What a message nobody here consented to waits for, as the packets name it.
+ *
+ * - the message itself: another copy of it was stored
+ * - the exchange it answers: that was accepted
+ * - the group: the key state its signatures are checked against arrived, or the group became local
+ * - the group's members: a signer's key state arrived
+ */
+function followedBy(hby: Habery, body: SerderKERI): ReadonlySet<string> {
+  const group = body.pre!, prior = body.sad?.p;
+  const awaits = new Set([body.said!, group, ...groupSigningMembers(hby, group)]);
+  if (typeof prior === "string" && prior) awaits.add(prior);
+  return awaits;
+}
+
 /** The live table of group IPEX operations and its driver; one per host runtime. */
 export class GroupIpexOperations {
   readonly live = new Map<string, LiveGroupIpex>();
@@ -234,8 +249,8 @@ export class GroupIpexOperations {
   readonly outcomes = new Map<string, GroupIpexOutcome>();
   /** Messages this member's KRAM refused to take from their copies in this process; they are tried no more. */
   readonly unfollowable = new Set<string>();
-  /** Messages this member did not sign and has not accepted, with the time each is given up (epoch ms). */
-  private readonly unaccepted = new Map<string, number>();
+  /** Messages this member did not sign and has not accepted, by SAID. */
+  private readonly unaccepted = new Map<string, UnacceptedMessage>();
 
   constructor(readonly deps: GroupIpexDeps) {}
 
@@ -247,8 +262,8 @@ export class GroupIpexOperations {
    */
   *processOnce(packets: PacketBatch = PacketBatch.full): Operation<PassResult> {
     const startedAt = this.deps.clock.now();
-    this.noteArrivals(packets);
-    if (packets.isFull || FOLLOW_INPUTS.some((kind) => packets.has(kind))) yield* this.follow(packets.isFull);
+    const carried = this.noteArrivals(packets);
+    yield* this.follow(packets, carried);
     let progressed = false;
     for (const op of [...this.live.values()]) {
       const isLive = this.live.get(op.said) === op;
@@ -286,26 +301,34 @@ export class GroupIpexOperations {
 
   /** The times at which an operation or an unaccepted message has something to do that no packet announces. */
   private *dueTimes(): Iterable<number> {
-    yield* this.unaccepted.values();
+    for (const { giveUpAt } of this.unaccepted.values()) yield giveUpAt;
     for (const op of this.live.values()) {
       yield op.abandonAt;
       if (op.group.canSign() && op.retry.attempts > 0) yield op.retry.next;
     }
   }
 
-  /** Sort the wrappers that arrived: a contribution to a live operation, or a copy of a message nobody consented to. */
-  private noteArrivals(packets: PacketBatch): void {
-    const { db } = this.deps.hby;
+  /**
+   * Sort the wrappers that arrived: a contribution to a live operation, or a copy of a message nobody consented to.
+   * Returns the messages they carry.
+   */
+  private noteArrivals(packets: PacketBatch): ReadonlySet<string> {
+    const { db } = this.deps.hby, carried = new Set<string>();
     const arrived = packets.isFull
       ? [...db.exns.getTopItemIter()].map(([, wrapper]) => wrapper)
       : packets.of("exn").map(({ said }) => db.exns.get([said]));
     for (const wrapper of arrived) {
-      const said = carriedGroupIpex(db, wrapper);
-      if (!said) continue;
+      const body = carriedGroupIpex(db, wrapper), said = body?.said;
+      if (!body || !said) continue;
+      carried.add(said);
       const op = this.live.get(said);
       if (op) op.collect ??= "indexed";
-      else if (!this.unaccepted.has(said)) this.unaccepted.set(said, this.deps.clock.now() + GROUP_IPEX_ABANDON_MS);
+      else if (!this.unaccepted.has(said)) {
+        const giveUpAt = this.deps.clock.now() + GROUP_IPEX_ABANDON_MS;
+        this.unaccepted.set(said, { body, giveUpAt, awaits: followedBy(this.deps.hby, body) });
+      }
     }
+    return carried;
   }
 
   /**
@@ -313,17 +336,34 @@ export class GroupIpexOperations {
    * ({@link groupIpexFollowable}), adding no signature, so this member holds what the group completed without it.
    * Intake takes such a message on receipt; this takes what intake could not yet, such as an answer that arrived
    * before the exchange it answers. A message with a live operation is left to that operation's own collection.
+   *
+   * Looking at a message verifies every copy of it, so only the messages that wait for something the packets name are
+   * looked at; all of them when the worker starts or keys become usable.
+   *
+   * @param packets What happened since the last pass.
+   * @param carried The messages carried by the wrappers that arrived.
    */
-  private *follow(isFull: boolean): Operation<void> {
+  private *follow(packets: PacketBatch, carried: ReadonlySet<string>): Operation<void> {
     const { hby, exc, protocol, clock } = this.deps;
-    for (const [said, giveUpAt] of [...this.unaccepted]) {
-      const isOver = clock.now() >= giveUpAt || exc.complete(said) || this.unfollowable.has(said);
+    const looksAtAll = packets.isFull || packets.has("signerHeld");
+    const named = new Set([
+      ...carried,
+      ...packets.of("exn").map(({ said }) => said),
+      ...packets.of("kel").map(({ pre }) => pre),
+      ...packets.of("habitat").map(({ pre }) => pre),
+    ]);
+    for (const [said, unaccepted] of [...this.unaccepted]) {
+      const isOver = clock.now() >= unaccepted.giveUpAt || exc.complete(said) || this.unfollowable.has(said);
       if (isOver) {
         this.unaccepted.delete(said);
         continue;
       }
       if (this.live.has(said)) continue;
-      const copies = groupIpexCopies(hby, exc, said, isFull ? "stored" : "indexed");
+      const isNamed = !unaccepted.awaits.isDisjointFrom(named);
+      if (!looksAtAll && !isNamed) continue;
+      const copies = groupIpexCopies(hby, exc, said, packets.isFull ? "stored" : "indexed");
+      // The group's members may have changed since the last look.
+      unaccepted.awaits = followedBy(hby, unaccepted.body);
       if (!groupIpexFollowable(hby, copies)) continue;
       try {
         yield* acceptGroupIpexCopies(protocol, copies);

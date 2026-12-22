@@ -668,10 +668,10 @@ export function* approveStoredMultisigIpexWrappers(
   }
 }
 
-/** The v2 group IPEX message a stored `/multisig/exn` wrapper carries, by SAID; undefined when it is not one. */
-export function carriedGroupIpex(db: Baser, wrapper: SerderKERI | null): string | undefined {
+/** The v2 group IPEX message a stored `/multisig/exn` wrapper carries; null when it is not such a wrapper. */
+export function carriedGroupIpex(db: Baser, wrapper: SerderKERI | null): SerderKERI | null {
   const isWrapper = wrapper?.route === MULTISIG_EXN_ROUTE && wrapper.pvrsn.major === 2;
-  return isWrapper ? storedMultisigIpexBody(db, wrapper)?.said ?? undefined : undefined;
+  return isWrapper ? storedMultisigIpexBody(db, wrapper) : null;
 }
 
 /**
@@ -681,7 +681,7 @@ export function carriedGroupIpex(db: Baser, wrapper: SerderKERI | null): string 
  */
 export function groupIpexCopies(hby: Habery, exchanger: Exchanger, said: string, look: WrapperLook): CesrFrame[] {
   return storedWrappers(hby.db, said, look)
-    .filter((wrapper) => carriedGroupIpex(hby.db, wrapper) === said)
+    .filter((wrapper) => carriedGroupIpex(hby.db, wrapper)?.said === said)
     .filter((wrapper) => exchanger.verifyAccepted(wrapper.said!, MULTISIG_EXN_ROUTE))
     .map((wrapper) => loadNests(hby.db, wrapper.said!)[0]);
 }
