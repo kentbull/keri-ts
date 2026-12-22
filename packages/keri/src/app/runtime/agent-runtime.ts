@@ -427,7 +427,13 @@ export function* createAgentRuntime(
   /** Preserve the composed clock receiver when passing a plain epoch-time callback. */
   const now = () => clock.now();
   const kramer = options.kram ? new Kramer(hby.db, { config: options.kram, cues: protocolCues, now }) : undefined;
-  const kvy = new Kevery(hby.db, { cues: protocolCues, rvy: revery, messagePolicy: options.messagePolicy, kramer });
+  const kvy = new Kevery(hby.db, {
+    cues: protocolCues,
+    rvy: revery,
+    messagePolicy: options.messagePolicy,
+    kramer,
+    now,
+  });
   const exc = new Exchanger(hby, { cues: protocolCues, now });
   const registry = acdc ? new RegistryObserver(hby.db, acdc.store, protocolCues) : null;
   const ownerWork = new WorkPort(), pollerWork = new WorkPort();

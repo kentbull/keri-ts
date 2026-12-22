@@ -1717,3 +1717,27 @@ Deno.test("mailbox queries require the recipient's current signature threshold",
     }
   });
 });
+
+Deno.test("a query sent again while it waits does not put off the end of its wait", async () => {
+  await run(function*() {
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+    try {
+      const bob = source.makeHab("bob");
+      const query = makeQuerySerder("ksn", { i: "EStaleQueryNotFoundTarget000000000000000000000000", src: bob.pre });
+      let now = Date.parse("2026-01-01T00:00:00Z");
+      const kvy = new Kevery(remote.db, { now: () => now });
+      const due = now + Kevery.TimeoutQNF;
+      prepareEscrowedQuery(kvy, bob, query);
+      now = due - 1;
+      prepareEscrowedQuery(kvy, bob, query);
+      assertEquals(kvy.processEscrows(), due);
+      now = due;
+      kvy.processEscrows();
+      assertEquals(remote.db.qnfs.cnt(), 0);
+    } finally {
+      yield* remote.close(true);
+      yield* source.close(true);
+    }
+  });
+});

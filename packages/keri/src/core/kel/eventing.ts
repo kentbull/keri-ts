@@ -13,7 +13,7 @@ import {
 } from "cesr-ts";
 import { Baser } from "../../db/basing.ts";
 import { dgKey, snKey } from "../../db/core/keys.ts";
-import { encodeDateTimeToDater, makeNowIso8601 } from "../../time/mod.ts";
+import { makeNowIso8601 } from "../../time/mod.ts";
 import type { AgentCue } from "../cues.ts";
 import { Deck } from "../deck.ts";
 import {
@@ -22,7 +22,7 @@ import {
   type TransIdxSigGroup,
   type TransReceiptQuadruple,
 } from "../dispatch.ts";
-import { earliest } from "../due.ts";
+import { earliest, HUMAN_WAIT_MS } from "../due.ts";
 import { ValidationError } from "../errors.ts";
 import { consoleLogger } from "../logger.ts";
 import type { Kramer } from "../mailbox/kraming.ts";
@@ -201,11 +201,6 @@ export type EscrowedTransferableReceipt = [Diger, Prefixer, NumberPrimitive, Dig
 /** Escrow families whose rows expire: queries, the three receipt families and delegation requests. */
 type ExpiringEscrow = "QNF" | "UWE" | "URE" | "VRE" | "DEL";
 
-/** The present as the stored `Dater` the escrows keep. */
-function nowDater(): Dater {
-  return new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) });
-}
-
 /**
  * Minimal but real KEL event processor backed by live `Kever` instances.
  *
@@ -218,8 +213,11 @@ export class Kevery {
   static readonly TimeoutURE = 3600_000;
   static readonly TimeoutVRE = 3600_000;
   static readonly TimeoutQNF = 300_000;
-  /** How long a delegation request waits for the local delegator's approval, as KERIpy's `processEscrowDelegables`. */
-  static readonly TimeoutDelegables = 1200_000;
+  /**
+   * How long a delegation request waits for the local delegator's approval: a person's time. KERIpy's
+   * `processEscrowDelegables` would drop it after 1200 s, but no running KERIpy node calls it.
+   */
+  static readonly TimeoutDelegables = HUMAN_WAIT_MS;
 
   readonly db: Baser;
   readonly cues: Deck<AgentCue>;
@@ -228,6 +226,8 @@ export class Kevery {
   readonly rvy?: Revery;
   /** Optional receiver-owned v2 non-event intake; ordinary route owners still verify. */
   readonly kramer?: Kramer;
+  /** The clock that stamps escrow rows, which is the one their expiry is judged by. */
+  readonly now: () => number;
   /** The time of the escrow pass in progress; null outside one. */
   private passNow: number | null = null;
   /** The earliest expiry the pass in progress has kept a row for. */
@@ -246,6 +246,7 @@ export class Kevery {
       rvy,
       messagePolicy = {},
       kramer,
+      now = Date.now,
     }: {
       cues?: Deck<AgentCue>;
       lax?: boolean;
@@ -253,6 +254,8 @@ export class Kevery {
       rvy?: Revery;
       messagePolicy?: MessagePolicy;
       kramer?: Kramer;
+      /** The runtime clock's epoch milliseconds; the system time when absent. */
+      now?: () => number;
     } = {},
   ) {
     this.db = db;
@@ -261,6 +264,7 @@ export class Kevery {
     this.local = local;
     this.rvy = rvy;
     this.kramer = kramer;
+    this.now = now;
     this.allowList = new Set(messagePolicy.allowList);
     this.denyList = new Set(messagePolicy.denyList);
   }
@@ -992,7 +996,7 @@ export class Kevery {
       const target = !kever || decision.transition.mode === "create"
         ? Kever.fromTransition(decision.transition, { db: this.db })
         : kever;
-      const firstSeen = this.db.prepareKelEventLog(decision.transition.log);
+      const firstSeen = this.db.prepareKelEventLog(decision.transition.log, this.now());
       const transition = this.applyFirstSeenState(decision.transition, firstSeen.fn, firstSeen.dater.dts);
       const group = !!this.db.getHab(transition.pre)?.mid;
       return {
@@ -1007,7 +1011,11 @@ export class Kevery {
     }
     const kever = decision.kind === "duplicate" ? this.kevers.get(decision.log?.serder.pre ?? "") : undefined;
     const log = decision.kind === "duplicate" && decision.log && kever
-      ? { event: decision.log, firstSeen: this.db.prepareKelEventLog(decision.log), delegated: kever.delegated }
+      ? {
+        event: decision.log,
+        firstSeen: this.db.prepareKelEventLog(decision.log, this.now()),
+        delegated: kever.delegated,
+      }
       : undefined;
     return {
       cues: [...(log ? this.logNoticeCues(log.event, log.firstSeen) : []), ...(decision.cues ?? [])],
@@ -1250,14 +1258,19 @@ export class Kevery {
    *
    * @param nowMs The time expiries are judged against.
    */
-  processEscrowDelegables(nowMs: number = Date.now()): void {
+  processEscrowDelegables(nowMs: number = this.now()): void {
     this.passNow = nowMs;
     try {
-      this.processSetEscrow("delegables");
+      this.acceptApprovedDelegables();
       this.expireDelegables();
     } finally {
       this.passNow = null;
     }
+  }
+
+  /** Accept each delegable event whose approval is stored, and judge no expiry. */
+  acceptApprovedDelegables(): void {
+    this.processSetEscrow("delegables");
   }
 
   /**
@@ -1311,7 +1324,7 @@ export class Kevery {
    * @returns The earliest expiry among the rows it kept, or null. Receipts, queries and delegation requests expire;
    *   the other event escrows do not.
    */
-  processEscrows(nowMs: number = Date.now()): number | null {
+  processEscrows(nowMs: number = this.now()): number | null {
     this.passNow = nowMs;
     this.nextExpiry = null;
     try {
@@ -1573,11 +1586,10 @@ export class Kevery {
     this.db.evts.pin(dgkey, envelope.serder);
     // KERIpy timestamps QNF escrows with local insertion time, not the
     // message's embedded `q.dt`, so timeout behavior reflects how long this
-    // node has held the retry rather than sender-supplied clock data.
-    this.db.dtss.pin(
-      dgkey,
-      nowDater(),
-    );
+    // node has held the retry rather than sender-supplied clock data. A
+    // repeated arrival keeps the first time, so asking again cannot postpone
+    // the expiry.
+    this.stampEscrow(requester, said);
 
     const sigers = envelope.sigers ?? [];
     if (sigers.length > 0) {
@@ -2590,6 +2602,8 @@ export class Kevery {
       if (!expired) continue;
       this.db.delegables.rem([pre], said);
       logEscrowDecision(`Kevery DEL pre=${pre} said=${said}`, expired);
+      const serder = this.db.getEvtSerder(pre, said);
+      if (serder) this.cues.push({ kin: "delegationRequestEnded", serder });
     }
   }
 
@@ -2605,7 +2619,7 @@ export class Kevery {
       return dropEscrow("missingDater", `${scope} Missing escrowed event datetime at dig = ${said}`);
     }
     const expiresAt = new Date(dater.dts).getTime() + timeoutMs;
-    if ((this.passNow ?? Date.now()) >= expiresAt) {
+    if ((this.passNow ?? this.now()) >= expiresAt) {
       return dropEscrow("stale", `${scope} Stale event escrow at dig = ${said}`);
     }
     this.nextExpiry = earliest(this.nextExpiry, expiresAt);
@@ -2918,6 +2932,11 @@ export class Kevery {
     }
   }
 
+  /** The present as the stored `Dater` the escrows keep. */
+  private nowDater(): Dater {
+    return new Dater({ dts: makeNowIso8601(new Date(this.passNow ?? this.now())) });
+  }
+
   /**
    * Record when this store began to hold material for `said`, keeping a time that is already there.
    *
@@ -2926,7 +2945,7 @@ export class Kevery {
    * - KERIpy uses `dtss.put` in the same places
    */
   private stampEscrow(pre: string, said: string): void {
-    this.db.dtss.put(dgKey(pre, said), nowDater());
+    this.db.dtss.put(dgKey(pre, said), this.nowDater());
   }
 
   /**
@@ -2940,7 +2959,7 @@ export class Kevery {
     const key = dgKey(pre, said);
     const added = this.db.delegables.add([pre], said);
     const accepted = this.db.fons.get(key) !== null;
-    if (added && !accepted) this.db.dtss.pin(key, nowDater());
+    if (added && !accepted) this.db.dtss.pin(key, this.nowDater());
   }
 
   /**

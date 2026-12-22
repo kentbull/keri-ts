@@ -763,7 +763,7 @@ export class Multiplexor {
     const router = new Router();
     this.rvy = new Revery(hby.db, { rtr: router });
     new BasicReplyRouteHandler(this.rvy).registerReplyRoutes(router);
-    this.kvy = new Kevery(hby.db, { lax: false, local: false, rvy: this.rvy });
+    this.kvy = new Kevery(hby.db, { lax: false, local: false, rvy: this.rvy, now: messageKevery?.now });
     this.messageKevery = messageKevery ?? this.kvy;
     if (this.messageKevery.db !== hby.db) {
       throw new TypeError("Multisig message intake must share the group evidence store.");

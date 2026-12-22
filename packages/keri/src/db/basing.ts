@@ -1245,15 +1245,19 @@ export class Baser extends StoreOwner {
     return next;
   }
 
-  /** Fix prospective FEL metadata before the processing owner admits follow-up work or writes. */
-  prepareKelEventLog(args: KELEventState): { fn: number | null; dater: Dater } {
+  /**
+   * Fix prospective FEL metadata before the processing owner admits follow-up work or writes.
+   *
+   * @param nowMs The first-seen time (epoch ms) of an event that carries none.
+   */
+  prepareKelEventLog(args: KELEventState, nowMs: number): { fn: number | null; dater: Dater } {
     const pre = args.serder.pre;
     if (!pre || !args.serder.said || args.serder.sn === null) {
       throw new ValidationError("logEvent requires pre, said, and sn.");
     }
     return {
       fn: args.first ? this.nextFelOrdinal(pre) : null,
-      dater: args.frc?.dt ?? new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
+      dater: args.frc?.dt ?? new Dater({ dts: makeNowIso8601(new Date(nowMs)) }),
     };
   }
 

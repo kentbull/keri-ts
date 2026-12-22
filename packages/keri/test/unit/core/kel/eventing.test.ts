@@ -533,7 +533,7 @@ Deno.test("Kevery commits clone metadata and witness cues before duplicate loggi
         outerFailure,
       );
       unchanged();
-      const log = hby.db.prepareKelEventLog(decision.transition.log);
+      const log = hby.db.prepareKelEventLog(decision.transition.log, Date.now());
       withPatchedMethod(hby.db, "nextFelOrdinal", () => 2, () => {
         assertThrows(
           () => hby.db.writeKelEventLog(decision.transition.log, log, kever.delegated),
@@ -2515,6 +2515,47 @@ Deno.test("a receipt that expired before its event arrived can be sent again and
   });
 });
 
+/** One receipt of each kind for an event the store does not hold, with the table and the limit of its wait. */
+const EARLY_RECEIPTS = [
+  { table: "uwes", limitMs: Kevery.TimeoutUWE, receipt: "witness" },
+  { table: "ures", limitMs: Kevery.TimeoutURE, receipt: "non-transferable" },
+  { table: "vres", limitMs: Kevery.TimeoutVRE, receipt: "transferable" },
+] as const;
+
+for (const { table, limitMs, receipt } of EARLY_RECEIPTS) {
+  Deno.test(`a ${receipt} receipt sent again does not put off the end of its wait`, async () => {
+    await run(function*() {
+      const source = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+      const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true });
+      yield* ensure(() => source.close(true));
+      yield* ensure(() => remote.close(true));
+      const witness = source.makeHab("witness", undefined, { transferable: false, ncount: 0 });
+      const validator = source.makeHab("validator");
+      const controller = source.makeHab("controller", undefined, { wits: [witness.pre], toad: 1 });
+      const event = controller.kever!.serder;
+      let now = Date.parse("2026-01-01T00:00:00Z");
+      const kvy = new Kevery(remote.db, { now: () => now });
+      const send = () =>
+        kvy.processReceipt(
+          receipt === "witness"
+            ? witnessReceiptEnvelope(witness, event, false)
+            : receipt === "non-transferable"
+            ? nonTransReceiptEnvelope(witness, event, false)
+            : transferableReceiptEnvelope(validator, event, false),
+        );
+      const due = now + limitMs;
+      send();
+      now = due - 1;
+      send();
+      assertEquals(kvy.processEscrows(), due, "the wait is counted from the first arrival, on the given clock");
+      assertEquals(remote.db[table].cnt(), 1);
+      now = due;
+      kvy.processEscrows();
+      assertEquals(remote.db[table].cnt(), 0);
+    });
+  });
+}
+
 Deno.test("a witness receipt completes an event that has waited longer than a receipt may", async () => {
   await run(function*() {
     const source = yield* createHabery({ name: crypto.randomUUID(), temp: true });
@@ -2586,11 +2627,26 @@ Deno.test("an unapproved delegation request is dropped at its due time and can b
     kvy.processEscrows(due);
     assertEquals(hby.db.delegables.cnt(), 0);
     assertEquals(hby.db.getKever(dip.pre!), null);
+    assertEquals(kvy.cues.pull(), { kin: "delegationRequestEnded", serder: hby.db.getEvtSerder(dip.pre!, dip.said!)! });
 
     hby.db.dtss.pin(key, LONG_AGO);
     send();
     assertEquals(kvy.processEscrows(), dueAt(), "the re-sent request waits from its own arrival");
     assertEquals(hby.db.delegables.cnt(), 1);
+  });
+});
+
+Deno.test("holding an accepted delegated event for approval leaves its first-seen time alone", async () => {
+  await run(function*() {
+    const { hby, delegator, dip, kvy, key } = yield* heldDelegation();
+    delegator.interact({ data: [eventSeal(dip)] });
+    kvy.processEscrowDelegables();
+    assertExists(hby.db.getKever(dip.pre!));
+    hby.db.dtss.pin(key, LONG_AGO);
+
+    // As when a recovery replaced the event and it is sent once more.
+    kvy["escrowDelegable"](dip.pre!, dip.said!);
+    assertEquals(hby.db.dtss.get(key)?.dts, LONG_AGO.dts);
   });
 });
 
