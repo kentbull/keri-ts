@@ -22,6 +22,7 @@ export {
   type TcpSendOptions,
   type TcpSocketWriteOptions,
   type TcpSourceFactory,
+  TcpStallError,
   writeCesrTcpSocket,
 } from "../app/transport/tcp-egress.ts";
 export {

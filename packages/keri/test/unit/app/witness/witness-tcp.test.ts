@@ -421,3 +421,55 @@ Deno.test("a listener stopped while an answer is being written stops cleanly", a
     }
   });
 });
+
+Deno.test("a peer that stops reading its answer loses its connection after the limit, and its claim before the write", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    const { runtime, clock, refusals } = host;
+    try {
+      const peer = yield* host.connect();
+      yield* beginUnreadAnswer(host, peer);
+      assertEquals(runtime.replies.size, 0, "the claim is not held for the length of a write");
+      yield* elapse(clock, LIMIT_MS - 1);
+      assertEquals(refusals, []);
+      yield* elapse(clock, 1);
+      yield* until("the connection ends", () => refusals.length === 1);
+      assertEquals(refusals, ["peer"]);
+      yield* until("every timer is gone", () => clock.pendingTimers === 0);
+    } finally {
+      yield* host.close();
+    }
+  });
+});
+
+Deno.test("a slow peer that keeps reading gets its whole answer, however long that takes", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    const { clock, refusals } = host;
+    try {
+      const peer = yield* host.connect();
+      let received = 0;
+      peer.socket.removeAllListeners("data");
+      yield* beginUnreadAnswer(host, peer);
+      let pauseAt = 0;
+      peer.socket.on("data", (part) => {
+        received += part.length;
+        if (received >= pauseAt) peer.socket.pause();
+      });
+      for (let round = 0; round < 10; round++) {
+        pauseAt = received + 2_000_000;
+        peer.socket.resume();
+        yield* until("some of the answer", () => received >= pauseAt);
+        yield* sleep(20); // The write moves on by itself; nothing on this side shows it.
+        yield* elapse(clock, LIMIT_MS / 2);
+      }
+      assert(received < LARGE_ANSWER_BYTES, "the peer was still reading after ten half limits");
+      pauseAt = Infinity;
+      peer.socket.resume();
+      yield* until("the whole answer", () => received === LARGE_ANSWER_BYTES);
+      assertEquals([refusals, peer.closed()], [[], false]);
+    } finally {
+      yield* host.close();
+    }
+  });
+});

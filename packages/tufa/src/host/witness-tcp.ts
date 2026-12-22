@@ -7,6 +7,7 @@ import {
   eventKey,
   type Hab,
   packetOrDue,
+  type ProtocolDispatchResult,
   queryKey,
   type ReplyClaim,
   type ReplyPacket,
@@ -14,13 +15,15 @@ import {
   TransportError,
   UnsupportedTelReplayError,
 } from "keri-ts/runtime";
-import { socketBytes, writeCesrTcpSocket } from "keri-ts/runtime/node";
+import { socketBytes, TcpStallError, writeCesrTcpSocket } from "keri-ts/runtime/node";
 import { createServer, type Socket } from "node:net";
 
 /** How long a connection waits for the state one retained query needs. A later answer goes by the Poster. */
 const RETAINED_QUERY_LIMIT_MS = 30_000;
 /** How long a connection with no retained query may send nothing at all; any received bytes renew it. */
 const IDLE_INPUT_LIMIT_MS = 30_000;
+/** How long a peer may read nothing while an answer waits for it; every 64 KiB it takes renew it. */
+const STALLED_OUTPUT_LIMIT_MS = 30_000;
 
 /** What the read child of one connection reports. */
 type ReadPacket =
@@ -45,6 +48,22 @@ function answerKeyOf({ body }: CesrFrame): string | null {
   if (ilk === Ilks.qry) return queryKey(said);
   const pre = ked?.i;
   return EVENT_ILKS.includes(ilk) && typeof pre === "string" ? eventKey(pre, said) : null;
+}
+
+/** What dispatch decided about one frame. */
+type FrameDecision = ProtocolDispatchResult["decision"];
+
+/** Whether `decision` lets the peer that sent `frame` have its answer. */
+function authorizesAnswer({ body }: CesrFrame, decision: FrameDecision): boolean {
+  const kind = decision?.kind;
+  if (body.ilk === Ilks.qry) return kind !== "drop" && kind !== "pending" && kind !== "missing";
+  return kind === "accept" || kind === "duplicate";
+}
+
+/** Whether `frame` is a query that went to escrow and is answered once the state it asks about arrives. */
+function awaitsState({ body }: CesrFrame, decision: FrameDecision): boolean {
+  const isEscrowedQuery = body.ilk === Ilks.qry && decision?.kind === "escrow";
+  return isEscrowedQuery && ["logs", "ksn"].includes(String(body.ked?.r));
 }
 
 /** Concrete listener supervision and joined connection lifetimes. */
@@ -78,8 +97,9 @@ function isPeerError(error: Error): boolean {
   return PEER_ERRORS.has((error as NodeJS.ErrnoException).code ?? "");
 }
 
-/** Whether `error` is a write that failed because the connection ended, not because the answer could not be made. */
+/** Whether `error` is a write that failed because the peer left or stopped reading, not one that could not be made. */
 function isPeerWriteFailure(error: unknown): boolean {
+  if (error instanceof TcpStallError) return true;
   return error instanceof TransportError && error.cause instanceof Error && isPeerError(error.cause);
 }
 
@@ -91,6 +111,8 @@ function isPeerWriteFailure(error: unknown): boolean {
  * - the loop sleeps on the read child's Deck and, while one query waits for missing state, on that query's reply Deck
  * - it ends {@link RETAINED_QUERY_LIMIT_MS} after that query was escrowed, or after {@link IDLE_INPUT_LIMIT_MS}
  *   without input when no query waits; a retained query may outlive receive EOF, within the drain deadline
+ * - an answer is written with no claim held, and a peer that reads none of it for {@link STALLED_OUTPUT_LIMIT_MS} loses
+ *   the connection, however much is left
  * - an answer this connection claimed and did not use goes to the responder, whatever ended the connection
  * - teardown joins the parser and read children and closes the claim before the outer socket resource finishes closing
  *
@@ -291,37 +313,41 @@ function* processWitnessSocket(
               }
             };
             // Teardown aborts `signal` and closes the socket, so the write it cuts short is no failure of its own.
-            yield* writeCesrTcpSocket(socket, chunks, runtime.clock, { signal });
+            yield* writeCesrTcpSocket(socket, chunks, runtime.clock, {
+              signal,
+              stallTimeoutMs: STALLED_OUTPUT_LIMIT_MS,
+            });
           };
           /**
-           * Settle one frame and write its answer, or retain the one query that waits for missing state.
-           * @param frame Complete inbound frame, claimed before dispatch and answered from its exact decision.
+           * Dispatch one frame and take the answer its decision authorizes, or retain a query that waits for state.
+           *
+           * @param frame Complete inbound frame, claimed before dispatch.
+           * @returns The answer to write, with its claim closed; null when this frame gets none now.
            */
-          const processFrame = function*(frame: CesrFrame): Operation<void> {
-            const isQuery = frame.body.ilk === Ilks.qry;
-            if (isQuery && retained) refuse("TCP connection already has an unresolved query");
+          const answerFrame = function*(frame: CesrFrame): Operation<ReplyPacket | null> {
             const key = answerKeyOf(frame);
             const reply = new Deck<ReplyPacket>();
-            let claim = key === null ? null : runtime.replies.claim(key, reply);
+            const claim = key === null ? null : runtime.replies.claim(key, reply);
+            let isRetained = false;
             try {
               const { decision } = yield* runtime.protocol.dispatch(frame, { local: true, escrows: true });
               // SAIDs do not include signatures: this exact dispatch must authorize its output.
-              const kind = decision?.kind;
-              const isAuthorized = isQuery
-                ? kind !== "drop" && kind !== "pending" && kind !== "missing"
-                : kind === "accept" || kind === "duplicate";
-              if (!claim || !isAuthorized) return;
-              const awaitsState = isQuery && kind === "escrow" && ["logs", "ksn"].includes(String(frame.body.ked?.r));
-              if (awaitsState) {
+              if (!claim || !authorizesAnswer(frame, decision)) return null;
+              if (awaitsState(frame, decision)) {
                 retained = { claim, reply, dueAt: runtime.clock.now() + RETAINED_QUERY_LIMIT_MS };
-                claim = null;
-                return;
+                isRetained = true;
+                return null;
               }
-              const answer = reply.pull();
-              if (answer) yield* sendAnswer(answer);
+              return reply.pull() ?? null;
             } finally {
-              if (claim) release(claim, reply);
+              if (claim && !isRetained) release(claim, reply);
             }
+          };
+          /** Settle one frame: dispatch it, then write its answer. */
+          const processFrame = function*(frame: CesrFrame): Operation<void> {
+            if (frame.body.ilk === Ilks.qry && retained) refuse("TCP connection already has an unresolved query");
+            const answer = yield* answerFrame(frame);
+            if (answer) yield* sendAnswer(answer);
           };
           activeAt = runtime.clock.now();
           while (!rxEOF || retained) {
