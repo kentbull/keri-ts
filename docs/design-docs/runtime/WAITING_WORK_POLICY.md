@@ -128,22 +128,26 @@ send again. Each retry has a stored due time, so waiting costs almost nothing.
 
 Waits for a result, and work outside the runtime's own workers:
 
-| Work                                                            | Waits to receive                                                                                                           | Deadline                                                                                                                             | At the deadline                                                                                        |
-| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
-| Wait on stored state (`waitFor...`, `resolveOobi`, query waits) | the facts its [rule](../../adr/adr-0013-simple-component-flows.md#a-wait-on-stored-state-goes-to-the-result-watcher) names | required from the caller; null only where the caller races it with its own limit                                                     | `timed-out`; the work goes on                                                                          |
-| Bootstrap of a Habery's configured URLs                         | the end of each OOBI job and authentication                                                                                | the caller's `timeoutMs`                                                                                                             | `timeout` with the URLs that are left                                                                  |
-| Catch-up of a hosted watcher with an ahead KEL                  | the key state at that sequence number                                                                                      | 10 s (`AHEAD_KEL_TIMEOUT_MS`)                                                                                                        | the observation is stored with the error                                                               |
-| Introduction before a DID document is resolved                  | the end of each OOBI                                                                                                       | 30 s for all of them                                                                                                                 | the request is answered `notFound`                                                                     |
-| Mailbox stream on the server                                    | mail for one of its topics                                                                                                 | 60 s without mail (`MAILBOX_STREAM_IDLE_MS`)                                                                                         | stream closed; the client polls again                                                                  |
-| Verifier webhook                                                | a 2xx answer                                                                                                               | the try after the first 5 min wait ([below](#the-end-of-a-verifier-webhook)); at once when the Grant it reports is not held any more | dead letter: stored as failed and never retried                                                        |
-| Evidence of a Grant a verifier holds                            | the credential to be verified                                                                                              | none, for as long as the verifier holds the Grant                                                                                    | taken in again 1 s doubling to 5 min, each at a stored time, because the escrows drop it after an hour |
-| Boot-service teardown of a closed session                       | each backend's answer to the delete                                                                                        | **no deadline**                                                                                                                      | none; retried 5 s doubling to 300 s                                                                    |
+| Work                                                            | Waits to receive                                                                                                           | Deadline                                                                                                                                              | At the deadline                                         |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| Wait on stored state (`waitFor...`, `resolveOobi`, query waits) | the facts its [rule](../../adr/adr-0013-simple-component-flows.md#a-wait-on-stored-state-goes-to-the-result-watcher) names | required from the caller; null only where the caller races it with its own limit                                                                      | `timed-out`; the work goes on                           |
+| Bootstrap of a Habery's configured URLs                         | the end of each OOBI job and authentication                                                                                | the caller's `timeoutMs`                                                                                                                              | `timeout` with the URLs that are left                   |
+| Catch-up of a hosted watcher with an ahead KEL                  | the key state at that sequence number                                                                                      | 10 s (`AHEAD_KEL_TIMEOUT_MS`)                                                                                                                         | the observation is stored with the error                |
+| Introduction before a DID document is resolved                  | the end of each OOBI                                                                                                       | 30 s for all of them                                                                                                                                  | the request is answered `notFound`                      |
+| Mailbox stream on the server                                    | mail for one of its topics                                                                                                 | 60 s without mail (`MAILBOX_STREAM_IDLE_MS`)                                                                                                          | stream closed; the client polls again                   |
+| Verifier webhook                                                | a 2xx answer                                                                                                               | 24 hours after its first failure (`webhookWindowMs`, [below](#the-end-of-a-verifier-webhook)); at once when the Grant it reports is not held any more | dead letter: stored as failed and never retried         |
+| Evidence of a Grant a verifier holds                            | the credential to be verified, or a current observation for ACDC v2                                                        | 1 hour after the first failed take-in (`evidenceWindowMs`, [below](#the-end-of-a-grants-evidence))                                                    | the Grant is stored as failed and never looked at again |
+| Boot-service teardown of a closed session                       | each backend's answer to the delete                                                                                        | **no deadline**                                                                                                                                       | none; retried 5 s doubling to 300 s                     |
 
 ### The end of a verifier webhook
 
-- A refused webhook is tried again after 1 s, doubling to 5 min, each at a stored time. When the try made after a 5 min
-  wait fails too, the webhook is given up. That is the 11th try, 13 min 31 s after the first one, plus the time the
-  tries themselves took. A verifier that is not running makes no tries, so its downtime does not use them up.
+- A refused webhook is tried again after 1 s, doubling to 5 min, each at a stored time. The window of 24 hours begins
+  with the first failure, and its end is a stored due time too: the last try is made then. A try that fails at the end
+  or later gives the webhook up.
+- The owner chose the 24 hours. `VerifierAgentOptions.webhookWindowMs` and `tufa verifier run --webhook-window-ms` set
+  another window.
+- The window is wall time. A verifier that was not running when it ended makes one more try when it starts, and gives
+  the webhook up when that fails.
 - A webhook that was given up becomes a dead letter, in the same transaction that removes it from the pending work. The
   row holds the action, the credential, the Grants it reported, the body that was sent, the number of failures, the
   first and the last time, and the last failure. It survives a restart, and nothing retries, rewrites or removes it.
@@ -152,8 +156,25 @@ Waits for a result, and work outside the runtime's own workers:
   presentation and the revocation alike. The old dead letter stays as history, also when that delivery succeeds.
 - `VerifierCueBaser.deadLetters()` reads them for reports, and `tufa verifier run --once` prints them as
   `failedWebhooks`, without the body.
-- Evidence of a Grant has no such end. Nothing refused it: it waits for a fact, such as an issuer's registry, that may
-  come days later without a new Grant. Ending it after minutes would lose that presentation for good.
+
+### The end of a Grant's evidence
+
+- A credential that did not verify is taken in again after 1 s, doubling to 5 min, each at a stored time. The window
+  begins with the first failure and its end is a stored due time: evidence that is there at the last try still counts.
+- The owner chose the hour. KERIpy's escrows for a credential missing its registry, issuer, schema or chain end after
+  the same 3600 s (`vdr/verifying.py:55-58`, judged at `:732`).
+- `VerifierAgentOptions.evidenceWindowMs` and `tufa verifier run --evidence-window-ms` set another window.
+- An ACDC v2 Grant waits for a current observation of its registries by the same rule. It is also asked for at the
+  observer's own interval. A Grant whose presentation was delivered is observed for a revocation, which has no end.
+- When the last try fails, one transaction stores the failure and removes the pending work. The row holds the Grant, the
+  credential, what was missing, the number of failures, and the first and the last time. It survives a restart, and
+  nothing retries, rewrites or removes it.
+- It wakes nothing. Evidence that arrives later does not bring the Grant back, and a revocation of its credential is not
+  reported for it. A new Grant for the same credential starts with a window of its own.
+- `VerifierCueBaser.evidenceFailures()` reads them for reports, and `tufa verifier run --once` prints them as
+  `failedEvidence`.
+- They have a table apart from the dead letters: what failed is a Grant and not a delivery, so they have no action,
+  body or HTTP answer.
 
 ## Open questions
 

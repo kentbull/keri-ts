@@ -21,7 +21,15 @@ export function registerVerifierCmds(program: Command, dispatch: CommandDispatch
           "--interval-ms <ms>",
           "How often an ACDC v2 credential's registry state is fetched again, in milliseconds (default 1000)",
         )
-        .option("--timeout-ms <ms>", "Escrow timeout in milliseconds"),
+        .option("--timeout-ms <ms>", "Escrow timeout in milliseconds")
+        .option(
+          "--webhook-window-ms <ms>",
+          "How long after its first refusal a webhook is tried before it is kept as failed, in milliseconds (default 86400000, 24 hours)",
+        )
+        .option(
+          "--evidence-window-ms <ms>",
+          "How long the evidence of a grant may stay incomplete before the grant is kept as failed, in milliseconds (default 3600000, 1 hour)",
+        ),
     )),
     dispatch,
     {

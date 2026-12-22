@@ -7,7 +7,14 @@ import {
   type VerifierDeadLetter,
 } from "@keri-ts/verifier";
 import type { Versionage } from "cesr-ts";
-import { parseBooleanOption, parseGvrsn, parseNumberOption, parseStringOption, withRuntimeWorkers } from "keri-ts/cli";
+import {
+  parseBooleanOption,
+  parseGvrsn,
+  parseIntegerOption,
+  parseNumberOption,
+  parseStringOption,
+  withRuntimeWorkers,
+} from "keri-ts/cli";
 import { ValidationError } from "keri-ts/runtime";
 import type { Operation } from "npm:effection@^3.6.0";
 import { withAgentRuntime } from "../support/context.ts";
@@ -24,6 +31,8 @@ interface VerifierRunArgs {
   once?: boolean;
   intervalMs?: number;
   timeoutMs?: number;
+  webhookWindowMs?: number;
+  evidenceWindowMs?: number;
 }
 
 /** A webhook that was given up, as the command reports it. */
@@ -47,6 +56,8 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
     once: parseBooleanOption(args.once, "once"),
     intervalMs: numberArg(args.intervalMs, 1000, "intervalMs"),
     timeoutMs: numberArg(args.timeoutMs, undefined, "timeoutMs"),
+    webhookWindowMs: windowArg(args.webhookWindowMs, "webhookWindowMs"),
+    evidenceWindowMs: windowArg(args.evidenceWindowMs, "evidenceWindowMs"),
   };
   requireNonEmpty(runArgs.name, "Name");
   requireNonEmpty(runArgs.hook, "Webhook URL");
@@ -108,6 +119,8 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
             acdcV2: acdcV2Verifier,
             gvrsn: runArgs.gvrsn,
             timeoutMs: runArgs.timeoutMs,
+            webhookWindowMs: runArgs.webhookWindowMs,
+            evidenceWindowMs: runArgs.evidenceWindowMs,
             observeIntervalMs: runArgs.intervalMs,
             requireKnownSchemas: isRecord(config) && config.requireKnownSchemas === true,
           },
@@ -116,7 +129,8 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
         if (runArgs.once ?? false) {
           const result = yield* agent.processOnce();
           const failedWebhooks = cdb.deadLetters().map(failedWebhookReport);
-          return { result, counts: cdb.getCounts(), failedWebhooks };
+          const failedEvidence = cdb.evidenceFailures().map((failed) => failed.asDict());
+          return { result, counts: cdb.getCounts(), failedWebhooks, failedEvidence };
         }
 
         // The command owns this store, so it takes its own mail: Grants arrive here and nowhere else.
@@ -167,6 +181,13 @@ function numberArg(value: unknown, fallback: number | undefined, label: string):
   if (parsed !== undefined && parsed < 0) {
     throw new ValidationError(`${label} must not be negative.`);
   }
+  return parsed;
+}
+
+/** A retry window in whole milliseconds; undefined leaves the default to the agent. */
+function windowArg(value: unknown, label: string): number | undefined {
+  const parsed = parseIntegerOption(value, label);
+  if (parsed !== undefined && parsed < 0) throw new ValidationError(`${label} must not be negative.`);
   return parsed;
 }
 

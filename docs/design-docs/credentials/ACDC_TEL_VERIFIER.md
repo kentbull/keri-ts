@@ -75,8 +75,9 @@ responsibilities into one vague "VC" layer.
   again or an ACDC v2 observer may be asked again. It reads no cues. Webhook waits
   occur in its concrete I/O operation. Verifier sidecars do not borrow Reactor's
   protocol serialization. Duplicate revocations produce no second webhook.
-- A webhook that also fails after a five-minute wait is given up and kept as a dead letter
-  ([rule](../runtime/WAITING_WORK_POLICY.md#the-end-of-a-verifier-webhook)).
+- A webhook that still fails 24 hours after its first failure is given up and kept as a dead letter
+  ([rule](../runtime/WAITING_WORK_POLICY.md#the-end-of-a-verifier-webhook)). A Grant whose evidence did not verify
+  within an hour is kept as failed ([rule](../runtime/WAITING_WORK_POLICY.md#the-end-of-a-grants-evidence)).
 
 ## Legacy TEL backing boundary
 

@@ -10,8 +10,9 @@
  * failed, the expiry of a queued row, or the next fetch of a v2 credential's registry state from its observer.
  *
  * A refused webhook, and evidence that did not suffice yet, are tried again after 1 s, doubling to 5 minutes, at a
- * stored time. A webhook that is refused after a 5 minute wait too is given up and kept as a dead letter. Evidence is
- * taken in for as long as its Grant is held, because what it lacks may still arrive.
+ * stored time. Each has a window that begins with its first failure, and its last try is at the end of it. A webhook
+ * that fails then is kept as a dead letter, and a Grant whose evidence fails then is kept as failed; neither is tried
+ * again.
  *
  * `Notifier` rows are intentionally not consumed here; they remain operator
  * visibility, matching the roadmap contract.
@@ -38,7 +39,7 @@ import {
 } from "keri-ts/runtime";
 import { type Operation } from "npm:effection@^3.6.0";
 import type { AcdcV2Verifier } from "./acdc-v2.ts";
-import type { VerifierCueBaser, VerifierStep } from "./cue-store.ts";
+import type { VerifierCueBaser, VerifierEvidenceReason, VerifierStep } from "./cue-store.ts";
 import { validateCredential, type VerifierBusinessValidator } from "./policy.ts";
 import {
   postWebhook,
@@ -54,6 +55,10 @@ const DEFAULT_OBSERVE_INTERVAL_MS = 1_000;
 /** Wait before a failed step is tried again, in milliseconds: the first one, and the one the doubling stops at. */
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 5 * 60 * 1_000;
+/** How long after its first failure a webhook is tried, when the options do not say. */
+const DEFAULT_WEBHOOK_WINDOW_MS = 24 * 60 * 60 * 1_000;
+/** How long after its first failure evidence is taken in, when the options do not say: KERIpy's escrow timeout. */
+const DEFAULT_EVIDENCE_WINDOW_MS = 60 * 60 * 1_000;
 
 /** One webhook that is ready to be sent, and the ready row it is sent from. */
 interface WebhookDelivery {
@@ -68,6 +73,28 @@ interface WebhookDelivery {
   payload: VerifierWebhookBody;
 }
 
+/** One Grant whose evidence is awaited. */
+interface AwaitedEvidence {
+  /** SAID of the Grant. */
+  grant: string;
+  /** SAID of the credential it presents. */
+  credential: string;
+  /** SAID that its workflow rows are kept by: of the credential, or of the Grant for ACDC v2. */
+  row: string;
+}
+
+/** A try of one step that just failed, with those that failed before it. */
+interface FailedTry {
+  step: VerifierStep;
+  said: string;
+  failures: number;
+  reason: string;
+  /** ISO-8601 time of the first failed try, where the step's window begins. */
+  firstFailedAt: string;
+  /** ISO-8601 time of this one. */
+  failedAt: string;
+}
+
 export interface VerifierAgentProcessResult {
   grantsQueued: number;
   revocationsQueued: number;
@@ -78,6 +105,8 @@ export interface VerifierAgentProcessResult {
   webhooksFailed: number;
   /** Webhooks given up in this pass, each now a dead letter. */
   webhooksDeadLettered: number;
+  /** Grants that ended in this pass because their evidence did not verify within its window. */
+  evidenceFailed: number;
   /** Business-policy refusals in this pass; accepted protocol evidence remains valid and saved. */
   rejected: number;
 }
@@ -92,6 +121,16 @@ export interface VerifierAgentOptions {
   gvrsn?: Versionage;
   /** How long a queued row waits for the evidence it lacks, in milliseconds; ready webhooks do not expire. */
   timeoutMs?: number;
+  /**
+   * How long after its first refusal a webhook is tried, in whole milliseconds; 24 hours when absent. The last try is
+   * at the end, and one that fails then is kept as a dead letter.
+   */
+  webhookWindowMs?: number;
+  /**
+   * How long after the first failed take-in the evidence of a Grant may still verify, in whole milliseconds; one hour
+   * when absent. The Grant ends as failed when it did not.
+   */
+  evidenceWindowMs?: number;
   /** Require a schema-specific validator before admitting a credential. */
   requireKnownSchemas?: boolean;
   /** Concrete ACDC v2 evidence/current-source owner; omitted keeps the legacy workflow. */
@@ -128,6 +167,10 @@ export class VerifierAgent {
   readonly gvrsn: Versionage;
   /** How long a queued row waits for evidence; elapsed time is measured by the injected clock. */
   readonly timeoutMs: number;
+  /** How long after its first failure a webhook is tried. */
+  readonly webhookWindowMs: number;
+  /** How long after its first failure the evidence of a Grant is taken in. */
+  readonly evidenceWindowMs: number;
   /** Schema-specific business checks copied from configuration at construction. */
   readonly validators: Record<string, VerifierBusinessValidator>;
   /** Reject credentials without a configured schema validator when explicitly enabled. */
@@ -151,7 +194,7 @@ export class VerifierAgent {
    * @param http Borrowed HTTP implementation selected by composition.
    * @param clock Borrowed runtime clock for local admission, webhook headers and limits, and expiry.
    * @param validators Schema-SAID-to-business-validator table, shallow-copied at construction.
-   * @param options Webhook URL, child genus, expiry window (default ten minutes), and known-schema policy.
+   * @param options Webhook URL, child genus, expiry window (default ten minutes), retry windows and known-schema policy.
    */
   constructor(
     hby: Habery,
@@ -172,6 +215,8 @@ export class VerifierAgent {
     this.hook = options.hook;
     this.gvrsn = options.gvrsn ?? Vrsn_1_0;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.webhookWindowMs = options.webhookWindowMs ?? DEFAULT_WEBHOOK_WINDOW_MS;
+    this.evidenceWindowMs = options.evidenceWindowMs ?? DEFAULT_EVIDENCE_WINDOW_MS;
     this.validators = { ...validators };
     this.requireKnownSchemas = options.requireKnownSchemas ?? false;
     this.acdcV2 = options.acdcV2;
@@ -188,7 +233,7 @@ export class VerifierAgent {
     this.work.clear();
     const startedAt = this.clock.now();
     const result = noResult();
-    result.grantsQueued += yield* this.scanAcceptedGrants();
+    yield* this.scanAcceptedGrants(result);
     yield* this.processAcdcV2Grants(result);
     yield* this.deliver(result);
     this.dueAt = nextAfter(startedAt, this.dueTimes());
@@ -204,14 +249,17 @@ export class VerifierAgent {
   *processOnce(): Operation<VerifierAgentProcessResult> {
     const result = noResult();
     // Settle grant evidence before advancing shared protocol dependencies.
-    result.grantsQueued += yield* this.scanAcceptedGrants();
+    yield* this.scanAcceptedGrants(result);
     yield* this.processAcdcV2Grants(result);
     yield* this.protocol.processEscrowsOnce();
     yield* this.deliver(result);
     return result;
   }
 
-  /** The times this agent holds: failed steps' next tries, queued rows' expiries, the next observer fetch. */
+  /**
+   * The times this agent holds: failed steps' next tries, of which the last is the end of the window, queued rows'
+   * expiries, and the next observer fetch.
+   */
   private *dueTimes(): Generator<number> {
     for (const [, dater] of this.cdb.iss.getTopItemIter()) yield this.expiresAt(dater);
     for (const [, dater] of this.cdb.rev.getTopItemIter()) yield this.expiresAt(dater);
@@ -234,43 +282,86 @@ export class VerifierAgent {
   /**
    * Settle grant artifacts before queuing their verified credentials for webhook delivery. A Grant whose evidence
    * is incomplete is passed over: the packet for its credential brings the agent back, or the time its evidence is
-   * taken in again.
-   *
-   * @returns Number of newly queued presentations after artifact intake and verification.
+   * taken in again. One whose evidence failed is not looked at any more.
    */
-  private *scanAcceptedGrants(): Operation<number> {
-    let queued = 0;
+  private *scanAcceptedGrants(result: VerifierAgentProcessResult): Operation<void> {
     for (const [, grant] of this.hby.db.exns.getTopItemIter()) {
       if (grant.route !== IPEX_GRANT_ROUTE || !grant.said || grant.pvrsn.major === 2) {
         continue;
       }
       const credentialSaid = credentialSaidFromGrant(grant);
-      if (!credentialSaid || this.hasReadyOrSent(credentialSaid)) {
+      if (!credentialSaid || this.hasEvidenceFailed(grant.said) || this.hasReadyOrSent(credentialSaid)) {
         continue;
       }
-      yield* this.takeInEvidence(grant, grant.said, credentialSaid);
+      yield* this.takeInEvidence(grant, { grant: grant.said, credential: credentialSaid, row: credentialSaid }, result);
+      if (this.hasEvidenceFailed(grant.said)) continue;
       if (this.cdb.iss.get([credentialSaid]) !== null) continue;
       const creder = this.reger.creds.get([credentialSaid]);
       if (!creder) continue;
       const issuer = requireString(creder.issuer, "credential issuer");
       this.cdb.snd.pin([credentialSaid], new Prefixer({ qb64: issuer }));
       this.cdb.iss.pin([credentialSaid], nowDater(this.clock.now()));
-      queued += 1;
+      result.grantsQueued += 1;
     }
-    return queued;
   }
 
   /**
-   * Give a Grant's artifacts to the protocol processor until its credential is verified. What they lack waits in the
-   * ordinary escrows, which drop it after an hour, so they are taken in again for as long as the Grant is held.
+   * Give a Grant's artifacts to the protocol processor until its credential is verified or the window ends. What they
+   * lack waits in the ordinary escrows, which may drop it sooner than that, so they are taken in again.
    */
-  private *takeInEvidence(grant: SerderKERI, grantSaid: string, credentialSaid: string): Operation<void> {
-    const isVerified = () => this.reger.saved.get([credentialSaid]) !== null;
-    if (!isVerified() && this.isDue("evidence", grantSaid)) {
+  private *takeInEvidence(
+    grant: SerderKERI,
+    awaited: AwaitedEvidence,
+    result: VerifierAgentProcessResult,
+  ): Operation<void> {
+    const isVerified = () => this.reger.saved.get([awaited.credential]) !== null;
+    if (!isVerified() && this.isDue("evidence", awaited.grant)) {
       yield* processCredentialPresentationArtifacts(this.protocol, storedGrantArtifacts(this.hby, grant, this.gvrsn));
-      if (!isVerified()) this.postpone("evidence", grantSaid);
+      if (!isVerified()) this.evidenceLacked(awaited, this.missingEvidence(awaited), result);
     }
-    if (isVerified()) this.forgetRetry("evidence", grantSaid);
+    if (isVerified()) this.forgetRetry("evidence", awaited.grant);
+  }
+
+  /** What a credential waits for in escrow; what it waited for at the last try when the escrows have dropped it. */
+  private missingEvidence({ grant, credential }: AwaitedEvidence): VerifierEvidenceReason {
+    if (this.reger.mre.get([credential]) !== null) return "missingRegistry";
+    if (this.reger.mse.get([credential]) !== null) return "missingSchema";
+    if (this.reger.mce.get([credential]) !== null) return "missingChain";
+    // Only evidenceLacked writes the rows of this step, with one of these reasons.
+    const previous = this.cdb.retries.get(["evidence", grant])?.reason as VerifierEvidenceReason | undefined;
+    return previous ?? "notVerified";
+  }
+
+  /** Store that the evidence of a Grant did not suffice: it is tried again, or the Grant ends as failed. */
+  private evidenceLacked(
+    awaited: AwaitedEvidence,
+    reason: VerifierEvidenceReason,
+    result: VerifierAgentProcessResult,
+  ): void {
+    const failed = this.failedTry("evidence", awaited.grant, reason);
+    if (!this.isWindowOver(failed)) {
+      this.postpone(failed);
+      return;
+    }
+    const { grant, credential, row } = awaited, { failures, firstFailedAt, failedAt } = failed;
+    this.cdb.transaction(() => {
+      this.cdb.failedEvidence.pin([grant], {
+        grant,
+        credential,
+        reason,
+        failures,
+        firstFailedAt,
+        endedAt: failedAt,
+      });
+      this.dropPresentation(row);
+      this.forgetRetry("evidence", grant);
+    });
+    result.evidenceFailed += 1;
+  }
+
+  /** Whether the evidence of a Grant did not verify within its window, which ends the work on that Grant. */
+  private hasEvidenceFailed(grantSaid: string): boolean {
+    return this.cdb.failedEvidence.get([grantSaid]) !== null;
   }
 
   /** ACDC v2 work is keyed by exact Grant, preserving distinct retained partial/full views in the existing tables. */
@@ -281,10 +372,10 @@ export class VerifierAgent {
     for (const [, grant] of this.hby.db.exns.getTopItemIter()) {
       if (grant.route !== IPEX_GRANT_ROUTE || grant.pvrsn.major !== 2 || !grant.said) continue;
       const said = grant.said;
-      if (this.cdb.rack.get([said]) || this.hasDeadLetter(said)) continue;
+      if (this.cdb.rack.get([said]) || this.hasDeadLetter(said) || this.hasEvidenceFailed(said)) continue;
       // A packet may bring the agent here early: an observer is asked at the interval, for a new Grant, or for a
-      // webhook to be tried again, which needs a current observation.
-      if (!isObservationDue && this.observed.has(said) && !this.isWebhookRetryDue(said)) continue;
+      // step to be tried again: a webhook, which needs a current observation, or the observation itself.
+      if (!isObservationDue && this.observed.has(said) && !this.isRetryDue(said)) continue;
       this.observed.add(said);
       this.observeAt ??= now + this.observeIntervalMs;
       if (!this.hasQueuedOrSent(said)) {
@@ -292,7 +383,16 @@ export class VerifierAgent {
         result.grantsQueued++;
       }
       const verification = yield* this.acdcV2.verifyCurrent(said), creder = verification.credential;
-      if (verification.kind === "missing") continue;
+      if (verification.kind === "missing") {
+        // After the presentation was delivered, a missing observation only means that no revocation is known.
+        const isAwaited = this.cdb.ack.get([said]) === null;
+        if (isAwaited) {
+          const credential = requireString(creder?.said ?? null, "credential SAID");
+          this.evidenceLacked({ grant: said, credential, row: said }, "missingObservation", result);
+        }
+        continue;
+      }
+      this.forgetRetry("evidence", said);
       if (verification.kind === "refused" || !creder) {
         this.dropPresentation(said);
         result.rejected++;
@@ -474,21 +574,46 @@ export class VerifierAgent {
     return retry === null || this.clock.now() >= Date.parse(retry.dueAt);
   }
 
-  /** Whether a webhook that was refused for `said` is due again. */
-  private isWebhookRetryDue(said: string): boolean {
-    return (["iss", "rev"] as const).some((action) =>
-      this.cdb.retries.get([action, said]) !== null && this.isDue(action, said)
+  /** Whether a step that failed for this ACDC v2 Grant is due again. */
+  private isRetryDue(said: string): boolean {
+    return (["evidence", "iss", "rev"] as const).some((step) =>
+      this.cdb.retries.get([step, said]) !== null && this.isDue(step, said)
     );
   }
 
-  /** Store when a step that failed is tried again: after 1 s, doubling to 5 minutes. */
-  private postpone(step: VerifierStep, said: string): void {
-    const now = this.clock.now(), previous = this.cdb.retries.get([step, said]);
-    const failures = (previous?.failures ?? 0) + 1;
+  /** Count a try that failed now with the failures stored before it. */
+  private failedTry(step: VerifierStep, said: string, reason: string): FailedTry {
+    const previous = this.cdb.retries.get([step, said]), failedAt = makeNowIso8601(new Date(this.clock.now()));
+    return {
+      step,
+      said,
+      failures: (previous?.failures ?? 0) + 1,
+      reason,
+      firstFailedAt: previous?.firstFailedAt ?? failedAt,
+      failedAt,
+    };
+  }
+
+  /** Whether a try failed at the end of its step's window or later, so that no other follows. */
+  private isWindowOver(failed: FailedTry): boolean {
+    return Date.parse(failed.failedAt) >= this.windowEndsAt(failed);
+  }
+
+  /** When the window of a step ends, in epoch milliseconds. */
+  private windowEndsAt({ step, firstFailedAt }: FailedTry): number {
+    const windowMs = step === "evidence" ? this.evidenceWindowMs : this.webhookWindowMs;
+    return Date.parse(firstFailedAt) + windowMs;
+  }
+
+  /** Store when a step that failed is tried again: after 1 s, doubling to 5 minutes, and last when its window ends. */
+  private postpone(failed: FailedTry): void {
+    const { step, said, failures, reason, firstFailedAt, failedAt } = failed;
+    const dueAt = Math.min(Date.parse(failedAt) + retryWaitMs(failures), this.windowEndsAt(failed));
     this.cdb.retries.pin([step, said], {
       failures,
-      firstFailedAt: previous?.firstFailedAt ?? makeNowIso8601(new Date(now)),
-      dueAt: makeNowIso8601(new Date(now + retryWaitMs(failures))),
+      reason,
+      firstFailedAt,
+      dueAt: makeNowIso8601(new Date(dueAt)),
     });
   }
 
@@ -509,30 +634,25 @@ export class VerifierAgent {
       return;
     }
     result.webhooksFailed += 1;
-    if (this.wasLastTry(action, said)) {
-      this.giveUp(delivery, { status: outcome.status, reason: outcome.reason });
+    const failed = this.failedTry(action, said, outcome.reason);
+    if (this.isWindowOver(failed)) {
+      this.giveUp(delivery, failed, { status: outcome.status, reason: outcome.reason });
       result.webhooksDeadLettered += 1;
-    } else this.postpone(action, said);
-  }
-
-  /** Whether the try that just failed was the one made after the longest wait. */
-  private wasLastTry(action: VerifierWebhookAction, said: string): boolean {
-    const retry = this.cdb.retries.get([action, said]);
-    return retry !== null && retryWaitMs(retry.failures) === RETRY_MAX_MS;
+    } else this.postpone(failed);
   }
 
   /** Turn a ready webhook into a dead letter, in one transaction: it is never neither and never both. */
-  private giveUp(delivery: WebhookDelivery, lastFailure: VerifierWebhookFailure): void {
+  private giveUp(delivery: WebhookDelivery, failed: FailedTry, lastFailure: VerifierWebhookFailure): void {
     const { action, said, admittedAt, creder, grants, payload } = delivery;
-    const failedAt = makeNowIso8601(new Date(this.clock.now())), retry = this.cdb.retries.get([action, said]);
+    const { failures, firstFailedAt, failedAt } = failed;
     this.cdb.transaction(() => {
       this.cdb.dead.pin([action, said, admittedAt], {
         action,
         credential: requireString(creder.said, "credential SAID"),
         grants,
         payload,
-        failures: (retry?.failures ?? 0) + 1,
-        firstFailedAt: retry?.firstFailedAt ?? failedAt,
+        failures,
+        firstFailedAt,
         deadLetteredAt: failedAt,
         lastFailure,
       });
@@ -591,12 +711,12 @@ export class VerifierAgent {
     return this.grantsPresenting(said).length > 0;
   }
 
-  /** SAIDs of the accepted Grants held that present a credential. */
+  /** SAIDs of the accepted Grants held that present a credential, without those that ended because evidence failed. */
   private grantsPresenting(credentialSaid: string): string[] {
     const grants: string[] = [];
     for (const [, grant] of this.hby.db.exns.getTopItemIter()) {
       const isPresenting = grant.route === IPEX_GRANT_ROUTE && credentialSaidFromGrant(grant) === credentialSaid;
-      if (isPresenting && grant.said) grants.push(grant.said);
+      if (isPresenting && grant.said && !this.hasEvidenceFailed(grant.said)) grants.push(grant.said);
     }
     return grants;
   }
@@ -688,6 +808,7 @@ function noResult(): VerifierAgentProcessResult {
     webhooksSent: 0,
     webhooksFailed: 0,
     webhooksDeadLettered: 0,
+    evidenceFailed: 0,
     rejected: 0,
   };
 }
