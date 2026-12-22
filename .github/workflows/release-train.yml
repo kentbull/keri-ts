@@ -63,7 +63,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DENO_VERSION: "2.9.8"
+  DENO_VERSION: "2.9.10"
 
 jobs:
   # Resolve every tag, drop packages npm already has, order the rest by dependency stage, and list the

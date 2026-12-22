@@ -24,6 +24,7 @@ import {
   createVerifierCueBaser,
   VerifierAgent,
   type VerifierAgentOptions,
+  type VerifierBusinessValidator,
   type VerifierCueBaser,
 } from "../mod.ts";
 import { httpClient, manualClock } from "./fixtures.ts";
@@ -874,80 +875,95 @@ Deno.test("a revocation webhook that is given up is kept as failed beside a pres
   });
 });
 
+/** An agent that holds one ACDC v2 Grant, and what its source of current evidence says of it. */
+interface ObservingVerifier {
+  /** SAID of the Grant. */
+  readonly grant: string;
+  /** What the source answers from now on; nothing in it is under test here. */
+  readonly source: Pick<AcdcV2Verification, "kind" | "refusal">;
+  /** Bring the agent the packet of its Grant. */
+  told(): Operation<void>;
+  /** How often the source was asked. */
+  looks(): number;
+}
+
+/** Start a second agent over the stores of `verifier` that takes the answers of a source which the test sets. */
+function* observing(
+  { runtime, agent, cdb, clock, fixture }: RunningVerifier,
+  kind: AcdcV2Verification["kind"],
+  options: Partial<VerifierAgentOptions> = {},
+  validators: Record<string, VerifierBusinessValidator> = {},
+): Operation<ObservingVerifier> {
+  const { creder, issuer, verifier: recipient } = fixture;
+  const grant = ipexExnBody(issuer.pre, "/ipex/grant", [creder], { recipient: recipient.pre, message: "v2" });
+  const source: ObservingVerifier["source"] = { kind, refusal: null };
+  let looks = 0;
+  const acdcV2 = {
+    hab: recipient,
+    *verifyCurrent(): Operation<AcdcV2Verification> {
+      looks++;
+      return { ...source, credential: creder, observations: [] };
+    },
+  } as unknown as AcdcV2Verifier;
+  const observer = new VerifierAgent(
+    runtime.hby,
+    agent.reger,
+    cdb,
+    runtime.protocol,
+    runtime.http,
+    clock,
+    validators,
+    { hook: "https://hook.test/", acdcV2, ...options },
+  );
+  runtime.hby.db.exns.pin([grant.said!], grant);
+  yield* spawn(function*() {
+    while (true) yield* observer.nextPass();
+  });
+  yield* settled();
+  return {
+    grant: grant.said!,
+    source,
+    *told() {
+      observer.work.push({ kind: "exn", said: grant.said! });
+      yield* settled();
+    },
+    looks: () => looks,
+  };
+}
+
+/** Longer than either window, so that only stored due times bring the agent back. */
+const RARELY = 48 * 60 * 60 * 1_000;
+
 Deno.test("a webhook given up for an ACDC v2 Grant ends the work on that Grant, and its observer is asked no more", async () => {
   await run(function*() {
-    const verifier = yield* runningVerifier(SHORT_WINDOW),
-      { runtime, agent, cdb, clock, tries, elapse, fixture } = verifier;
-    const { creder, issuer, verifier: recipient } = fixture;
-    const grant = ipexExnBody(issuer.pre, "/ipex/grant", [creder], {
-      recipient: recipient.pre,
-      message: "v2",
-    });
-    let looks = 0;
-    // The observer's answer is not under test: this source always says that the credential is issued now.
-    const source = {
-      hab: recipient,
-      *verifyCurrent(): Operation<AcdcV2Verification> {
-        looks++;
-        return { kind: "issued", credential: creder, observations: [] };
-      },
-    } as unknown as AcdcV2Verifier;
-    const observing = new VerifierAgent(runtime.hby, agent.reger, cdb, runtime.protocol, runtime.http, clock, {}, {
-      hook: "https://hook.test/",
-      acdcV2: source,
-      ...SHORT_WINDOW,
-    });
-    runtime.hby.db.exns.pin([grant.said!], grant);
-    yield* spawn(function*() {
-      while (true) yield* observing.nextPass();
-    });
-    yield* settled();
+    const verifier = yield* runningVerifier(), { cdb, tries, elapse, fixture } = verifier;
+    const { grant, looks, told } = yield* observing(verifier, "issued", SHORT_WINDOW);
     for (const wait of WAITS_TO_LAST_TRY) yield* elapse(wait);
     assertEquals(tries.length, 11);
     const [failed] = cdb.deadLetters();
-    assertEquals([failed!.credential, failed!.grants], [creder.said!, [grant.said!]]);
-    assertEquals(failed!.payload.data.grant, grant.said!);
+    assertEquals([failed!.credential, failed!.grants], [fixture.creder.said!, [grant]]);
+    assertEquals(failed!.payload.data.grant, grant);
     assertEquals([cdb.iss.cntAll(), cdb.recv.cntAll(), cdb.retries.cntAll()], [0, 0, 0]);
 
-    const looksAtEnd = looks;
+    const looksAtEnd = looks();
     yield* elapse(24 * 60 * 60);
-    observing.work.push({ kind: "exn", said: grant.said! });
-    yield* settled();
-    assertEquals([looks, tries.length], [looksAtEnd, 11]);
+    yield* told();
+    assertEquals([looks(), tries.length], [looksAtEnd, 11]);
   });
 });
 
 Deno.test("an ACDC v2 Grant whose observer gives no current evidence for an hour ends as failed", async () => {
   await run(function*() {
-    const verifier = yield* runningVerifier(), { runtime, agent, cdb, clock, tries, elapse, fixture } = verifier;
-    const { creder, issuer, verifier: recipient } = fixture, startedAt = clock.now();
-    const grant = ipexExnBody(issuer.pre, "/ipex/grant", [creder], { recipient: recipient.pre, message: "v2" });
-    let looks = 0;
-    const source = {
-      hab: recipient,
-      *verifyCurrent(): Operation<AcdcV2Verification> {
-        looks++;
-        return { kind: "missing", credential: creder, observations: [] };
-      },
-    } as unknown as AcdcV2Verifier;
-    const observing = new VerifierAgent(runtime.hby, agent.reger, cdb, runtime.protocol, runtime.http, clock, {}, {
-      hook: "https://hook.test/",
-      acdcV2: source,
-      // Longer than the window, whose end is a due time of its own.
-      observeIntervalMs: 2 * 60 * 60 * 1_000,
-    });
-    runtime.hby.db.exns.pin([grant.said!], grant);
-    yield* spawn(function*() {
-      while (true) yield* observing.nextPass();
-    });
-    yield* settled();
+    const verifier = yield* runningVerifier(), { cdb, clock, tries, elapse, fixture } = verifier;
+    const startedAt = clock.now();
+    const { grant, looks, told } = yield* observing(verifier, "missing", { observeIntervalMs: RARELY });
     yield* elapse(3_599);
-    assertEquals([looks, cdb.evidenceFailures().length], [2, 0]);
+    assertEquals([looks(), cdb.evidenceFailures().length], [2, 0]);
     yield* elapse(1);
     const [failed] = cdb.evidenceFailures();
     assertEquals(failed!.asDict(), {
-      grant: grant.said!,
-      credential: creder.said!,
+      grant,
+      credential: fixture.creder.said!,
       reason: "missingObservation",
       failures: 3,
       firstFailedAt: isoAt(startedAt),
@@ -955,9 +971,157 @@ Deno.test("an ACDC v2 Grant whose observer gives no current evidence for an hour
     });
     assertEquals([cdb.iss.cntAll(), cdb.retries.cntAll()], [0, 0]);
     yield* elapse(24 * 60 * 60);
-    observing.work.push({ kind: "exn", said: grant.said! });
-    yield* settled();
-    assertEquals([looks, tries.length], [3, 0]);
+    yield* told();
+    assertEquals([looks(), tries.length], [3, 0]);
+  });
+});
+
+Deno.test("an ACDC v2 Grant that is refused for good ends as failed at once, and names the refusal", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, clock, tries, elapse, fixture } = verifier;
+    const startedAt = clock.now(), credential = fixture.creder.said!;
+    const { grant, source, looks, told } = yield* observing(verifier, "missing");
+    source.kind = "refused";
+    source.refusal = "chainRefused";
+    yield* elapse(1);
+    const [failed] = cdb.evidenceFailures();
+    assertEquals(failed!.asDict(), {
+      grant,
+      credential,
+      reason: "chainRefused",
+      failures: 2,
+      firstFailedAt: isoAt(startedAt),
+      endedAt: isoAt(startedAt + 1_000),
+    });
+    assertEquals([cdb.iss.cntAll(), cdb.recv.cntAll(), cdb.retries.cntAll()], [0, 0, 0]);
+
+    // The source would approve it now, but nobody asks.
+    source.kind = "issued";
+    source.refusal = null;
+    for (const wait of [1, 1, 24 * 60 * 60]) yield* elapse(wait);
+    yield* told();
+    assertEquals([looks(), tries.length, cdb.evidenceFailures().length], [2, 0, 1]);
+  });
+});
+
+Deno.test("an ACDC v2 credential revoked before its presentation was delivered ends its Grant as failed", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, tries, elapse } = verifier;
+    const { source, looks } = yield* observing(verifier, "issued");
+    assertEquals([tries.length, cdb.recv.cntAll()], [1, 1], "the receiver refused the presentation");
+    source.kind = "revoked";
+    yield* elapse(1);
+    assertEquals(cdb.evidenceFailures().map(({ reason }) => reason), ["revoked"]);
+    assertEquals([cdb.recv.cntAll(), cdb.retries.cntAll()], [0, 0]);
+    yield* elapse(1);
+    assertEquals([looks(), tries.length], [2, 1]);
+  });
+});
+
+Deno.test("an ACDC v2 Grant whose schema has no validator ends at once when one is required", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, tries, elapse } = verifier;
+    const { looks } = yield* observing(verifier, "issued", { requireKnownSchemas: true });
+    assertEquals(cdb.evidenceFailures().map(({ reason }) => reason), ["unknownSchema"]);
+    yield* elapse(1);
+    assertEquals([looks(), tries.length], [1, 0]);
+  });
+});
+
+Deno.test("an ACDC v2 Grant that a validator refuses has the evidence window to satisfy it", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, tries, elapse, fixture } = verifier;
+    // A validator reads the live stores, so what it refuses now it may accept when more evidence is there.
+    let isSatisfied = false;
+    const validators = { [fixture.creder.schema as string]: () => isSatisfied };
+    const { grant } = yield* observing(verifier, "issued", { observeIntervalMs: RARELY }, validators);
+    yield* elapse(3_599);
+    assertEquals([cdb.evidenceFailures().length, cdb.retries.get(["evidence", grant])?.reason], [0, "policyRefused"]);
+    isSatisfied = true;
+    yield* elapse(1);
+    assertEquals(tries, [["iss", 3_600]], "what arrived by the last moment counts");
+    assertEquals([cdb.evidenceFailures().length, cdb.retries.get(["evidence", grant])], [0, null]);
+  });
+});
+
+Deno.test("an ACDC v2 Grant that a validator refuses for an hour ends as failed", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, tries, elapse, fixture } = verifier;
+    const validators = { [fixture.creder.schema as string]: () => "expected another issuer" };
+    const { looks } = yield* observing(verifier, "issued", { observeIntervalMs: RARELY }, validators);
+    for (const wait of [3_599, 1]) yield* elapse(wait);
+    assertEquals(cdb.evidenceFailures().map(({ reason }) => reason), ["policyRefused"]);
+    assertEquals([cdb.iss.cntAll(), cdb.retries.cntAll()], [0, 0]);
+    yield* elapse(24 * 60 * 60);
+    assertEquals([looks(), tries.length], [3, 0]);
+  });
+});
+
+Deno.test("a delivered ACDC v2 Grant is observed until its revocation, also while its chain is refused", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, tries, answer, elapse } = verifier;
+    answer.status = 200;
+    const { grant, source } = yield* observing(verifier, "issued");
+    assertExists(cdb.ack.get([grant]));
+    source.kind = "refused";
+    source.refusal = "chainRefused";
+    yield* elapse(1);
+    yield* elapse(24 * 60 * 60);
+    assertEquals(cdb.evidenceFailures(), []);
+    source.kind = "revoked";
+    source.refusal = null;
+    yield* elapse(1);
+    assertEquals(tries.map(([action]) => action), ["iss", "rev"]);
+    assertExists(cdb.rack.get([grant]));
+  });
+});
+
+/** Deliver the presentation of a v2 Grant and have its revocation refused once; the observer is silent from then on. */
+function* revocationWithoutObserver(verifier: RunningVerifier): Operation<ObservingVerifier> {
+  verifier.answer.status = 200;
+  const observed = yield* observing(verifier, "issued", SHORT_WINDOW);
+  verifier.answer.status = 503;
+  observed.source.kind = "revoked";
+  yield* verifier.elapse(1);
+  assertEquals(verifier.tries, [["iss", 0], ["rev", 1]]);
+  observed.source.kind = "missing";
+  return observed;
+}
+
+Deno.test("an ACDC v2 revocation webhook that its observer no longer confirms ends as a dead letter", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, clock, tries, elapse, fixture } = verifier;
+    const startedAt = clock.now(), { grant, looks, told } = yield* revocationWithoutObserver(verifier);
+    for (const wait of WAITS_TO_LAST_TRY.slice(0, -1)) yield* elapse(wait);
+    yield* elapse(299.999);
+    assertEquals([cdb.deadLetters().length, cdb.revk.cntAll()], [0, 1]);
+    yield* elapse(0.001);
+    const [failed] = cdb.deadLetters();
+    assertEquals([failed!.action, failed!.credential, failed!.grants], ["rev", fixture.creder.said!, [grant]]);
+    assertEquals([failed!.payload.action, failed!.payload.data.grant], ["rev", grant]);
+    assertEquals(failed!.firstFailedAt, isoAt(startedAt + 1_000));
+    assertEquals(failed!.deadLetteredAt, isoAt(startedAt + 812_000));
+    assertEquals(failed!.lastFailure, { status: null, reason: "The observer does not confirm the revocation now." });
+    assertEquals([cdb.revk.cntAll(), cdb.retries.cntAll(), cdb.evidenceFailures().length], [0, 0, 0]);
+
+    const looksAtEnd = looks();
+    yield* elapse(24 * 60 * 60);
+    yield* told();
+    assertEquals([looks(), tries.length], [looksAtEnd, 2]);
+  });
+});
+
+Deno.test("an ACDC v2 revocation webhook is delivered when its observer comes back within the window", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, tries, answer, elapse } = verifier;
+    const { grant, source } = yield* revocationWithoutObserver(verifier);
+    for (const wait of WAITS_TO_LAST_TRY.slice(0, -1)) yield* elapse(wait);
+    answer.status = 200;
+    source.kind = "revoked";
+    yield* elapse(300);
+    assertEquals(tries.map(([action]) => action), ["iss", "rev", "rev"]);
+    assertExists(cdb.rack.get([grant]));
+    assertEquals([cdb.deadLetters().length, cdb.retries.cntAll()], [0, 0]);
   });
 });
 

@@ -18,11 +18,11 @@ Developer adoption and day-to-day package usage are documented in `README.md`,
 
 Use the checked-in `.tool-versions` file for local maintainer work:
 
-- Node `25.9.0`
-- Deno `2.9.8`
+- Node `24.24.0`
+- Deno `2.9.10`
 
-Local tooling and CI select Deno `2.9.8` and Node `25.9.0`. Deno 2.8.2 fails
-the configured HTTPS wrong-CA control after a valid connection; 2.9.8 rejects
+Local tooling and CI select Deno `2.9.10` and Node `24.24.0`. Deno 2.8.2 fails
+the configured HTTPS wrong-CA control after a valid connection; 2.9.10 rejects
 that connection. See the [configured-source boundary](docs/reference/compatibility/KERI_V1_V2_COMPATIBILITY.md#comp-02--detached-and-full-body-http-framing).
 Record the actual runtime when comparing results: the native LMDB addon's
 behavior has been sensitive to runtime drift.
