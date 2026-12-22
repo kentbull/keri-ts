@@ -48,7 +48,7 @@ import {
 import { call, type Operation, race } from "npm:effection@^3.6.0";
 import { type DerivedUpdateStore, RegistryCustody } from "../../acdc/custody.ts";
 import type { Regery } from "../../acdc/registraring.ts";
-import { dueMs, nextAfter, timestampDueMs } from "../../core/due.ts";
+import { dueMs, nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
 import { timestampMicros } from "../../time/mod.ts";
@@ -643,10 +643,12 @@ export const PRESENTATION_WATCH: WatchRule<PresentationWatch, PresentationStatus
     // The peer's answer is an exchange of its own.
     exn: (fact, watch) => concernsExchange(watch.ops.deps.hby.db, fact.said, watch.said),
   },
+  key: ({ said }) => said,
   read({ ops, said, want }) {
     const status = presentationStatus(ops, said);
     const isReached = isPresentationAt(status, want) && !ops.owes(said);
-    return { status, isReached, changesAt: status.state === "active" ? timestampDueMs(status.deadline) : null };
+    // The deadline alone reaches nothing: the owner still owes the delivery until its own pass ends it and says so.
+    return { status, isReached };
   },
 };
 

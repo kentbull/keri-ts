@@ -1428,6 +1428,7 @@ export const ISSUANCE_WATCH: WatchRule<IssuanceWatch, IssuanceStatus> = {
     // Without a live operation the stored exchanges decide: the Grant's acceptance and its Admit.
     exn: (fact, watch) => concernsExchange(watch.ops.deps.hby.db, fact.said, watch.grant),
   },
+  key: ({ grant }) => grant,
   read({ ops, grant, role, want }) {
     const status = issuanceStatus(ops, grant, { role });
     // A phase is not reached while the step that produced it still owes a delivery: the host would stop its workers first.

@@ -2,12 +2,15 @@
 import { Ilks, parse, SerderACDC, SerderKERI } from "cesr-ts";
 import { call, ensure, type Operation, race } from "npm:effection@^3.6.0";
 import { validateRip, validateUpdate } from "../../acdc/regeventing.ts";
+import { Deck } from "../../core/deck.ts";
 import type { Kevery } from "../../core/kel/eventing.ts";
 import { consoleLogger } from "../../core/logger.ts";
+import type { Fact } from "../../core/packets.ts";
 import type { Reger } from "../../db/reger.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { rethrowCleanupFailure } from "../runtime/abortable.ts";
 import { waitUntil } from "../runtime/doing.ts";
+import { connectFacts, disconnectFacts } from "../runtime/fact-router.ts";
 import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { WatchRule } from "../runtime/watch-rule.ts";
 import { chunkBytes } from "../transport/byte-source.ts";
@@ -62,8 +65,10 @@ export type ImportTarget =
   };
 
 /**
- * Dispatch each frame once, then recover local dependencies through their existing escrow owners: escrow passes for as
- * long as they accept something, then a wait for evidence that a running host's workers bring in.
+ * Dispatch each frame once, then let the existing escrow owners recover what waits on local dependencies. In a host
+ * whose workers run, that is a wait: its escrow worker is woken by what the input stored, and other evidence may still
+ * arrive. In a process that runs none, the import runs the escrow passes itself for as long as one commits something,
+ * and then ends, because nothing else there can bring evidence.
  * This operation owns its parser/Kevery and starts no network, mailbox or host workers.
  * Later input failures preserve earlier accepted state. Receipts, replies and other messages still
  * use normal dispatch; absence of an importer acceptance lookup is not an additional refusal policy.
@@ -81,7 +86,7 @@ export type ImportTarget =
  * @param reger Borrowed credential/TEL store whose accepted records establish the result.
  * @param bytes Borrowed finite CESR bundle; parser chunks are copied during intake.
  * @param timeoutMs Positive finite post-EOF settlement limit in milliseconds, default 5000; floored with a one-millisecond minimum before intake.
- * @returns Accepted-record observations after joined input/handler cleanup. Settlement stops when all observed records are accepted, or the deadline expires.
+ * @returns Accepted-record observations after joined input/handler cleanup. Settlement stops when all observed records are accepted, when no running worker can accept more, or the deadline expires.
  * @throws Parser, storage, handler and cleanup failures propagate with partial accepted state intact. Cancellation joins active work; a deadline cannot interrupt synchronous owner work mid-sweep.
  */
 export function* importCredentialStream(
@@ -109,8 +114,8 @@ export function* importCredentialStream(
         return true;
       }),
       call(function*() {
-        yield* settleImport(watch);
-        yield* results.wait(watch, null);
+        if (results.isRunning) yield* results.wait(watch, null);
+        else yield* recoverAlone(watch);
         return false;
       }),
     ]);
@@ -150,6 +155,7 @@ export const CREDENTIAL_IMPORT_WATCH: WatchRule<CredentialImportWatch, string[]>
     credential: (fact, watch) => watch.targets.some(({ said }) => said === fact.said),
     exn: (fact, watch) => watch.targets.some(({ said }) => said === fact.said),
   },
+  key: ({ targets }) => `${targets.length} messages`,
   read(watch) {
     const status = unaccepted(watch);
     return { status, isReached: status.length === 0 };
@@ -162,16 +168,22 @@ function unaccepted({ protocol, reger, targets }: CredentialImportWatch): string
 }
 
 /**
- * Run escrow passes until two in a row accept no imported message. One is not enough: it may only have stored what the
- * next one needs, such as a receipt or the key state of an event outside the input.
+ * Run escrow passes until every imported message is accepted or a pass commits nothing. A pass that accepts none of
+ * them may still have stored what the next one needs, such as the key state of an event outside the input, and the
+ * facts of its commits say so. For a process without workers, where nobody else reads the fact ports.
  */
-function* settleImport(watch: CredentialImportWatch): Operation<void> {
-  let left = unaccepted(watch).length, barren = 0;
-  while (left > 0 && barren < 2) {
-    yield* watch.protocol.processEscrowsOnce();
-    const now = unaccepted(watch).length;
-    barren = now === left ? barren + 1 : 0;
-    left = now;
+function* recoverAlone(watch: CredentialImportWatch): Operation<void> {
+  const { protocol, reger } = watch, facts = new Deck<Fact>();
+  const ports = [protocol.kvy.db.facts, reger.facts];
+  if (protocol.registry) ports.push(protocol.registry.store.baser.facts);
+  connectFacts(ports, facts);
+  try {
+    do {
+      facts.clear();
+      yield* protocol.processEscrowsOnce();
+    } while (!facts.empty && unaccepted(watch).length > 0);
+  } finally {
+    disconnectFacts(ports);
   }
 }
 

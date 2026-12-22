@@ -1,4 +1,4 @@
-import { call, ensure, type Operation, resource, run, spawn, suspend } from "effection";
+import { call, ensure, type Operation, resource, run, scoped, spawn, suspend } from "effection";
 import { assertEquals, assertExists, assertRejects, assertStrictEquals } from "jsr:@std/assert";
 import { concatBytes, parseBytes, type SerderACDC } from "../../../../../cesr/mod.ts";
 import { importCredentialStream } from "../../../../src/app/credentials/credential-importing.ts";
@@ -30,7 +30,7 @@ import { type Reger } from "../../../../src/db/reger.ts";
 import { Credentialer, CredentialWallet, Regery, type Registry } from "../../../../src/vdr/credentialing.ts";
 import { Tevery } from "../../../../src/vdr/eventing.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
-import { counted, flush } from "../../../support/packet-runtime.ts";
+import { flush, watching } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Independent issuer and recipient stores; every assertion exercises real KEL/TEL/credential processing. */
@@ -101,7 +101,7 @@ function fixture(): Operation<ImportFixture> {
   });
 }
 
-/** The importing command runs no workers: only the wait's own deadline ends it. */
+/** The importing command runs no workers, so the import recovers what it can from its own input and stops. */
 const silent = new ResultWatcher(systemClock);
 
 Deno.test("finite credential import reports ordered acceptance, duplicates, KEL/TEL support and revocation", async () => {
@@ -130,31 +130,39 @@ Deno.test("finite credential import reports ordered acceptance, duplicates, KEL/
   });
 });
 
+/**
+ * Issue eight credentials, each naming the one before it. Descending SAID initials force parent-before-child iteration
+ * in the real sorted credential escrow, so one pass accepts one of them.
+ */
+function issueChain(f: ImportFixture): SerderACDC[] {
+  const creds: SerderACDC[] = [];
+  for (const initial of ["P", "O", "N", "M", "L", "K", "J", "I"]) {
+    let creder: SerderACDC | undefined;
+    for (let nonce = 0; nonce < 10_000; nonce++) {
+      const child = creds.at(-1);
+      const candidate = f.credentialer.create({
+        registry: f.registry,
+        schema: f.schema.said,
+        recipient: f.holder.pre,
+        data: { nonce, initial },
+        ...(child ? { edges: { child: { n: child.said, o: "NI2I" } } } : {}),
+      });
+      if (candidate.said![1] === initial) {
+        creder = candidate;
+        break;
+      }
+    }
+    assertExists(creder);
+    assertEquals(f.credentialer.issue(f.registry, creder).verifierDecision.kind, "accept");
+    creds.push(creder);
+  }
+  return creds;
+}
+
 Deno.test("finite credential import settles reverse chain dependencies that two escrow passes leave unresolved", async () => {
   await run(function*() {
     const f = yield* fixture();
-    const creds: SerderACDC[] = [];
-    // Descending SAID initials force parent-before-child iteration in the real sorted credential escrow.
-    for (const initial of ["P", "O", "N", "M", "L", "K", "J", "I"]) {
-      let creder: SerderACDC | undefined;
-      for (let nonce = 0; nonce < 10_000; nonce++) {
-        const child = creds.at(-1);
-        const candidate = f.credentialer.create({
-          registry: f.registry,
-          schema: f.schema.said,
-          recipient: f.holder.pre,
-          data: { nonce, initial },
-          ...(child ? { edges: { child: { n: child.said, o: "NI2I" } } } : {}),
-        });
-        if (candidate.said![1] === initial) {
-          creder = candidate;
-          break;
-        }
-      }
-      assertExists(creder);
-      assertEquals(f.credentialer.issue(f.registry, creder).verifierDecision.kind, "accept");
-      creds.push(creder);
-    }
+    const creds = issueChain(f);
     const wallet = new CredentialWallet(f.sourceReger);
     const bytes = concatBytes(
       ...[...creds].reverse().map((creder) => wallet.exportCredential(creder.said!)),
@@ -182,6 +190,24 @@ Deno.test("finite credential import settles reverse chain dependencies that two 
       parseBytes(bytes).length,
       "escrows recover dependencies without redispatching input frames",
     );
+  });
+});
+
+Deno.test("finite import recovers a credential through a chain of earlier ones that are not in its input", async () => {
+  await run(function*() {
+    const f = yield* fixture(), creds = issueChain(f), wallet = new CredentialWallet(f.sourceReger);
+    const last = creds.at(-1)!;
+    // The chain arrived before the key state and registry that prove it, so all of it waits in escrow.
+    const raw = concatBytes(...creds.slice(0, -1).map((creder) => wallet.exportCredential(creder.said!)));
+    yield* importCredentialStream(silent, f.protocol, f.reger, raw);
+    const support = concatBytes(
+      wallet.exportCredential(last.said!),
+      ...f.source.db.clonePreIter(f.issuer.pre),
+      ...f.sourceReger.clonePreIter(f.registry.regk!),
+      ...creds.flatMap((creder) => [...f.sourceReger.clonePreIter(creder.said!)]),
+    );
+    const result = yield* importCredentialStream(silent, f.protocol, f.reger, support);
+    assertEquals([result.complete, result.saved], [true, [last.said!]]);
   });
 });
 
@@ -419,27 +445,43 @@ Deno.test("finite import handles receipt/reply input without inventing unaccepte
   });
 });
 
-Deno.test("finite import normalizes its deadline and waits for it when evidence stays missing", async () => {
+Deno.test("finite import with no workers ends as soon as nothing it holds can be accepted", async () => {
+  await run(function*() {
+    const f = yield* fixture();
+    f.target.db.schema.rem(f.schema.said);
+    const bytes = credentialStreamBytes(f.source, f.sourceReger, f.creder, f.holder.pre);
+    const clock = new ManualRuntimeClock(), results = new ResultWatcher(clock);
+    // The clock never moves, so a wait for evidence that nothing here can bring would hang.
+    const result = yield* importCredentialStream(results, f.protocol, f.reger, bytes);
+    assertEquals(result, { saved: [], complete: false, unaccepted: [f.creder.said!] });
+    assertEquals([clock.pendingTimers, results.missedPackets], [0, 0]);
+  });
+});
+
+Deno.test("finite import normalizes its deadline and waits for it when a host's workers may bring the evidence", async () => {
   await run(function*() {
     const f = yield* fixture();
     f.target.db.schema.rem(f.schema.said);
     const bytes = credentialStreamBytes(f.source, f.sourceReger, f.creder, f.holder.pre);
     for (const [input, expected] of [[undefined, 5000], [0.25, 1], [1.9, 1], [25.9, 25]] as const) {
-      const clock = new ManualRuntimeClock(), passes = counted(f.protocol, "processEscrowsOnce");
-      let finished = false;
-      const task = yield* spawn(function*() {
-        const result = yield* importCredentialStream(new ResultWatcher(clock), f.protocol, f.reger, bytes, input);
-        finished = true;
-        return result;
+      const clock = new ManualRuntimeClock();
+      const imported = yield* scoped(function*() {
+        const results = yield* watching([f.target.db.facts, f.reger.facts], clock);
+        let finished = false;
+        const task = yield* spawn(function*() {
+          const result = yield* importCredentialStream(results, f.protocol, f.reger, bytes, input);
+          finished = true;
+          return result;
+        });
+        yield* flush();
+        assertEquals(clock.pendingTimers, 1, "it sleeps on its deadline alone");
+        clock.advance(expected - 1);
+        yield* flush();
+        assertEquals(finished, false);
+        clock.advance(1);
+        return yield* task;
       });
-      yield* flush();
-      const settling = passes();
-      assertEquals(clock.pendingTimers, 1, "it sleeps on its deadline alone");
-      clock.advance(expected - 1);
-      yield* flush();
-      assertEquals([finished, passes()], [false, settling], "with nothing new, no pass is repeated");
-      clock.advance(1);
-      assertEquals(yield* task, { saved: [], complete: false, unaccepted: [f.creder.said!] });
+      assertEquals(imported, { saved: [], complete: false, unaccepted: [f.creder.said!] });
       assertEquals(clock.pendingTimers, 0);
     }
     for (const invalid of [0, -1, NaN, Infinity, -Infinity]) {

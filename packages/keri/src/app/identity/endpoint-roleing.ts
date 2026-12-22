@@ -73,6 +73,7 @@ export const ENDPOINT_ROLE_WATCH: WatchRule<EndpointRoleWatch, EndpointRoleState
   wakes: {
     endRole: (fact, watch) => fact.cid === watch.cid,
   },
+  key: ({ cid, role, eid }) => `${cid}/${role}/${eid}`,
   read({ db, cid, role, eid, want }) {
     const status = endpointRoleState(db, cid, role, eid);
     return { status, isReached: status === want };

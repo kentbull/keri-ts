@@ -6,6 +6,7 @@ import { createAgentRuntime, factWiring } from "../../../../src/app/runtime/agen
 import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { WATCH_RULES } from "../../../../src/app/runtime/result-watches.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
+import { consoleLogger } from "../../../../src/core/logger.ts";
 import type { Baser } from "../../../../src/db/basing.ts";
 import { elapse, failureOf, flush, temporaryHabery, watching } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
@@ -20,8 +21,13 @@ class KeyStates {
 
   /** Store an event of `pre` and say so. */
   accept(results: ResultWatcher, pre: string, sn: number): void {
-    this.sns[pre] = sn;
+    this.store(pre, sn);
     results.work.append({ kind: "kel", pre, said: `${pre}:${sn}` });
+  }
+
+  /** Store an event of `pre` without a fact, as a store that forgets to send one does. */
+  store(pre: string, sn: number): void {
+    this.sns[pre] = sn;
   }
 
   private look(pre: string): { sn: number } | null {
@@ -153,6 +159,49 @@ Deno.test("a status that changes by itself is looked at when it does", async () 
     assertEquals(answers.length, 0);
     yield* elapse(clock, 2);
     assertEquals(answers.map(({ status }) => status.state), ["expired"]);
+  });
+});
+
+Deno.test("a deadline that finds the condition true settles, and is counted and logged as a missed packet", async () => {
+  await run(function*() {
+    const clock = new ManualRuntimeClock(), states = new KeyStates(), results = yield* watching([], clock);
+    const { error } = consoleLogger, logged: unknown[][] = [];
+    consoleLogger.error = (...args) => logged.push(args);
+    try {
+      const { answers } = yield* waiting(() => results.wait(states.watch("EPre", 0), 1_000));
+      states.store("EPre", 0);
+      yield* elapse(clock, 999);
+      assertEquals([answers.length, results.missedPackets], [0, 0]);
+      yield* elapse(clock, 1);
+      assertEquals(answers, [{ outcome: "settled", status: 0 }]);
+      assertEquals(results.missedPackets, 1);
+      assertEquals(logged.map(([, detail]) => detail), [{ watch: "keySequence", key: "EPre:0", timeoutMs: 1_000 }]);
+    } finally {
+      consoleLogger.error = error;
+    }
+  });
+});
+
+Deno.test("a wait that times out, or that a fact or a stored time ends, misses no packet", async () => {
+  await run(function*() {
+    const clock = new ManualRuntimeClock(Date.parse("2026-01-01T00:00:00Z")), states = new KeyStates();
+    const results = yield* watching([], clock);
+    const never = yield* waiting(() => results.wait(states.watch("ENever", 0), 1_000));
+    const told = yield* waiting(() => results.wait(states.watch("ETold", 0), 1_000));
+    // Its status changes at the very moment its own deadline comes.
+    const ops = activeUnblinding(clock, "2026-01-01T00:00:01.000000+00:00");
+    const timed = yield* waiting(() =>
+      results.wait({ kind: "unblinding", ops, grant: "EGrant", role: "requester" }, 1_000)
+    );
+    states.accept(results, "ETold", 0);
+    yield* flush();
+    yield* elapse(clock, 1_000);
+    assertEquals([never, told, timed].map(({ answers }) => answers.map(({ outcome }) => outcome)), [
+      ["timed-out"],
+      ["settled"],
+      ["settled"],
+    ]);
+    assertEquals(results.missedPackets, 0);
   });
 });
 

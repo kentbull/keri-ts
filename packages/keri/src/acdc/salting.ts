@@ -890,10 +890,13 @@ export function copiedRoots(hby: Habery, group: string, member: string): Set<str
   return registries;
 }
 
+/** The one thing a wait for a registry root reads from a keystore's `Manager`. */
+export type RegistryRootReader = Pick<Manager, "hasRegistryRoot">;
+
 /** Wait until this keystore retains the root of one registry for `holder`. */
 export interface RegistryRootWatch {
   readonly kind: "registryRoot";
-  readonly mgr: Pick<Manager, "hasRegistryRoot">;
+  readonly mgr: RegistryRootReader;
   readonly holder: string;
   readonly registry: string;
 }
@@ -903,11 +906,17 @@ export const REGISTRY_ROOT_WATCH: WatchRule<RegistryRootWatch, boolean> = {
   wakes: {
     root: (fact, watch) => fact.aid === watch.holder,
   },
+  key: ({ registry }) => registry,
   read({ mgr, holder, registry }) {
     const status = mgr.hasRegistryRoot(holder, registry);
     return { status, isReached: status };
   },
 };
+
+/** Collaborators of {@link waitForRegistryRoot}; a `Habery` is one. */
+export interface RegistryRootWaitDeps {
+  readonly mgr: RegistryRootReader;
+}
 
 /** Wait choices of {@link waitForRegistryRoot}. */
 export interface RegistryRootWaitOptions {
@@ -918,7 +927,7 @@ export interface RegistryRootWaitOptions {
 /** Observe until the root of `registry` is retained for `holder`, or the budget expires. Starts no worker. */
 export function* waitForRegistryRoot(
   results: ResultWatcher,
-  { mgr }: Pick<Habery, "mgr">,
+  { mgr }: RegistryRootWaitDeps,
   holder: string,
   registry: string,
   { timeoutMs }: RegistryRootWaitOptions,

@@ -110,6 +110,7 @@ export const IPEX_ARRIVAL_WATCH: WatchRule<IpexArrivalWatch, IpexArrivalStatus> 
     // What a batch brought counts once the whole batch has been processed.
     mailTaken: () => true,
   },
+  key: () => "any",
   read({ deps, baseline, tally }) {
     const status = ipexArrivalStatus(deps, baseline, tally);
     return { status, isReached: status.state === "arrived" };

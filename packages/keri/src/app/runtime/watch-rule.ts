@@ -20,10 +20,13 @@ export type FactTests<W> = { readonly [K in Fact["kind"]]?: FactTest<K, W> };
 /**
  * The rule of one kind of watch. It stands beside the status it reads, and `result-watches.ts` lists every rule.
  *
- * A fact missing from `wakes` is a wait that ends only at its deadline, so each kind has a test for every fact it lists.
+ * A fact missing from `wakes` is a wait that ends only at its deadline, so `watch-rules.test.ts` has a scene for every
+ * fact of every kind, and the watcher counts a wait that slept past its true condition as a missed packet.
  */
 export interface WatchRule<W, S> {
   readonly wakes: FactTests<W>;
+  /** What this watch is about, for the log; never a secret such as a challenge's words. */
+  key(watch: W): string;
   /** Pure read; what it throws ends the wait and is thrown to the waiter. */
   read(watch: W): WatchReading<S>;
 }

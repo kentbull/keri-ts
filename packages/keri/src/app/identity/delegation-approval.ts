@@ -404,6 +404,7 @@ export const PENDING_DELEGATION_WATCH: WatchRule<PendingDelegationWatch, Pending
   wakes: {
     escrowed: (fact) => fact.family === "delegables",
   },
+  key: ({ filter }) => filter.delegator ?? "any",
   read(watch) {
     const status = listPendingDelegations(watch, watch.filter);
     return { status, isReached: status.length > 0 };
@@ -416,7 +417,10 @@ export const DELEGATION_ANCHOR_WATCH: WatchRule<DelegationAnchorWatch, Delegatio
     kel: (fact, watch) => isParty(fact.pre, watch.request),
     // The anchoring event may have been accepted before its last witness receipt.
     receipt: (fact, watch) => fact.pre === watch.request.delegator,
+    // The request may arrive after the event that anchors it.
+    escrowed: (fact, watch) => fact.family === "delegables" && fact.id === watch.request.said,
   },
+  key: ({ request }) => request.said,
   read(watch) {
     const status = delegationApprovalStatus(watch, watch.request);
     return { status, isReached: isAnchorReady(status) };
@@ -428,6 +432,7 @@ export const DELEGATION_APPROVAL_WATCH: WatchRule<DelegationApprovalWatch, Deleg
     // Both have to be accepted, in either order: the delegator's anchor and the delegated event.
     kel: (fact, watch) => isParty(fact.pre, watch.request),
   },
+  key: ({ request }) => request.said,
   read(watch) {
     const status = delegationApprovalStatus(watch, watch.request);
     return { status, isReached: status.state === "approved" };
@@ -514,6 +519,11 @@ export function dismissDelegation(deps: DelegationDismissDeps, request: Delegati
   return stale.filter((rid) => deps.notifier.remove(rid)).length;
 }
 
+/** Tell the host that a delegated event began or stopped waiting for its local delegator in the `delegables.` escrow. */
+export function announceDelegationRequest(changes: ChangeSink | null, delegated: SerderKERI): void {
+  if (delegated.pre) changes?.push({ kind: "delegation", id: `${delegated.pre}:${delegated.sn}` });
+}
+
 /** Collaborators of {@link endDelegationRequest}. */
 export interface EndedDelegationDeps {
   readonly hby: Habery;
@@ -531,5 +541,5 @@ export function endDelegationRequest({ hby, notifier, changes }: EndedDelegation
   if (!pre) return;
   const request = requestFromEscrow(hby.db, delegated, pre);
   if (request && notifier) dismissDelegation({ notifier }, request);
-  changes?.push({ kind: "delegation", id: `${pre}:${delegated.sn}` });
+  announceDelegationRequest(changes, delegated);
 }

@@ -89,15 +89,19 @@ goes to one worker, `runtime.results` (`ResultWatcher`).
 
 - The requester hands it a typed watch, which names a condition and carries the store or owner to read, and a time limit.
   It gets the result on its own reply Deck: `settled`, or `timed-out`, with the status read at that moment.
-- The watcher sleeps on its one input Deck and on the earliest deadline it holds. For each fact it looks again only at
-  the watches that fact can satisfy.
+- The watcher sleeps on its one input Deck, and on the earliest time at which a status it watches changes by itself. For
+  each fact it looks again only at the watches that fact can satisfy.
 - Each kind of watch has one rule, beside the status it reads: the facts that can satisfy it, and how to read it.
   `result-watches.ts` is the one literal list of rules. A caller never passes a predicate.
 - A new kind of wait is a new rule. When no fact announces its condition yet, the owner of that state sends one after its
   commit, and `factWiring` gets the cell. A rule that names a fact not wired to the watcher fails a test, and so does a
   wired fact no rule names.
-- A wait only observes. It starts no worker, and what it waits for goes on after a timeout. The requester keeps the
-  deadline too, so a host that runs no workers still gets `timed-out`.
+- `watch-rules.test.ts` has a scene for every fact of every rule: the owner commits the change while the clock stands
+  still, and that fact alone ends the wait.
+- A wait only observes. It starts no worker, and what it waits for goes on after a timeout. The requester alone keeps the
+  deadline, so a host that runs no workers still gets `timed-out`.
+- At the deadline the requester reads once more. A condition that is true then settles the wait, but it means that a fact
+  was not sent: the watcher logs an error with the kind and key of the watch and counts it in `missedPackets`.
 - A watch lives in memory and goes with its requester. A watcher that starts late looks at every watch once.
 
 A host adds at most one component of its own, through `runtime.applicationWork`, which gets the facts wired to it. The

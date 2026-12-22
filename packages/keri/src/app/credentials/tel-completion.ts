@@ -79,6 +79,7 @@ export const TEL_EVENT_WATCH: WatchRule<TelEventWatch, TelEventStatus> = {
   wakes: {
     telPublished: (fact, watch) => fact.pre === watch.pre && fact.sn === watch.sn,
   },
+  key: ({ pre, sn }) => `${pre}:${sn}`,
   read: (watch) => readingOf(telEventStatus(watch, watch.pre, watch.sn)),
 };
 
@@ -89,6 +90,7 @@ export const ISSUED_CREDENTIAL_WATCH: WatchRule<IssuedCredentialWatch, TelEventS
     // The credential is saved apart from its TEL event, before or after it.
     credential: (fact, watch) => fact.said === watch.said,
   },
+  key: ({ said }) => said,
   read: (watch) => readingOf(issuedCredentialStatus(watch, watch.said)),
 };
 

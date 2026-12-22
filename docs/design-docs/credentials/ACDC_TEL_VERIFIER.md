@@ -312,14 +312,20 @@ A refused duplicate does not override already accepted state or hide an earlier
 successful save. Grant acceptance remains separate from credential admission;
 importing a grant does not process its embedded children.
 
-After EOF, import checks acceptance before sweeping unrelated escrows. While
-observed records remain unaccepted, it runs an ordinary shared escrow sweep and
-checks again. Between sweeps it yields through a one-millisecond clock timer so
-cancellation and the settlement deadline can run. Accepted input returns promptly;
-missing dependencies may consume the whole configured settlement window. Escrow
-owners expose no progress status, and import does not infer quiescence from counts
-or snapshots. It retains no frames for redispatch and never waits for every global
-escrow to empty. New external evidence may enable later recovery.
+After EOF, import checks acceptance before sweeping unrelated escrows. What happens
+while observed records remain unaccepted depends on who else works in the process:
+
+- **A host whose workers run** (`results.isRunning`): import waits. The facts its own
+  dispatch committed wake the host's escrow worker, and evidence may still arrive
+  from a mailbox or a peer, so the wait lasts until everything is accepted or the
+  settlement deadline passes.
+- **A process that runs no workers**, such as `tufa vc import`: import connects the
+  stores' fact ports itself and repeats the shared escrow sweep for as long as a sweep
+  commits something. A sweep that commits nothing ends it at once with
+  `complete: false`, because nothing else in that process can bring evidence.
+
+It retains no frames for redispatch and never waits for every global escrow to
+empty. New external evidence may enable later recovery.
 
 The local settlement deadline starts after EOF. `tufa vc import --settlement-timeout-ms <ms>` passes the explicit library timeout, defaulting to
 5000 ms. Both boundaries reject nonfinite, zero and negative values before intake;

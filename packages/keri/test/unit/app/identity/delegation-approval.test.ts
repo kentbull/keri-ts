@@ -244,7 +244,7 @@ Deno.test("dismissDelegation removes only the matching controller notices", () =
   assertEquals(removed, ["a"]);
 });
 
-Deno.test("a request waits seven days for its approver; then its notice goes and the host is told", async () => {
+Deno.test("a request waits seven days for its approver; the host is told when it comes and when it goes with its notice", async () => {
   await run(function*() {
     const changes = new MemoryChangeSink();
     const { hby, runtime, clock } = yield* composeRuntime({ operationStores: { changes } });
@@ -258,6 +258,9 @@ Deno.test("a request waits seven days for its approver; then its notice goes and
     runtime.notifier!.add({ r: DELEGATE_REQUEST_ROUTE, src: delegate.pre, delpre: delegator.pre, ked: event.ked });
     runtime.notifier!.add({ r: "/other" });
     yield* flush();
+    const change = { kind: "delegation", id: `${delegate.pre}:0` };
+    const told = () => changes.changes.filter(({ kind }) => kind === "delegation");
+    assertEquals(told(), [change], "the host is told of the new request, with nobody waiting for one");
 
     // The rows are read again long after the 1200 s of KERIpy, which no KERIpy node applies.
     yield* elapse(clock, HUMAN_WAIT_MS - 60_000);
@@ -270,9 +273,7 @@ Deno.test("a request waits seven days for its approver; then its notice goes and
     yield* elapse(clock);
     assertEquals(listPendingDelegations(hby).length, 0);
     assertEquals(runtime.notifier!.list(0, 25).map((note) => note.pad.a["r"]), ["/other"]);
-    assertEquals(changes.changes.filter(({ kind }) => kind === "delegation"), [
-      { kind: "delegation", id: `${delegate.pre}:0` },
-    ]);
+    assertEquals(told(), [change, change], "and the host is told that the request ended");
     yield* runtime.close();
     yield* hby.close(true);
     yield* remote.close(true);

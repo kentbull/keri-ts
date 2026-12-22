@@ -916,10 +916,10 @@ export interface UnblindingBegunWatch {
 
 export const UNBLINDING_WATCH: WatchRule<UnblindingWatch, UnblindingStatus> = {
   wakes: {
+    // Without a live operation the status is not active, so nothing is waited for: only the owner's own steps count.
     unblinding: (fact, watch) => fact.grant === watch.grant,
-    // Without a live operation the Grant's own acceptance decides.
-    exn: (fact, watch) => fact.said === watch.grant,
   },
+  key: ({ grant }) => grant,
   read({ ops, grant, role }) {
     const status = unblindingStatus(ops, grant, { role });
     const isReached = status.state !== "active" && !ops.owes(grant, role);
@@ -931,6 +931,7 @@ export const UNBLINDING_BEGUN_WATCH: WatchRule<UnblindingBegunWatch, boolean> = 
   wakes: {
     unblinding: (fact, watch) => fact.grant === watch.grant,
   },
+  key: ({ grant }) => grant,
   read({ ops, grant }) {
     const isBegun = ops.liveOf(grant) !== undefined || ops.settledOf(grant) !== undefined;
     return { status: isBegun, isReached: isBegun };

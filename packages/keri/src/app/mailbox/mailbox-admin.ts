@@ -244,13 +244,19 @@ export interface MailboxWaitOptions {
 /** Outcome of `waitForMailboxState`; a deadline is a value, not a throw. */
 export type MailboxWaitResult = WaitResult<MailboxStatus>;
 
+/** Collaborators of {@link waitForMailboxState}. */
+export interface MailboxStateDeps {
+  /** Borrowed accepted-state stores. */
+  readonly hby: Habery;
+}
+
 /**
  * Observe the accepted mailbox role of `pre` until it is in the wanted state or the budget expires. It
  * starts no workers: whoever owns the runtime makes the state change.
  */
 export function* waitForMailboxState(
   results: ResultWatcher,
-  { hby }: Pick<MailboxAdminDeps, "hby">,
+  { hby }: MailboxStateDeps,
   pre: string,
   mailbox: string,
   { want, timeoutMs }: MailboxWaitOptions,

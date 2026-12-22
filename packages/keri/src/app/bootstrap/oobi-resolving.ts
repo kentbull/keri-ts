@@ -101,6 +101,7 @@ export const OOBI_WATCH: WatchRule<OobiWatch, OobiStatus> = {
     // A well-known URL ends with its authentication.
     oobi: (fact, watch) => fact.table === "rmfa" && fact.url === watch.url,
   },
+  key: ({ url }) => url,
   read(watch) {
     const status = oobiStatus(watch, watch.url);
     return { status, isReached: status.state !== "pending" };

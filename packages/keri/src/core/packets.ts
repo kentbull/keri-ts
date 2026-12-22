@@ -351,6 +351,11 @@ export class WorkPort implements PacketPort<WorkPacket> {
     this.reader = null;
   }
 
+  /** Whether a loop reads this input. */
+  get isConnected(): boolean {
+    return this.reader !== null;
+  }
+
   /** Hand `packet` to the running loop, if any; the result is how many wait. */
   append(packet: WorkPacket): number {
     return this.reader?.append(packet) ?? 0;

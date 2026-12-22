@@ -110,6 +110,7 @@ export const REGISTRY_EVENT_WATCH: WatchRule<RegistryEventWatch, RegistryEventSt
   wakes: {
     registry: (fact, watch) => fact.regk === watch.ref.regid,
   },
+  key: ({ ref }) => `${ref.regid}:${ref.sn}`,
   read(watch) {
     const status = registryEventStatus(watch, watch.ref);
     return { status, isReached: status.state === "accepted" };

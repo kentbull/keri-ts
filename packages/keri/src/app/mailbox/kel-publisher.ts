@@ -549,7 +549,10 @@ export const KEL_PUBLICATION_WATCH: WatchRule<KelPublicationWatch, KelPublicatio
     kelPublication: (fact, watch) => fact.pre === watch.pre,
     // A mailbox that was still owed the KEL may no longer be one of the identifier's.
     endRole: (fact, watch) => fact.cid === watch.pre,
+    // A retired identifier owes its mailboxes nothing.
+    habitat: (fact, watch) => fact.pre === watch.pre,
   },
+  key: ({ pre }) => pre,
   read(watch) {
     const status = watch.publisher.statusOf(watch.pre);
     return { status, isReached: status.every(isPublicationOver) };

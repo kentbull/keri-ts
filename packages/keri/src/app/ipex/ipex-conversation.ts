@@ -347,6 +347,7 @@ export const IPEX_EXCHANGE_WATCH: WatchRule<IpexExchangeWatch, IpexExchangeStatu
     // The credential a grant carries is saved apart from the grant.
     credential: (fact, watch) => fact.said === grantedCredential(watch),
   },
+  key: ({ said }) => said,
   read({ deps, said, until }) {
     const status = ipexExchangeStatus(deps, said);
     return { status, isReached: reached(status, until) };

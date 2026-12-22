@@ -678,10 +678,13 @@ export interface GroupIpexApprovalStatus {
   readonly copies: number;
 }
 
+/** The one thing a wait for group approval reads from the `ProtocolProcessor`. */
+export type AcceptedExchangeReader = Pick<ProtocolProcessor, "exc">;
+
 /** Wait until a group IPEX message is accepted, or until more than `seen` copies of it are stored. */
 export interface GroupIpexApprovalWatch {
   readonly kind: "groupIpexApproval";
-  readonly protocol: Pick<ProtocolProcessor, "exc">;
+  readonly protocol: AcceptedExchangeReader;
   readonly db: Baser;
   readonly said: string;
   readonly seen: number;
@@ -692,6 +695,7 @@ export const GROUP_IPEX_APPROVAL_WATCH: WatchRule<GroupIpexApprovalWatch, GroupI
     // The message itself, or another member's copy of it.
     exn: () => true,
   },
+  key: ({ said }) => said,
   read(watch) {
     const status = groupIpexApprovalStatus(watch.protocol, watch.db, watch.said);
     return { status, isReached: status.complete || status.copies > watch.seen };
@@ -700,7 +704,7 @@ export const GROUP_IPEX_APPROVAL_WATCH: WatchRule<GroupIpexApprovalWatch, GroupI
 
 /** Read how far one message's approval has come; mutates nothing. */
 function groupIpexApprovalStatus(
-  { exc }: Pick<ProtocolProcessor, "exc">,
+  { exc }: AcceptedExchangeReader,
   db: Baser,
   said: string,
 ): GroupIpexApprovalStatus {
@@ -752,6 +756,7 @@ export const MULTISIG_IPEX_PROPOSAL_WATCH: WatchRule<MultisigIpexProposalWatch, 
   wakes: {
     exn: () => true,
   },
+  key: () => "any",
   read({ db }) {
     const status = findPendingMultisigIpex(db);
     return { status, isReached: status !== null };

@@ -5,6 +5,7 @@
  * the one post below and record it in the same marker, `Baser.kpub`.
  */
 import { type Operation, scoped } from "npm:effection@^3.6.0";
+import type { KelPublishedRecord } from "../../core/records.ts";
 import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { localGroupMember } from "../multisig/group-members.ts";
@@ -66,13 +67,24 @@ export function* postKelToMailbox(
   }
 }
 
+/** The establishment events of one identifier that a mailbox must hold, by SAID. */
+export interface KelHeads {
+  /** The identifier's own latest establishment event. */
+  readonly d: string;
+  /** For a local group: the latest establishment event of the member that signs for it here. */
+  readonly m?: string;
+}
+
+/** The one reading a publication record needs from the clock. */
+export type PublicationClock = Pick<RuntimeClock, "now">;
+
 /**
  * The establishment events a mailbox must hold to authenticate `pre`: the identifier's own latest one and, for
  * a local group, the local signing member's, because the member signs the group's polls and the host needs its
  * key state to verify them. `collectKelSubmission` is the one place that decides what the post carries; these
  * heads are what the record is compared with.
  */
-export function kelHeads(hby: Habery, pre: string): { d: string; m?: string } | null {
+export function kelHeads(hby: Habery, pre: string): KelHeads | null {
   const kever = hby.db.getKever(pre);
   if (!kever) return null;
   if (!hby.db.getHab(pre)?.mid) return { d: kever.lastEst.d };
@@ -88,8 +100,8 @@ export function pinKelPublished(
   db: Baser,
   pre: string,
   mailbox: string,
-  heads: { d: string; m?: string },
-  clock: Pick<RuntimeClock, "now">,
+  heads: KelHeads,
+  clock: PublicationClock,
 ): void {
   db.kpub.pin([pre, mailbox], {
     d: heads.d,
@@ -99,6 +111,6 @@ export function pinKelPublished(
 }
 
 /** Whether `record` shows the mailbox holds `heads`. */
-export function holdsHeads(record: { d: string | null; m?: string } | null, heads: { d: string; m?: string }): boolean {
+export function holdsHeads(record: KelPublishedRecord | null, heads: KelHeads): boolean {
   return record?.d === heads.d && (heads.m === undefined || record.m === heads.m);
 }

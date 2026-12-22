@@ -27,7 +27,6 @@ import type { Operation } from "npm:effection@^3.6.0";
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
-import { humanWaitEnded } from "../runtime/human-wait.ts";
 import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import type { WatchRule } from "../runtime/watch-rule.ts";
@@ -157,7 +156,7 @@ export interface DelegationWaitOptions {
 /** Outcome of waiting for a delegator's anchor. */
 export type DelegationWaitResult = WaitResult<DelegationWorkflowStatus>;
 
-/** Wait until the delegating workflow of one event is complete. */
+/** Wait until the delegating workflow of one event is complete, or has ended without an approval. */
 export interface DelegationWatch extends DelegationReadDeps {
   readonly kind: "delegation";
   readonly pre: string;
@@ -167,16 +166,19 @@ export interface DelegationWatch extends DelegationReadDeps {
 export const DELEGATION_WATCH: WatchRule<DelegationWatch, DelegationWorkflowStatus> = {
   wakes: {
     delegated: (fact, watch) => fact.pre === watch.pre,
+    // The time to approve is over: nothing asks the delegator any more.
+    delegationEnded: (fact, watch) => fact.pre === watch.pre,
   },
+  key: ({ pre, sn }) => `${pre}:${sn}`,
   read(watch) {
     const status = delegationStatus(watch, watch.pre, watch.sn);
-    return { status, isReached: status.complete };
+    return { status, isReached: status.complete || status.ended };
   },
 };
 
 /**
- * Observe the delegated event until the delegator's anchor is learned or the
- * budget expires. Starts no worker.
+ * Observe the delegated event until the delegator's anchor is learned, the workflow ends unapproved (`status.ended`)
+ * or the budget expires. Starts no worker.
  */
 export function* waitForDelegation(
   { anchorer, results }: DelegationCollaborator,
@@ -206,7 +208,8 @@ export interface CompleteEventOptions extends ReceiptOptions {
 
 /**
  * What completion observed. `status` is the {@link EventStatus} read at return;
- * a delegation wait that expires is `timed-out`, not an exception.
+ * a delegation wait that expires is `timed-out`, not an exception, and a delegation that ended
+ * unapproved is `settled` with the status `expired`.
  * `delegationPhase` is the delegating workflow phase after waiting, null when not
  * delegated or finished.
  */
@@ -290,7 +293,7 @@ export function eventStatus(deps: EventStatusDeps, pre: string, sn: number): Eve
   const serder = said ? deps.db.getEvtSerder(pre, said) : null;
   if (!said || !serder) return { state: "unknown", reason: "no-accepted-event" };
 
-  if (workflow && !workflow.complete && humanWaitEnded(deps.db, pre, said)) return { state: "expired" };
+  if (workflow?.ended) return { state: "expired" };
 
   if (!deps.db.fullyWitnessed(serder)) {
     return {

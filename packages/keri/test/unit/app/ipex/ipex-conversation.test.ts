@@ -274,15 +274,15 @@ function fakeStores() {
     },
     reger: { saved: { get: ([said]: string[]) => saved.has(said) ? true : undefined } },
   } as unknown as IpexStatusDeps;
-  const add = (said: string, route: string, extra: object = {}) =>
-    exns.set(said, { said, route, ked: {}, ...extra } as unknown as SerderKERI);
+  const add = (said: string, route: string, sad: object = {}) =>
+    exns.set(said, { said, route, sad, ked: sad } as unknown as SerderKERI);
   return { deps, add, erpy, saved };
 }
 
 Deno.test("status is unknown, awaiting-reply or replied, and a grant reports its credential", () => {
   const { deps, add, erpy, saved } = fakeStores();
   assertEquals(ipexExchangeStatus(deps, "Egrant"), { state: "unknown" });
-  add("Egrant", "/ipex/grant", { ked: { e: { acdc: { d: "Ecred" } } } });
+  add("Egrant", "/ipex/grant", { e: { acdc: { d: "Ecred" } } });
   assertEquals(ipexExchangeStatus(deps, "Egrant"), {
     state: "awaiting-reply",
     route: "/ipex/grant",
@@ -301,7 +301,7 @@ Deno.test("status is unknown, awaiting-reply or replied, and a grant reports its
 
 Deno.test("waitForIpexExchange only observes: a timeout is a value and the host's own work settles it", async () => {
   const { deps, add, erpy, saved } = fakeStores();
-  add("Egrant", "/ipex/grant", { ked: { e: { acdc: { d: "Ecred" } } } });
+  add("Egrant", "/ipex/grant", { e: { acdc: { d: "Ecred" } } });
   // The wait receives stores only: it has no Poster, reactor or runtime to start.
   const timedOut = await run(() =>
     waitForIpexExchange(new ResultWatcher(systemClock), deps, "Egrant", { timeoutMs: 30 })
@@ -314,7 +314,7 @@ Deno.test("waitForIpexExchange only observes: a timeout is a value and the host'
     const results = yield* watching([]);
     const wait = yield* spawn(() => waitForIpexExchange(results, deps, "Egrant", { timeoutMs: 60_000 }));
     yield* flush();
-    add("Eadmit", "/ipex/admit", { ked: { p: "Egrant" }, prior: "Egrant" });
+    add("Eadmit", "/ipex/admit", { p: "Egrant" });
     erpy.set("Egrant", { qb64: "Eadmit" });
     results.work.append({ kind: "exn", said: "Eadmit" });
     return yield* wait;

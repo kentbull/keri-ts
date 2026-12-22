@@ -65,6 +65,7 @@ export const KEY_SEQUENCE_WATCH: WatchRule<KeySequenceWatch, number | null> = {
   wakes: {
     kel: (fact, watch) => fact.pre === watch.pre,
   },
+  key: ({ pre, sn }) => `${pre}:${sn}`,
   read({ db, pre, sn }) {
     const status = db.getKever(pre)?.sn ?? null;
     return { status, isReached: status !== null && status >= sn };
@@ -78,6 +79,7 @@ export const SEALING_EVENT_WATCH: WatchRule<SealingEventWatch, boolean> = {
     // The lookup passes over an event that lacks witness receipts.
     receipt: (fact, watch) => fact.pre === watch.pre,
   },
+  key: ({ pre }) => pre,
   read({ db, pre, anchor }) {
     const status = db.fetchLastSealingEventByEventSeal(pre, anchor) !== null;
     return { status, isReached: status };

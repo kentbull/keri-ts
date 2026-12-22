@@ -321,7 +321,9 @@ export class Identifiers {
       return {
         ...base,
         outcome: "incomplete",
-        reason: "Not every witness receipt was collected.",
+        reason: status.state === "expired"
+          ? "The delegator did not approve the event in time."
+          : "Not every witness receipt was collected.",
         status,
         delegationPhase,
       } as const;

@@ -200,6 +200,7 @@ export const CHALLENGE_WATCH: WatchRule<ChallengeWatch, ChallengeStatus> = {
   wakes: {
     exn: (fact, watch) => watch.db.exns.get([fact.said])?.pre === watch.signer,
   },
+  key: ({ signer }) => signer,
   read(watch) {
     const status = challengeStatus(watch, watch.signer, watch.words);
     return { status, isReached: status.state !== "waiting" };

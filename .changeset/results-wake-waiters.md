@@ -22,8 +22,17 @@ A wait on stored state sleeps until the fact it depends on is committed, or unti
   topics and closes after 60 seconds without any.
 - `KeyStateNoticer` drops notices about other identifiers, because its Deck has no other reader.
 - `VerifierAgent` no longer takes a cue Deck and finds revocations in the store. A refused webhook is tried again after
-  1 second, doubling to 60 seconds. `tufa verifier run` runs the runtime's workers and polls its mailbox;
+  1 second, doubling to 5 minutes, for as long as the verifier holds the Grant; the time of the next try is stored. The
+  evidence of a Grant that did not verify yet is taken in again in the same way. `tufa verifier run` runs the runtime's workers and polls its mailbox;
   `--interval-ms` is the time between two looks at an ACDC v2 observer.
 - The boot service sleeps until its next stored due time. A teardown that failed is tried again after 5 seconds,
-  doubling to 300 seconds. `--cleanup-interval` and `KF_BOOT_CLEANUP_INTERVAL_SECONDS` are removed; `--cleanup-runner`
-  and `KF_BOOT_CLEANUP_RUNNER_ENABLED` say whether this process cleans up.
+  doubling to 300 seconds. `--cleanup-interval` and `KF_BOOT_CLEANUP_INTERVAL_SECONDS` are removed, and the service does
+  not start when one is given, because `0` used to turn the cleanup off. Set `KF_BOOT_CLEANUP_RUNNER_ENABLED=false` or
+  `--cleanup-runner false` for a process that must not delete backend resources.
+- A wait for a delegated event ends at once when nobody approved it in time: `eventStatus` reports `expired`.
+- The `ChangeSink` hears of a delegation request when it arrives, without a wait on it.
+- `results.missedPackets` counts waits that slept to their deadline although their condition was true. It is 0 unless a
+  fact is not sent.
+- `importCredentialStream` in a host without workers advances what it holds by itself and ends as soon as nothing more can
+  be accepted, instead of at its deadline.
+- `MailboxDirector.close()` is an Operation, and `MailboxDirector.mailDo()` serves the streams. The runtime runs it.

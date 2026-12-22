@@ -190,9 +190,12 @@ export interface RejoinWatch {
 export const REJOIN_WATCH: WatchRule<RejoinWatch, RejoinReading> = {
   wakes: {
     oobiEnded: (fact, watch) => fact.url === watch.oobi,
+    // A well-known OOBI ends with its authentication.
+    oobi: (fact, watch) => fact.table === "rmfa" && fact.url === watch.oobi,
     // The group's key state, or that of any member: which members it has is what the wait finds out.
     kel: () => true,
   },
+  key: ({ group }) => group,
   read(watch) {
     const status = readRejoin(watch);
     return { status, isReached: status.kind !== "waiting" };

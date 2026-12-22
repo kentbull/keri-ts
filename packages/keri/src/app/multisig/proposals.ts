@@ -392,10 +392,10 @@ export const GROUP_PROPOSAL_WATCH: WatchRule<GroupProposalWatch, GroupProposal |
   wakes: {
     // The wrapper was accepted, and its handler has stored the notice that announces it.
     exn: () => true,
-    // What a proposal is read against: the key state of its group and members, and the group's registries.
+    // A recovery rotation that takes the proposed event out of the group's KEL makes the proposal open again.
     kel: () => true,
-    registry: () => true,
   },
+  key: ({ offer }) => offer.said ?? "any",
   read({ deps, offer }) {
     const status = offeredGroupProposal(deps, offer);
     return { status, isReached: status !== null };

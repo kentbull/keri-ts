@@ -799,6 +799,7 @@ export const GROUP_EVENT_WATCH: WatchRule<GroupEventWatch, GroupEventStatus> = {
     // The group's KEL accepted this event, or another one in its place.
     kel: (fact, { event }) => fact.pre === event.pre,
   },
+  key: ({ event }) => `${event.pre}:${event.sn}`,
   read({ counselor, event, want }) {
     const status = counselor.status(event);
     if (want === "complete") return { status, isReached: status.state !== "pending" };

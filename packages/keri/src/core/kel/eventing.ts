@@ -2953,13 +2953,16 @@ export class Kevery {
    *
    * The approval time starts here, not at the event's first arrival: an event that waited for signatures or witness
    * receipts first still gets the whole of it, and so does one sent again after it expired. KERIpy keeps the time of the
-   * first arrival.
+   * first arrival. The `delegationRequested` cue tells the host once per stay in the escrow.
    */
   private escrowDelegable(pre: string, said: string): void {
     const key = dgKey(pre, said);
     const added = this.db.delegables.add([pre], said);
     const accepted = this.db.fons.get(key) !== null;
-    if (added && !accepted) this.db.dtss.pin(key, this.nowDater());
+    if (!added || accepted) return;
+    this.db.dtss.pin(key, this.nowDater());
+    const serder = this.db.getEvtSerder(pre, said);
+    if (serder) this.cues.push({ kin: "delegationRequested", serder });
   }
 
   /**

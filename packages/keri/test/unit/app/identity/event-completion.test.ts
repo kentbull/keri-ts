@@ -46,6 +46,7 @@ function fakeDelegation() {
           phase: phases.get(key(pre, snh)) ?? null,
           proxyDependent: false,
           complete: completed.has(key(pre, snh)),
+          ended: false,
         };
       },
       complete: (pre, sn) => completed.has(key(pre, sn)),
@@ -75,6 +76,7 @@ Deno.test("beginDelegation returns at once and the status is read from the workf
     phase: "waitingDelegatorAnchor",
     proxyDependent: false,
     complete: false,
+    ended: false,
   });
 });
 
@@ -96,7 +98,7 @@ Deno.test("waitForDelegation only observes: it completes when the host advances 
   });
   assertEquals(result, {
     outcome: "settled",
-    status: { phase: null, proxyDependent: false, complete: true },
+    status: { phase: null, proxyDependent: false, complete: true, ended: false },
   });
   assertEquals(sink.changes, [{ kind: "delegation", id: "EDelegate:0" }], "beginning is a change; waiting is not");
 });
@@ -107,7 +109,7 @@ Deno.test("waitForDelegation returns a timed-out value instead of throwing", asy
   const result = await run(() => waitForDelegation(collaborator, delegatedHab, 0, { timeoutMs: 30 }));
   assertEquals(result, {
     outcome: "timed-out",
-    status: { phase: "waitingDelegatorAnchor", proxyDependent: false, complete: false },
+    status: { phase: "waitingDelegatorAnchor", proxyDependent: false, complete: false, ended: false },
     timeoutMs: 30,
   });
 });
@@ -274,7 +276,12 @@ Deno.test("eventStatus judges receipts against the witness set of that event, no
       assertEquals(eventStatus(source, controller.pre, 3), { state: "complete" });
 
       const workflow = {
-        workflowStatus: () => ({ phase: "waitingDelegatorAnchor" as const, proxyDependent: false, complete: false }),
+        workflowStatus: () => ({
+          phase: "waitingDelegatorAnchor" as const,
+          proxyDependent: false,
+          complete: false,
+          ended: false,
+        }),
         complete: () => false,
       };
       assertEquals(eventStatus({ db: source.db, anchorer: workflow }, controller.pre, 1), {

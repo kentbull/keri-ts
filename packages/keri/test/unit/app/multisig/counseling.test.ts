@@ -228,7 +228,7 @@ class FakeAnchorer {
     return this.done.has(`${pre}:${sn}`);
   }
   workflowStatus(pre: string, snh: string) {
-    return { phase: null, proxyDependent: false, complete: this.complete(pre, parseInt(snh, 16)) };
+    return { phase: null, proxyDependent: false, complete: this.complete(pre, parseInt(snh, 16)), ended: false };
   }
 }
 
@@ -1219,6 +1219,7 @@ Deno.test("the real Anchorer, begun by the Counselor, completes and the Counselo
       phase: "waitingWitnessReceipts",
       proxyDependent: true,
       complete: false,
+      ended: false,
     });
     yield* anchorer.processAllOnce(); // request and event go to the delegator through the proxy
     assertEquals(sent.length, 2);

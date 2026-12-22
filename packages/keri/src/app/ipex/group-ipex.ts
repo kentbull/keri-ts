@@ -755,6 +755,7 @@ export const GROUP_IPEX_WATCH: WatchRule<GroupIpexWatch, GroupIpexStatus> = {
     // Without a live operation the message is done when it is accepted.
     exn: (fact, watch) => fact.said === watch.said,
   },
+  key: ({ said }) => said,
   read({ ops, said, want }) {
     const status = groupIpexStatus(ops, said);
     return { status, isReached: isGroupIpexAt(status, want) };
