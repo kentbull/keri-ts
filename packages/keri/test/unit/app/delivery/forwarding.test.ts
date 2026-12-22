@@ -37,7 +37,6 @@ import {
   updateMailboxRemoteCursor,
 } from "../../../../src/app/mailbox/mailboxing.ts";
 import { mailboxTopicForRoute } from "../../../../src/app/mailbox/topic-routing.ts";
-import type { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import {
   createAgentRuntime,
   settleRuntimeIngress,
@@ -56,12 +55,12 @@ import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import type { Mailboxer } from "../../../../src/db/mailbox/mailboxing.ts";
 
-/** Run the real queue worker for a finite send-only forwarding fixture. */
+/** Run the real queue worker until one message has its outcome. */
 function* deliverMessage(postman: Poster, hab: Hab, args: {
   recipient: string;
   message: Uint8Array;
   topic?: string;
-}, reactor?: Reactor): Operation<{ deliveries: string[] }> {
+}): Operation<{ deliveries: string[] }> {
   const worker = yield* spawn(() => postman.deliverDo());
   try {
     const evt = postman.send({
@@ -69,7 +68,6 @@ function* deliverMessage(postman: Poster, hab: Hab, args: {
       dest: args.recipient,
       msg: args.message,
       topic: args.topic ?? "",
-      replies: Boolean(reactor),
     }, new Deck());
     const outcome = yield* outcomeOf(postman, evt);
     if (outcome.kin === "failed") throw outcome.error;
@@ -830,24 +828,15 @@ Deno.test("Queued CESR falls back to a remote witness with introduce plus forwar
           assertEquals(nested.ked?.q, { s: "0", i: recipient.pre, src: sender.pre });
           const receiptKey = dgKey(sender.pre, sender.kever!.said);
           const receipt = remoteWitness.receipt(sender.kever!.serder);
-          let connections = 0;
           const tcpBodies: Uint8Array[][] = [];
-          const transmitReceived = Promise.withResolvers<void>();
           const tcp = createServer({ allowHalfOpen: true }, (socket) => {
-            const connection = ++connections;
             const chunks: Uint8Array[] = [];
             tcpBodies.push(chunks);
             socket.on("error", () => {});
             socket.on("data", (chunk) => chunks.push(new Uint8Array(chunk)));
-            // The third sender is transmit-only and closes without reading. A reply to it can
-            // reset the connection, and then this side never sees `end`.
-            const transmitOnly = connection === 3;
             // A real signed receipt travels independently of the prepared upload's framing.
-            if (!transmitOnly) socket.write(receipt);
-            socket.once("end", () => {
-              socket.end();
-              if (transmitOnly) transmitReceived.resolve();
-            });
+            socket.write(receipt);
+            socket.once("end", () => socket.end());
           });
           yield* call(() => new Promise<void>((resolve) => tcp.listen(0, "127.0.0.1", resolve)));
           try {
@@ -870,9 +859,13 @@ Deno.test("Queued CESR falls back to a remote witness with introduce plus forwar
               recipient: recipient.pre,
               message,
               topic: "/receipt",
-            }, runtime.reactor);
+            });
             assertEquals(sent.deliveries, [url]);
-            assertEquals(hby.db.rcts.get(receiptKey).length, 1, "explicit receiver persists the same-socket receipt");
+            assertEquals(
+              hby.db.rcts.get(receiptKey).length,
+              1,
+              "the Poster's receiver persists the same-socket receipt",
+            );
             assertEquals(concatBytes(...tcpBodies[0]).subarray(0, expectedIntro.length), expectedIntro);
             const uploaded = yield* call(() => parseBytes(concatBytes(...tcpBodies[0])));
             const forwarded = uploaded.at(-1)!.body;
@@ -891,9 +884,7 @@ Deno.test("Queued CESR falls back to a remote witness with introduce plus forwar
 
             hby.db.rcts.rem(receiptKey);
             yield* new TCPMessenger(url, runtime.clock).send(message);
-            assertEquals(hby.db.rcts.get(receiptKey).length, 0, "standalone target is intentionally transmit-only");
-            // Local transmission may complete before the remote application accepts the socket.
-            yield* call(() => transmitReceived.promise);
+            assertEquals(hby.db.rcts.get(receiptKey).length, 0, "a messenger without a receiver discards the receipt");
             assertEquals(concatBytes(...tcpBodies[2]), message);
           } finally {
             yield* call(() =>

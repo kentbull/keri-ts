@@ -1,6 +1,6 @@
 import { Cigar, concatBytes, parseBytes } from "cesr-ts";
 import { call, resource, run, spawn, suspend } from "effection";
-import { assertEquals, assertRejects, assertStrictEquals, assertThrows } from "jsr:@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals, assertStringIncludes, assertThrows } from "jsr:@std/assert";
 import { once } from "node:events";
 import { createConnection, createServer, type Socket } from "node:net";
 import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/identity/habbing.ts";
@@ -16,6 +16,7 @@ import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.t
 import { socketBytes } from "../../../../src/app/transport/socket-source.ts";
 import {
   openTcpConnection,
+  receivedTcpBytes,
   sendCesrTcp,
   sendCesrTcpSocket,
   streamCesrTcp,
@@ -91,7 +92,12 @@ Deno.test("witness delivery preserves authorization and retries the media type f
         const http = new NodeHttpClient(), clock = systemClock;
         const wire = concatBytes(...hby.db.clonePreIter(controller.pre));
         // One request completes before the next complete event is sent.
-        yield* sendWitnessMessage(controller, witness.pre, wire, http, clock, null, "Bearer fixture");
+        yield* sendWitnessMessage(controller, witness.pre, wire, {
+          http,
+          clock,
+          protocol: null,
+          auth: "Bearer fixture",
+        });
         assertEquals(requests.length, 4);
         assertEquals(requests.map((request) => request.authorization), Array(4).fill("Bearer fixture"));
         assertEquals(requests.map((request) => request.destination), Array(4).fill(witness.pre));
@@ -144,14 +150,7 @@ Deno.test("TCP witness sender owns its socket through cancellation and permits a
         const runtime = yield* createAgentRuntime(hby, http, clock);
         const wire = concatBytes(...hby.db.clonePreIter(controller.pre));
         const task = run(function*() {
-          yield* sendWitnessMessage(
-            controller,
-            witness.pre,
-            wire,
-            runtime.http,
-            runtime.clock,
-            runtime.protocol,
-          );
+          yield* sendWitnessMessage(controller, witness.pre, wire, runtime);
           continued = true;
         });
         try {
@@ -161,14 +160,7 @@ Deno.test("TCP witness sender owns its socket through cancellation and permits a
         }
         assertEquals(continued, false);
         finish = true;
-        yield* sendWitnessMessage(
-          controller,
-          witness.pre,
-          wire,
-          runtime.http,
-          runtime.clock,
-          runtime.protocol,
-        );
+        yield* sendWitnessMessage(controller, witness.pre, wire, runtime);
         assertEquals(connections, 2);
       } finally {
         yield* hby.close(true);
@@ -189,8 +181,8 @@ Deno.test("TCP-only witness submission requires a verified persisted receipt, no
     sockets.add(socket);
     socket.on("error", () => {});
     socket.once("close", () => sockets.delete(socket));
-    socket.resume();
-    socket.once("end", () => socket.end(reply));
+    // A witness answers while the sender's output is still open.
+    socket.once("data", () => socket.end(reply));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `tcp://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -218,20 +210,21 @@ Deno.test("TCP-only witness submission requires a verified persisted receipt, no
         assertEquals(connections, 0, "explicit endpoint receipting retains its HTTP-only contract");
         const { serder, message } = acceptedEventReplayMessage(hby, controller.pre, 0);
         const key = [controller.pre, serder.said!] as const;
-        yield* sendWitnessMessage(
-          controller,
-          witness.pre,
-          message,
-          runtime.http,
-          runtime.clock,
-          runtime.protocol,
-        );
+        yield* sendWitnessMessage(controller, witness.pre, message, runtime);
         assertEquals(hby.db.wigs.get(key).length, 0, "generic drain makes no receipt success claim");
-        yield* call(() => assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "did not receipt"));
+        yield* call(() =>
+          assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "before the expected receipt")
+        );
         const outsider = hby.makeHab("outsider", undefined, { transferable: false });
         reply = outsider.receipt(serder);
-        yield* call(() => assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "did not receipt"));
+        yield* call(() =>
+          assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "before the expected receipt")
+        );
         assertEquals(hby.db.wigs.get(key).length, 0, "an unrelated valid signer is not an authorized witness");
+        const forged = new Cigar({ qb64: outsider.sign(serder.raw, false)[0]!.qb64 }, witness.kever!.verfers[0]);
+        reply = messagize(receiptEvent(controller.pre, 0, serder.said!), { cigars: [forged], pipelined: true });
+        yield* call(() => assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "did not receipt"));
+        assertEquals(hby.db.wigs.get(key).length, 0, "a whole receipt ends the wait; only a verified one counts");
         reply = witness.receipt(serder);
         // Hab.receipt records its own signature: remove that fixture effect before network intake.
         hby.db.wigs.rem(key);
@@ -720,7 +713,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       },
       { enableMailboxStore: true },
     );
-    let mode = "drain", expectedSn = 0, received = 0, opened = 0, replies = 0;
+    let mode = "drain", expectedSn = 0, received = 0, opened = 0;
     let peerEOF = Promise.withResolvers<void>();
     const peers = new Set<Socket>();
     const server = createServer({ allowHalfOpen: true }, (socket) => {
@@ -730,13 +723,8 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       socket.once("end", () => peerEOF.resolve());
       const proof = acceptedEventReplayMessage(producing, sender.pre, expectedSn).message;
       if (mode === "deadline") {
-        // Replies for longer than the deadline, then silence without closing.
+        // Replies without closing.
         socket.write(proof);
-        const activity = setInterval(() => {
-          socket.write(proof);
-          if (++replies === 10) clearInterval(activity);
-        }, 10);
-        socket.once("close", () => clearInterval(activity));
       } else socket.end(proof);
       socket.once("close", () => peers.delete(socket));
     });
@@ -754,7 +742,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
             run(() =>
               new TCPMessenger(url, options.clock, runtime.protocol).sendSource(async function*() {
                 opened++;
-              }, { ...options, replies: true, signal: preAborted.signal })
+              }, { ...options, signal: preAborted.signal })
             )
           )
         ),
@@ -802,10 +790,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
           return null;
         };
         const task = run(function*() {
-          yield* new TCPMessenger(url, options.clock, runtime.protocol).sendSource(source, {
-            ...options,
-            replies: true,
-          });
+          yield* new TCPMessenger(url, options.clock, runtime.protocol).sendSource(source, options);
           continued = true;
         });
         // Bound every deliberately blocked peer/source fixture without keeping a timer after it resolves.
@@ -838,8 +823,8 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
             if (mode === "txFault" || mode === "rxFault") {
               assertStrictEquals(yield* call(() => assertRejects(() => Promise.resolve(task))), fault);
             } else if (mode === "deadline") {
-              yield* call(() => assertRejects(() => Promise.resolve(task), Error, "drain deadline exceeded"));
-              assertEquals(replies, 10, "a peer that keeps replying is waited for; one that stops is not");
+              const failure = yield* call(() => assertRejects(() => Promise.resolve(task), TransportError));
+              assertStringIncludes(failure.message, "did not end its output");
             } else {
               yield* call(() => Promise.resolve(task));
               assertEquals(continued, true);
@@ -948,10 +933,9 @@ Deno.test("TCP streamed output stops pulling under socket pressure and joins sou
 
 Deno.test("TCP output freezes its drain deadline and preserves source and cleanup failures", async () => {
   const sockets = new Set<Socket>();
-  let received = 0, finish = false;
+  let received = 0, endsAtOnce = true;
   const receivedBytes: number[] = [];
   let receivedEnough: (() => void) | undefined;
-  const peerEOF = Promise.withResolvers<void>();
   const waitForReceived = (total: number) =>
     new Promise<void>((resolve) => {
       receivedEnough = () => {
@@ -968,10 +952,8 @@ Deno.test("TCP output freezes its drain deadline and preserves source and cleanu
       receivedBytes.push(...bytes);
       receivedEnough?.();
     });
-    socket.once("end", () => {
-      if (finish) socket.end(Uint8Array.of(11, 12));
-      else peerEOF.resolve();
-    });
+    // A peer that ended its output is not waited for before this side ends its own.
+    if (endsAtOnce) socket.end(Uint8Array.of(11, 12));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const url = `tcp://127.0.0.1:${(server.address() as { port: number }).port}`;
@@ -988,13 +970,9 @@ Deno.test("TCP output freezes its drain deadline and preserves source and cleanu
         { drainTimeoutMs: 10 },
       )
     );
-    await peerEOF.promise;
+    await waitForReceived(2);
     assertEquals(receivedBytes, [1, 2], "active production outlives the later drain deadline");
-    assertEquals(
-      [...sockets].some((socket) => !socket.writableEnded),
-      true,
-      "peer EOF is not transmit-only completion",
-    );
+    endsAtOnce = false;
     let eofCleanup = false;
     await assertRejects(
       () =>
@@ -1126,7 +1104,7 @@ Deno.test("TCP output freezes its drain deadline and preserves source and cleanu
         await task.halt().catch(() => {});
       }
     }
-    finish = true;
+    endsAtOnce = true;
     await run(() => sendCesrTcp(url, Uint8Array.of(3, 4), clock));
     await waitForReceived(4);
     assertEquals(receivedBytes, [1, 2, 3, 4]);
@@ -1187,7 +1165,7 @@ Deno.test("TCP application composes raw duplex siblings over a real borrowed con
       const read = yield* spawn(() =>
         abortable(async (signal) => {
           try {
-            for await (const bytes of socketBytes(connection.socket, { signal, maxChunkBytes: 4 })) {
+            for await (const bytes of receivedTcpBytes(connection, clock, signal)) {
               incoming.push(...bytes);
             }
           } finally {

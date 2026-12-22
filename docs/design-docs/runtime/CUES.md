@@ -144,8 +144,7 @@ Unexpected construction, storage, parser or cleanup exceptions publish/report an
 outcome before propagating. Transport owners classify native failures; arbitrary
 thrown errors must not become peer refusals. Earlier refusals and successful URLs
 remain in the outcome if a later unexpected error propagates. HTTP requires body
-EOF; transmit-only TCP requires local drain and joined cleanup, while duplex also
-processes receive EOF. Close joins active I/O before releasing process-local work.
+EOF; TCP requires the orderly end of a connection that was read throughout. Close joins active I/O before releasing process-local work.
 
 ### Request answers
 

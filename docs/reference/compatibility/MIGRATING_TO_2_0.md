@@ -109,7 +109,7 @@ helpers are removed, as are `ExchangeSendResult`, `RawCesrSendResult`,
 its addressing field is `dest`, not `recipient`.
 
 `HTTPMessenger(url, http, { destination, headers })` sends ordinary messages.
-`TCPMessenger(url, clock, protocol?)` needs protocol only for duplex replies.
+`TCPMessenger(url, clock, protocol?)` processes TCP answers with `protocol` and discards them without it.
 Use `messengerFrom` for ordinary delivery, or `streamMessengerFrom` for a prepared
 finite stream. Ordinary `sendSource` sends constituent messages; HTTP stream
 `send()` sends one opaque PUT. The peer must support that PUT contract.

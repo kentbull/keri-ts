@@ -559,8 +559,7 @@ independent iterator ownership through response consumption and cancellation.
 `openTcpConnection` lends an actual paused socket, close completion and connection
 signal. It starts no parser or receive callback. Lower byte transport has no
 AgentRuntime/Reactor dependency. `TCPMessenger` composes native RX/TX
-siblings and owns parsing/dispatch at the application layer. Standalone sends
-remain transmit-only; explicit reply mode enables same-socket conversations.
+siblings and owns parsing/dispatch at the application layer.
 Endpoint URL selection prefers HTTPS, then HTTP, then TCP; refusal does not retry
 another scheme. Ordinary Poster traverses controller, agent and mailbox roles,
 using a witness only when none of those roles exists.
@@ -574,13 +573,55 @@ acquisition and after EOF. Native buffering is not an RSS or whole-message bound
 Each write callback and required native drain completes before the next source
 pull. Output checks cancellation after pull before writing or treating done as
 EOF. Directional failure stops its sibling and joins cleanup. Receive EOF leaves
-TX alive. Transmit-only output completes at the local end callback and then joins
-connection cleanup; it does not require peer EOF or remote protocol acceptance.
-Later receive reset cannot downgrade completed local output. Duplex conversations
-still process receive EOF and preserve accepted replies before later TX failure.
-The existing absolute deadline covers local end and, for duplex only, peer close;
-activity does not extend it. Native socket/connect/write errors retain their causes
-in TransportError. Source and distinct cleanup errors must not become peer failures.
+TX alive. Native socket/connect/write errors retain their causes in TransportError.
+Source and distinct cleanup errors must not become peer failures; an answer that is
+not CESR is one.
+
+### How a TCP send ends
+
+A TCP connection is always two-way. If this side does not read what the peer answers,
+closing the socket makes the operating system reset it, and bytes still on their way
+are lost. So every send reads: answers go to the protocol processor, and without one
+they are discarded. `sendCesrTcpSocket` then ends each connection the same way:
+
+1. Write everything.
+2. Keep output open until the peer has sent nothing for 1 s (`TCP_QUIET_LIMIT_MS`) or
+   has ended its own output. With `receiptOf` silence ends nothing: output ends as soon
+   as that receipt has arrived whole.
+3. End output, and wait for the peer to end its own.
+
+Steps 2 and 3 each last at most 30 s in total, whatever arrives meanwhile.
+
+| End of the connection                                              | Result of the send          |
+| ------------------------------------------------------------------ | --------------------------- |
+| The peer ends its output after ours, or before                     | complete                    |
+| The peer keeps answering for 30 s, and no receipt is expected      | output ends; step 3 decides |
+| The peer does not end its output within 30 s of ours               | `TransportError`            |
+| The expected receipt has not arrived in 30 s, or at the peer's end | `TransportError`            |
+| A reset or another connection error                                | `TransportError`            |
+| The same, after the expected receipt was processed                 | complete                    |
+
+Complete means that the bytes were handed over and the connection ended. It never means
+that the peer accepted them; callers read accepted state for that. However the
+connection ended, answers that arrived whole are processed: a KERIpy witness never
+sends a receipt twice.
+
+Output does not end right after the last byte because a KERIpy witness on hio 0.7
+discards input it has not parsed, and receipts it has not sent, when it sees our end.
+Every KERIpy host ends its output after ours, so one that does not has failed.
+
+The signature group of a KERIpy receipt is counted. What the bytes do not say is whether
+another group follows it, so the parser delivers the last receipt of an answer only when
+the peer ends its output, which it does after ours. `ReceiptWatch` therefore reads the
+received bytes as if they ended there, only to learn that the expected witness's
+signature on the expected event has arrived whole. It dispatches and verifies nothing;
+the parser processes the receipt, with any further group, once the peer ended.
+
+When a stream holds several events, the receipt to expect is the one that comes last.
+`Receiptor` sends an added witness the whole KEL and expects the receipt of the last
+event that names it, also when an older event was asked for. Ending at the older one
+would lose the later receipts for good, because KERIpy does not receipt a duplicate.
+`interop-witness-tcp.test.ts` proves this against real witnesses.
 
 Tufa's witnessTcpListener/processWitnessSocket functions provide the listener and
 per-connection responsibilities corresponding to KERIpy Directant/Reactant. There
@@ -598,8 +639,8 @@ peer failure. Shutdown stops acceptance, joins
 reads/dispatch/output and socket/listener close, then releases stores.
 
 TCP sends return normal operation completion without byte/frame counters or result
-variants. Send-only completion joins local output and owned connection cleanup;
-reply mode also joins processed receive EOF. TCPMessenger.receiptDo composes the
+variants. Completion joins the connection's orderly end, the processing of what the
+peer answered before it, and owned cleanup. TCPMessenger.receiptDo composes the
 concurrent send/receive work corresponding to KERIpy receiptDo/msgDo. Verified
 persisted receipts and protocol decisions establish acceptance; local drain or
 HTTP status cannot substitute for them.
@@ -755,8 +796,8 @@ their finite input context borrows shared accepted state. Commands own delivery-
 
 TCPMessenger owns each TCP attempt, including concurrent receive parsing and its
 own Kevery when receive capability is supplied. Its constructor binds the URL and
-clock; an optional protocol receiver is needed only for duplex work. `send` adapts
-finite bytes to `sendSource` over the existing socket owner, without another queue. Explicit `replies` selects processed receive EOF. Socket/drain/cleanup facts
+clock; an optional protocol receiver takes what the peer answers. `send` adapts
+finite bytes to `sendSource` over the existing socket owner, without another queue. Socket/drain/cleanup facts
 remain in the lower TCP owner. The old conversation and prepared-target application
 wrappers are removed; WitnessInquisitor and Poster retain separate queue policies.
 

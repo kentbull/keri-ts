@@ -62,7 +62,7 @@ export function* publishPendingTel(
     const message = publication.reger.cloneTvt(target.pre, diger);
     let delivered = true;
     for (const witness of target.witnesses) {
-      const delivery = yield* deliverWitnessMessage(hab, witness, message, http, clock, null);
+      const delivery = yield* deliverWitnessMessage(hab, witness, message, { http, clock, protocol: null });
       if (delivery.kind === "unreachable") {
         delivered = false;
         retryLater(retries, key, clock.now(), delivery.error);

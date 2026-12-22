@@ -12,7 +12,7 @@
  * - proxy communication is a selected local habitat, not an implicit runtime
  *   side effect
  */
-import { Diger, type SerderKERI } from "cesr-ts";
+import { concatBytes, Diger, type SerderKERI } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
 import type { QueryRequest } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
@@ -35,7 +35,7 @@ import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { type ChangeSink, waitOnClock } from "../runtime/workflow-contract.ts";
 import type { HttpClient } from "../transport/http-client.ts";
-import { deliverWitnessMessage, type WitnessDelivery } from "../witness/receipt-client.ts";
+import { deliverWitnessMessage, type WitnessDelivery, type WitnessDeliveryOptions } from "../witness/receipt-client.ts";
 import { eventPayloadMessage, eventReplayMessage, type Hab, type Habery } from "./habbing.ts";
 
 export const DELEGATE_REQUEST_ROUTE = "/delegate/request";
@@ -521,7 +521,7 @@ export class Anchorer {
   readonly http: HttpClient;
   /** Borrowed clock for this owner's actual network deadlines. */
   readonly clock: RuntimeClock;
-  /** Borrowed receive processing for witness sends; absent explicitly permits transmit-only delivery. */
+  /** Borrowed processor of what TCP witnesses answer; null reads and discards it. */
   readonly protocol: ProtocolProcessor | null;
   /** Process-local proxy selection per delegated event; cleared when the workflow ends. */
   readonly communicationHabPins = new Map<string, string>();
@@ -1192,19 +1192,12 @@ export class Anchorer {
     // matches the witness-visible material KERIpy sends for delegated approval.
     // A replay that was sent already means that the chain was.
     const approvedEvent = eventReplayMessage(this.hby, kever.serder);
+    const options: WitnessDeliveryOptions = { http: this.http, clock: this.clock, protocol: this.protocol };
     if (!kever.delpre || this.needsSending(serder, "replay")) {
-      for (const msg of this.hby.db.cloneDelegation(kever)) {
-        for (const witness of kever.wits) {
-          const delivery = yield* deliverWitnessMessage(
-            transportHab,
-            witness,
-            msg,
-            this.http,
-            this.clock,
-            this.protocol,
-          );
-          if (delivery.kind === "unreachable") return delivery;
-        }
+      const chain = concatBytes(...this.hby.db.cloneDelegation(kever));
+      for (const witness of kever.wits) {
+        const delivery = yield* deliverWitnessMessage(transportHab, witness, chain, options);
+        if (delivery.kind === "unreachable") return delivery;
       }
       if (kever.delpre) {
         this.postman.send({
@@ -1228,14 +1221,7 @@ export class Anchorer {
       this.delivered.add(key);
     }
     for (const witness of kever.wits) {
-      const delivery = yield* deliverWitnessMessage(
-        transportHab,
-        witness,
-        approvedEvent,
-        this.http,
-        this.clock,
-        this.protocol,
-      );
+      const delivery = yield* deliverWitnessMessage(transportHab, witness, approvedEvent, options);
       if (delivery.kind === "unreachable") return delivery;
     }
     return { kind: "delivered" };

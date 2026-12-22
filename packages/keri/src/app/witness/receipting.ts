@@ -20,6 +20,7 @@ import { acceptedEventReplayMessage, type Hab, type Habery } from "../identity/h
 import { type ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { chunkBytes } from "../transport/byte-source.ts";
+import type { ExpectedReceipt } from "../transport/expected-receipt.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { processMessages } from "../transport/message-source.ts";
 import { TransportError } from "../transport/transport-error.ts";
@@ -29,6 +30,7 @@ import {
   pollWitnessReceipt,
   postWitnessReceiptEndpoint,
   type WitnessDelivery,
+  type WitnessDeliveryOptions,
   witnessHttpUrl,
   type WitnessReceiptEndpointResponse,
   witnessTcpUrl,
@@ -175,12 +177,6 @@ export class Receiptor {
       return { kind: "receipted", result: { witnesses: [], statuses: {} } };
     }
 
-    if (serder.ilk === Ilks.rot || serder.ilk === Ilks.drt) {
-      for (const witness of serder.adds) {
-        const caughtUp = yield* this.replayHistory(hab, witness);
-        if (caughtUp.kind === "unreachable") return incomplete(witness, caughtUp.error);
-      }
-    }
     const receiptGroups = new Map<string, readonly Siger[]>();
     const statuses: Record<string, number> = {};
     const said = serder.said;
@@ -189,32 +185,31 @@ export class Receiptor {
         "Local event must expose a SAID before witness receipting.",
       );
     }
+    if (serder.ilk === Ilks.rot || serder.ilk === Ilks.drt) {
+      for (const witness of serder.adds) {
+        const caughtUp = yield* this.replayHistory(hab, witness);
+        if (caughtUp.kind === "unreachable") return incomplete(witness, caughtUp.error);
+      }
+    }
 
     for (const witness of witnesses) {
       if (kever.delegated) {
-        for (const dmsg of this.hby.db.cloneDelegation(kever, this.gvrsn)) {
+        const delivery = yield* this.deliverStream(hab, witness, this.hby.db.cloneDelegation(kever, this.gvrsn));
+        if (delivery.kind === "unreachable") return incomplete(witness, delivery.error);
+      }
+
+      const index = witnesses.indexOf(witness);
+      if (allowTcp && !witnessHttpUrl(hab, witness) && witnessTcpUrl(hab, witness)) {
+        // A KERIpy witness receipts an event once: when the history sent above held it, no other receipt follows.
+        if (this.wigersOf(pre, said, index).length === 0) {
           const delivery = yield* deliverWitnessMessage(
             hab,
             witness,
-            this.selected(dmsg),
-            this.http,
-            this.clock,
-            this.protocol,
+            this.selected(message),
+            this.deliveryOptions({ said, witness, index }),
           );
           if (delivery.kind === "unreachable") return incomplete(witness, delivery.error);
         }
-      }
-
-      if (allowTcp && !witnessHttpUrl(hab, witness) && witnessTcpUrl(hab, witness)) {
-        const delivery = yield* deliverWitnessMessage(
-          hab,
-          witness,
-          this.selected(message),
-          this.http,
-          this.clock,
-          this.protocol,
-        );
-        if (delivery.kind === "unreachable") return incomplete(witness, delivery.error);
         statuses[witness] = 200;
       } else {
         // A single receipt attempt owns its response until parsing and collection finish.
@@ -261,8 +256,7 @@ export class Receiptor {
         yield* this.protocol.processEscrowsOnce();
       }
       // HTTP status and socket drain are transport facts; only accepted witness proof counts.
-      const index = witnesses.indexOf(witness);
-      const wigers = this.hby.db.wigs.get(dgKey(pre, said)).filter((siger) => siger.index === index);
+      const wigers = this.wigersOf(pre, said, index);
       if (wigers.length === 0) {
         return incomplete(
           witness,
@@ -309,9 +303,7 @@ export class Receiptor {
         hab,
         witness,
         concatBytes(...parts),
-        this.http,
-        this.clock,
-        this.protocol,
+        this.deliveryOptions(),
       );
       if (delivery.kind === "unreachable") return incomplete(witness, delivery.error);
     }
@@ -379,7 +371,10 @@ export class Receiptor {
     if (delivery.kind === "unreachable") throw delivery.error;
   }
 
-  /** Replay a delegated inception's delegation chain and the KEL to one witness, stopping at the first failure. */
+  /**
+   * Replay a delegated inception's delegation chain and the KEL to one witness, stopping at the first failure.
+   * A TCP witness receipts each event that names it while the stream is sent, so the last such receipt is expected.
+   */
   private *replayHistory(hab: Hab, witness: string): Operation<WitnessDelivery> {
     const kever = hab.kever;
     const db = this.hby.db;
@@ -389,18 +384,47 @@ export class Receiptor {
       if (kever?.delegated) yield* db.cloneDelegation(kever, gvrsn);
       yield* db.clonePreIter(pre, 0, gvrsn);
     })();
-    for (const msg of messages) {
-      const delivery = yield* deliverWitnessMessage(
-        hab,
-        witness,
-        this.selected(msg),
-        this.http,
-        this.clock,
-        this.protocol,
-      );
-      if (delivery.kind === "unreachable") return delivery;
+    return yield* this.deliverStream(hab, witness, messages, this.lastReceiptOwed(pre, witness));
+  }
+
+  /** Send `messages` to one witness as one stream: one TCP connection, or one HTTP request for each message. */
+  private *deliverStream(
+    hab: Hab,
+    witness: string,
+    messages: Iterable<Uint8Array>,
+    receiptOf?: ExpectedReceipt,
+  ): Operation<WitnessDelivery> {
+    const stream = concatBytes(...Array.from(messages, (message) => this.selected(message)));
+    return yield* deliverWitnessMessage(hab, witness, stream, this.deliveryOptions(receiptOf));
+  }
+
+  /** This owner's transport services for one witness delivery, with the receipt that must answer it. */
+  private deliveryOptions(receiptOf?: ExpectedReceipt): WitnessDeliveryOptions {
+    return { http: this.http, clock: this.clock, protocol: this.protocol, receiptOf };
+  }
+
+  /**
+   * The receipt that ends `witness`'s answer to the whole KEL of `pre`: the one of the last event that names it.
+   *
+   * Output may not end before it: a KERIpy witness on hio 0.7 then drops the receipts it has not sent, and no KERIpy
+   * witness receipts an event a second time. Undefined when that receipt is already held, so none is expected.
+   */
+  private lastReceiptOwed(pre: string, witness: string): ExpectedReceipt | undefined {
+    const { db } = this.hby;
+    for (let sn = db.getKever(pre)!.sn; sn >= 0; sn--) {
+      const said = db.kels.getLast(pre, sn)!;
+      const index = db.acceptedEventWitnesses(db.getEvtSerder(pre, said)!)!.indexOf(witness);
+      const namesWitness = index >= 0;
+      if (!namesWitness) continue;
+      const isReceipted = this.wigersOf(pre, said, index).length > 0;
+      return isReceipted ? undefined : { said, witness, index };
     }
-    return { kind: "delivered" };
+    return undefined;
+  }
+
+  /** The verified signatures held from the witness at `index` for one event. */
+  private wigersOf(pre: string, said: string, index: number): Siger[] {
+    return this.hby.db.wigs.get(dgKey(pre, said)).filter((siger) => siger.index === index);
   }
   /** Complete streams select their framing before the body; detached receipt headers retain their existing enclosure. */
   private selected(message: Uint8Array): Uint8Array {

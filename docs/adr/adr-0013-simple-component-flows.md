@@ -160,9 +160,10 @@ propagate. Outcomes do not determine pending work. There is no
 cursor, automatic retry, exact final-packet cache or cross-batch fairness mechanism.
 Deferred capabilities require the evidence in the
 [reliability roadmap](../plans/runtime/cue-reliability-roadmap.md).
-Transport boundaries distinguish local transmission from processed duplex receive
-and remote acceptance. Ordinary HTTP sends require body EOF; TCP transmit-only
-sends join local drain/cleanup without waiting for arbitrary peer EOF. Concrete
+Transport boundaries distinguish local transmission from processed answers
+and remote acceptance. Ordinary HTTP sends require body EOF; TCP sends always read the
+peer and require an [orderly end](../design-docs/runtime/INGRESS_AND_EGRESS.md#how-a-tcp-send-ends)
+of the connection, within a time limit. Concrete
 network failures retain causes; source/parser/storage/cleanup failures propagate.
 These checks do not replace broader release qualification.
 

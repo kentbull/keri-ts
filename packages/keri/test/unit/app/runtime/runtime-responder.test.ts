@@ -52,7 +52,6 @@ Deno.test("app/runtime-responder - receipt, witness, reply, and replay cues forw
           dest: recipient.pre,
           topic,
           msg: Uint8Array.of(index + 1),
-          replies: true,
         })),
       );
     } finally {

@@ -185,10 +185,10 @@ Ensure stream construction really admits its payload: this is the regression
 that the pinned main and 1.3 Python factories miss. Do not add another queue just
 to reproduce Python's queue admission mechanism.
 
-Transmit-only completion remains local output drain followed by owned cleanup.
-Do not wait for arbitrary remote EOF. Existing query/receipt duplex operations
-retain concurrent RX/TX, their input-owned parser/Kevery, and the actual deadline
-and acceptance predicates. Do not replace verified witness receipts with “sent.”
+Every TCP send reads the peer and ends the connection in order, as the
+[runtime contract](../../design-docs/runtime/INGRESS_AND_EGRESS.md#how-a-tcp-send-ends)
+says. Query and receipt operations retain their input-owned parser/Kevery and
+acceptance predicates. Do not replace verified witness receipts with “sent.”
 
 ### Response and lifetime ownership
 

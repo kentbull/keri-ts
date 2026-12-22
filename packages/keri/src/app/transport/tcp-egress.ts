@@ -1,13 +1,25 @@
-/** Concrete TCP connections and pull-driven writers; applications compose receive work. */
+/** Concrete TCP connections and pull-driven writers. A connection is always read while it is written. */
 import { type CesrFrame, framePayload } from "cesr-ts";
 import { createConnection, type Socket } from "node:net";
-import { call, type Operation, resource } from "npm:effection@^3.6.0";
+import { call, type Operation, race, resource, spawn } from "npm:effection@^3.6.0";
+import { Deck } from "../../core/deck.ts";
 import { ValidationError } from "../../core/errors.ts";
-import { abortable, rethrowCleanupFailure } from "../runtime/abortable.ts";
+import { abortable, rethrowCleanupFailure, throwOnAbort } from "../runtime/abortable.ts";
+import { packetOrDue, waitUntil } from "../runtime/doing.ts";
 import { type RuntimeClock, type RuntimeTimer } from "../runtime/runtime-clock.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS } from "./attempt.ts";
 import { chunkBytes } from "./byte-source.ts";
+import { socketBytes } from "./socket-source.ts";
 import { TransportError } from "./transport-error.ts";
+
+/**
+ * How long the peer must have sent nothing before output ends, when no receipt is expected.
+ *
+ * KERIpy witnesses on hio 0.7 discard input they have not parsed when they see the end of our output, so it may not
+ * follow the last byte at once. Nothing confirms that they parsed it; this is the time they are given. It equals the
+ * idle time hio defines for its own TCP server (`Server.Tymeout`).
+ */
+export const TCP_QUIET_LIMIT_MS = 1_000;
 
 /** Actual connection/write choices, without a parser or receive callback. */
 export interface TcpSendOptions {
@@ -18,8 +30,8 @@ export interface TcpSendOptions {
   /** How long the peer may read nothing of one chunk; default 30 seconds. Each chunk starts the time again. */
   stallTimeoutMs?: number;
   /**
-   * How long local output may take to drain after its EOF; default 30 seconds. For duplex it also limits the wait for
-   * the peer to close, and there each received chunk starts the time again.
+   * How long the whole wait for the peer's answer may take, and then the whole wait for its end; default 30 seconds
+   * each, whatever arrives meanwhile. It also limits the cleanup of the source after its last chunk.
    */
   drainTimeoutMs?: number;
   /**
@@ -31,10 +43,30 @@ export interface TcpSendOptions {
 /** Producer observes abort and joins cleanup on return. */
 export type TcpSourceFactory = (signal: AbortSignal) => AsyncIterable<Uint8Array> | Promise<AsyncIterable<Uint8Array>>;
 
+/** What the reader of a connection tells its writer. */
+export type TcpReadPacket =
+  /** It waits for the peer again after it worked on a chunk. */
+  | { kind: "progress" }
+  /** The expected receipt arrived whole. It is processed at the latest when the peer ends its output. */
+  | { kind: "receipt" }
+  /** The peer ended its output. */
+  | { kind: "eof" };
+
+/** What the reader of a connection does now. */
+export interface TcpReading {
+  /** It waits for the peer, or works on what it took. */
+  state: "waiting" | "working";
+  /** Epoch milliseconds, on the runtime clock, since when. */
+  since: number;
+}
+
+/** Why the writer stopped waiting for the peer: a packet of the reader, silence, or the end of the whole wait. */
+type AnswerEnd = "receipt" | "eof" | "quiet" | "limit";
+
 /** A borrowed real connection. Its owner joins close after application children stop. */
 export interface TcpConnection {
   /**
-   * Paused binary socket with allowHalfOpen; borrower supplies any receive processing.
+   * Paused binary socket with allowHalfOpen; the borrower must read it, through {@link receivedTcpBytes}.
    */
   readonly socket: Socket;
   /**
@@ -45,8 +77,10 @@ export interface TcpConnection {
    * Combined caller/connection cancellation, including the originating connection failure.
    */
   readonly signal: AbortSignal;
-  /** When the borrower last took a chunk from the peer (epoch ms); null before the first. */
-  receivedAt: number | null;
+  /** Kept by {@link receivedTcpBytes}; the writer ends its output by it. */
+  reading: TcpReading;
+  /** The reader's packets to the writer. */
+  readonly reads: Deck<TcpReadPacket>;
   /**
    * Stop both directions immediately, retaining the originating failure.
    *
@@ -109,14 +143,14 @@ export function openTcpConnection(
     };
     /** Detect premature directional closure even when no parser currently holds the readable side. */
     const disconnected = () => {
-      if (!socket.writableFinished) close(new TransportError(`TCP ${url} closed before output completed`));
-      else if (!socket.readableEnded) close(new TransportError(`TCP ${url} closed before receive EOF`));
+      if (!socket.writableFinished) close(new TcpConnectionLostError(`TCP ${url} closed before output completed`));
+      else if (!socket.readableEnded) close(new TcpConnectionLostError(`TCP ${url} closed before receive EOF`));
     };
     /**
      * Classify a native socket error at its actual connection boundary.
      * @param cause Native socket failure retained as the TransportError cause.
      */
-    const failed = (cause: Error) => close(new TransportError(`TCP connection to ${url} failed`, { cause }));
+    const failed = (cause: Error) => close(new TcpConnectionLostError(`TCP connection to ${url} failed`, { cause }));
     socket.on("error", failed);
     socket.on("close", disconnected);
     signal.addEventListener("abort", destroy, { once: true });
@@ -131,7 +165,8 @@ export function openTcpConnection(
           timer = undefined;
         }
       }, signal);
-      yield* provide({ socket, closed, signal, receivedAt: null, close });
+      const reading: TcpReading = { state: "waiting", since: clock.now() };
+      yield* provide({ socket, closed, signal, reading, reads: new Deck<TcpReadPacket>(), close });
     } finally {
       close();
       yield* call(() => closed);
@@ -149,7 +184,7 @@ export function openTcpConnection(
  * @param bytes Resident signed wire bytes; chunking copies each outgoing segment.
  * @param clock Borrowed clock for connection/drain deadlines and scheduler yields; durations are milliseconds.
  * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines.
- * @returns Local output completion after owned socket cleanup joins; no receive-EOF or protocol-acceptance guarantee.
+ * @returns Completion once the bytes were handed over and the connection ended in order; never proof of acceptance.
  * @throws Source/serialization, transport, cancellation and cleanup errors propagate.
  */
 export function sendCesrTcp(
@@ -163,13 +198,14 @@ export function sendCesrTcp(
 }
 
 /**
- * Transmit-only flow completes local drain, then its connection owner joins close without awaiting peer EOF.
+ * Send a source on a connection of its own, reading and discarding whatever the peer answers.
+ * {@link sendCesrTcpSocket} says when the send ends and when it fails.
  *
  * @param url TCP endpoint with an explicit port in the range 1–65535.
  * @param source Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
  * @param clock Borrowed clock for connection/drain deadlines and scheduler yields; durations are milliseconds.
  * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines.
- * @returns Local output completion after owned socket cleanup joins; no receive-EOF or protocol-acceptance guarantee.
+ * @returns Completion once the bytes were handed over and the connection ended in order; never proof of acceptance.
  * @throws Source/serialization, transport, cancellation and cleanup errors propagate.
  */
 export function streamCesrTcp(
@@ -180,9 +216,43 @@ export function streamCesrTcp(
 ): Operation<void> {
   return call(function*() {
     const connection = yield* openTcpConnection(url, clock, options);
-    connection.socket.resume();
-    return yield* finishTcpOutput(connection, source, clock, options, false);
+    yield* spawn(() => discardReceived(connection, clock));
+    yield* sendCesrTcpSocket(connection, source, clock, options);
   });
+}
+
+/**
+ * The bytes the peer sends, read for the writer's benefit too: it learns whether the peer is quiet and when it ended.
+ *
+ * @param connection Borrowed connection with no other reader.
+ * @param clock The clock the writer measures the peer's silence on.
+ * @param signal Reader cancellation; abort destroys the socket and joins its close.
+ */
+export async function* receivedTcpBytes(
+  connection: TcpConnection,
+  clock: RuntimeClock,
+  signal: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+  for await (const chunk of socketBytes(connection.socket, { signal })) {
+    connection.reading = { state: "working", since: clock.now() };
+    yield chunk;
+    connection.reading = { state: "waiting", since: clock.now() };
+    // Any packet makes the writer look at `reading` again, so one is enough however long the upload takes.
+    if (connection.reads.empty) connection.reads.append({ kind: "progress" });
+  }
+  connection.reads.append({ kind: "eof" });
+}
+
+/** Read a connection whose answers nobody processes. A failed read has closed the connection, and its writer reports it. */
+function discardReceived(connection: TcpConnection, clock: RuntimeClock): Operation<void> {
+  return abortable(async (signal) => {
+    try {
+      const chunks = receivedTcpBytes(connection, clock, signal);
+      while (!(await chunks.next()).done);
+    } catch {
+      // `socketBytes` destroys the socket before it reports a failure.
+    }
+  }, connection.signal);
 }
 
 /**
@@ -192,7 +262,7 @@ export function streamCesrTcp(
  * @param frame Borrowed parsed frame; serialization preserves its body and attachments without reparsing.
  * @param clock Borrowed clock for connection/drain deadlines and scheduler yields; durations are milliseconds.
  * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines.
- * @returns Local output completion after owned socket cleanup joins; no receive-EOF or protocol-acceptance guarantee.
+ * @returns Completion once the bytes were handed over and the connection ended in order; never proof of acceptance.
  * @throws Source/serialization, transport, cancellation and cleanup errors propagate.
  */
 export function sendCesrTcpFrame(
@@ -271,62 +341,75 @@ export function writeCesrTcpSocket(
   }, signal);
 }
 
+/** The connection failed under its owner: a reset, another native error, or a close before both directions ended. */
+export class TcpConnectionLostError extends TransportError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "TcpConnectionLostError";
+  }
+}
+
+/** Limits of one send on a borrowed connection, and what the sender waits for before it ends its output. */
+export interface TcpSocketSendOptions {
+  /** See {@link TcpSendOptions.drainTimeoutMs}. */
+  drainTimeoutMs?: number;
+  /** See {@link TcpSendOptions.stallTimeoutMs}. */
+  stallTimeoutMs?: number;
+  /** A receipt is expected, and the reader appends a `receipt` packet for it. The send fails without one. */
+  expectsReceipt?: boolean;
+}
+
 /**
- * Finish output on a duplex connection and wait for native connection close.
- * The receiver must run concurrently and consume the peer's readable half. The
- * messenger separately joins receive processing before reporting duplex success.
+ * Write a source on a connection that is read concurrently, then end the connection in order.
  *
- * @param connection Borrowed connection with an application-owned concurrent receive operation.
+ * 1. Write everything.
+ * 2. Keep output open until the peer has sent nothing for {@link TCP_QUIET_LIMIT_MS}, or ended its own output. When a
+ *    receipt is expected, silence does not end this wait; only the whole receipt does.
+ * 3. End output, and wait for the peer to end its own.
+ *
+ * Steps 2 and 3 each take `drainTimeoutMs` at most, whatever the peer sends meanwhile. Step 2 then goes on to step 3,
+ * unless a receipt is expected. A peer that does not end its output after ours has failed: every KERIpy host does.
+ *
+ * @param connection Borrowed connection; a sibling reads it to the end through {@link receivedTcpBytes}.
  * @param factory Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
  * @param clock Borrowed clock for connection/drain deadlines and scheduler yields; durations are milliseconds.
- * @param options Drain and stall limits; default 30000 milliseconds each.
- * @returns Completion after local end and peer close; a peer that keeps sending is waited for.
+ * @param options Drain and stall limits, 30000 milliseconds each by default, and whether a receipt is expected.
+ * @returns Completion after both sides ended their output. The reader may still have to process what it took.
+ * @throws TransportError when the connection fails, the peer does not end its output, or a receipt is expected and the
+ *   peer does not send it.
  */
 export function sendCesrTcpSocket(
   connection: TcpConnection,
   factory: TcpSourceFactory,
   clock: RuntimeClock,
-  options: Pick<TcpSendOptions, "drainTimeoutMs" | "stallTimeoutMs"> = {},
+  options: TcpSocketSendOptions = {},
 ): Operation<void> {
-  return finishTcpOutput(connection, factory, clock, options, true);
+  const drainMs = positive(options.drainTimeoutMs ?? NETWORK_ATTEMPT_LIMIT_MS, "drainTimeoutMs");
+  const stallMs = positive(options.stallTimeoutMs ?? NETWORK_ATTEMPT_LIMIT_MS, "stallTimeoutMs");
+  return call(function*() {
+    yield* writeOutput(connection, factory, clock, drainMs, stallMs);
+    yield* race([
+      call(function*() {
+        yield* untilAnswered(connection, clock, drainMs, options.expectsReceipt ?? false);
+        yield* endInOrder(connection, clock, drainMs);
+      }),
+      throwOnAbort(connection.signal),
+    ]);
+  });
 }
 
-/**
- * Write the source, end the writable half, and apply the selected close boundary.
- * The drain deadline starts at source EOF. For duplex every received chunk starts it again, so a long reply over a
- * slow link completes and a silent peer does not hold the attempt. Transmit-only
- * completion does not wait for arbitrary peer EOF. Its enclosing connection resource
- * subsequently joins close; a later receive reset does not revise completed local output.
- *
- * @param connection Connection whose signal and close operation own both directions.
- * @param factory Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
- * @param clock Borrowed clock for connection/drain deadlines and scheduler yields; durations are milliseconds.
- * @param options Drain and stall limits in milliseconds.
- * @param waitForPeer True for duplex: also await native close. False completes after local end.
- * @returns Completion at the selected output boundary.
- */
-function finishTcpOutput(
+/** Write the whole source and join its cleanup, leaving output open. A failure closes the connection. */
+function writeOutput(
   connection: TcpConnection,
   factory: TcpSourceFactory,
   clock: RuntimeClock,
-  options: Pick<TcpSendOptions, "drainTimeoutMs" | "stallTimeoutMs">,
-  waitForPeer: boolean,
+  drainMs: number,
+  stallMs: number,
 ): Operation<void> {
-  const timeout = positive(options.drainTimeoutMs ?? NETWORK_ATTEMPT_LIMIT_MS, "drainTimeoutMs");
-  const stallMs = positive(options.stallTimeoutMs ?? NETWORK_ATTEMPT_LIMIT_MS, "stallTimeoutMs");
   return abortable(async (signal) => {
     let timer: RuntimeTimer | undefined;
-    let ending: Promise<void> | undefined;
-    let endClosed: (() => void) | undefined;
-    /** Abort pending output before joining its end callback/close promise. */
+    /** Interrupt a pending native write before its callback is joined. */
     const stop = () => connection.close(signal.reason);
-    /** Close at the drain deadline, or sleep again when the peer has sent something since. */
-    const closeWhenIdle = () => {
-      const receivedAt = waitForPeer ? connection.receivedAt : null;
-      const remainingMs = receivedAt === null ? 0 : receivedAt + timeout - clock.now();
-      if (remainingMs > 0) timer = clock.setTimeout(closeWhenIdle, remainingMs);
-      else connection.close(new TransportError("TCP drain deadline exceeded"));
-    };
     const stalled = new AbortController();
     /** A peer that stopped reading ends the attempt as any other connection failure. */
     const closeStalled = () => connection.close(stalled.signal.reason);
@@ -335,36 +418,87 @@ function finishTcpOutput(
     try {
       await writeBorrowedSource(connection.socket, factory, signal, clock, {
         fail: connection.close,
-        /**
-         * Start the output-drain deadline only after the source reports EOF.
-         */
+        /** The source has no more chunks; only its cleanup remains. */
         eof() {
-          timer = clock.setTimeout(closeWhenIdle, timeout);
+          timer = clock.setTimeout(
+            () => connection.close(new TransportError("TCP drain deadline exceeded")),
+            drainMs,
+          );
         },
         stall: { timeoutMs: stallMs, writing: stalled },
       });
       signal.throwIfAborted();
-      ending = new Promise<void>((resolve, reject) => {
-        // Some runtimes omit end's callback after destroy; actual socket close still settles this I/O.
-        endClosed = () => reject(signal.aborted ? signal.reason : new TransportError("TCP closed before output ended"));
-        connection.socket.once("close", endClosed);
-        connection.socket.end((cause?: Error) =>
-          cause
-            ? reject(signal.aborted ? signal.reason : new TransportError("TCP output end failed", { cause }))
-            : resolve()
-        );
-      });
-      await interrupted(ending, signal);
-      ending = undefined;
-      if (waitForPeer) await interrupted(connection.closed, signal);
     } finally {
       if (signal.aborted) connection.close(signal.reason);
-      await ending?.catch(() => undefined);
-      if (endClosed) connection.socket.off("close", endClosed);
       if (timer !== undefined) clock.clearTimeout(timer);
       signal.removeEventListener("abort", stop);
     }
   }, connection.signal);
+}
+
+/** Keep output open until the peer is quiet or ended its own, or until the expected receipt arrived. */
+function* untilAnswered(
+  connection: TcpConnection,
+  clock: RuntimeClock,
+  drainMs: number,
+  expectsReceipt: boolean,
+): Operation<void> {
+  const quietMs = expectsReceipt ? null : TCP_QUIET_LIMIT_MS;
+  const end = yield* answerEnd(connection, clock, clock.now() + drainMs, quietMs);
+  if (!expectsReceipt || end === "receipt") return;
+  throw new TransportError(
+    end === "eof"
+      ? "TCP peer ended its output before the expected receipt"
+      : `TCP peer sent no receipt within ${drainMs} ms`,
+  );
+}
+
+/** End output and wait until the peer did the same and the socket closed. */
+function* endInOrder(connection: TcpConnection, clock: RuntimeClock, drainMs: number): Operation<void> {
+  const { socket } = connection;
+  const dueAt = clock.now() + drainMs;
+  const fault = new TransportError(`TCP peer did not end its output within ${drainMs} ms of ours`);
+  socket.end();
+  while (!socket.readableEnded) {
+    const end = yield* answerEnd(connection, clock, dueAt, null);
+    if (end === "limit") throw fault;
+  }
+  // Both directions ended: the socket closes by itself.
+  yield* race([call(() => connection.closed), failAt(clock, dueAt, fault)]);
+}
+
+/** Fail with `fault` once the clock reaches `dueAt`. */
+function* failAt(clock: RuntimeClock, dueAt: number, fault: Error): Operation<never> {
+  yield* waitUntil(clock, dueAt);
+  throw fault;
+}
+
+/**
+ * Sleep until the reader reports the receipt or the peer's end, the peer is quiet, or the clock reaches `dueAt`.
+ *
+ * Quiet counts from now, and again from each time the reader finished with what it took: while it works, more from the
+ * peer may be waiting. `dueAt` holds whatever arrives.
+ *
+ * @param quietMs How long a quiet peer is waited for; null for all the time there is.
+ */
+function* answerEnd(
+  connection: TcpConnection,
+  clock: RuntimeClock,
+  dueAt: number,
+  quietMs: number | null,
+): Operation<AnswerEnd> {
+  const startedAt = clock.now();
+  while (true) {
+    const packet = connection.reads.pull();
+    if (packet?.kind === "progress") continue;
+    if (packet) return packet.kind;
+    const { state, since } = connection.reading;
+    const mayBeQuiet = quietMs !== null && state === "waiting";
+    const quietAt = mayBeQuiet ? Math.max(startedAt, since) + quietMs : dueAt;
+    if (clock.now() >= dueAt) return "limit";
+    if (clock.now() >= quietAt) return "quiet";
+    yield* packetOrDue(clock, [connection.reads], Math.min(quietAt, dueAt));
+  }
 }
 
 /**
