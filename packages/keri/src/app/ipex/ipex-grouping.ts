@@ -63,6 +63,7 @@ import {
   type SignedGroupMessage,
   storedGroupMessage,
 } from "../multisig/multisig-messaging.ts";
+import { storedWrappers, type WrapperLook } from "../multisig/stored-wrappers.ts";
 import { type DispatchDecision, envelopeFromFrame } from "../protocol/parsering.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { Reactor } from "../protocol/reactor.ts";
@@ -641,14 +642,20 @@ export function* publishInitialGroupIpex(
   return groupSendResult(outcomes);
 }
 
-/** Approve stored wrappers for one IPEX child without external lead sending or acquiring stores/workers. */
+/**
+ * Approve stored wrappers for one IPEX child without external lead sending or acquiring stores/workers.
+ *
+ * Every copy is dispatched, not only a new one: an exchange below its threshold leaves escrow, with its signatures,
+ * after seconds, so a copy that arrives later completes the message only together with the earlier ones.
+ */
 export function* approveStoredMultisigIpexWrappers(
   hby: Habery,
   protocol: ProtocolProcessor,
   embeddedSaid: string,
   reger: Reger | null,
+  look: WrapperLook = "stored",
 ): Operation<void> {
-  for (const [, wrapper] of hby.db.exns.getTopItemIter()) {
+  for (const wrapper of storedWrappers(hby.db, embeddedSaid, look)) {
     if (wrapper.route !== MULTISIG_EXN_ROUTE) {
       continue;
     }
@@ -661,20 +668,22 @@ export function* approveStoredMultisigIpexWrappers(
   }
 }
 
+/** The v2 group IPEX message a stored `/multisig/exn` wrapper carries, by SAID; undefined when it is not one. */
+export function carriedGroupIpex(db: Baser, wrapper: SerderKERI | null): string | undefined {
+  const isWrapper = wrapper?.route === MULTISIG_EXN_ROUTE && wrapper.pvrsn.major === 2;
+  return isWrapper ? storedMultisigIpexBody(db, wrapper)?.said ?? undefined : undefined;
+}
+
 /**
- * The copies this member received of each v2 group IPEX message it has not accepted: per message, the child of each
- * stored, authenticated `/multisig/exn` wrapper that carries it, with its signatures and nests. A pure read; whether a
- * message may be taken from its copies is {@link groupIpexFollowable}'s rule.
+ * The copies this member received of one v2 group IPEX message: the child of each stored, authenticated wrapper that
+ * carries it, with its signatures and nests. A pure read; whether the message may be taken from its copies is
+ * {@link groupIpexFollowable}'s rule.
  */
-export function unacceptedGroupIpexCopies(hby: Habery, exchanger: Exchanger): CesrFrame[][] {
-  const copies = new Map<string, CesrFrame[]>();
-  for (const [, wrapper] of hby.db.exns.getTopItemIter()) {
-    if (wrapper.route !== MULTISIG_EXN_ROUTE || wrapper.pvrsn.major !== 2) continue;
-    const said = storedMultisigIpexBody(hby.db, wrapper)?.said;
-    if (!said || exchanger.complete(said) || !exchanger.verifyAccepted(wrapper.said!, MULTISIG_EXN_ROUTE)) continue;
-    copies.set(said, [...copies.get(said) ?? [], loadNests(hby.db, wrapper.said!)[0]]);
-  }
-  return [...copies.values()];
+export function groupIpexCopies(hby: Habery, exchanger: Exchanger, said: string, look: WrapperLook): CesrFrame[] {
+  return storedWrappers(hby.db, said, look)
+    .filter((wrapper) => carriedGroupIpex(hby.db, wrapper) === said)
+    .filter((wrapper) => exchanger.verifyAccepted(wrapper.said!, MULTISIG_EXN_ROUTE))
+    .map((wrapper) => loadNests(hby.db, wrapper.said!)[0]);
 }
 
 /**

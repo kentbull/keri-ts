@@ -39,13 +39,12 @@ import {
 } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   approveGroupIpex,
-  GROUP_IPEX_COLLECT_MS,
   groupIpexProposals,
   groupIpexStatus,
   waitForGroupIpex,
 } from "../../../../src/app/ipex/group-ipex.ts";
 import { followGroupIssuanceProof } from "../../../../src/app/ipex/group-issuance.ts";
-import { ISSUANCE_SWEEP_MS, IssuanceOperations, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
+import { IssuanceOperations, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
 import { proposeGroupNegotiation } from "../../../../src/app/ipex/presenting.ts";
 import { groupSigningMembers } from "../../../../src/app/multisig/group-members.ts";
 import { proposeGroupRotation } from "../../../../src/app/multisig/proposing.ts";
@@ -101,10 +100,10 @@ Deno.test("a member that is expected to contribute is not followed automatically
     const { edge, custodian } = g;
     yield* grantToGroup(g, {
       *beforeConsent(grant) {
-        // Every owner sweeps the pending Grants after both members hold this one. The edge member is the elected
+        // Every owner looks at the pending Grant when it is stored. The edge member is the elected
         // custodian, whose keys and signature the exchange needs, and no member holds a proof or a root copy yet, so
         // neither is followed: each still reads that its consent is wanted.
-        yield* sleep(ISSUANCE_SWEEP_MS + 1_000);
+        yield* sleep(500);
         for (const side of [edge, custodian]) {
           const ops = side.runtime.operations!.issuance;
           assertEquals(ops.liveOf(grant), undefined, `${side.name} has no operation it did not consent to`);
@@ -207,7 +206,7 @@ Deno.test("a member does not accept a group message below threshold", async () =
     const said = yield* proposeApply(g, custodian);
     const edgeOps = edge.runtime.operations!.groupIpex, custodianOps = custodian.runtime.operations!.groupIpex;
     yield* until(() => edge.hby.db.meids.get([said]).length > 0, "the edge member to index the weight-0 proposal");
-    yield* sleep(GROUP_IPEX_COLLECT_MS * 4);
+    yield* sleep(500);
     assertFalse(edge.runtime.exc.complete(said), "a proposal below the threshold is not accepted");
     assertEquals(groupIpexStatus(edgeOps, said), { state: "active", phase: "awaitingConsent", needs: "approve" });
     assertFalse(custodian.runtime.exc.complete(said), "the proposer's own weight-0 signature does not complete it");
