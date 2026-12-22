@@ -13,7 +13,15 @@ import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { reply } from "../../../../src/core/protocol-eventing.ts";
 import { incept as inceptRegistry } from "../../../../src/core/protocol-vdr-eventing.ts";
-import { composeRuntime, counted, elapse, temporaryHabery, tocks } from "../../../support/packet-runtime.ts";
+import {
+  composeRuntime,
+  counted,
+  elapse,
+  failureOf,
+  flush,
+  temporaryHabery,
+  tocks,
+} from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** A two-of-two identifier of `source` and a location reply carrying only the first of its signatures. */
@@ -139,5 +147,85 @@ Deno.test("a far deadline is slept through in pieces and still met", async () =>
     assertEquals([woke, clock.pendingTimers], [false, 1], "woken early, it sleeps again");
     yield* elapse(clock, 1_000);
     assertEquals(woke, true);
+  });
+});
+
+Deno.test("a runtime whose worker failed at startup can be started again on the same store", async () => {
+  await run(function*() {
+    const { hby, runtime } = yield* composeRuntime();
+    try {
+      const oobiDo = runtime.oobiery.oobiDo;
+      // deno-lint-ignore require-yield
+      runtime.oobiery.oobiDo = function*() {
+        throw new Error("store fault");
+      };
+      const failure = yield* failureOf(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      assertEquals(failure.message, "store fault");
+      runtime.oobiery.oobiDo = oobiDo;
+      const task = yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* flush();
+      yield* task.halt();
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a second runtime on a running store is refused and takes nothing from the first", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* composeRuntime();
+    const source = yield* temporaryHabery();
+    try {
+      const sender = source.makeHab("sender");
+      const inception = acceptedEventReplayMessage(source, sender.pre, 0).message;
+      sender.interact();
+      const later = acceptedEventReplayMessage(source, sender.pre, 1).message;
+      const first = yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      const failure = yield* failureOf(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      assert(failure.message.includes("reader"), failure.message);
+      yield* runtime.reactor.processBytes(later);
+      yield* runtime.reactor.processBytes(inception);
+      yield* tocks(clock);
+      assertEquals(hby.db.getKever(sender.pre)?.sn, 1, "the first runtime still hears of commits");
+      yield* first.halt();
+      const next = yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      yield* next.halt();
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("work stored while the runtime is stopped is done when it starts again", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* composeRuntime();
+    const source = yield* temporaryHabery();
+    try {
+      const sender = source.makeHab("sender");
+      const inception = acceptedEventReplayMessage(source, sender.pre, 0).message;
+      sender.interact();
+      const first = yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, sender.pre, 1).message);
+      yield* tocks(clock);
+      assertEquals(hby.db.ooes.cnt(), 1, "the later event waits on its inception");
+      yield* first.halt();
+      yield* runtime.reactor.processBytes(inception);
+      const url = `http://auth.test/.well-known/keri/oobi/${sender.pre}`;
+      runtime.oobiery.resolve(url);
+      yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      assertEquals([hby.db.getKever(sender.pre)?.sn, hby.db.ooes.cnt()], [1, 0]);
+      assertEquals([hby.db.woobi.cnt(), hby.db.mfa.cnt()], [0, 0], "the well-known job ran");
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
   });
 });

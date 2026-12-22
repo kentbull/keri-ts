@@ -1,5 +1,5 @@
 import { WireParseError } from "cesr-ts";
-import { call, type Operation, resource, spawn, suspend } from "npm:effection@^3.6.0";
+import { call, ensure, type Operation, resource, spawn, suspend } from "npm:effection@^3.6.0";
 import type { AcdcWalkPolicy } from "../../acdc/chaining.ts";
 import { RegistryObserver } from "../../acdc/observing.ts";
 import { createRegery as createAcdcRegery, type Regery as AcdcRegery } from "../../acdc/registraring.ts";
@@ -1048,6 +1048,9 @@ export function* runAgentRuntime(
   const facts = new Deck<Fact>();
   // Connected before any worker starts; what was committed before now is covered by `started`.
   connectFacts(ports, facts);
+  // Registered before any worker is spawned, so a worker that fails at startup releases the ports too. It runs after
+  // the workers have halted.
+  yield* ensure(() => disconnectFacts(ports));
   for (const input of startedInputs(runtime)) input.append({ kind: "started" });
   const tasks = [
     yield* spawn(() => factRouterDo(facts, factWiring(runtime))),
@@ -1106,6 +1109,5 @@ export function* runAgentRuntime(
     for (const task of tasks.reverse()) {
       yield* task.halt();
     }
-    disconnectFacts(ports);
   }
 }

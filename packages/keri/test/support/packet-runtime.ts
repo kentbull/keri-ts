@@ -1,5 +1,5 @@
 /** Scaffolding for tests of workers that sleep on packets: a manual clock that never reaches a deadline by itself. */
-import { type Operation, sleep } from "effection";
+import { type Operation, scoped, sleep } from "effection";
 import type { Habery } from "../../src/app/identity/habbing.ts";
 import { createHabery } from "../../src/app/identity/lmdb-habery.ts";
 import {
@@ -57,4 +57,16 @@ export function counted(target: object, method: string): () => number {
     return original(...args);
   };
   return () => calls;
+}
+
+/** Run `operation` in its own scope and return the error that ends it. */
+export function* failureOf(operation: () => Operation<unknown>): Operation<Error> {
+  try {
+    yield* scoped(function*() {
+      yield* operation();
+    });
+  } catch (error) {
+    return error as Error;
+  }
+  throw new Error("The operation was expected to fail.");
 }
