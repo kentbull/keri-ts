@@ -250,6 +250,12 @@ Deno.test("a cue parked before a restart is sent when its signer was held while 
   });
 });
 
+/** How many waiting items an owner holds ask times for. */
+function askTimes(owner: object): number {
+  // deno-lint-ignore no-explicit-any
+  return (owner as any).asks.size;
+}
+
 /** An exchange carrying the first of the two signatures its sender's threshold needs, given to the runtime. */
 function* partiallySignedExchange({ hby, runtime }: PacketRuntime) {
   const sender = hby.makeHab("sender", undefined, { icount: 2, isith: "2", ncount: 1, nsith: "1", toad: 0 });
@@ -264,7 +270,8 @@ function* partiallySignedExchange({ hby, runtime }: PacketRuntime) {
   ]);
   const decision = yield* runtime.exc.processEvent({ serder, tsgs: [first] });
   assertEquals(decision.kind, "escrow");
-  return serder.said!;
+  const complete = new TransIdxSigGroup(first.prefixer, first.seqner, first.diger, sender.sign(serder.raw, true));
+  return { serder, complete, said: serder.said! };
 }
 
 Deno.test("a pending exchange asks again for what it lacks, on a widening schedule", async () => {
@@ -275,12 +282,15 @@ Deno.test("a pending exchange asks again for what it lacks, on a widening schedu
       const asked = counted(runtime.querying, "enqueueCue");
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
       yield* tocks(clock);
-      yield* partiallySignedExchange(scene);
+      const exchange = yield* partiallySignedExchange(scene);
       yield* tocks(clock);
       assertEquals(asked(), 1, "asked on arrival, and not again by the passes that follow");
       yield* elapse(clock, AskSchedule.FirstAskMs);
       yield* tocks(clock);
       assertEquals(asked(), 2, "asked again when the wait is over, by the worker's own timer");
+      yield* runtime.exc.processEvent({ serder: exchange.serder, tsgs: [exchange.complete] });
+      assertEquals(hby.db.exns.get([exchange.said])?.said, exchange.said);
+      assertEquals(askTimes(runtime.exc), 0, "an accepted exchange keeps no ask time");
     } finally {
       yield* runtime.close();
       yield* hby.close(true);
@@ -342,6 +352,38 @@ Deno.test("a waiting introduction asks for its signer once, however many passes 
         yield* tocks(clock, 2);
       }
       assertEquals(asked(), 1);
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a reply accepted by a later escrow pass keeps no ask time", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* composeRuntime();
+    const source = yield* temporaryHabery();
+    try {
+      const hab = source.makeHab("h");
+      const body = reply("/loc/scheme", { eid: hab.pre, scheme: "http", url: "http://h.test/" }, {
+        pvrsn: Vrsn_2_0,
+        pre: hab.pre,
+      });
+      const tsg = new TransIdxSigGroup(
+        hab.kever!.prefixer,
+        hab.kever!.sner,
+        new Diger({ qb64: hab.kever!.said }),
+        hab.sign(body.raw, true) as Siger[],
+      );
+      yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      runtime.protocol.rvy.processReply({ serder: body, tsgs: [tsg] });
+      yield* tocks(clock);
+      assertEquals(askTimes(runtime.protocol.rvy), 1);
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, hab.pre, 0).message);
+      yield* tocks(clock);
+      assertEquals([hby.db.rpes.cnt(), askTimes(runtime.protocol.rvy)], [0, 0]);
     } finally {
       yield* runtime.close();
       yield* source.close(true);
