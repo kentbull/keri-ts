@@ -116,6 +116,7 @@ function* open(
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
     acdc: new Regery(hby, baser),
     kram: KRAM,
+    ownerPacing: { tockMs: 5 },
   });
   return { hby, baser, runtime };
 }
@@ -547,13 +548,13 @@ Deno.test("a group issuer backs off its unchanged threshold query and stops rese
     assertEquals(queries, 1, "one query before the clock moves");
 
     // Advance the fake clock a second at a time, giving the custodian's host a few passes of its own (it passes
-    // every 50 ms) at each step, four minutes in all (inside the Grant's five-minute exchange deadline). Resends
+    // every 5 ms here) at each step, four minutes in all (inside the Grant's five-minute exchange deadline). Resends
     // fall 1, 3, 7, 15, 23, 31, 39, 47 and 55 s after the first; the next would fall at 63 s, after the 60 s window
     // closed, so ten queries in all.
     let atSeventySeconds = 0;
     for (let second = 1; second <= 240; second++) {
       clock.skew += 1000;
-      yield* sleep(150);
+      yield* sleep(20);
       if (second === 70) atSeventySeconds = queries;
     }
     yield* sleep(100);

@@ -53,11 +53,11 @@ interface DelegateConfirmArgs {
   authenticate?: boolean;
   code?: string[];
   codeTime?: string;
-  /** Seconds to wait for a delegation request and for the group's anchor; default 30. */
+  /** Seconds for each wait: for a request, for the group's anchor, and for the delegate's event; default 30. */
   timeoutSeconds?: number;
 }
 
-/** Wall-clock budget for the request and anchor waits; `--timeout` seconds, else the library default. */
+/** Wall-clock budget of each wait; `--timeout` seconds, else the library default. */
 function waitBudgetMs(confirmArgs: DelegateConfirmArgs): number {
   return confirmArgs.timeoutSeconds === undefined
     ? DELEGATION_APPROVAL_TIMEOUT_MS
@@ -121,9 +121,7 @@ function* performDelegationApproval(
       event: interactionApproval ? "ixn" : "rot",
       auths,
     });
-    const result = yield* waitForDelegationApproval(runtime.results, { db: hby.db }, request, {
-      timeoutMs: 30_000,
-    });
+    const result = yield* waitForDelegationApproval(runtime.results, { db: hby.db }, request, { timeoutMs });
     settleDelegationApproval(deps, request);
     if (result.outcome === "timed-out") {
       throw new Error(`Runtime did not converge within ${result.timeoutMs}ms.`);
@@ -193,7 +191,7 @@ function* approveGroupDelegation(
     );
   }
   requestDelegatedEvent(deps, request, localGroupMember(hby, hab.pre).pre);
-  const result = yield* waitForDelegationApproval(runtime.results, { db: hby.db }, request, { timeoutMs: 30_000 });
+  const result = yield* waitForDelegationApproval(runtime.results, { db: hby.db }, request, { timeoutMs });
   settleDelegationApproval(deps, request);
   if (result.outcome === "timed-out") throw new Error(`Runtime did not converge within ${result.timeoutMs}ms.`);
   if (hby.db.delegables.get([request.delegate]).includes(request.said)) {

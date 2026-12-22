@@ -30,6 +30,7 @@ A wait on stored state sleeps until the fact it depends on is committed, or unti
   not start when one is given, because `0` used to turn the cleanup off. Set `KF_BOOT_CLEANUP_RUNNER_ENABLED=false` or
   `--cleanup-runner false` for a process that must not delete backend resources.
 - A wait for a delegated event ends at once when nobody approved it in time: `eventStatus` reports `expired`.
+- `tufa delegate confirm --timeout` also limits the wait for the delegate's event, which was always 30 seconds.
 - The `ChangeSink` hears of a delegation request when it arrives, without a wait on it.
 - `results.missedPackets` counts waits that slept to their deadline although their condition was true. It is 0 unless a
   fact is not sent.
