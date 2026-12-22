@@ -36,6 +36,7 @@ import {
 import { remoteGroupMembers } from "../../../../src/app/multisig/multisig-messaging.ts";
 import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.ts";
 import type { AgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import { HUMAN_WAIT_MS } from "../../../../src/app/runtime/human-wait.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import type { RotatedCue } from "../../../../src/core/cues.ts";
@@ -44,6 +45,7 @@ import { DatabaseOperationError } from "../../../../src/core/errors.ts";
 import { exchange } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { MemStoreOpener } from "../../../../src/db/core/memstore.ts";
+import { elapse } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 interface Side {
@@ -1316,6 +1318,82 @@ Deno.test("the elected member forwards a completed event to the other members, r
     elected.clock.t = 60_000;
     yield* elected.c.processOnce();
     assertEquals(sent.length, 2);
+  });
+});
+
+Deno.test("a group event nobody completes is given up seven days after it was started, and can be started again", async () => {
+  await run(function*() {
+    const [side, peer] = yield* members(2);
+    const event = ref(incept(side, pres([side, peer]), { isith: "2", nsith: "2" }).serder);
+    const clock = new ManualRuntimeClock(0), changes = new MemoryChangeSink();
+    const c = new Counselor(side.hby, new FakeReceipting(side.hby, []), clock, changes);
+    yield* spawn(() => c.counselDo(clock, 1_000));
+    c.start(event);
+    yield* elapse(clock, 1_000);
+    c.start(event); // idempotent: it does not start the time again
+    yield* elapse(clock, HUMAN_WAIT_MS - 1_001);
+    assertEquals(c.pending(), [{ ...event, stage: "signatures" }]);
+    yield* elapse(clock, 1);
+    yield* elapse(clock, 1_000); // the pass the second start brought about may have left its rest running
+    assertEquals([c.pending(), c.status(event)], [[], { state: "unknown" }]);
+    assertEquals(changes.changes.at(-1), { kind: "group", id: `${event.pre}:0` });
+    assert(side.hby.db.getEvtSerder(event.pre, event.said), "the event itself stays stored");
+    assertEquals(c.start(event), true);
+  });
+});
+
+Deno.test("a restarted Counselor counts the seven days from the stored time of the event", async () => {
+  await run(function*() {
+    const [side, peer] = yield* members(2);
+    const event = ref(incept(side, pres([side, peer]), { isith: "2", nsith: "2" }).serder);
+    counselor(side).c.start(event);
+    const stored = new Date(side.hby.db.dtss.get(dgKey(event.pre, event.said))!.dts).getTime();
+    const restarted = counselor(side, [], { t: stored + HUMAN_WAIT_MS - 1 });
+    yield* restarted.c.processOnce();
+    assertEquals(restarted.c.pending().length, 1);
+    restarted.clock.t++;
+    yield* restarted.c.processOnce();
+    assertEquals(restarted.c.pending(), []);
+  });
+});
+
+Deno.test("the last signature stored by the due time completes a group event instead of ending it", async () => {
+  await run(function*() {
+    const sides = yield* members(2);
+    const created = sides.map(side => incept(side, pres(sides), { isith: "2", nsith: "2" }));
+    const event = ref(created[0].serder);
+    const { c, clock } = counselor(sides[0]);
+    c.start(event);
+    clock.t = HUMAN_WAIT_MS;
+    deliver(sides[0].hby, created[1]);
+    yield* c.processOnce();
+    assertEquals(c.status(event), { state: "complete" });
+  });
+});
+
+Deno.test("a completed event is no longer owed after seven days without the local signer", async () => {
+  await run(function*() {
+    const sides = yield* members(2);
+    const gid = pair(sides);
+    const event = ref(sides[0].hby.db.getEvtSerder(gid, gid)!);
+    const forwarding: GroupForwarding = {
+      *forward(): Operation<never> {
+        throw new Error("a member without its signer forwards nothing");
+      },
+    };
+    const { c, clock } = counselor(sides[0], [], { t: 0 }, false, undefined, forwarding);
+    sides[0].hby.habs.get(gid)!.canSign = () => false;
+    c.start(event);
+    yield* c.processOnce();
+    clock.t = HUMAN_WAIT_MS - 1;
+    yield* c.processOnce();
+    assertEquals([c.holdsForwards, c.forwardOutcomes(event)], [true, []]);
+    clock.t++;
+    yield* c.processOnce();
+    assertEquals(c.holdsForwards, false);
+    assertEquals(c.forwardOutcomes(event).map(({ recipient, outcome }) => [recipient, outcome]), [
+      [pres(sides)[1], "failed"],
+    ]);
   });
 });
 

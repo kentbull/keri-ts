@@ -54,12 +54,13 @@ import {
 } from "../identity/delegating.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { packetOrDue } from "../runtime/doing.ts";
+import { HUMAN_WAIT_MS, storedWorkflowBegan } from "../runtime/human-wait.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { type ChangeSink, observeUntil, waitOnClock, type WaitResult } from "../runtime/workflow-contract.ts";
 import type { WitnessAuthMap } from "../witness/receipting.ts";
 import { groupSigningMembers, groupWitnesser, isLocalGroupHab, localGroupMember } from "./group-members.ts";
-import { type GroupDelivery, remoteGroupMembers } from "./multisig-messaging.ts";
+import { failedGroupDelivery, type GroupDelivery, remoteGroupMembers } from "./multisig-messaging.ts";
 
 /** Exact group event a Counselor tracks. */
 export interface GroupEventRef {
@@ -143,6 +144,8 @@ interface Forward {
   members: string[];
   attempts: number;
   nextAt: number;
+  /** When the event is no longer owed, whatever the attempts: they stand still while the signer is not held. */
+  endsAt: number;
 }
 
 /** Grace before a non-elected member submits receipts itself. */
@@ -160,6 +163,8 @@ export const DEFAULT_RECEIPT_RETRY: Readonly<RetryPolicy> = Object.freeze({
 interface Run {
   auths: WitnessAuthMap;
   fallbackAfterMs: number;
+  /** When counseling began (epoch ms): `start` in this process, or the stored time of the event after a restart. */
+  begunAt: number;
   /** When this process first pursued receipts for the event. */
   since: number | null;
   nextAt: number;
@@ -233,7 +238,8 @@ export class Counselor {
   private readonly anchorQuery: AnchorQueryDeps | undefined;
 
   /**
-   * Begin counseling an event. Idempotent and safe before local acceptance.
+   * Begin counseling an event. Idempotent and safe before local acceptance. An event that does not complete within
+   * {@link HUMAN_WAIT_MS} is no longer counseled; it can then be started again.
    *
    * @returns True when a new `gpse` row was added; false when the event is
    *   already counseled or complete, or another SAID holds that sn.
@@ -246,9 +252,10 @@ export class Counselor {
     if (!hab || !isLocalGroupHab(this.hby, hab)) throw new ValidationError(`${pre} is not a local group.`);
     const db = this.hby.db;
     if (this.settled(event)) return false; // nothing to counsel, so nothing to retain
-    this.retain(event, inputs);
+    const run = this.retain(event, inputs);
     const added = !this.stageOf(event)
       && db.gpse.add([pre], [NumberPrimitive.fromNum(BigInt(sn)), new Diger({ qb64: said })]);
+    if (added) run.begunAt = this.clock.now();
     this.work.append({ kind: "counseled" });
     return added;
   }
@@ -266,7 +273,7 @@ export class Counselor {
 
   /**
    * Advance counseled events whenever something they wait on is committed, until halted. Its only timers are a
-   * receipt attempt, a forward, an anchor query or a publishing fallback coming due.
+   * receipt attempt, a forward, an anchor query, a publishing fallback or the end of the wait coming due.
    *
    * @param clock The runtime clock the retry times are kept in, with its timers.
    * @param tockMs At most one pass per this many milliseconds.
@@ -287,7 +294,8 @@ export class Counselor {
   private dueTimes(): number[] {
     const db = this.hby.db;
     const times: number[] = [];
-    for (const owed of this.forwards.values()) times.push(owed.nextAt);
+    for (const owed of this.forwards.values()) times.push(owed.nextAt, owed.endsAt);
+    for (const event of this.pending()) times.push(this.retain(event, {}).begunAt + HUMAN_WAIT_MS);
     if (db.gdee.cnt() === 0 && db.gpwe.cnt() === 0) return times;
     for (const run of this.runs.values()) {
       times.push(run.nextAt);
@@ -402,7 +410,26 @@ export class Counselor {
     this.processSignatures();
     yield* this.processDelegation();
     yield* this.processWitnesses();
+    this.endWaits();
     yield* this.forwardCompleted();
+  }
+
+  /**
+   * Stop counseling each event still waiting at its due time. The pass tried every stage first, so what completes an
+   * event by then completes it. Accepted key state is untouched.
+   */
+  private endWaits(): void {
+    const db = this.hby.db;
+    for (const [stage, table] of STAGES) {
+      for (const [[pre], [number, diger]] of [...db[table].getTopItemIter()]) {
+        const event = this.refOf(pre, number, diger);
+        if (this.clock.now() < this.retain(event, {}).begunAt + HUMAN_WAIT_MS) continue;
+        db[table].rem([pre], [number, diger]);
+        this.runs.delete(this.runKey(event));
+        console.error("Group event was not completed in time", { ...event, stage });
+        this.changes?.push({ kind: "group", id: `${pre}:${event.sn}` });
+      }
+    }
   }
 
   /** What became of the completed `event` this member forwarded to the others, per member; empty before it did. */
@@ -415,6 +442,10 @@ export class Counselor {
     if (!this.forwarding) return;
     for (const [key, owed] of [...this.forwards]) {
       const now = this.clock.now();
+      if (now >= owed.endsAt) {
+        this.endForward(key, owed);
+        continue;
+      }
       // The local member signs the forward; a group whose member cannot sign yet keeps it without spending an attempt.
       if (now < owed.nextAt || !this.hby.habs.get(owed.event.pre)?.canSign()) continue;
       // A member that could not be reached is its `failed` outcome; what `forward` throws is a fault (the accepted
@@ -433,6 +464,17 @@ export class Counselor {
       owed.members = failed.map((outcome) => outcome.recipient);
       owed.nextAt = this.clock.now() + Math.min(this.receiptRetry.baseMs * 2 ** owed.attempts, this.receiptRetry.maxMs);
     }
+  }
+
+  /** Stop owing an event whose signer was not held for as long as people are waited for. */
+  private endForward(key: string, { event, members }: Forward): void {
+    const error = new Error("The local member's signer was not held in time to forward the event.");
+    const ended = members.map(recipient =>
+      failedGroupDelivery({ recipient, exnSaid: event.said, payloadSaid: event.said }, error)
+    );
+    const others = this.forwardOutcomes(event).filter(outcome => !members.includes(outcome.recipient));
+    this.forwarded.set(key, [...others, ...ended]);
+    this.forwards.delete(key);
   }
 
   /** Move events accepted with their escrowed SAID on to delegation or witnesses. */
@@ -550,7 +592,8 @@ export class Counselor {
       localGroupMember(this.hby, event.pre),
       groupSigningMembers(this.hby, event.pre),
     );
-    if (members.length) this.forwards.set(this.runKey(event), { event, members, attempts: 0, nextAt: 0 });
+    const endsAt = this.clock.now() + HUMAN_WAIT_MS;
+    if (members.length) this.forwards.set(this.runKey(event), { event, members, attempts: 0, nextAt: 0, endsAt });
   }
 
   /**
@@ -669,6 +712,7 @@ export class Counselor {
       ?? {
         auths: {},
         fallbackAfterMs: DEFAULT_FALLBACK_AFTER_MS,
+        begunAt: storedWorkflowBegan(this.hby.db, event.pre, event.said, this.clock.now()),
         since: null,
         nextAt: 0,
         delay: this.receiptRetry.baseMs,

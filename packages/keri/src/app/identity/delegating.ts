@@ -21,6 +21,7 @@ import { ValidationError } from "../../core/errors.ts";
 import { DELEGATE_MAILBOX_TOPIC, REPLAY_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import type { WorkPacket } from "../../core/packets.ts";
 import { Schemes } from "../../core/schemes.ts";
+import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import { DELIVERY_WAIT_MS, type Poster, type PosterOutcomes } from "../delivery/forwarding.ts";
 import { createExchangeMessage } from "../exchanges/exchange-messaging.ts";
@@ -29,6 +30,7 @@ import { isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts"
 import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { packetOrDue } from "../runtime/doing.ts";
+import { HUMAN_WAIT_MS, storedWorkflowBegan } from "../runtime/human-wait.ts";
 import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
@@ -509,6 +511,8 @@ export class Anchorer {
   readonly anchorQueriedAt = new Map<string, number>();
   /** Workflows whose request or publication could not be sent, and when each is tried again. */
   private readonly sendRetries = new Map<string, RetryBackoff>();
+  /** When each workflow began (epoch ms): `begin` in this process, or the stored time of the event after a restart. */
+  private readonly begunAt = new Map<string, number>();
   /** Shared anchor-discovery inputs over this owner's collaborators and retry bookkeeping. */
   private readonly anchorQuery: AnchorQueryDeps;
 
@@ -558,7 +562,8 @@ export class Anchorer {
   }
 
   /**
-   * Start one delegated event in witness-receipt escrow and replace any previous local proxy pin.
+   * Start one delegated event in witness-receipt escrow and replace any previous local proxy pin. The workflow
+   * ends {@link HUMAN_WAIT_MS} from now; beginning it again starts that time again.
    *
    * @param serder Delegated event whose witness/approval workflow is started or reset.
    * @param options Optional communicationHab pins a local proxy signer for this process.
@@ -575,6 +580,7 @@ export class Anchorer {
     this.hby.db.dpub.rem(key);
     this.anchorQueriedAt.delete(id);
     this.sendRetries.delete(id);
+    this.begunAt.set(id, this.clock.now());
     if (options.communicationHab) {
       this.communicationHabPins.set(id, options.communicationHab.pre);
     } else {
@@ -661,7 +667,7 @@ export class Anchorer {
 
   /**
    * Advance delegation workflows whenever something they wait on is committed, until halted. Its only timers are a
-   * failed send and an anchor query coming due.
+   * failed send, an anchor query and the end of a workflow coming due.
    *
    * @param tockMs At most one pass per this many milliseconds.
    */
@@ -684,10 +690,11 @@ export class Anchorer {
     }
   }
 
-  /** When failed sends and anchor queries come due. */
+  /** When failed sends, anchor queries and the ends of workflows come due. */
   private dueTimes(): number[] {
     const times = [...this.sendRetries.values()].map((retry) => retry.next);
     for (const queried of this.anchorQueriedAt.values()) times.push(queried + DELEGATION_ANCHOR_QUERY_RETRY_MS);
+    for (const begun of this.begunAt.values()) times.push(begun + HUMAN_WAIT_MS);
     return times;
   }
 
@@ -710,6 +717,35 @@ export class Anchorer {
     this.sendRetries.set(id, retry);
   }
 
+  /** When this workflow ends (epoch ms). */
+  private endsAt(serder: SerderKERI): number {
+    const id = workflowId(serder);
+    const begun = this.begunAt.get(id)
+      ?? storedWorkflowBegan(this.hby.db, workflowPre(serder), workflowSaid(serder), this.clock.now());
+    this.begunAt.set(id, begun);
+    return begun + HUMAN_WAIT_MS;
+  }
+
+  /**
+   * End a workflow whose row is still in `table` at its due time. The pass tried the workflow first, so an
+   * approval that is stored by then completes it. The accepted event stays; `begin` asks the delegator again.
+   *
+   * @returns The pass's own result, or the failure when the workflow ended here.
+   */
+  private endWhenDue(
+    table: Baser["dune"],
+    [keys, serder, pre, said]: DelegationEscrowContext,
+    result: DelegationWorkflowResult,
+  ): DelegationWorkflowResult {
+    if (!table.get(keys) || this.clock.now() < this.endsAt(serder)) return result;
+    const phase = table === this.hby.db.dpwe ? "waitingWitnessReceipts" : "waitingDelegatorAnchor";
+    table.rem(keys);
+    this.clearWorkflowPins(serder);
+    const reason = "The delegated event was not approved in time.";
+    console.error("Delegation workflow ended", { pre, sn: serder.snh, said, phase }, reason);
+    return { kind: "fail", pre, said, phase, reason };
+  }
+
   /** Advance delegation escrows using the protocol receiver selected at construction. */
   *processAllOnce(): Operation<DelegationWorkflowResult[]> {
     // A pass advances the existing phases in dependency order, using finite escrow snapshots.
@@ -719,18 +755,16 @@ export class Anchorer {
         [[string, string], SerderKERI]
       >
     ) {
-      results.push(
-        yield* this.processPartialWitnessEscrow(escrowContext(keys, serder)),
-      );
+      const context = escrowContext(keys, serder);
+      results.push(this.endWhenDue(this.hby.db.dpwe, context, yield* this.processPartialWitnessEscrow(context)));
     }
     for (
       const [keys, serder] of [...this.hby.db.dune.getTopItemIter()] as Array<
         [[string, string], SerderKERI]
       >
     ) {
-      results.push(
-        yield* this.processUnanchoredEscrow(escrowContext(keys, serder)),
-      );
+      const context = escrowContext(keys, serder);
+      results.push(this.endWhenDue(this.hby.db.dune, context, yield* this.processUnanchoredEscrow(context)));
     }
     for (
       const [keys, serder] of [...this.hby.db.dpub.getTopItemIter()] as Array<
@@ -1026,6 +1060,7 @@ export class Anchorer {
     this.communicationHabPins.delete(id);
     this.anchorQueriedAt.delete(id);
     this.sendRetries.delete(id);
+    this.begunAt.delete(id);
   }
 
   /** Choose the pinned proxy, local group member or existing communication habitat for publication. */

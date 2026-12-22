@@ -22,6 +22,7 @@ import { type AgentRuntime, createAgentRuntime, factWiring } from "../../../../s
 import { cueDo } from "../../../../src/app/runtime/cue-runtime.ts";
 import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
+import { HUMAN_WAIT_MS } from "../../../../src/app/runtime/human-wait.ts";
 import type { RetryBackoff } from "../../../../src/app/runtime/retry-backoff.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
@@ -30,9 +31,11 @@ import { Deck } from "../../../../src/core/deck.ts";
 import type { Fact } from "../../../../src/core/packets.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
+import { dgKey } from "../../../../src/db/core/keys.ts";
 import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
 import { settleCues } from "../../../support/cues.ts";
 import { keylessReply, tocks } from "../../../support/packet-runtime.ts";
+import { waitsAreSent } from "../../../support/poster-substitution.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Let every pending microtask and settled promise run. */
@@ -484,6 +487,56 @@ Deno.test("a delegation request that cannot be delivered is sent again at backof
         at.push(sends);
       }
       assertEquals(at, [1, 1, 2, 2, 3]);
+    } finally {
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a delegation workflow nobody approves ends seven days after it began", async () => {
+  await run(function*() {
+    const { hby, clock } = yield* compose();
+    try {
+      const delegator = hby.makeHab("delegator"), proxy = hby.makeHab("proxy");
+      const delegate = hby.makeHab("delegate", undefined, { delpre: delegator.pre });
+      const postman = new Poster(hby, null, null, new FakeRuntimeHttpClient(), clock, null);
+      waitsAreSent(postman);
+      const anchorer = new Anchorer(hby, postman, { enqueue() {} }, null, new FakeRuntimeHttpClient(), clock);
+      yield* spawn(() => anchorer.delegateDo(1_000));
+      anchorer.beginLatest(delegate.pre, 0, { communicationHab: proxy });
+      yield* elapse(clock, 1_000);
+      yield* elapse(clock, HUMAN_WAIT_MS - 1_001);
+      assertEquals(anchorer.workflowStatus(delegate.pre, "0").phase, "waitingDelegatorAnchor");
+      yield* elapse(clock, 1);
+      assertEquals(anchorer.workflowStatus(delegate.pre, "0"), {
+        phase: null,
+        proxyDependent: false,
+        complete: false,
+      });
+      assert(hby.db.getKever(delegate.pre), "the delegate keeps its accepted event");
+    } finally {
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a delegation workflow found in the store ends seven days after its event was stored", async () => {
+  await run(function*() {
+    const { hby, clock } = yield* compose();
+    try {
+      const delegator = hby.makeHab("delegator");
+      const delegate = hby.makeHab("delegate", undefined, { delpre: delegator.pre });
+      const event = delegate.kever!.serder;
+      hby.db.dune.pin([delegate.pre, "0"], event);
+      const http = new FakeRuntimeHttpClient(), postman = new Poster(hby, null, null, http, clock, null);
+      const anchorer = new Anchorer(hby, postman, { enqueue() {} }, null, http, clock);
+      const stored = new Date(hby.db.dtss.get(dgKey(delegate.pre, event.said!))!.dts).getTime();
+      clock.advance(stored + HUMAN_WAIT_MS - 1);
+      yield* anchorer.processAllOnce();
+      assertEquals(anchorer.pendingOf(delegate.pre).length, 1);
+      clock.advance(1);
+      const [ended] = yield* anchorer.processAllOnce();
+      assertEquals([ended.kind, anchorer.pendingOf(delegate.pre)], ["fail", []]);
     } finally {
       yield* hby.close(true);
     }
