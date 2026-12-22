@@ -1,4 +1,5 @@
 /** Optional receiver-owned KRAM intake composed from policy, atomic staging and pruning. */
+import type { SerderKERI } from "cesr-ts";
 import type { Baser } from "../../db/basing.ts";
 import { makeNowIso8601, timestampMicros } from "../../time/mod.ts";
 import type { AgentCue, KramRefusedCue } from "../cues.ts";
@@ -46,10 +47,15 @@ export class Kramer {
     this.pruner = new KramPruner(db, this.policy, logger);
   }
 
+  /** Whether this policy leaves the message alone, so that its evidence reaches dispatch as it arrived. */
+  exempts(serder: SerderKERI): boolean {
+    return this.policy.exempts(serder);
+  }
+
   /** Decide intake synchronously; protocol dispatch consumes the returned evidence. */
   intake(envelope: KeriDispatchEnvelope): KramIntakeResult {
     this.policy.reconcile();
-    if (this.policy.exempts(envelope.serder)) return { kind: "ready", envelope };
+    if (this.exempts(envelope.serder)) return { kind: "ready", envelope };
     const clock = this.now();
     if (!Number.isSafeInteger(clock)) throw new Error("Invalid KRAM receiver clock");
     const receipt = makeNowIso8601(new Date(clock));

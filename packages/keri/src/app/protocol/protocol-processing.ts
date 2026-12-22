@@ -15,7 +15,7 @@ import type { Tevery } from "../../vdr/eventing.ts";
 import type { Verifier } from "../credentials/verifying.ts";
 import { Exchanger } from "../exchanges/exchanging.ts";
 import type { Habery } from "../identity/habbing.ts";
-import { queryKey, QueryReplies } from "../queries/query-replies.ts";
+import { eventKey, queryKey, QueryReplies } from "../queries/query-replies.ts";
 import { relayRefreshCue } from "../queries/relay-refresh.ts";
 import { packetOrDue, PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
@@ -96,6 +96,8 @@ function invalidMessage(envelope: KeriDispatchEnvelope, detail: string): Dispatc
   });
   return { envelope, decision: { kind: "drop", reason: "invalidMessage", detail } };
 }
+
+const EVENT_ILKS: readonly string[] = [Ilks.icp, Ilks.dip, Ilks.rot, Ilks.drt, Ilks.ixn];
 
 /** Say that a mailbox stream was authorized for a query whose requester cannot take one; only an HTTP response can. */
 function reportUnclaimedStream(cue: StreamCue): void {
@@ -249,6 +251,35 @@ export class ProtocolProcessor {
         self.publishCues();
       }
     });
+  }
+
+  /**
+   * The key to claim the answer to `frame` with, before it is dispatched: a query's answer, or the receipts of an event.
+   *
+   * @returns Null for a message that has no answer, or whose requester cannot be told.
+   */
+  requestKey(frame: CesrFrame): string | null {
+    const { ilk, said, ked } = frame.body;
+    if (!ilk || !said) return null;
+    if (ilk === Ilks.qry) {
+      const requester = hasUnsupportedNests(frame) ? null : this.requesterOf(envelopeFromFrame(frame));
+      return requester === null ? null : queryKey(said, requester);
+    }
+    const pre = ked?.i;
+    return EVENT_ILKS.includes(ilk) && typeof pre === "string" ? eventKey(pre, said) : null;
+  }
+
+  /**
+   * Who the answer to a query that is not dispatched yet will be addressed to.
+   *
+   * KRAM accepts a query only as its sender's, in whichever attachment group the sender's signatures came, and rewrites
+   * them for dispatch. So for a query KRAM will judge, the sender is the requester and the attachments do not say it yet.
+   */
+  private requesterOf(envelope: KeriDispatchEnvelope): string | null {
+    const { serder } = envelope;
+    const kramer = this.kvy.kramer;
+    const isJudgedByKram = serder.pvrsn.major >= 2 && kramer !== undefined && !kramer.exempts(serder);
+    return isJudgedByKram ? serder.pre : queryRequester(queryEnvelopeFromDispatch(envelope));
   }
 
   /** Tell the claims that one more copy of a query waits for state, so its sender is answered whether it claimed or not. */

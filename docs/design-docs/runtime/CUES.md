@@ -155,8 +155,9 @@ processes receive EOF. Close joins active I/O before releasing process-local wor
 `QueryReplies` is the table of requests in flight that take their own answer.
 
 - The requester makes a `Deck<ReplyPacket>`, claims its key before it dispatches the request, and is the Deck's only
-  reader. `requestKey(frame)` makes the key: a query's SAID and the requester that signed it, or an event's controller
-  and SAID (`eventKey`).
+  reader. `ProtocolProcessor.requestKey(frame)` makes the key: a query's SAID and its requester, or an event's
+  controller and SAID (`eventKey`). The requester of a query that KRAM judges is its sender: KRAM reads the sender's
+  signatures from any attachment group. Any other query's requester is the signer that dispatch reads.
 - `ProtocolProcessor` is the one producer. It answers claims as it publishes, before any other reader sees a cue. One
   publication makes one packet with the whole answer, so a registry reply and its credential reply arrive together.
 - Two requests with the same key each get the answer on their own Deck.

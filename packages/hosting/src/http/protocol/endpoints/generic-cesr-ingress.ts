@@ -20,7 +20,6 @@ import {
   type ProtocolDispatchResult,
   type ReplyPacket,
   requestBytes,
-  requestKey,
   rethrowCleanupFailure,
   type StreamCue,
   ValidationError,
@@ -285,7 +284,7 @@ function* ingest(
           // Only a mailbox query is answered on this response. Every other answer is the responder's to send, so
           // claiming it here would lose it.
           const reply = new Deck<ReplyPacket>();
-          const key = query?.mailbox ? requestKey(frame) : null;
+          const key = query?.mailbox ? runtime.protocol.requestKey(frame) : null;
           const claim = key === null ? null : runtime.replies.claim(key, reply);
           let result: ProtocolDispatchResult;
           try {

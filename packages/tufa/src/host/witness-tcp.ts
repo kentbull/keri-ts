@@ -9,7 +9,6 @@ import {
   type ProtocolDispatchResult,
   type ReplyClaim,
   type ReplyPacket,
-  requestKey,
   rethrowCleanupFailure,
   TransportError,
   UnsupportedTelReplayError,
@@ -321,7 +320,7 @@ function* processWitnessSocket(
            * @returns The answer to write, with its claim closed; null when this frame gets none now.
            */
           const answerFrame = function*(frame: CesrFrame): Operation<ReplyPacket | null> {
-            const key = requestKey(frame);
+            const key = runtime.protocol.requestKey(frame);
             const reply = new Deck<ReplyPacket>();
             const claim = key === null ? null : runtime.replies.claim(key, reply);
             let isRetained = false;

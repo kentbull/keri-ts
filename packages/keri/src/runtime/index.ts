@@ -39,7 +39,6 @@ export {
   QueryReplies,
   type ReplyClaim,
   type ReplyPacket,
-  requestKey,
 } from "../app/queries/query-replies.ts";
 export {
   abortable,

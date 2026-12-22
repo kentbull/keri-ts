@@ -17,7 +17,6 @@ import {
   readRequiredCesrRequestBytes,
   reply,
   type ReplyPacket,
-  requestKey,
   runAgentRuntime,
   SeqNoQuerier,
   settleRuntimeIngress,
@@ -123,7 +122,7 @@ class HostedWatcher {
       let response: Response | undefined;
       for (const frame of frames) {
         const answer = new Deck<ReplyPacket>();
-        const key = frame.body.ilk === "qry" ? requestKey(frame) : null;
+        const key = frame.body.ilk === "qry" ? runtime.protocol.requestKey(frame) : null;
         const claim = key === null ? null : runtime.replies.claim(key, answer);
         try {
           const result = yield* runtime.protocol.dispatch(frame, { local: false, escrows: true });

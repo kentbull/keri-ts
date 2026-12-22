@@ -1,8 +1,5 @@
-import { type CesrFrame, Ilks } from "cesr-ts";
 import type { AgentCue, ReceiptCue, ReplayCue, ReplyCue, StreamCue, WitnessCue } from "../../core/cues.ts";
 import type { Deck } from "../../core/deck.ts";
-import { queryRequester } from "../../core/kel/eventing.ts";
-import { envelopeFromFrame, hasUnsupportedNests, queryEnvelopeFromDispatch } from "../protocol/parsering.ts";
 
 /** A cue that answers one particular request: a query's replay, reply or stream, or an event's receipts. */
 export type AnswerCue = ReplayCue | ReplyCue | StreamCue | ReceiptCue | WitnessCue;
@@ -40,25 +37,6 @@ export function queryKey(said: string, requester: string | null = null): string 
 /** The claim key of the receipts owed for the event `said` of `pre`. */
 export function eventKey(pre: string, said: string): string {
   return `event:${pre}:${said}`;
-}
-
-const EVENT_ILKS: readonly string[] = [Ilks.icp, Ilks.dip, Ilks.rot, Ilks.drt, Ilks.ixn];
-
-/**
- * The key to claim the answer to `frame` with: a query's answer, or the receipts of an event.
- *
- * @returns Null for a message that has no answer, or whose requester cannot be told.
- */
-export function requestKey(frame: CesrFrame): string | null {
-  const { ilk, said, ked } = frame.body;
-  if (!ilk || !said) return null;
-  if (ilk === Ilks.qry) {
-    if (hasUnsupportedNests(frame)) return null;
-    const requester = queryRequester(queryEnvelopeFromDispatch(envelopeFromFrame(frame)));
-    return requester === null ? null : queryKey(said, requester);
-  }
-  const pre = ked?.i;
-  return EVENT_ILKS.includes(ilk) && typeof pre === "string" ? eventKey(pre, said) : null;
 }
 
 /** The key a requester would claim `cue` with, or null when the cue answers no particular request. */
@@ -103,7 +81,7 @@ export class QueryReplies {
   /**
    * Have the answer to one request appended to `reply`, until the claim is closed.
    *
-   * @param key {@link requestKey} of the request, or {@link eventKey} of its event.
+   * @param key `ProtocolProcessor.requestKey` of the request, or {@link eventKey} of its event.
    * @param reply The requester's own Deck. Requests with the same key each get the answer on their own Deck.
    */
   claim(key: string, reply: Deck<ReplyPacket>): ReplyClaim {

@@ -6,8 +6,8 @@
 
 A request that returns its own answer now carries a reply Deck, and no other reader can take that answer.
 
-- `QueryReplies.claim(key, reply)` replaces `reserve`, `reserveEvent` and `QueryReply`. `requestKey(frame)` and `eventKey`
-  make the keys, and `new QueryReplies()` takes no arguments. A claimant hands an answer it does not use to
+- `QueryReplies.claim(key, reply)` replaces `reserve`, `reserveEvent` and `QueryReply`.
+  `ProtocolProcessor.requestKey(frame)` and `eventKey` make the keys, and `new QueryReplies()` takes no arguments. A claimant hands an answer it does not use to
   `Respondant.oweUnused(reply)`.
 - `Respondant` is a worker with its own input Deck: `owe`, `answer` and `respondDo` replace `enqueueCue`, `enqueueMsgs`
   and `CueOutcome`. It takes a `RuntimeClock` as third argument.
