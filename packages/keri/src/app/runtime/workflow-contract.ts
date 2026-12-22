@@ -3,18 +3,18 @@
  *
  * Library workflows follow one shape: `begin*` is an explicit operation that
  * returns after local commit, `*Status` is a pure synchronous read, and
- * `waitFor*` only observes. A wait never starts runtime workers: a host that
+ * `waitFor*` only observes: it hands the runtime's result watcher (`result-watcher.ts`)
+ * a typed watch and sleeps on the reply. A wait never starts runtime workers: a host that
  * already runs a runtime must not get a second poller and escrow loop. One-shot
  * hosts such as the CLI run the runtime around the wait themselves
  * (`cli/common/runtime-workers.ts`). Remote and time-driven outcomes, including
  * an expired wait, are returned values; only caller-contract, invariant and
  * infrastructure failures throw.
  */
-import { action, type Operation, sleep } from "npm:effection@^3.6.0";
+import { action, type Operation } from "npm:effection@^3.6.0";
 import type { KramRefusedCue } from "../../core/cues.ts";
 import type { Signaler } from "../notifications/signaling.ts";
-import { type RuntimeClock, systemClock } from "./runtime-clock.ts";
-import { runtimeTurn } from "./runtime-turn.ts";
+import type { RuntimeClock } from "./runtime-clock.ts";
 
 /** Workflow families that publish changes. */
 export type WorkflowKind =
@@ -98,33 +98,6 @@ export function signalerChangeSink(signaler: Pick<Signaler, "push">): ChangeSink
       }
     },
   };
-}
-
-/**
- * Observe-only wait: poll `done`, yielding to the scheduler between checks,
- * until it holds or the deadline passes. Starts no worker and has no effects of
- * its own.
- *
- * @param done Synchronous status read; checked before the first yield.
- * @param pollMs Elapsed milliseconds between checks. Omitted: yield one scheduler turn.
- * @returns True when `done` held, false when `timeoutMs` elapsed first.
- */
-export function* observeUntil(
-  done: () => boolean,
-  { timeoutMs, clock = systemClock, pollMs }: {
-    timeoutMs: number;
-    clock?: Pick<RuntimeClock, "now">;
-    pollMs?: number;
-  },
-): Operation<boolean> {
-  const deadline = clock.now() + timeoutMs;
-  while (!done()) {
-    const remaining = deadline - clock.now();
-    if (remaining <= 0) return false;
-    if (pollMs === undefined) yield* runtimeTurn();
-    else yield* sleep(Math.min(pollMs, remaining));
-  }
-  return true;
 }
 
 /**

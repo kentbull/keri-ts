@@ -579,9 +579,9 @@ function* singleSigIssuesAndRevokes(py: KeriPyRelayPeer): Operation<void> {
   const held = yield* keriPyHolds(py, grant, hab.pre!, credential.said!, regk);
   assertEquals(held, { state: "issued", said: issued.said!, sn: 1, head: issued.said!, current: "issued" });
   const admit = yield* call(() => py.admit(grant));
-  const answered = yield* waitForPresentation(edge.runtime.operations!.presentation, grant, {
+  const answered = yield* waitForPresentation(edge.runtime.results, edge.runtime.operations!.presentation, grant, {
     timeoutMs: BUDGET_MS,
-    until: (status) => status.state !== "active" && (status.state !== "done" || !!status.response),
+    want: "answered",
   });
   assertEquals((answered.status as { response?: { said: string } }).response?.said, admit, "the edge polled the Admit");
 
@@ -632,7 +632,7 @@ function* groupIssuesAndRevokes(py: KeriPyRelayPeer): Operation<void> {
     },
   );
   assertEquals(
-    (yield* waitForGroupIpex(runtime.operations!.groupIpex, grant, { timeoutMs: BUDGET_MS })).status,
+    (yield* waitForGroupIpex(runtime.results, runtime.operations!.groupIpex, grant, { timeoutMs: BUDGET_MS })).status,
     { state: "done", phase: "accepted" },
   );
   const held = yield* keriPyHolds(py, grant, group.pre!, credential.said!, regk);
@@ -664,7 +664,10 @@ function* keriPyRevokesHeld(py: KeriPyRelayPeer): Operation<void> {
     () => !!runtime.exc.retainedInput(grant, { pending: true }) || runtime.exc.complete(grant),
     "the edge to poll the KERIpy Grant from its mailbox at the agent",
   );
-  const outcome = yield* receiveIssuance(runtime.operations!.issuance, { grant, timeoutMs: BUDGET_MS });
+  const outcome = yield* receiveIssuance(runtime.results, runtime.operations!.issuance, {
+    grant,
+    timeoutMs: BUDGET_MS,
+  });
   assertEquals(outcome.outcome, "admitted", JSON.stringify(outcome));
   assert(loadNests(edge.hby.db, grant).some((frame) => frame.body.said === issued!.credential), "the edge holds it");
   const head = issued!.events.at(-1)!;

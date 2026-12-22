@@ -253,10 +253,9 @@ input flag in runtime convergence.
 ## Host workers and finite commands
 
 runAgentRuntime composes the existing component workers and suspends under their
-supervision. runAgentRuntimeUntil uses those same workers until its committed-state
-predicate succeeds or a caller-owned elapsed deadline expires, then joins them
-before returning or throwing. This finite host deadline currently uses Date.now;
-it does not use the injected RuntimeClock used by transport and verifier owners.
+supervision. A finite command runs the same workers around one `waitFor...` call and
+joins them when it returns. The wait sleeps in `runtime.results` until a fact satisfies
+it or its deadline on the runtime clock passes.
 Commands choose their actual deadline and whether
 mailbox polling is needed; no max-turn count estimates elapsed work. A blocked
 HTTP/mailbox worker does not serialize unrelated ingress or escrow progress.
@@ -332,8 +331,8 @@ any to Poster, so a failure half way sends nothing.
 Composition routes query, stream and reply cues to their concrete owners.
 A query command supplies its own queryCues Deck to runAgentRuntime before worker
 startup. The application cue worker transfers keyStateSaved records once into
-that Deck; the one KeyStateNoticer consumer pulls/matches/appends unrelated or
-currently unusable cues, yielding between turns. The first usable matching notice selects a fixed catch-up
+that Deck; the one KeyStateNoticer consumer sleeps on it and drops cues about
+other identifiers. The first usable matching notice selects a fixed catch-up
 target; accepted KEL state determines completion. keyStateSaved is emitted only
 for a validated, persisted remote KSN, never ordinary KEL acceptance. Queued
 notices carry no request correlation/freshness promise. Channels require a separately evidenced production
@@ -750,8 +749,11 @@ neither deletes provider rows nor changes forwarding/query authorization.
 
 Provider SSE reads only on demand and closes each LMDB iterator before suspension.
 One demanded row is framed in 64 KiB output chunks without rejecting larger rows.
-Query responses own nested readers; direct responses are tracked by the director.
-Close wakes pending polls and rejects new direct/query responses before stores
+Query responses own nested readers; the director serves direct responses in the
+runtime's scope. An open stream sleeps on its own Deck, which carries its reader's
+demand and which the director feeds with each `mailStored` fact of its topics, and
+closes after 60 seconds without mail.
+Close ends open streams and rejects new direct/query responses before stores
 close. Keep exact nonnegative safe cursor ordinals and unmatched correlation order.
 
 Oobiery owns fetched CESR parsing and its own Kevery over the shared protocol domain.

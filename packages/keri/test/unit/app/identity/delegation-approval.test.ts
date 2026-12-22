@@ -23,7 +23,7 @@ import { HUMAN_WAIT_MS } from "../../../../src/core/due.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
-import { composeRuntime, elapse, flush, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, flush, temporaryHabery, watching } from "../../../support/packet-runtime.ts";
 
 /** A delegator store plus a template store that authors delegated inceptions. */
 function* delegationFixture() {
@@ -197,24 +197,22 @@ Deno.test(
   "a wait that expires returns timed-out with the status, then settles once approved",
   withFixture(function*({ hby, deps, request }) {
     const req = request();
-    const expired = yield* waitForDelegationApproval(hby, req, { timeoutMs: 20 });
+    const results = yield* watching([hby.db.facts]);
+    const expired = yield* waitForDelegationApproval(results, hby, req, { timeoutMs: 20 });
     assertEquals(expired, { outcome: "timed-out", status: { state: "awaiting-approval" }, timeoutMs: 20 });
 
     // A host that already runs its runtime approves; the wait only observes. Any
     // collaborator beyond the declared interface fails the test.
     const strict = new Proxy({ db: hby.db }, {
       get(target, prop, receiver) {
-        if (prop !== "db" && prop !== "settle" && prop !== "changes") {
-          throw new Error(`unexpected access: ${String(prop)}`);
-        }
+        if (prop !== "db") throw new Error(`unexpected access: ${String(prop)}`);
         return Reflect.get(target, prop, receiver);
       },
     });
-    yield* spawn(function*() {
-      yield* sleep(10);
-      yield* approveDelegation(deps, req, { event: "ixn" });
-    });
-    const settled = yield* waitForDelegationApproval(strict, req, { timeoutMs: 5_000 });
+    const wait = yield* spawn(() => waitForDelegationApproval(results, strict, req, { timeoutMs: 60_000 }));
+    yield* flush();
+    yield* approveDelegation(deps, req, { event: "ixn" });
+    const settled = yield* wait;
     assertEquals(settled.outcome, "settled");
     assertEquals(settled.status.state, "approved");
   }),
@@ -246,7 +244,7 @@ Deno.test("dismissDelegation removes only the matching controller notices", () =
   assertEquals(removed, ["a"]);
 });
 
-Deno.test("a request waits seven days for its approver; then its notice goes and the host is told", async () => {
+Deno.test("a request waits seven days for its approver; the host is told when it comes and when it goes with its notice", async () => {
   await run(function*() {
     const changes = new MemoryChangeSink();
     const { hby, runtime, clock } = yield* composeRuntime({ operationStores: { changes } });
@@ -260,6 +258,9 @@ Deno.test("a request waits seven days for its approver; then its notice goes and
     runtime.notifier!.add({ r: DELEGATE_REQUEST_ROUTE, src: delegate.pre, delpre: delegator.pre, ked: event.ked });
     runtime.notifier!.add({ r: "/other" });
     yield* flush();
+    const change = { kind: "delegation", id: `${delegate.pre}:0` };
+    const told = () => changes.changes.filter(({ kind }) => kind === "delegation");
+    assertEquals(told(), [change], "the host is told of the new request, with nobody waiting for one");
 
     // The rows are read again long after the 1200 s of KERIpy, which no KERIpy node applies.
     yield* elapse(clock, HUMAN_WAIT_MS - 60_000);
@@ -272,9 +273,7 @@ Deno.test("a request waits seven days for its approver; then its notice goes and
     yield* elapse(clock);
     assertEquals(listPendingDelegations(hby).length, 0);
     assertEquals(runtime.notifier!.list(0, 25).map((note) => note.pad.a["r"]), ["/other"]);
-    assertEquals(changes.changes.filter(({ kind }) => kind === "delegation"), [
-      { kind: "delegation", id: `${delegate.pre}:0` },
-    ]);
+    assertEquals(told(), [change, change], "and the host is told that the request ended");
     yield* runtime.close();
     yield* hby.close(true);
     yield* remote.close(true);

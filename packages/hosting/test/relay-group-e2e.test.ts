@@ -418,23 +418,26 @@ function* edgeThroughAgent(): Operation<Observed> {
   );
   assertExists(edgeHby.db.tops.get([group, agent.pre!]), "the edge polled the group's mailbox at the agent");
   approveGroupIssuanceExchange(edge.operations!.issuance, grant, coordinator.said!);
-  const edgeWaiting = yield* waitForIssuance(edge.operations!.issuance, grant, {
+  const edgeWaiting = yield* waitForIssuance(edge.results, edge.operations!.issuance, grant, {
     timeoutMs: BUDGET_MS,
-    until: (status) => status.state !== "active" || status.needs === "admit",
+    want: "admit",
   });
   assertEquals(
     [edgeWaiting.status.state, (edgeWaiting.status as { needs?: string }).needs],
     ["active", "admit"],
     JSON.stringify(edgeWaiting.status),
   );
-  assertEquals((yield* waitForIssuance(issuance, grant, { timeoutMs: BUDGET_MS })).status.state, "done");
+  assertEquals(
+    (yield* waitForIssuance(issuer.runtime.results, issuance, grant, { timeoutMs: BUDGET_MS })).status.state,
+    "done",
+  );
   const { said: admit } = yield* proposeGroupAdmit(edge.operations!.groupIpex, {
     hab: groupHab,
     grant,
     message: "Group admit",
   });
   assertEquals(
-    (yield* waitForGroupIpex(edge.operations!.groupIpex, admit, { timeoutMs: BUDGET_MS })).status,
+    (yield* waitForGroupIpex(edge.results, edge.operations!.groupIpex, admit, { timeoutMs: BUDGET_MS })).status,
     { state: "done", phase: "accepted" },
   );
   yield* until(() => issuer.runtime.exc.complete(admit), "the issuer to accept the group's Admit");
@@ -501,7 +504,7 @@ function* edgeThroughAgent(): Operation<Observed> {
     },
   );
   assertEquals(
-    (yield* waitForGroupIpex(edge.operations!.groupIpex, presented, { timeoutMs: BUDGET_MS })).status,
+    (yield* waitForGroupIpex(edge.results, edge.operations!.groupIpex, presented, { timeoutMs: BUDGET_MS })).status,
     { state: "done", phase: "accepted" },
   );
   // The transferred view carries the issuer's original registry proof, so the verifier needs no DH or Unblind

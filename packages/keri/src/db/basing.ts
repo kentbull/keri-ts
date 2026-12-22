@@ -23,7 +23,7 @@ import {
   type Versionage,
   Vrsn_1_0,
 } from "cesr-ts";
-import { action, type Operation } from "npm:effection@^3.6.0";
+import { type Operation, suspend } from "npm:effection@^3.6.0";
 import {
   type AttachmentCounterName,
   attachmentCounterPayloadQb64b,
@@ -1840,15 +1840,10 @@ export class BaserDoer {
    * This is the direct replacement for the Python doer staying alive between
    * `enter()` and `exit()` calls.
    */
-  *run(options: Partial<BaserOptions> = {}): Operation<never> {
+  *run(options: Partial<BaserOptions> = {}): Operation<void> {
     yield* this.enter(options);
     try {
-      while (true) {
-        yield* action((resolve) => {
-          const timeoutId = setTimeout(() => resolve(undefined), 0);
-          return () => clearTimeout(timeoutId);
-        });
-      }
+      yield* suspend();
     } finally {
       yield* this.exit();
     }

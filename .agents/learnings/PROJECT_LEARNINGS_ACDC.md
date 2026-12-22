@@ -443,8 +443,10 @@ Notifier visibility. Webhook retries/acks live in a separate sidecar, not Reger.
 Bounded runs rescan persisted revocation state; issuance ack cannot suppress a
 revocation, and rack prevents repeated revocation delivery. Verifier run sends;
 hook demo is only a sample receiver. VerifierAgent takes a required RuntimeClock:
-local issuance/revocation Daters, webhook headers, expiry and the webhook attempt limit all use it. Credential/TEL timestamps remain source evidence. Expiry is strictly greater
-than the configured window and ready sending still precedes post-refusal expiry.
+local issuance/revocation Daters, webhook headers, expiry and the webhook attempt limit all use it. Credential/TEL timestamps remain source evidence.
+Only a queued row that lacks evidence expires. A refused webhook, and Grant evidence that did not verify yet, are tried
+again for as long as the Grant is held: 1 s doubling to 5 minutes, with the due time in the sidecar's `retries.` table.
+A credential revoked before its presentation was delivered is reported as revoked and never as issued.
 
 ACDC v2 verifier work uses the exact retained authenticated Grant view, with Grant-keyed
 rows in the existing cue sidecar. Historical inspection is read-only and uses the

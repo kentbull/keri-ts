@@ -5,20 +5,18 @@
  * The real store action then has to move the work, with the clock never advanced to a deadline. The same action with
  * nothing routed must leave the work waiting, so a test cannot pass because the action did the work inline.
  *
+ * The result watcher has its cells in `watch-rules.test.ts`, one for each fact of each kind of watch.
+ *
  * Where no store change can make a habitat unable to sign, the cell stubs `canSign` and the action lifts the stub
  * along with the real commit that publishes the fact.
  */
-import { type Operation, run, spawn } from "effection";
+import { call, type Operation, run, spawn, suspend } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import {
   b,
   Diger,
-  Ilks,
   MtrDex,
   NumberPrimitive,
-  NumDex,
-  Prefixer,
-  SerderACDC,
   SerderKERI,
   Siger,
   Signer,
@@ -45,13 +43,13 @@ import { KeriDispatchEnvelope, TransIdxSigGroup } from "../../../../src/core/dis
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { KramPolicy } from "../../../../src/core/mailbox/kram-policy.ts";
 import { stageKram } from "../../../../src/core/mailbox/kram-staging.ts";
-import type { Fact, PacketPort } from "../../../../src/core/packets.ts";
-import { delcept, receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
-import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import type { Fact, PacketPort, WorkPacket } from "../../../../src/core/packets.ts";
+import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { createMailboxer } from "../../../../src/db/lmdb-stores.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import signatureFixture from "../../../fixtures/kram-signatures-927.json" with { type: "json" };
 import sourceFixture from "../../../fixtures/kram-source-auth-927.json" with { type: "json" };
@@ -64,6 +62,24 @@ import {
   tocks,
 } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import {
+  accept,
+  acceptableCredential,
+  anchoredRegistry,
+  approve,
+  challengeOpen,
+  counseled,
+  delegationWaiting,
+  deliver,
+  knownRemote,
+  knownWitness,
+  localGroup,
+  mailboxHost,
+  remoteRegistry,
+  witnessedHab,
+  witnessReceipt,
+  type World,
+} from "../../../support/wiring-world.ts";
 
 type FactKind = Fact["kind"];
 type WorkerName =
@@ -78,15 +94,9 @@ type WorkerName =
   | "kram"
   | "poller"
   | "publisher"
-  | "owners";
-
-/** The runtime under test and a second store that authors what arrives from elsewhere. */
-interface World {
-  hby: Habery;
-  source: Habery;
-  runtime: AgentRuntime;
-  clock: ManualRuntimeClock;
-}
+  | "owners"
+  | "mail"
+  | "application";
 
 /** A waiting item: the store action that releases it, and whether its worker has moved it. */
 interface Waiting {
@@ -101,44 +111,10 @@ interface Cell {
   worker: WorkerName;
   arrange: (world: World) => Operation<Waiting>;
   options?: (source: Habery) => AgentRuntimeOptions;
-}
-
-/** Accept the event of `pre` at `sn` that `from` holds, as intake does: no escrow pass runs. */
-function* accept(world: World, pre: string, sn: number, from: Habery = world.source): Operation<void> {
-  yield* world.runtime.reactor.processBytes(acceptedEventReplayMessage(from, pre, sn).message);
-}
-
-/** A remote identifier whose inception this runtime has accepted. */
-function* knownRemote(world: World, name: string = "remote"): Operation<Hab> {
-  const remote = world.source.makeHab(name);
-  yield* accept(world, remote.pre, 0);
-  return remote;
-}
-
-/** A remote witness this runtime knows by its KEL. */
-function* knownWitness(world: World): Operation<Hab> {
-  const witness = world.source.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
-  yield* accept(world, witness.pre, 0);
-  return witness;
-}
-
-/** The `rct` message carrying `witness`'s signature of `serder`, its only witness. */
-function witnessReceipt(witness: Hab, serder: SerderKERI): Uint8Array {
-  const wigers = witness.mgr.sign(serder.raw, { pubs: [witness.pre], indexed: true, indices: [0] }) as Siger[];
-  const rct = receiptEvent(serder.pre!, serder.sn!, serder.said!, { pvrsn: serder.pvrsn, gvrsn: serder.pvrsn });
-  return messagize(rct, { wigers, pipelined: true, gvrsn: serder.pvrsn });
-}
-
-/** A local identifier with one witness that has not receipted its inception yet. */
-function* witnessedHab(world: World) {
-  const witness = yield* knownWitness(world);
-  const hab = world.hby.makeHab("witnessed", undefined, { wits: [witness.pre], toad: 1 });
-  /** Accept the witness's receipt of one of the identifier's events. */
-  function* receipt(said: string): Operation<void> {
-    const serder = world.hby.db.getEvtSerder(hab.pre, said)!;
-    yield* world.runtime.reactor.processBytes(witnessReceipt(witness, serder));
-  }
-  return { witness, hab, receipt };
+  /** The runtime serves a mailbox store. */
+  hasMailboxes?: boolean;
+  /** Passcode that encrypts the keeper, which registry roots require. */
+  bran?: string;
 }
 
 /** Escrow an exchange whose route handler waits until `ready`, as a Grant waits on what it names. */
@@ -162,30 +138,6 @@ function* exchangeWaitingFor(world: World, ready: () => boolean): Operation<() =
   return () => world.hby.db.exns.get([serder.said!]) !== null;
 }
 
-/** A credential the verifier can save at once: its registry state is stood in and its schema is stored. */
-function acceptableCredential(world: World) {
-  const reger = world.runtime.vdr!.reger;
-  const issuer = world.hby.makeHab("issuer");
-  const schema = new Schemer({ sed: { $id: "", type: "object" } });
-  world.hby.db.schema.pin(schema.said, schema);
-  const registry = new Diger({ code: "E", raw: Diger.digest(b("wiring registry"), "E") }).qb64;
-  const creder = new SerderACDC({
-    sad: { v: "ACDC10JSON000000_", d: "", i: issuer.pre, ri: registry, s: schema.said, a: { i: issuer.pre } },
-    makify: true,
-  });
-  const state = { et: Ilks.iss, dt: makeNowIso8601() };
-  reger.tevers.set(registry, { vcState: () => state } as never);
-  const save = () => {
-    world.runtime.vdr!.vry.processCredential({
-      creder,
-      prefixer: new Prefixer({ qb64: issuer.pre }),
-      seqner: NumberPrimitive.fromNum(0n),
-      saider: new Diger({ qb64: creder.said! }),
-    });
-  };
-  return { said: creder.said!, save };
-}
-
 /** A relay OOBI job that was tried once and waits for its retry time; `done` is one more try. */
 function* relayWaiting(world: World) {
   const tries = counted(world.runtime.oobiery, "processRelayJob");
@@ -200,61 +152,6 @@ function throughRelay(source: Habery): AgentRuntimeOptions {
   return { relay: { aid: relay.pre, oobi: `http://relay.test/oobi/${relay.pre}/controller` } };
 }
 
-/** A delegator this runtime knows, and a delegated inception this runtime holds. */
-function* delegationWaiting(world: World) {
-  const delegator = yield* knownRemote(world, "delegator");
-  const delegate = world.hby.makeHab("delegate", undefined, { delpre: delegator.pre });
-  const serder = world.hby.db.getEvtSerder(delegate.pre, delegate.kever!.said)!;
-  return { delegator, delegate, serder };
-}
-
-/** Anchor a delegated inception in its delegator's KEL and accept the anchor here. */
-function* approve(world: World, delegator: Hab, serder: SerderKERI): Operation<void> {
-  delegator.interact({ data: [{ i: serder.pre!, s: "0", d: serder.said! }] });
-  yield* accept(world, delegator.pre, 1);
-}
-
-/** Hand the accepted event of `pre` at `sn` to `to` as group coordination does, with local intake. */
-function deliver(from: Habery, pre: string, sn: number, to: Habery): void {
-  const said = from.db.kels.getLast(pre, sn)!;
-  to.kevery.processEvent({
-    serder: from.db.getEvtSerder(pre, said)!,
-    sigers: from.db.sigs.get(dgKey(pre, said)),
-    wigers: from.db.wigs.get(dgKey(pre, said)),
-    frcs: [],
-    sscs: [],
-    ssts: [],
-    local: true,
-  });
-}
-
-/** What both members pass to incept the same group: either one of them can sign its events alone. */
-function groupTerms(wits: string[]) {
-  return { isith: "1", nsith: "1", toad: wits.length, wits };
-}
-
-/** A local group of a local member and a remote one, accepted here with the local signature. */
-function* localGroup(world: World, wits: string[] = []) {
-  const member = world.hby.makeHab("member");
-  const other = world.source.makeHab("other");
-  deliver(world.source, other.pre, 0, world.hby);
-  const members = [member.pre, other.pre];
-  world.hby.makeGroupHab("group", member, members, members, undefined, groupTerms(wits));
-  const group = world.hby.habByName("group")!;
-  /** The remote member holds the same group and authors its next event. */
-  function remoteInteraction(): void {
-    deliver(world.hby, member.pre, 0, world.source);
-    world.source.makeGroupHab("group", other, members, members, undefined, groupTerms(wits));
-    world.source.habByName("group")!.interact();
-  }
-  return { member, other, group, remoteInteraction };
-}
-
-/** Store a group event as counseled, waiting in `table`. */
-function counseled(world: World, table: "gpse" | "gpwe" | "gdee", pre: string, sn: number, said: string): void {
-  world.hby.db[table].add([pre], [NumberPrimitive.fromNum(BigInt(sn)), new Diger({ qb64: said })]);
-}
-
 /** A completed group event the local member still owes to the other member, which the group cannot sign yet. */
 function* forwardWaiting(world: World) {
   const { group } = yield* localGroup(world);
@@ -265,24 +162,6 @@ function* forwardWaiting(world: World) {
   // deno-lint-ignore no-explicit-any
   const forwards = counted((world.runtime.counselor as any).forwarding, "forward");
   return { lift: () => held = true, done: () => forwards() > 0 };
-}
-
-/** A registry anchored by a remote issuer: its inception event and the event that anchors it. */
-function* remoteRegistry(world: World) {
-  const issuer = yield* knownRemote(world, "issuer");
-  const sourceRuntime = yield* composeSource(world);
-  const registry = sourceRuntime.vdr!.makeRegistry("registry", issuer);
-  const regk = registry.regk!;
-  const reger = sourceRuntime.vdr!.reger;
-  const vcp = new SerderKERI({ raw: reger.tvts.get(dgKey(regk, regk))! });
-  const anchor = world.source.db.getEvtSerder(issuer.pre, issuer.kever!.said)!;
-  const said = reger.tels.getOn(regk, 0)!;
-  return { issuer, regk, vcp, anchor, tel: () => reger.cloneTvt(regk, said) };
-}
-
-/** A second runtime over the source store, for authoring registries. */
-function* composeSource(world: World): Operation<AgentRuntime> {
-  return yield* createAgentRuntime(world.source, world.runtime.http, world.clock);
 }
 
 /** A parked reply its habitat cannot sign yet. */
@@ -346,20 +225,6 @@ function relayWokenBy(kind: FactKind, act: (world: World) => Operation<() => Ope
   };
 }
 
-/** A remote mailbox host, or a witness when `isWitness`, known by its KEL, that answers every request with 204. */
-function* mailboxHost(world: World, isWitness = false) {
-  const host = isWitness ? yield* knownWitness(world) : yield* knownRemote(world, "mailbox");
-  const http = world.runtime.http as FakeRuntimeHttpClient;
-  http.registerOrigin("http://mailbox.test/", () => new Response(null, { status: 204 }));
-  const location = host.makeLocScheme("http://mailbox.test/", host.pre, Schemes.http);
-  return {
-    host,
-    locate: () => world.runtime.reactor.processBytes(location),
-    authorize: (hab: Hab) => world.runtime.reactor.processBytes(hab.makeEndRole(host.pre, Roles.mailbox, true)),
-    reached: () => http.requests.length > 0,
-  };
-}
-
 /** Poller cells: a subject whose mail is not fetched until the action; a topic is registered. */
 function pollerWokenBy(kind: FactKind, arrange: Cell["arrange"]): Cell {
   return {
@@ -419,6 +284,20 @@ function ownersReleasedBy(
         },
         done,
       };
+    },
+  };
+}
+
+/** Application cells: the host's component gets the fact when the store commits it. */
+function toldTo(kind: FactKind, arrange: (world: World) => Operation<Waiting["act"]>): Cell {
+  return {
+    kind,
+    worker: "application",
+    *arrange(world) {
+      const inbox = new Deck<WorkPacket>();
+      const act = yield* arrange(world);
+      world.runtime.applicationWork.connect(inbox);
+      return { act, done: () => !inbox.empty };
     },
   };
 }
@@ -1003,6 +882,28 @@ const cells: Cell[] = [
   ownersReleasedBy("signerHeld", function*(world) {
     return () => world.hby.mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
   }),
+  {
+    kind: "mailStored",
+    worker: "mail",
+    hasMailboxes: true,
+    *arrange(world) {
+      const { mailboxDirector: director } = world.runtime, pre = world.hby.makeHab("reader").pre;
+      const reader = director.streamMailbox(pre, { "/reply": 0 }).getReader();
+      yield* call(() => reader.read()); // The retry header.
+      let isServed = false;
+      reader.read().then(({ done }) => isServed = !done);
+      return { act: () => void director.publish(pre, "/reply", b("mail")), done: () => isServed };
+    },
+  },
+  toldTo("exn", function*(world) {
+    return (yield* challengeOpen(world)).answer;
+  }),
+  toldTo("registry", function*(world) {
+    return anchoredRegistry(world).accept;
+  }),
+  toldTo("credential", function*(world) {
+    return acceptableCredential(world).save;
+  }),
 ];
 
 /** The input of `worker` among the receivers the runtime's own table gives `kind`. */
@@ -1020,6 +921,8 @@ function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): 
     poller: runtime.mailboxPoller.work,
     publisher: runtime.kelPublisher.work,
     owners: runtime.ownerWork,
+    mail: runtime.mailboxDirector.mail,
+    application: runtime.applicationWork,
   };
   const receivers = factWiring(runtime)[kind] ?? [];
   const input = receivers.find((receiver) => receiver === inputs[worker]);
@@ -1058,6 +961,9 @@ function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Ope
         work: runtime.ownerWork,
         clock,
       }, tock),
+    // Neither is a loop of the runtime: a stream belongs to its response, and the host runs its own component.
+    mail: () => suspend(),
+    application: () => suspend(),
   };
   return workers[worker];
 }
@@ -1065,7 +971,10 @@ function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Ope
 /** Whether the waiting work moved after the action, with `wiring` as the router's whole table. */
 function* moved(cell: Cell, routed: boolean): Operation<boolean> {
   const source = yield* temporaryHabery();
-  const scene = yield* composeRuntime(cell.options?.(source));
+  const mailboxer = cell.hasMailboxes
+    ? yield* createMailboxer({ name: crypto.randomUUID(), temp: true })
+    : undefined;
+  const scene = yield* composeRuntime({ ...cell.options?.(source), mailboxer }, cell.bran);
   const world: World = { ...scene, source };
   const { hby, runtime, clock } = world;
   try {
@@ -1087,6 +996,7 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
     return result;
   } finally {
     yield* runtime.close();
+    if (mailboxer) yield* mailboxer.close(true);
     yield* source.close(true);
     yield* hby.close(true);
   }
@@ -1094,7 +1004,8 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
 
 /** Workers whose own loop gives them their first look. */
 function startsItself(worker: WorkerName): boolean {
-  return ["responder", "query", "poller", "publisher", "owners"].includes(worker);
+  const selfStarting: WorkerName[] = ["responder", "query", "poller", "publisher", "owners", "mail"];
+  return selfStarting.includes(worker) || worker === "application";
 }
 
 /** Give a store worker its one look at rows already stored, as composition does. */

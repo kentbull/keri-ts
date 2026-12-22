@@ -10,9 +10,11 @@ protocol acceptance. The agent retains its legacy credential/TEL workflow and op
 import { createVerifierCueBaser, VerifierAgent } from "@keri-ts/verifier";
 ```
 
-Composition supplies the Habery, Reger, protocol processor, application cue Deck,
-scoped HTTP client and epoch-millisecond clock. The caller owns scheduling and
-closes the cue sidecar before its enclosing protocol stores. `VerifierAgent`
+Composition supplies the Habery, Reger, protocol processor, scoped HTTP client and
+epoch-millisecond clock, and closes the cue sidecar before its enclosing protocol
+stores. A host that runs the runtime's workers connects `runtime.applicationWork` to
+`agent.work` and loops over `agent.nextPass()`, which sleeps until accepted state changes
+or a webhook is due. A host without workers calls `processOnce()`. `VerifierAgent`
 keeps pending/ready issuance and revocation webhook work in `VerifierCueBaser`;
 HTTP success markers are local workflow history, not KERI receipts or business
 acknowledgements. Schema-specific validators decide business policy separately

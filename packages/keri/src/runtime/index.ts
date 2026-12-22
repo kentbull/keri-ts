@@ -49,7 +49,6 @@ export {
   type AgentRuntimeOptions,
   createAgentRuntime,
   runAgentRuntime,
-  runAgentRuntimeUntil,
   runtimeOobiConverged,
   settleMailboxPollBatch,
   settleRuntimeIngress,
@@ -123,6 +122,7 @@ export {
   generateKeyPair,
   grantTransactionId,
 } from "../acdc/dhking.ts";
+export { type RegistryRootWaitOptions, waitForRegistryRoot } from "../acdc/salting.ts";
 export {
   type PendingRootCopy,
   RegistryRoot,
@@ -331,6 +331,8 @@ export { type IpexGraph, walkIpexGraph } from "../app/ipex/ipex-graph.ts";
 export type { DisclosurePlan } from "../app/ipex/ipex-graph.ts";
 export {
   approveStoredMultisigIpexWrappers,
+  collectGroupIpexApproval,
+  type GroupIpexApprovalDeps,
   prepareAcdcV2GroupIpex,
   publishInitialGroupIpex,
   requireAcdcV2GroupUse,
@@ -425,6 +427,8 @@ export {
   type GroupEventRef,
   type GroupEventStatus,
   type GroupEventWait,
+  type GroupEventWaitOptions,
+  type GroupEventWant,
   type GroupReceipting,
   RECEIPT_BACKOFF_MS,
   waitForGroupEvent,
@@ -477,8 +481,12 @@ export {
   type GroupProposalFilter,
   type GroupProposalKind,
   type GroupProposalNeeds,
+  type GroupProposalOffer,
   type GroupProposalReadDeps,
+  type GroupProposalWaitOptions,
   listGroupProposals,
+  offeredGroupProposal,
+  waitForGroupProposal,
 } from "../app/multisig/proposals.ts";
 export {
   type CredentialProposeDeps,
@@ -894,7 +902,6 @@ export {
   type OobiStatus,
   oobiStatus,
   type OobiStatusDeps,
-  type OobiWaitDeps,
   resolveOobi,
   type ResolveOobiOptions,
   waitForOobi,
@@ -906,7 +913,6 @@ export {
   beginKeyStateQuery,
   type KeyStateQueryDeps,
   QUERY_TIMEOUT_MS,
-  type QueryAnchor,
   queryAnchor,
   type QueryDeps,
   queryKeyState,
@@ -917,11 +923,13 @@ export {
   type QueryWaitOptions,
   requireQueryRequester,
 } from "../app/queries/query-workflows.ts";
+export type { QueryAnchor } from "../app/queries/querying.ts";
+export { ResultWatcher } from "../app/runtime/result-watcher.ts";
+export type { ResultWatch, StatusOf, WatchKind } from "../app/runtime/result-watches.ts";
 export {
   type ChangeSink,
   type KramRefusedChange,
   MemoryChangeSink,
-  observeUntil,
   type RuntimeChange,
   signalerChangeSink,
   type WaitResult,
@@ -934,10 +942,11 @@ export {
   type IpexArrivalDeps,
   type IpexArrivalStatus,
   ipexArrivalStatus,
-  type IpexArrivalWaitDeps,
   type IpexBaseline,
   ipexBaseline,
   MailboxIntakeTally,
+  receiveIpex,
+  type ReceiveIpexOptions,
   settleStoredGrants,
   type StoredGrantSettleDeps,
   waitForIpexArrival,
@@ -964,6 +973,7 @@ export {
   type GroupIpexStatus,
   groupIpexStatus,
   type GroupIpexWaitOptions,
+  type GroupIpexWant,
   proposeGroupAdmit,
   proposeGroupIpex,
   proposeGroupIpexAfter,
@@ -1014,6 +1024,7 @@ export {
   type IssuanceStatus,
   issuanceStatus,
   type IssuanceWaitOptions,
+  type IssuanceWant,
   partyComplete,
   partyKey,
   type PendingGrant,
@@ -1065,6 +1076,7 @@ export {
   presentationStatus,
   type PresentationVerb,
   type PresentationWaitOptions,
+  type PresentationWant,
   proposeGroupNegotiation,
   proposeGroupPresentation,
   resendPresentation,
@@ -1118,6 +1130,7 @@ export {
   unblindingStatus,
   type UnblindingWaitOptions,
   waitForUnblinding,
+  waitForUnblindingBegun,
 } from "../app/ipex/unblinding-workflow.ts";
 
 // Packets and the loop of a worker that sleeps on them.
@@ -1126,9 +1139,12 @@ export {
   packetOrDue,
   type PacketSource,
   type PassResult,
+  waitUntil,
   workerDo,
   type WorkerPass,
 } from "../app/runtime/doing.ts";
+export { waitOnClock } from "../app/runtime/workflow-contract.ts";
+export { earliest, nextAfter } from "../core/due.ts";
 export {
   type Fact,
   PacketBatch,
@@ -1160,7 +1176,6 @@ export {
   type DelegationApprovalReadDeps,
   type DelegationApprovalStatus,
   delegationApprovalStatus,
-  type DelegationApprovalWaitDeps,
   type DelegationApprovalWaitResult,
   type DelegationDismissDeps,
   type DelegationRequest,
@@ -1180,7 +1195,6 @@ export {
 
 // Library TEL completion status/waits and challenge respond/status/wait.
 export {
-  REGISTRY_WAIT_POLL_MS,
   type RegistryEventReadDeps,
   type RegistryEventRef,
   registryEventRef,

@@ -348,6 +348,7 @@ export class Oobiery {
       if (!started) return;
       // Each finite child joins its body, fetch and parser before the earlier job owner ends.
       yield* call(() => self.processJob(kind, url, record));
+      self.sendEnded(url);
     });
   }
 
@@ -896,6 +897,7 @@ export class Oobiery {
       persistResolvedContact(this.hby, record.cid ?? null, { alias: record.oobialias, oobi: url });
     }
     this.cues.extend(cues);
+    this.sendEnded(url);
   }
 
   /** Mark one fetched OOBI as terminal failure and clear its in-flight state. */
@@ -925,6 +927,12 @@ export class Oobiery {
   /** Say that a new OOBI job was queued. A worker's own re-pin of a job it holds says nothing. */
   private sendQueued(kind: OobiQueueKind, url: string): void {
     this.hby.db.facts.send({ kind: "oobi", url, table: kind === "woobi" ? "woobi" : "oobis" });
+  }
+
+  /** Say that a job ended, unless it goes on: a relay job that still waits, or a multi-OOBI with children to fetch. */
+  private sendEnded(url: string): void {
+    if (oobiTerminalState(this.hby.db, url, "oobis").status === "pending") return;
+    this.hby.db.facts.send({ kind: "oobiEnded", url });
   }
 
   /** Remove one queued record from the selected durable queue. */

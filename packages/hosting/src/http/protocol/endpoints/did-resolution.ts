@@ -1,14 +1,16 @@
 /** Universal Resolver compatible DID route. */
 import { run } from "effection";
 import {
+  type AgentRuntime,
   beginOobi,
   didResolutionError,
-  oobiStatus,
+  OOBI_RESOLVE_TIMEOUT_MS,
   parseDidKeriIdentifier,
   resolveDidKeri,
   type ResolveDidKeriResult,
   resolveDidWebs,
   type ResolveDidWebsResult,
+  waitForOobi,
 } from "keri-ts/runtime";
 import type { ProtocolRequestContext, ProtocolRoute } from "../types.ts";
 
@@ -26,6 +28,35 @@ export function classifyDidResolutionRoute(
     return null;
   }
   return { kind: "didResolution", did: decodeDidIdentifierPath(encoded) };
+}
+
+/**
+ * Wait until each introduction this request queued has ended, all under one deadline. It waits on these URLs' own
+ * records, not on unrelated pending runtime work.
+ *
+ * @throws When the deadline passes first, or when the client goes away.
+ */
+async function introduced(runtime: AgentRuntime, oobis: readonly string[], signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  const task = run(function*() {
+    const { hby, clock, results } = runtime, deadline = clock.now() + OOBI_RESOLVE_TIMEOUT_MS;
+    for (const url of oobis) {
+      const timeoutMs = Math.max(0, deadline - clock.now());
+      const { outcome } = yield* waitForOobi(results, { db: hby.db }, url, { timeoutMs });
+      if (outcome === "timed-out") {
+        throw new Error(`DID introductions did not resolve within ${OOBI_RESOLVE_TIMEOUT_MS}ms.`);
+      }
+    }
+  });
+  const stop = () => {
+    void task.halt().catch(() => {});
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    await task;
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
 }
 
 /**
@@ -65,13 +96,7 @@ export async function handleDidResolutionRoute(
       if (!rgy) throw new Error("Legacy credential registry is unavailable in this runtime.");
       // The host owns workers. This request only queues introductions and observes state.
       for (const oobi of oobis) beginOobi({ oobiery: context.runtime.oobiery }, oobi);
-      const deadline = Date.now() + 30_000;
-      // Wait on these URLs' own records, not on unrelated pending runtime work.
-      while (!oobis.every((url) => oobiStatus(context.runtime!.hby, url).state !== "pending")) {
-        context.req.signal.throwIfAborted();
-        if (Date.now() >= deadline) throw new Error("DID introductions did not resolve within 30000ms.");
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
+      await introduced(context.runtime, oobis, context.req.signal);
       result = resolveDidKeri(context.runtime.hby, rgy, canonical);
     }
     if (!result) {

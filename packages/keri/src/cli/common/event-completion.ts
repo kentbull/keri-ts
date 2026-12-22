@@ -41,7 +41,7 @@ export function cliEventCompletionDeps(hby: Habery, http: HttpClient): CliEventC
         return yield* withRuntimeWorkers(
           runtime,
           { hab, pollMailbox: true },
-          () => use({ anchorer: runtime.delegating }),
+          () => use({ anchorer: runtime.delegating, results: runtime.results }),
         );
       } finally {
         yield* runtime.close();
@@ -52,7 +52,7 @@ export function cliEventCompletionDeps(hby: Habery, http: HttpClient): CliEventC
 
 /**
  * `completeEvent` for commands: an expired delegation wait fails the command with
- * the text the CLI has always printed, then the caller sees the usual result.
+ * the text the CLI has always printed, and so does a delegation that ended unapproved.
  */
 export function* completeEventOrThrow(
   deps: CliEventCompletionDeps,
@@ -64,6 +64,7 @@ export function* completeEventOrThrow(
   if (completion.outcome === "timed-out") {
     throw new Error(`Runtime did not converge within ${completion.timeoutMs}ms.`);
   }
+  if (completion.status.state === "expired") throw new Error("The delegator did not approve the event in time.");
   const isComplete = completion.status.state === "complete";
   // No fiber runs the publisher in a one-shot command: tell the mailboxes of a completed rotation now. A
   // mailbox that cannot be reached stays owed in the marker and the poller repairs it.

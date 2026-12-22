@@ -91,12 +91,8 @@ function* acdcV2GroupDisclosure(
   const { said } = yield* begin(ops, !out);
   yield* withRuntimeWorkers(runtime, { hab, pollMailbox: true }, function*() {
     // The proposal is published whatever the approval wait: a command that exits with nothing sent has proposed nothing.
-    yield* waitForGroupIpex(ops, said, {
-      timeoutMs: PROPOSAL_PUBLISH_BUDGET_MS,
-      until: (status) =>
-        status.state !== "active" || (status.phase !== "publishing" && status.phase !== "awaitingRegistryUpdate"),
-    });
-    return yield* waitForGroupIpex(ops, said, { timeoutMs: timeout * 1000 });
+    yield* waitForGroupIpex(runtime.results, ops, said, { timeoutMs: PROPOSAL_PUBLISH_BUDGET_MS, want: "published" });
+    return yield* waitForGroupIpex(runtime.results, ops, said, { timeoutMs: timeout * 1000 });
   });
   const outcome = ops.outcomes.get(said);
   if (!runtime.exc.complete(said)) {
@@ -406,7 +402,7 @@ function* acdcV2Disclosure(
           const pass = (packets: PacketBatch) => ops.processOnce(packets);
           const driver = yield* spawn(() => workerDo(work, runtime.clock, runtime.ownerPacing.tockMs, pass));
           try {
-            return yield* waitForPresentation(ops, said, { timeoutMs: 2 ** 31 - 1 });
+            return yield* waitForPresentation(runtime.results, ops, said, { timeoutMs: null });
           } finally {
             yield* driver.halt();
           }

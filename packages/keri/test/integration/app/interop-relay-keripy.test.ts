@@ -457,7 +457,7 @@ function* receiveFromKeriPy(py: KeriPyRelayPeer, agentKind: AgentKind, credentia
     "the edge to poll the KERIpy Grant from its mailbox at the agent",
   );
   assertEquals(agentRt.hby.db.exns.get([grant]), null, "the agent stored the Grant for the edge; it is not party");
-  const outcome = yield* receiveIssuance(edge.operations!.issuance, { grant, timeoutMs: BUDGET_MS });
+  const outcome = yield* receiveIssuance(edge.results, edge.operations!.issuance, { grant, timeoutMs: BUDGET_MS });
   assertEquals(outcome.outcome, "admitted", JSON.stringify(outcome));
   if (outcome.outcome !== "admitted") throw new Error("unreachable");
   assertEquals(outcome.delivery.state, "delivered", JSON.stringify(outcome.delivery));
@@ -508,9 +508,9 @@ function* keriPyAdmits(
   assertEquals(exchange.sender, edgeHab.pre, "the Grant is the edge's own");
   assertEquals(exchange.nests.map((nest) => nest.said), [credential], "the KERIpy peer holds the credential");
   const admit = yield* call(() => py.admit(grant));
-  const answered = yield* waitForPresentation(edge.operations!.presentation, grant, {
+  const answered = yield* waitForPresentation(edge.results, edge.operations!.presentation, grant, {
     timeoutMs: BUDGET_MS,
-    until: (status) => status.state !== "active" && (status.state !== "done" || !!status.response),
+    want: "answered",
   });
   assertEquals(answered.status.state, "done", JSON.stringify(answered.status));
   assertEquals((answered.status as { response?: { said: string } }).response?.said, admit, "the edge polled the Admit");
@@ -682,7 +682,8 @@ function* groupReceives(py: KeriPyRelayPeer, credential: Credential): Operation<
     message: "Relay group admit",
   });
   assertEquals(
-    (yield* waitForGroupIpex(edge.runtime.operations!.groupIpex, admit, { timeoutMs: BUDGET_MS })).status,
+    (yield* waitForGroupIpex(edge.runtime.results, edge.runtime.operations!.groupIpex, admit, { timeoutMs: BUDGET_MS }))
+      .status,
     { state: "done", phase: "accepted" },
   );
   assert(
@@ -746,7 +747,9 @@ function* groupPresentCheck(py: KeriPyRelayPeer, credential: Credential): Operat
     },
   );
   assertEquals(
-    (yield* waitForGroupIpex(edge.runtime.operations!.groupIpex, presented, { timeoutMs: BUDGET_MS })).status,
+    (yield* waitForGroupIpex(edge.runtime.results, edge.runtime.operations!.groupIpex, presented, {
+      timeoutMs: BUDGET_MS,
+    })).status,
     { state: "done", phase: "accepted" },
   );
   const accepted = yield* observe("the KERIpy peer to accept the group's Grant", async () => {

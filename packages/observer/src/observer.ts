@@ -2,7 +2,7 @@
 import { type ProtocolHandler, type SourceConfig, sourceRequest, SourceTrust } from "@keri-ts/hosting";
 import { Registrar } from "@keri-ts/registrar";
 import { concatBytes, Counter, parseBytes, ParserError, SerderKERI, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, sleep } from "effection";
+import { call, type Operation } from "effection";
 import type { RegistryStore } from "keri-ts/db";
 import {
   CESR_CONTENT_TYPE,
@@ -13,8 +13,10 @@ import {
   type ProtocolProcessor,
   query,
   readCesrRequestBytes,
+  systemClock,
   TransportError,
   ValidationError,
+  waitUntil,
 } from "keri-ts/runtime";
 import { ObservationBaser } from "./storing.ts";
 
@@ -136,10 +138,11 @@ export class Observer {
   ): Operation<void> {
     duration(intervalMs);
     duration(timeoutMs);
+    // The sources offer no push: acquisition by the clock is what an observer does.
     while (true) {
-      const started = performance.now();
+      const started = systemClock.now();
       yield* this.pullOnce(hab, { timeoutMs });
-      yield* sleep(Math.max(0, intervalMs - (performance.now() - started)));
+      yield* waitUntil(systemClock, started + intervalMs);
     }
   }
 

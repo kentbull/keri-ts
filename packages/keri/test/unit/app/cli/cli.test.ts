@@ -600,8 +600,9 @@ Deno.test("CLI - delegate confirm does not pin aess or accept the delegate befor
         name,
         headDirPath,
         alias: "delegator",
+        timeout: 1,
       })),
-      "Runtime did not converge within 30000ms.",
+      "Runtime did not converge within 1000ms.",
     );
 
     await run(function*() {

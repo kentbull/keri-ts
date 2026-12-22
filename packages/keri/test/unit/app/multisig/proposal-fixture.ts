@@ -1,7 +1,7 @@
 /** Shared two-member scenario for group proposal tests. */
 import { parseBytes, type ThresholdSith } from "cesr-ts";
-import { call, type Operation, run } from "effection";
-import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
+import { call, ensure, type Operation, run, scoped } from "effection";
+import type { GroupHabInteraction, Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { multisigInteractExn } from "../../../../src/app/multisig/grouping.ts";
 import { signGroupMessage } from "../../../../src/app/multisig/multisig-messaging.ts";
@@ -29,43 +29,37 @@ export function* scenario(
   body: (s: Scenario) => Operation<void>,
   threshold: ThresholdSith = "1",
 ): Operation<void> {
+  yield* scoped(function*() {
+    yield* body(yield* openScenario(threshold));
+  });
+}
+
+/** The two members of {@link scenario}, open until the caller's scope ends. */
+export function* openScenario(threshold: ThresholdSith = "1"): Operation<Scenario> {
   const left = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+  yield* ensure(() => left.close(true));
   const right = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+  yield* ensure(() => right.close(true));
   const noter = yield* openNoterForHabery(left);
-  let runtime: AgentRuntime | undefined;
-  try {
-    const alice = left.makeHab("alice");
-    const bob = right.makeHab("bob");
-    yield* call(() => learn(left, bob));
-    yield* call(() => learn(right, alice));
-    const notifier = new Notifier(left.signator!, { noter });
-    const mids = [alice.pre, bob.pre];
-    const local = left.makeGroupHab("group", alice, mids, mids, undefined, {
-      isith: threshold,
-      nsith: threshold,
-      toad: 0,
-    });
-    const remote = right.makeGroupHab("group", bob, mids, mids, undefined, {
-      isith: threshold,
-      nsith: threshold,
-      toad: 0,
-    });
-    runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
-    exchangesThroughSend(runtime.postman);
-    runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
-    waitsAreSent(runtime.postman, "test");
-    const icp = messagize(local.serder, { sigers: [...local.sigers, ...remote.sigers] });
-    for (const target of [runtime, right]) {
-      if (target === runtime) yield* runtime.reactor.processBytes(icp, { local: true });
-      else yield* dispatchEnvelope(envelopeFromFrame(parseBytes(icp)[0], true), right.rvy, right.kevery);
-    }
-    yield* body({ left, right, alice, bob, mids, group: local.hab.pre, notifier, runtime });
-  } finally {
-    if (runtime) yield* runtime.close();
-    yield* noter.close(true);
-    yield* right.close(true);
-    yield* left.close(true);
-  }
+  yield* ensure(() => noter.close(true));
+  const alice = left.makeHab("alice");
+  const bob = right.makeHab("bob");
+  yield* call(() => learn(left, bob));
+  yield* call(() => learn(right, alice));
+  const notifier = new Notifier(left.signator!, { noter });
+  const mids = [alice.pre, bob.pre];
+  const terms = { isith: threshold, nsith: threshold, toad: 0 };
+  const local = left.makeGroupHab("group", alice, mids, mids, undefined, terms);
+  const remote = right.makeGroupHab("group", bob, mids, mids, undefined, terms);
+  const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
+  yield* ensure(() => runtime.close());
+  exchangesThroughSend(runtime.postman);
+  runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
+  waitsAreSent(runtime.postman, "test");
+  const icp = messagize(local.serder, { sigers: [...local.sigers, ...remote.sigers] });
+  yield* runtime.reactor.processBytes(icp, { local: true });
+  yield* dispatchEnvelope(envelopeFromFrame(parseBytes(icp)[0], true), right.rvy, right.kevery);
+  return { left, right, alice, bob, mids, group: local.hab.pre, notifier, runtime };
 }
 
 export interface Scenario {
@@ -90,7 +84,11 @@ export function* receive(s: Scenario, wrapper: Uint8Array): Operation<void> {
 
 /** A peer ixn proposal for "group"; returns its wrapper SAID and event. */
 export function* peerInteraction(s: Scenario, data: unknown[]) {
-  const ixn = s.right.interactGroupHab("group", s.mids, { data });
+  return yield* proposedByPeer(s, s.right.interactGroupHab("group", s.mids, { data }));
+}
+
+/** Deliver bob's proposal of an interaction he signed. */
+export function* proposedByPeer(s: Scenario, ixn: Pick<GroupHabInteraction, "serder" | "sigers">) {
   const prepared = yield* multisigInteractExn(
     s.group,
     s.bob,

@@ -154,6 +154,8 @@ export const suites: Record<string, TestSuite> = {
       "test/unit/app/runtime/workers.test.ts",
       "test/unit/app/runtime/packet-recovery.test.ts",
       "test/unit/app/runtime/fact-wiring.test.ts",
+      "test/unit/app/runtime/watch-rules.test.ts",
+      "test/unit/app/runtime/result-watcher.test.ts",
       "test/unit/app/ipex/owner-wiring.test.ts",
       "test/unit/app/runtime/no-empty-writes.test.ts",
       "test/unit/app/runtime/runtime-responder.test.ts",

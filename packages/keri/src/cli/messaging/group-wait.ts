@@ -17,7 +17,6 @@ import {
   waitForGroupEvent,
 } from "../../app/multisig/counseling.ts";
 import type { AgentRuntime } from "../../app/runtime/agent-runtime.ts";
-import { observeUntil } from "../../app/runtime/workflow-contract.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { resolveWitnessAuths } from "../common/witness-auth.ts";
 
@@ -44,19 +43,14 @@ export function counselInputs(hby: Habery, proxy?: string, delegated = false, la
   return { fallbackAfterMs: 0, ...(delegated ? { proxy: delegationProxy(hby, proxy, label) } : {}) };
 }
 
-/** Wait until the exact event is accepted here, replaced at its sn, or the deadline passes. */
+/** Wait until the exact event is accepted here, replaced at its sn, or the budget expires. */
 export function* waitForAcceptance(
-  hby: Habery,
-  runtime: AgentRuntime,
+  { results, counselor }: AgentRuntime,
   event: GroupEventRef,
-  deadline: number,
+  timeoutMs: number,
 ): Operation<boolean> {
-  const accepted = () => hby.db.kels.getLast(event.pre, event.sn) === event.said;
-  yield* observeUntil(
-    () => accepted() || runtime.counselor.status(event).state === "superseded",
-    { timeoutMs: Math.max(0, deadline - Date.now()), pollMs: 50 },
-  );
-  return accepted();
+  yield* waitForGroupEvent(results, counselor, event, { timeoutMs, want: "accepted" });
+  return counselor.isAccepted(event);
 }
 
 /** Witness Authorization values for the group's current witnesses, as `--code`/`--authenticate` choose. */
@@ -100,7 +94,9 @@ export function* finishAcceptedEvent(
   args: WitnessChoices,
 ): Operation<string | null> {
   supplyWitnessAuths(hby, runtime, event, args);
-  const waited = yield* waitForGroupEvent(runtime.counselor, event, { timeoutMs: DELEGATION_WAIT_TIMEOUT_MS });
+  const waited = yield* waitForGroupEvent(runtime.results, runtime.counselor, event, {
+    timeoutMs: DELEGATION_WAIT_TIMEOUT_MS,
+  });
   if (waited.outcome === "timed-out") throw new Error(stalledMessage(event, waited.status));
   const kever = hby.db.getKever(event.pre);
   const ilk = hby.db.getEvtSerder(event.pre, event.said)?.ilk;

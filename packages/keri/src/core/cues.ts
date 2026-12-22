@@ -310,6 +310,13 @@ export interface OobiFailedCue extends CueBase {
   reason: string;
 }
 
+/** A delegated event began to wait in this store for a local delegator's approval. */
+export interface DelegationRequestedCue extends CueBase {
+  kin: "delegationRequested";
+  /** The delegated event. */
+  serder: SerderKERI;
+}
+
 /** A delegated event this store held for a local delegator's approval was dropped: nobody approved it in time. */
 export interface DelegationRequestEndedCue extends CueBase {
   kin: "delegationRequestEnded";
@@ -371,4 +378,5 @@ export type AgentCue =
   | OobiResolvedCue
   | OobiFailedCue
   | KramRefusedCue
+  | DelegationRequestedCue
   | DelegationRequestEndedCue;

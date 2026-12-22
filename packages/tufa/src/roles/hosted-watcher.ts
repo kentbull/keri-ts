@@ -1,7 +1,7 @@
 /** KF watcher backend: independent allocations, authenticated introductions and actual witness observations. */
 import { createProtocolHandler, type ProtocolHandler, startServer } from "@keri-ts/hosting";
 import { parseBytes, ParserError, Prefixer, SerderKERI, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, race, run, type Scope, sleep, spawn, suspend, type Task, useScope } from "effection";
+import { call, type Operation, race, run, type Scope, spawn, suspend, type Task, useScope } from "effection";
 import { createHabery } from "keri-ts/db/lmdb";
 import {
   type AgentRuntime,
@@ -22,6 +22,7 @@ import {
   settleRuntimeIngress,
   systemClock,
   ValidationError,
+  waitOnClock,
 } from "keri-ts/runtime";
 import { NodeHttpClient } from "keri-ts/runtime/node";
 import { join } from "node:path";
@@ -58,6 +59,9 @@ function refusal(error: unknown): Response {
   }
   throw error;
 }
+/** How long the KEL of an identifier whose witness is ahead may take to arrive, in milliseconds. */
+const AHEAD_KEL_TIMEOUT_MS = 10_000;
+
 /** One allocated watcher owns its controller policy and joins requests before closing its stores. */
 class HostedWatcher {
   private readonly stopping = new AbortController();
@@ -180,7 +184,7 @@ class HostedWatcher {
         if (!state) continue;
         for (const witness of state.wits) yield* this.observe(aid, witness);
       }
-      yield* sleep(this.pollIntervalMs);
+      yield* waitOnClock(this.runtime.clock, this.pollIntervalMs);
     }
   }
   /** Authenticate this response before recording it; acquire ahead KEL through the normal query owner. */
@@ -242,14 +246,11 @@ class HostedWatcher {
         ? "even"
         : "duplicitous";
       if (record.state === "ahead") {
-        yield* race([
-          new SeqNoQuerier(this.hby.db, this.runtime.querying, aid, sn, { signer: this.hab.pre, wits: [witness] })
-            .queryDo(),
-          (function*() {
-            yield* sleep(10_000);
-            throw new RequestError(408, "Ahead KEL acquisition timed out");
-          })(),
-        ]);
+        const { querying, results } = this.runtime;
+        const query = { signer: this.hab.pre, wits: [witness] };
+        const isCaughtUp = yield* new SeqNoQuerier(this.hby.db, querying, results, aid, sn, query)
+          .queryDo(AHEAD_KEL_TIMEOUT_MS);
+        if (!isCaughtUp) throw new RequestError(408, "Ahead KEL acquisition timed out");
       }
     } catch (error) {
       if (this.stopping.signal.aborted) return;
@@ -325,7 +326,7 @@ class HostedWatcher {
       const close of [
         () => call(() => this.publicHandler.close?.()),
         () => call(() => Promise.resolve(this.runtime.replyStreams.close())),
-        () => call(() => this.runtime.mailboxDirector.close()),
+        () => this.runtime.mailboxDirector.close(),
         () => call(() => Promise.allSettled([...this.requests])),
         () => this.runtime.close(),
         () => this.hby.close(),

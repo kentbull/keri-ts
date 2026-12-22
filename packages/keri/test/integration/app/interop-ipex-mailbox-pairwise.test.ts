@@ -14,16 +14,13 @@ import { fromFileUrl } from "jsr:@std/path/from-file-url";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../src/app/identity/habbing.ts";
 import { ipexExnBody } from "../../../src/app/ipex/ipex-building.ts";
 import { consumeMailboxSse } from "../../../src/app/mailbox/mailbox-sse.ts";
-import {
-  type AgentRuntime,
-  createAgentRuntime,
-  runAgentRuntimeUntil,
-} from "../../../src/app/runtime/agent-runtime.ts";
+import { type AgentRuntime, createAgentRuntime } from "../../../src/app/runtime/agent-runtime.ts";
 import { requestFrame } from "../../../src/app/transport/cesr-egress.ts";
 import { WitnessReceiptor } from "../../../src/app/witness/receipting.ts";
 import { query, reply } from "../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../src/core/protocol-serialization.ts";
 import { loadNests } from "../../../src/db/exchange/exchange-nests.ts";
+import { runAgentRuntimeUntil } from "../../support/converging.ts";
 import {
   createInteropContext,
   parseFixtureAnswer,

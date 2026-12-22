@@ -269,7 +269,10 @@ Defined in `app/runtime/workflow-contract.ts` and followed by every library work
 - `*Status` is a pure synchronous read of durable state.
 - `waitFor*` only observes. It starts no worker and returns `WaitResult`: `settled` or
   `timed-out`, each with the status read at return. Remote and time-driven outcomes are values;
-  only caller-contract, invariant and infrastructure failures throw.
+  only caller-contract, invariant and infrastructure failures throw. It takes `runtime.results` first and `timeoutMs`,
+  and sleeps until a committed fact concerns what it waits for: `waitForOobi(runtime.results, { db }, url, { timeoutMs })`.
+  The state it waits for changes only while the runtime's workers run. A component of the host's own can sleep on
+  accepted exchanges, registry events and saved credentials: connect its Deck to `runtime.applicationWork`.
 - Owners publish a `WorkflowChange` (`kind`, `id`) to a `ChangeSink` after commit. The sink is a
   hint: consumers re-read status. A sink must not throw into a workflow. The one exception is
   `KramRefusedChange`, which carries its facts (see below).
@@ -310,7 +313,7 @@ The party is derived from the Grant: the issuer is the credential registry's ide
 recipient, and an Unblind's party is the Grant's recipient (the disclosee) or its sender (the discloser). So
 `beginIssuance(ops, grant, auths?)`, `approveIssuanceExchange(ops, grant)`, `admitIssuance(deps, grant, options?)`,
 `requestUnblind(ops, grant, options?)` and `answerUnblind(ops, grant, options)` take no habitat; `UnblindingOptions`
-carries `states` and, for a group, the `proposer`. `receiveIssuance(ops, input)` is the whole individual holder path
+carries `states` and, for a group, the `proposer`. `receiveIssuance(results, ops, input)` is the whole individual holder path
 (approve the DH exchange, wait, then `admitAndDeliver`) with the outcome `admitted`, `ended` or `timed-out`, and calling
 it again after `timed-out` resumes. `admitAndDeliver(deps, input)` signs the Admit, runs the host's `onAdmitted` step once
 before delivery (the wallet records its consent in its inventory there) and delivers within a budget; a failed or
@@ -575,7 +578,7 @@ rotation has to reach it. Telling it is the `KelPublisher`'s job (`app/mailbox/k
   first one, even if it takes the KEL each time; after that a further 403 re-arms nothing, and the others in this list do.
 - **Observing it.** `kelPublisher.status()` reads every (identifier, mailbox) as `published`, `pending` (being
   sent or waiting out a retry delay), `waiting` (gated: unwitnessed, unanchored or no URL) or `timed-out`, and
-  `kelPublisher.waitForPublication(pre, { timeoutMs })` observes until every mailbox of `pre` is `published` or
+  `kelPublisher.waitForPublication(runtime.results, pre, { timeoutMs })` observes until every mailbox of `pre` is `published` or
   `timed-out` (a `WaitResult`). The wallet wraps them as `mailboxes.publication(pre)` and
   `mailboxes.waitForPublication(pre)`, and `health()` reports `mailbox-unreachable` (with the identifier,
   mailbox and last reason) while an entry is `timed-out`.

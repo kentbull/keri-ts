@@ -18,11 +18,14 @@ import {
 import { loadIpexHandlers } from "../../../../src/app/ipex/ipexing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { flush, watching } from "../../../support/packet-runtime.ts";
 import { KRAM, TestClock } from "./issuance-fixtures.ts";
 
 interface Posted {
@@ -271,15 +274,15 @@ function fakeStores() {
     },
     reger: { saved: { get: ([said]: string[]) => saved.has(said) ? true : undefined } },
   } as unknown as IpexStatusDeps;
-  const add = (said: string, route: string, extra: object = {}) =>
-    exns.set(said, { said, route, ked: {}, ...extra } as unknown as SerderKERI);
+  const add = (said: string, route: string, sad: object = {}) =>
+    exns.set(said, { said, route, sad, ked: sad } as unknown as SerderKERI);
   return { deps, add, erpy, saved };
 }
 
 Deno.test("status is unknown, awaiting-reply or replied, and a grant reports its credential", () => {
   const { deps, add, erpy, saved } = fakeStores();
   assertEquals(ipexExchangeStatus(deps, "Egrant"), { state: "unknown" });
-  add("Egrant", "/ipex/grant", { ked: { e: { acdc: { d: "Ecred" } } } });
+  add("Egrant", "/ipex/grant", { e: { acdc: { d: "Ecred" } } });
   assertEquals(ipexExchangeStatus(deps, "Egrant"), {
     state: "awaiting-reply",
     route: "/ipex/grant",
@@ -298,36 +301,44 @@ Deno.test("status is unknown, awaiting-reply or replied, and a grant reports its
 
 Deno.test("waitForIpexExchange only observes: a timeout is a value and the host's own work settles it", async () => {
   const { deps, add, erpy, saved } = fakeStores();
-  add("Egrant", "/ipex/grant", { ked: { e: { acdc: { d: "Ecred" } } } });
+  add("Egrant", "/ipex/grant", { e: { acdc: { d: "Ecred" } } });
   // The wait receives stores only: it has no Poster, reactor or runtime to start.
-  const timedOut = await run(() => waitForIpexExchange(deps, "Egrant", { timeoutMs: 30, pollMs: 5 }));
+  const timedOut = await run(() =>
+    waitForIpexExchange(new ResultWatcher(systemClock), deps, "Egrant", { timeoutMs: 30 })
+  );
   assertEquals(timedOut.outcome, "timed-out");
   assertEquals(timedOut.status.state, "awaiting-reply");
   assertEquals(timedOut.outcome === "timed-out" && timedOut.timeoutMs, 30);
 
   const replied = await run(function*() {
-    yield* spawn(function*() {
-      yield* sleep(10);
-      erpy.set("Egrant", { qb64: "Eadmit" });
-    });
-    return yield* waitForIpexExchange(deps, "Egrant", { timeoutMs: 1000, pollMs: 5 });
+    const results = yield* watching([]);
+    const wait = yield* spawn(() => waitForIpexExchange(results, deps, "Egrant", { timeoutMs: 60_000 }));
+    yield* flush();
+    add("Eadmit", "/ipex/admit", { p: "Egrant" });
+    erpy.set("Egrant", { qb64: "Eadmit" });
+    results.work.append({ kind: "exn", said: "Eadmit" });
+    return yield* wait;
   });
   assertEquals(replied.outcome, "settled");
   assertEquals(replied.status.state, "replied");
 
   const credential = await run(function*() {
-    yield* spawn(function*() {
-      yield* sleep(10);
-      saved.add("Ecred");
-    });
-    return yield* waitForIpexExchange(deps, "Egrant", { timeoutMs: 1000, pollMs: 5, until: "credential-saved" });
+    const results = yield* watching([]), options = { timeoutMs: 60_000, until: "credential-saved" } as const;
+    const wait = yield* spawn(() => waitForIpexExchange(results, deps, "Egrant", options));
+    yield* flush();
+    saved.add("Ecred");
+    results.work.append({ kind: "credential", said: "Ecred" });
+    return yield* wait;
   });
   assertEquals(credential.outcome, "settled");
-  assertEquals(await run(() => waitForIpexExchange(deps, "Eunknown", { timeoutMs: 0 })), {
-    outcome: "timed-out",
-    status: { state: "unknown" },
-    timeoutMs: 0,
-  });
+  assertEquals(
+    await run(() => waitForIpexExchange(new ResultWatcher(systemClock), deps, "Eunknown", { timeoutMs: 0 })),
+    {
+      outcome: "timed-out",
+      status: { state: "unknown" },
+      timeoutMs: 0,
+    },
+  );
 });
 
 /** A habery with a KRAM-enabled runtime that loads the IPEX handlers. */

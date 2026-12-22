@@ -51,23 +51,31 @@ export function* approveAcdcV2RegistryEvent(
   runtime: AgentRuntime,
   hab: Hab,
   receiptor: Receiptor,
-  event: SerderACDC,
+  registryEvent: SerderACDC,
   opening?: RegistryDisclosure,
   auths?: WitnessAuthMap,
 ): Operation<void> {
-  const approved = yield* approveAcdcV2Registry(hby, runtime.protocol, hab, event, { opening });
+  const approved = yield* approveAcdcV2Registry(hby, runtime.protocol, hab, registryEvent, { opening });
   yield* publishAcdcV2Registry(hby, runtime.postman, hab, approved);
   const anchor = (approved[0].sad!.a as { anc: string }).anc;
   const sealing = hby.db.getEvtSerder(hab.pre, anchor)!;
   const deps = { db: hby.db, store: runtime.acdc!.store, protocol: runtime.protocol };
-  const ref = registryEventRef(event, { pre: hab.pre, sn: sealing.sn!, said: anchor });
-  while (registryEventStatus(deps, ref).state !== "accepted") {
-    if (hby.db.kels.getLast(hab.pre, sealing.sn!) === anchor) {
-      yield* receiptor.receipt(hab.pre, { sn: sealing.sn!, allowTcp: true, auths });
-    }
-    if ((yield* settleRegistryEvent(deps, ref)).state === "accepted") break;
-    yield* sleep(100);
+  const ref = registryEventRef(registryEvent, { pre: hab.pre, sn: sealing.sn!, said: anchor });
+  if (registryEventStatus(deps, ref).state === "accepted") return;
+
+  // The command's own time limit ends these waits.
+  const event = { pre: hab.pre, sn: sealing.sn!, said: anchor };
+  const anchored = yield* runtime.results.wait(
+    { kind: "groupEvent", counselor: runtime.counselor, event, want: "accepted" },
+    null,
+  );
+  if (anchored.status.state === "superseded") {
+    throw new ValidationError(`Another event took the place of anchor ${anchor} in the KEL of ${hab.pre}.`);
   }
+  yield* receiptor.receipt(hab.pre, { sn: sealing.sn!, allowTcp: true, auths });
+  // The receipts can release this event from escrow; if they did not, the escrow worker accepts it later.
+  yield* settleRegistryEvent(deps, ref);
+  yield* runtime.results.wait({ kind: "registryEvent", ...deps, ref }, null);
 }
 
 /** Write a fresh public credential body without creating custody, issuing a BUP or recording inventory. */

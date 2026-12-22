@@ -15,6 +15,7 @@ import type { Versionage } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
 import { race } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
 import type { WitnessAuthMap } from "../witness/receipting.ts";
 import {
@@ -145,6 +146,7 @@ export interface TimedOutIssuance {
  * deadline passed before the stores could say more (its cache row pruned or the Grant ejected from escrow).
  */
 export function* receiveIssuance(
+  results: ResultWatcher,
   ops: IssuanceOperations,
   input: ReceiveIssuanceInput,
 ): Operation<ReceiveIssuanceOutcome> {
@@ -152,10 +154,7 @@ export function* receiveIssuance(
   const first = issuanceStatus(ops, grant);
   if (first.role === "issuer") throw new ValidationError("This Grant was issued by this runtime.");
   if (first.state === "active" && first.needs === "exchange") approveIssuanceExchange(ops, grant);
-  const waited = yield* waitForIssuance(ops, grant, {
-    timeoutMs,
-    until: (status) => status.state !== "active" || status.needs === "admit",
-  });
+  const waited = yield* waitForIssuance(results, ops, grant, { timeoutMs, want: "admit" });
   const { status } = waited;
   if (waited.outcome === "timed-out") return { outcome: "timed-out", grant, timeoutMs, status };
   if (status.state === "done") {

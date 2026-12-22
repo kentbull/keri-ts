@@ -102,7 +102,7 @@ function querySseResponse(
   { pre, topics }: StreamCue,
 ): Response {
   return new Response(
-    context.runtime!.mailboxDirector.streamMailbox(pre, topics, { idleTimeoutMs: null }),
+    context.runtime!.mailboxDirector.streamMailbox(pre, topics),
     {
       status: 200,
       headers: {

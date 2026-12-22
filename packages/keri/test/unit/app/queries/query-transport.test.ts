@@ -26,7 +26,7 @@ import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { settleCues } from "../../../support/cues.ts";
-import { failureOf } from "../../../support/packet-runtime.ts";
+import { failureOf, watchingRuntime } from "../../../support/packet-runtime.ts";
 
 import { SeqNoQuerier } from "../../../../src/app/queries/querying.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
@@ -363,8 +363,9 @@ Deno.test("query transport resolves explicit witness-targeted queries from witne
               wits: [remoteWitness.pre],
             });
           let accepted = false;
+          yield* watchingRuntime(runtime);
           const waiting = yield* spawn(function*() {
-            yield* new SeqNoQuerier(hby.db, runtime.querying, remoteController.pre, 1, {
+            yield* new SeqNoQuerier(hby.db, runtime.querying, runtime.results, remoteController.pre, 1, {
               signer: sender.pre,
               wits: [remoteWitness.pre],
             }).queryDo();
@@ -526,8 +527,11 @@ Deno.test("ordinary query acknowledgement leaves state unchanged until an indepe
           const bodyStart = bodies.length;
 
           let accepted = false;
+          yield* watchingRuntime(runtime);
           const waiting = yield* spawn(function*() {
-            yield* new SeqNoQuerier(hby.db, runtime.querying, remoteController.pre, 1, { signer: sender.pre })
+            yield* new SeqNoQuerier(hby.db, runtime.querying, runtime.results, remoteController.pre, 1, {
+              signer: sender.pre,
+            })
               .queryDo();
             accepted = true;
           });

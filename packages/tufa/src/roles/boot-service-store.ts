@@ -8,7 +8,7 @@
  * in the boot service's Habery; these tables hold only provider bookkeeping.
  *
  * TypeScript divergences, deliberately out of scope (Python-only by justification): per-IP
- * quotas, the durable cleanup-task queue, capacity counters. The boot service's sweep
+ * quotas, the durable cleanup-task queue, capacity counters. The boot service's worker
  * reclaims closed sessions' resources by scanning sessions; accounts expire on access only,
  * and rows are never purged, so completed sessions stay readable for
  * `tufa infra kf onboard --session` recovery.
@@ -16,7 +16,7 @@
 import type { Operation } from "effection";
 import { Komer } from "keri-ts/db";
 import { LMDBer, type LMDBerOptions } from "keri-ts/db/lmdb";
-import { RawRecord } from "keri-ts/runtime";
+import { earliest, RawRecord, WorkPort } from "keri-ts/runtime";
 
 /** Session lifecycle states (`basing.py`). */
 export const SessionStates = {
@@ -33,6 +33,13 @@ export type SessionState = typeof SessionStates[keyof typeof SessionStates];
 /** States after which a session admits no further onboarding progress. */
 export const TERMINAL_SESSION_STATES: ReadonlySet<string> = new Set([
   SessionStates.completed,
+  SessionStates.expired,
+  SessionStates.failed,
+  SessionStates.cancelled,
+]);
+
+/** Closed states whose backend resources the service tears down; a completed session's belong to the account. */
+const CLEANUP_SESSION_STATES: ReadonlySet<string> = new Set([
   SessionStates.expired,
   SessionStates.failed,
   SessionStates.cancelled,
@@ -105,6 +112,9 @@ export interface Session {
   failure_reason: string;
   expired_at: string;
   resources_cleaned_at: string;
+  /** Failed teardowns of its backend resources, and when the next one is due. */
+  cleanup_attempts: number;
+  cleanup_due_at: string;
 }
 /** Durable session row. */
 export class SessionRecord extends RawRecord<Session> implements Session {
@@ -130,6 +140,8 @@ export class SessionRecord extends RawRecord<Session> implements Session {
   declare failure_reason: string;
   declare expired_at: string;
   declare resources_cleaned_at: string;
+  declare cleanup_attempts: number;
+  declare cleanup_due_at: string;
 }
 
 /** One permanent account created from a session. */
@@ -308,8 +320,28 @@ function newest<T extends { created_at: string }>(rows: T[]): T[] {
   return rows.sort((a, b) => (a.created_at < b.created_at ? 1 : a.created_at > b.created_at ? -1 : 0));
 }
 
+/** Seconds before attempt number `attempts` + 1: 5, doubling to 300. */
+export function retryDelaySeconds(attempts: number): number {
+  return Math.min(5 * 2 ** Math.max(attempts - 1, 0), 300);
+}
+
+/** Whether a closed session still holds backend resources to tear down. */
+export function needsCleanup(session: SessionRecord): boolean {
+  return CLEANUP_SESSION_STATES.has(session.state) && !session.resources_cleaned_at;
+}
+
+/** When time alone gives the worker something to do for `session`; null when nothing does. */
+export function sessionDueAt(session: SessionRecord): number | null {
+  if (!TERMINAL_SESSION_STATES.has(session.state)) return session.expires_at ? Date.parse(session.expires_at) : null;
+  if (!needsCleanup(session)) return null;
+  return session.cleanup_due_at ? Date.parse(session.cleanup_due_at) : 0;
+}
+
 /** Store operations over `BootServiceBaser`, mirroring kf-boot `Store`. */
 export class BootServiceStore {
+  /** Input of the service's worker, told of each new operation and each session written. */
+  readonly work: WorkPort = new WorkPort();
+
   constructor(
     readonly db: BootServiceBaser,
     readonly sessionTtlSeconds: number,
@@ -334,6 +366,8 @@ export class BootServiceStore {
       failure_reason: "",
       expired_at: "",
       resources_cleaned_at: "",
+      cleanup_attempts: 0,
+      cleanup_due_at: "",
     });
     this.saveSession(record);
     return record;
@@ -350,6 +384,27 @@ export class BootServiceStore {
       record.updated_at = current;
     }
     this.db.sessions.pin([record.session_id], record);
+    this.work.append({ kind: "begun" });
+  }
+
+  /** Record a failed teardown of a closed session, and when to try again: 5 s, doubling to 300 s. */
+  postponeCleanup(record: SessionRecord, reason: string): void {
+    const current = nowIso(), attempts = (record.cleanup_attempts ?? 0) + 1;
+    const delaySeconds = retryDelaySeconds(attempts);
+    Object.assign(record, {
+      failure_reason: reason,
+      updated_at: current,
+      cleanup_attempts: attempts,
+      cleanup_due_at: isoPlus(current, delaySeconds),
+    });
+    this.saveSession(record);
+  }
+
+  /** The earliest time at which a session has to be looked at: an open one's lease, a closed one's next teardown. */
+  nextSessionDue(): number | null {
+    let dueAt: number | null = null;
+    for (const [, session] of this.db.sessions.getTopItemIter()) dueAt = earliest(dueAt, sessionDueAt(session));
+    return dueAt;
   }
 
   /** Read one session. */
@@ -525,7 +580,17 @@ export class BootServiceStore {
       last_attempt_at: "",
     });
     this.db.operations.pin([record.operation_id], record);
+    this.work.append({ kind: "begun" });
     return record;
+  }
+
+  /** The earliest time at which a pending operation is due. */
+  nextOperationDue(): number | null {
+    let dueAt: number | null = null;
+    for (const [, { state, due_at }] of this.db.operations.getTopItemIter()) {
+      if (state === OperationStates.pending && due_at) dueAt = earliest(dueAt, Date.parse(due_at));
+    }
+    return dueAt;
   }
 
   /** Claim the earliest-due pending operation for the single worker, if any is due. */

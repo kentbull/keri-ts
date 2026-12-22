@@ -29,8 +29,8 @@ Mailboxer. A class name matching KERIpy does not justify a forwarding-only facad
 ## Host and command execution
 
 runAgentRuntime starts the existing workers and suspends under their supervision.
-runAgentRuntimeUntil uses those same workers until accepted state satisfies the
-caller's predicate or its elapsed deadline expires. Both join children before
+A finite command runs those same workers around a `waitFor...` call, which ends when
+accepted state satisfies it or its deadline passes. Both join children before
 caller/store teardown. Commands select their required mailbox polling and signer;
 there is no serial whole-runtime or finite mailbox turn API.
 

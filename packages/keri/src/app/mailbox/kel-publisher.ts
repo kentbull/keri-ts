@@ -38,9 +38,11 @@ import { dgKey } from "../../db/core/keys.ts";
 import { localGroupsOf } from "../multisig/group-members.ts";
 import { type DoerPacing, type PassResult, workerDo } from "../runtime/doing.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import {
   holdsHeads,
   KEL_PUBLISH_HEADER_TIMEOUT_MS,
@@ -314,13 +316,19 @@ export class KelPublisher {
 
   /** End the publication of `said` to a mailbox that takes the KEL, or fails to, and goes on refusing its owner. */
   #giveUpRefusing(refusal: Refusal, pre: string, mailbox: string, said: string): void {
-    const { changes, hby } = this.#deps, id = idOf(pre, mailbox);
+    const { hby } = this.#deps, id = idOf(pre, mailbox);
     refusal.ended = true;
     const attempts = this.#budgets.get(id)?.attempts ?? 0, lastFailure = "HTTP 403 to the owner's polls";
     const budget = { firstAt: refusal.firstAt, attempts, lastFailure, retryAt: 0, expired: true };
     this.#budgets.set(id, { heads: refusal.heads, ...budget });
     this.#recordGivenUp(pre, mailbox, said, budget);
-    changes?.push({ kind: "event", id: `${pre}:${hby.db.getKever(pre)!.sn}` });
+    this.#changed(pre, hby.db.getKever(pre)!.sn);
+  }
+
+  /** Say that a publication of `pre` changed: to what waits in this runtime, then to the host's sink. */
+  #changed(pre: string, sn: number): void {
+    this.#deps.hby.db.facts.send({ kind: "kelPublication", pre });
+    this.#deps.changes?.push({ kind: "event", id: `${pre}:${sn}` });
   }
 
   /** Write to the record that publishing `said` was given up, keeping what the mailbox holds. */
@@ -386,20 +394,17 @@ export class KelPublisher {
   }
 
   /**
-   * Observe until every mailbox of `pre` is `published` or `timed-out`, or the deadline passes. Starts no
+   * Observe until every mailbox of `pre` is `published` or `timed-out`, or the budget expires. Starts no
    * worker: the runtime's publisher fiber (or a host's own `processOnce`) makes the progress. A waiting entry
    * (unwitnessed, unanchored, no URL) keeps the wait open.
    */
   *waitForPublication(
+    results: ResultWatcher,
     pre: string,
-    { timeoutMs, pollMs = 50 }: { timeoutMs: number; pollMs?: number },
-  ): Operation<WaitResult<KelPublisherStatus>> {
+    { timeoutMs }: PublicationWaitOptions,
+  ): Operation<WaitResult<KelPublicationStatus[]>> {
     this.#look(pre);
-    const settled = () =>
-      this.statusOf(pre).every((entry) => entry.state === "published" || entry.state === "timed-out");
-    const done = yield* observeUntil(settled, { timeoutMs, pollMs, clock: this.#deps.clock });
-    const status = this.status();
-    return done ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+    return yield* results.wait({ kind: "kelPublication", publisher: this, pre }, timeoutMs);
   }
 
   /** The budget of `entry`; new events for the mailbox to hold start a new budget. */
@@ -418,7 +423,7 @@ export class KelPublisher {
    * Null when a mailbox request has given the mailbox the KEL since the entry was derived.
    */
   *#attempt(entry: Derived, url: string, budget: Budget, timeoutMs: number): Operation<MailboxPublication | null> {
-    const { clock, changes, hby } = this.#deps, id = idOf(entry.pre, entry.mailbox);
+    const { clock, hby } = this.#deps, id = idOf(entry.pre, entry.mailbox);
     const heads = { d: entry.said, m: entry.member };
     if (holdsHeads(hby.db.kpub.get([entry.pre, entry.mailbox]), heads)) {
       this.#settle(id, entry);
@@ -441,7 +446,7 @@ export class KelPublisher {
         this.#recordGivenUp(entry.pre, entry.mailbox, entry.said, budget);
       }
     }
-    changes?.push({ kind: "event", id: `${entry.pre}:${entry.sn}` });
+    this.#changed(entry.pre, entry.sn);
     return result;
   }
 
@@ -523,4 +528,38 @@ export function* kelPublisherDo(
   tockMs: number = KEL_PUBLISHER_TOCK_MS,
 ): Operation<never> {
   return yield* workerDo(publisher.work, clock, tockMs, (packets) => publisher.processOnce({ packets }));
+}
+
+/** Wait choices of {@link KelPublisher.waitForPublication}. */
+export interface PublicationWaitOptions {
+  /** Wall-clock budget. */
+  timeoutMs: number;
+}
+
+/** Wait until every mailbox of `pre` was told its KEL or given up. */
+export interface KelPublicationWatch {
+  readonly kind: "kelPublication";
+  readonly publisher: Pick<KelPublisher, "statusOf">;
+  readonly pre: string;
+}
+
+export const KEL_PUBLICATION_WATCH: WatchRule<KelPublicationWatch, KelPublicationStatus[]> = {
+  wakes: {
+    // A mailbox was told, or publishing to it was given up.
+    kelPublication: (fact, watch) => fact.pre === watch.pre,
+    // A mailbox that was still owed the KEL may no longer be one of the identifier's.
+    endRole: (fact, watch) => fact.cid === watch.pre,
+    // A retired identifier owes its mailboxes nothing.
+    habitat: (fact, watch) => fact.pre === watch.pre,
+  },
+  key: ({ pre }) => pre,
+  read(watch) {
+    const status = watch.publisher.statusOf(watch.pre);
+    return { status, isReached: status.every(isPublicationOver) };
+  },
+};
+
+/** Whether nothing more is done for one mailbox. */
+function isPublicationOver({ state }: KelPublicationStatus): boolean {
+  return state === "published" || state === "timed-out";
 }

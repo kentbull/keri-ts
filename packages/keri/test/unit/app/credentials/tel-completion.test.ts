@@ -1,4 +1,4 @@
-import { run, sleep, spawn } from "effection";
+import { run, spawn } from "effection";
 import { assertEquals } from "jsr:@std/assert";
 import {
   issuedCredentialStatus,
@@ -7,6 +7,9 @@ import {
   waitForIssuedCredential,
   waitForTelEvent,
 } from "../../../../src/app/credentials/tel-completion.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { flush, watching } from "../../../support/packet-runtime.ts";
 
 type Progress = ReturnType<TelCompletionDeps["publication"]["progress"]>;
 
@@ -44,10 +47,10 @@ Deno.test("issuance is not complete until the credential is saved", () => {
 Deno.test("an expired TEL wait is a value carrying the last status", async () => {
   const { state, deps } = fakeDeps();
   state.progress = "awaitingReceipts";
-  const result = await run(() => waitForTelEvent(deps, "EReg", 0, { deadline: Date.now() + 30 }));
+  const result = await run(() => waitForTelEvent(new ResultWatcher(systemClock), deps, "EReg", 0, { timeoutMs: 30 }));
   assertEquals(result.outcome, "timed-out");
   assertEquals(result.status, { state: "active", phase: "awaitingReceipts" });
-  const zero = await run(() => waitForTelEvent(deps, "EReg", 0, { deadline: Date.now() }));
+  const zero = await run(() => waitForTelEvent(new ResultWatcher(systemClock), deps, "EReg", 0, { timeoutMs: 0 }));
   assertEquals(zero.outcome, "timed-out");
 });
 
@@ -61,13 +64,16 @@ Deno.test("TEL waits only observe: the host advances progress and nothing else i
     },
   });
   const settled = await run(function*() {
-    yield* spawn(function*() {
-      yield* sleep(20);
-      state.progress = "complete";
-      yield* sleep(20);
-      state.saved = true;
-    });
-    return yield* waitForIssuedCredential(strict, "ESaid", { deadline: Date.now() + 5_000 });
+    const results = yield* watching([]);
+    const wait = yield* spawn(() => waitForIssuedCredential(results, strict, "ESaid", { timeoutMs: 60_000 }));
+    yield* flush();
+    state.progress = "complete";
+    results.work.append({ kind: "telPublished", pre: "ESaid", sn: 0 });
+    yield* flush();
+    assertEquals(results.pending, 1, "published, and the credential is not saved yet");
+    state.saved = true;
+    results.work.append({ kind: "credential", said: "ESaid" });
+    return yield* wait;
   });
   assertEquals(settled, { outcome: "settled", status: { state: "complete" } });
 });

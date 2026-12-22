@@ -131,7 +131,7 @@ export function* ipexPresentationFileCommand(args: Record<string, unknown>): Ope
           const { status } = yield* withRuntimeWorkers(
             runtime,
             { hab: member, pollMailbox: false },
-            () => waitForPresentation(ops, resume!, { timeoutMs: 2 ** 31 - 1 }),
+            () => waitForPresentation(runtime.results, ops, resume!, { timeoutMs: null }),
           );
           if (status.state !== "done") {
             throw new ValidationError(

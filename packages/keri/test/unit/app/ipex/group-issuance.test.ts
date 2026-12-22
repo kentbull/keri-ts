@@ -116,6 +116,7 @@ function* open(
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
     acdc: new Regery(hby, baser),
     kram: KRAM,
+    ownerPacing: { tockMs: 5 },
   });
   return { hby, baser, runtime };
 }
@@ -404,11 +405,17 @@ Deno.test("a 2-of-2 group issues a v2 DH credential to a single-signature holder
 
       // --- completion, read from the stores ---
       const done: IssuanceStatus = { state: "done", role: "issuer", phase: "issued" };
-      assertEquals((yield* waitForIssuance(ops(lead), grant, { timeoutMs: BUDGET_MS })).status, done);
-      assertEquals((yield* waitForIssuance(ops(peer), grant, { timeoutMs: BUDGET_MS })).status, done);
-      const waiting = yield* waitForIssuance(ops(holder), grant, {
+      assertEquals(
+        (yield* waitForIssuance(lead.runtime.results, ops(lead), grant, { timeoutMs: BUDGET_MS })).status,
+        done,
+      );
+      assertEquals(
+        (yield* waitForIssuance(peer.runtime.results, ops(peer), grant, { timeoutMs: BUDGET_MS })).status,
+        done,
+      );
+      const waiting = yield* waitForIssuance(holder.runtime.results, ops(holder), grant, {
         timeoutMs: BUDGET_MS,
-        until: (status) => status.state !== "active" || status.needs === "admit",
+        want: "admit",
       });
       assertEquals(
         [waiting.status.state, (waiting.status as { needs?: string }).needs],
@@ -492,7 +499,10 @@ Deno.test("the group's support sent after proving carries only the anchoring eve
     const sn = lead.hab.kever!.sn;
     assertExists(yield* approvePending(peer.hby, peer.runtime, { said: bup!.said!, registryName: "group-derived" }));
     const done: IssuanceStatus = { state: "done", role: "issuer", phase: "issued" };
-    assertEquals((yield* waitForIssuance(ops(lead), grant, { timeoutMs: BUDGET_MS })).status, done);
+    assertEquals(
+      (yield* waitForIssuance(lead.runtime.results, ops(lead), grant, { timeoutMs: BUDGET_MS })).status,
+      done,
+    );
     yield* sleep(300);
     assert(received[0].includes("icp:0"), "the Grant carries the group's whole KEL");
     assertEquals(
@@ -538,13 +548,13 @@ Deno.test("a group issuer backs off its unchanged threshold query and stops rese
     assertEquals(queries, 1, "one query before the clock moves");
 
     // Advance the fake clock a second at a time, giving the custodian's host a few passes of its own (it passes
-    // every 50 ms) at each step, four minutes in all (inside the Grant's five-minute exchange deadline). Resends
+    // every 5 ms here) at each step, four minutes in all (inside the Grant's five-minute exchange deadline). Resends
     // fall 1, 3, 7, 15, 23, 31, 39, 47 and 55 s after the first; the next would fall at 63 s, after the 60 s window
     // closed, so ten queries in all.
     let atSeventySeconds = 0;
     for (let second = 1; second <= 240; second++) {
       clock.skew += 1000;
-      yield* sleep(150);
+      yield* sleep(20);
       if (second === 70) atSeventySeconds = queries;
     }
     yield* sleep(100);

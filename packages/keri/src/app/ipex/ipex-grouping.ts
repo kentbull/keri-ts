@@ -68,6 +68,8 @@ import { type DispatchDecision, envelopeFromFrame } from "../protocol/parsering.
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { Reactor } from "../protocol/reactor.ts";
 import { abortable } from "../runtime/abortable.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import {
   credentialGrantReady,
@@ -667,6 +669,99 @@ export function* approveStoredMultisigIpexWrappers(
     yield* approveIpexChild(hby, protocol, groupHab, child, wrapper, reger);
   }
 }
+
+/** How far the members' approval of one IPEX message has come here. */
+export interface GroupIpexApprovalStatus {
+  /** The message is accepted. */
+  readonly complete: boolean;
+  /** How many stored member copies carry it. */
+  readonly copies: number;
+}
+
+/** The one thing a wait for group approval reads from the `ProtocolProcessor`. */
+export type AcceptedExchangeReader = Pick<ProtocolProcessor, "exc">;
+
+/** Wait until a group IPEX message is accepted, or until more than `seen` copies of it are stored. */
+export interface GroupIpexApprovalWatch {
+  readonly kind: "groupIpexApproval";
+  readonly protocol: AcceptedExchangeReader;
+  readonly db: Baser;
+  readonly said: string;
+  readonly seen: number;
+}
+
+export const GROUP_IPEX_APPROVAL_WATCH: WatchRule<GroupIpexApprovalWatch, GroupIpexApprovalStatus> = {
+  wakes: {
+    // The message itself, or another member's copy of it.
+    exn: () => true,
+  },
+  key: ({ said }) => said,
+  read(watch) {
+    const status = groupIpexApprovalStatus(watch.protocol, watch.db, watch.said);
+    return { status, isReached: status.complete || status.copies > watch.seen };
+  },
+};
+
+/** Read how far one message's approval has come; mutates nothing. */
+function groupIpexApprovalStatus(
+  { exc }: AcceptedExchangeReader,
+  db: Baser,
+  said: string,
+): GroupIpexApprovalStatus {
+  const isCopy = (wrapper: SerderKERI) =>
+    wrapper.route === MULTISIG_EXN_ROUTE && storedMultisigIpexBody(db, wrapper)?.said === said;
+  return { complete: exc.complete(said), copies: storedWrappers(db, said, "stored").filter(isCopy).length };
+}
+
+/** Collaborators of {@link collectGroupIpexApproval}. */
+export interface GroupIpexApprovalDeps {
+  readonly hby: Habery;
+  readonly protocol: ProtocolProcessor;
+  /** The credential store a grant's approval reads; null where the message carries no credential. */
+  readonly reger: Reger | null;
+}
+
+/**
+ * Take in the members' copies of one IPEX message as they are stored, until the message is accepted or the budget
+ * expires. The caller has given this member's part, so what the message itself refers to is stored already. The host
+ * runs the workers that bring the copies in.
+ *
+ * @returns Whether the message is accepted.
+ */
+export function* collectGroupIpexApproval(
+  results: ResultWatcher,
+  { hby, protocol, reger }: GroupIpexApprovalDeps,
+  said: string,
+  timeoutMs: number,
+): Operation<boolean> {
+  const { clock } = results, deadline = clock.now() + timeoutMs;
+  while (!protocol.exc.complete(said)) {
+    // Counted first: a copy stored while these are taken in is a reason to look again.
+    const { copies } = groupIpexApprovalStatus(protocol, hby.db, said);
+    yield* approveStoredMultisigIpexWrappers(hby, protocol, said, reger);
+    const watch: GroupIpexApprovalWatch = { kind: "groupIpexApproval", protocol, db: hby.db, said, seen: copies };
+    const { outcome } = yield* results.wait(watch, Math.max(0, deadline - clock.now()));
+    if (outcome === "timed-out") return false;
+  }
+  return true;
+}
+
+/** Wait until a group IPEX proposal is stored that is not complete. */
+export interface MultisigIpexProposalWatch {
+  readonly kind: "multisigIpexProposal";
+  readonly db: Baser;
+}
+
+export const MULTISIG_IPEX_PROPOSAL_WATCH: WatchRule<MultisigIpexProposalWatch, SerderKERI | null> = {
+  wakes: {
+    exn: () => true,
+  },
+  key: () => "any",
+  read({ db }) {
+    const status = findPendingMultisigIpex(db);
+    return { status, isReached: status !== null };
+  },
+};
 
 /** The v2 group IPEX message a stored `/multisig/exn` wrapper carries; null when it is not such a wrapper. */
 export function carriedGroupIpex(db: Baser, wrapper: SerderKERI | null): SerderKERI | null {
