@@ -43,6 +43,12 @@ rows; those deadlines are PR 3a.
 Each fact a sweep used to rediscover becomes a packet, and the sweeps go. The owners stay one worker running its five
 steps in order. Deadlines and forgotten entries that the owners hold today are applied before their signer checks.
 
+## PR 2c: cues become typed facts
+
+`runtime.cues` still has several readers (the cue worker, HTTP and witness ingress drains and command noticers) and is
+scheduled for removal. Every cue kind becomes a typed fact on its publisher's output Deck, routed by the wiring table to
+the worker that acts on it, and ingress gets its response through a reply Deck carried with the request.
+
 ## PR 3a: waiting-work policy
 
 Network attempt deadlines, KEL escrow expiry, limits counted in passes become time, deadlines for human-paced work,

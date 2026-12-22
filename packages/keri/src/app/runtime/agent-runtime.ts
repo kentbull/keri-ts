@@ -954,19 +954,39 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
   const tel = runtime.vdr ? [runtime.vdr.publication.work] : [];
   const cues = new CueSignablePort(runtime.cues);
   return {
+    // escrows: events, replies, queries, receipts and anchors waiting on key state. oobis: a relay job answers once
+    // the key state is known, and its asker may become able to sign. auth: a well-known job waits for the key state.
+    // delegation: the delegator's approving event and late witness receipts. multisig: group and member key state.
+    // tel: a publication waits for its anchor. cues: a parked cue's habitat may be able to sign. query: the attester
+    // and its witnesses come from key state.
     kel: [escrows, oobis, auth, delegation, multisig, ...tel, cues, query],
+    // escrows: full witnessing releases anchors, query replies and exchanges. delegation, multisig, tel: each waits
+    // for its event to be fully witnessed.
     receipt: [escrows, delegation, multisig, ...tel],
+    // oobis: the relay endpoint's address. delegation: the anchor query needs a witness URL. query: the destination.
     location: [oobis, delegation, query],
-    endRole: [oobis, delegation, query],
+    // oobis: whether the relay is authorized. query: the attesters and the relay.
+    endRole: [oobis, query],
+    // escrows: a pending exchange reads its prior and responses.
     exn: [escrows],
+    // escrows: TEL events, credentials and Grants waiting on registry state. tel: it publishes what the registry holds.
     registry: [escrows, ...tel],
+    // escrows: a credential waiting on a chained one.
     credential: [escrows],
+    // escrows: credentials and exchanges waiting on their schema.
     schema: [escrows],
+    // escrows: a newly stored row may already be releasable, and it has an expiry to learn.
     escrowed: [escrows],
+    // oobis: rows to resolve, and the end of a child job. auth: well-known rows to authenticate.
     oobi: [oobis, auth],
+    // escrows: misfits and Grants wait on a local habitat. oobis, query: a habitat to sign with. delegation: the
+    // delegate's habitat. multisig: the group's members. tel: the issuer's habitat.
     habitat: [escrows, oobis, delegation, multisig, ...tel, query],
+    // Each has work parked until it can sign.
     signerHeld: [escrows, oobis, delegation, multisig, cues, query],
+    // multisig: a group event waits for its delegation to finish.
     delegated: [multisig],
+    // The pruner: a staged message sets its next expiry.
     staged: [runtime.kramWork],
   };
 }

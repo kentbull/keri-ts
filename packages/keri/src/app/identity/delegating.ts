@@ -450,7 +450,7 @@ export function retryDelegatorWitnessQuery(
 }
 
 /** Packets after which a failed send is worth trying before its retry time. */
-const SEND_WAKING_PACKETS: ReadonlySet<WorkPacket["kind"]> = new Set(["signerHeld", "location", "endRole"] as const);
+const SEND_WAKING_PACKETS: ReadonlySet<WorkPacket["kind"]> = new Set(["signerHeld", "location"] as const);
 
 /**
  * Delegation workflow coordinator for delegated inception and rotation events.
