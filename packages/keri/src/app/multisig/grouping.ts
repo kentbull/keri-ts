@@ -811,7 +811,7 @@ export class Multiplexor {
     const handler = exc?.handlerFor(child);
     return !!this.registry && this.registry.db === this.hby.db && exc?.hby === this.hby
       && rvy?.db === this.hby.db && kvy.kramer?.db === this.hby.db
-      && exc.cues === kvy.cues && rvy.cues === kvy.cues
+      && exc.requests === kvy.requests && rvy.requests === kvy.requests
       && handler instanceof IpexV2Handler && handler.hby === this.hby
       && handler.registry === this.registry.store;
   }

@@ -19,8 +19,6 @@ import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { processMessages } from "../../../../src/app/transport/message-source.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { consoleLogger } from "../../../../src/core/logger.ts";
 import { Revery } from "../../../../src/core/routing.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
@@ -31,6 +29,7 @@ import { Credentialer, CredentialWallet, Regery, type Registry } from "../../../
 import { Tevery } from "../../../../src/vdr/eventing.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
 import { flush, watching } from "../../../support/packet-runtime.ts";
+import { outputDeck } from "../../../support/requests.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Independent issuer and recipient stores; every assertion exercises real KEL/TEL/credential processing. */
@@ -71,13 +70,13 @@ function fixture(): Operation<ImportFixture> {
         data: { role: "holder" },
       });
       assertEquals(credentialer.issue(registry, creder).verifierDecision.kind, "accept");
-      const output = new Deck<AgentCue>();
-      const revery = new Revery(target.db, { cues: output });
+      const output = outputDeck();
+      const revery = new Revery(target.db, { requests: output });
       const protocol = protocolFixture(target, {
-        protocolCues: output,
+        output,
         revery,
-        tevery: new Tevery({ db: target.db, reger, rvy: revery, cues: output }),
-        verifier: new Verifier(target, { reger, cues: output }),
+        tevery: new Tevery({ db: target.db, reger, rvy: revery, requests: output }),
+        verifier: new Verifier(target, { reger }),
       });
       yield* provide({
         source,

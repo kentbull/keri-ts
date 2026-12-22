@@ -4,7 +4,6 @@ import type { AcdcWalkPolicy } from "../../acdc/chaining.ts";
 import { RegistryObserver } from "../../acdc/observing.ts";
 import { createRegery as createAcdcRegery, type Regery as AcdcRegery } from "../../acdc/registraring.ts";
 import { RegistryRoot } from "../../acdc/salting.ts";
-import type { AgentCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import type { KeriDispatchEnvelope, TransIdxSigGroup } from "../../core/dispatch.ts";
 import { DatabaseNotOpenError, ValidationError } from "../../core/errors.ts";
@@ -18,6 +17,7 @@ import {
   REPLY_MAILBOX_TOPIC,
 } from "../../core/mailbox/mailbox-topics.ts";
 import { type Fact, type FactPort, type WorkPacket, WorkPort } from "../../core/packets.ts";
+import type { ProtocolOutput } from "../../core/requests.ts";
 import { Revery } from "../../core/routing.ts";
 import { openOwner } from "../../db/core/store-owner.ts";
 import { Mailboxer } from "../../db/mailbox/mailboxing.ts";
@@ -32,7 +32,7 @@ import { telPublicationDo } from "../credentials/tel-publishing.ts";
 import { Poster } from "../delivery/forwarding.ts";
 import { type Relay, relayEndpoint, relayOnlyHttpClient } from "../delivery/relaying.ts";
 import { ReplyStreams } from "../delivery/reply-streams.ts";
-import { Respondant } from "../delivery/respondant.ts";
+import { Respondant, type ResponderPacket } from "../delivery/respondant.ts";
 import { Exchanger, RouteRefuser } from "../exchanges/exchanging.ts";
 import { loadChallengeHandlers } from "../identity/challenging.ts";
 import { Anchorer, loadDelegationHandlers } from "../identity/delegating.ts";
@@ -58,12 +58,12 @@ import { Signaler } from "../notifications/signaling.ts";
 import { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { Reactor } from "../protocol/reactor.ts";
 import { QueryReplies } from "../queries/query-replies.ts";
-import { WitnessInquisitor } from "../queries/witness-inquisitor.ts";
+import { type QuerySenderPacket, WitnessInquisitor } from "../queries/witness-inquisitor.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor } from "../witness/receipting.ts";
-import { cueDo } from "./cue-runtime.ts";
 import { type DoerPacing, PROTOCOL_PACING } from "./doing.ts";
 import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "./fact-router.ts";
+import { HostReporter } from "./host-reporter.ts";
 import { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
 import { kramPruneDo } from "./kram-pruner.ts";
 import {
@@ -84,8 +84,7 @@ export type { KeriDispatchEnvelope, OobiJob, TransIdxSigGroup };
  * Shared runtime composition root owned by one `Habery`.
  *
  * Ownership model:
- * - the root keeps only truly shared state: `hby` and the shared
- *   cue deck
+ * - the root keeps only truly shared state: `hby`
  * - topic-local state belongs to the component that owns that flow
  * - `Reactor` owns byte ingress; `ProtocolProcessor` owns shared protocol work
  * - `Oobiery` owns durable OOBI queue processing
@@ -113,9 +112,7 @@ export interface AgentRuntime {
   signaler: Signaler | null;
   /** Input of the KRAM pruning worker. */
   readonly kramWork: Deck<WorkPacket>;
-  /** Ordinary protocol facts, consumed by the composed cue workers. */
-  cues: Deck<AgentCue>;
-  /** Where the cue worker publishes `kramRefused` cues: the injected operation sink, else the Signaler's; null with neither. */
+  /** Where the host is told of refused messages, of delegation requests and of changes: the injected operation sink, else the Signaler's; null with neither. */
   readonly changes: ChangeSink | null;
   /** Demand-driven input lifetime; protocol decisions stay with ProtocolProcessor. */
   reactor: Reactor;
@@ -237,8 +234,8 @@ export interface AgentRuntimeOptions {
    * `mailbox` or `agent`, through this runtime's own ingress to a local habitat and through its Poster to anyone
    * else. Requires a mailbox store, which hosts `/fwd` intake. The `/oobis` handler then resolves an OOBI only
    * for such a sender. A `logs` or `ksn` query from such a sender about a subject that is not local also makes
-   * this runtime query the subject's own endpoints for it (`relayRefreshCue`), and the cue router queues no
-   * query identical to one already queued. Omitted or false keeps store-only intake, accepts `/oobis` from any
+   * this runtime query the subject's own endpoints for it (`relayRefreshQuery`), and the query sender queues no
+   * query identical to one it has not sent yet. Omitted or false keeps store-only intake, accepts `/oobis` from any
    * sender and never refreshes.
    */
   relaying?: boolean;
@@ -261,7 +258,7 @@ export interface AgentRuntimeOptions {
   ownerPacing?: Readonly<DoerPacing>;
   /** Least time between passes of the KEL publisher loop; {@link KEL_PUBLISHER_PACING} when absent. */
   publisherPacing?: Readonly<DoerPacing>;
-  /** Tock of the protocol-facing background loops (cues, OOBI, authentication, signals, TEL publication, delegation, group counseling); {@link PROTOCOL_PACING} when absent. */
+  /** Tock of the protocol-facing background loops (responses, queries, OOBI, authentication, signals, TEL publication, delegation, group counseling); {@link PROTOCOL_PACING} when absent. */
   protocolPacing?: Readonly<DoerPacing>;
   /** Least time between two selections of the mailbox endpoints to poll; {@link MAILBOX_POLLER_PACING} when absent. */
   pollerPacing?: Readonly<DoerPacing>;
@@ -310,9 +307,9 @@ export interface AgentRuntimeOptions {
 /** Summary of pending runtime-backed durable work for bounded command hosts. */
 export interface RuntimePendingState {
   /**
-   * Whether ordinary application cues await routing, or a response awaits its signer.
+   * Whether a receipt, replay or reply waits to be signed and given to Poster.
    */
-  cues: boolean;
+  responsesPending: boolean;
   /**
    * Whether reply-signature escrow rows remain.
    */
@@ -345,7 +342,7 @@ export interface RuntimePendingState {
   groupPending: boolean;
   /** True while unsigned query requests or their current transport attempt remain. */
   queriesPending: boolean;
-  /** True while independently retained query/cue delivery owners remain. */
+  /** True while independently retained query and message delivery owners remain. */
   deliveriesPending: boolean;
 }
 
@@ -411,19 +408,13 @@ export function* createAgentRuntime(
   const acdc = options.acdc ?? (!hby.readonly ? (yield* openAcdcRegeryForHabery(hby)) : null);
   const ownsAcdcRegery = options.acdc === undefined && acdc !== null;
   const acdcRegery = acdc;
-  // Acquire after stores, before processors/consumers: reverse teardown joins consumers, clears cues, closes stores.
-  const cues = yield* resource<Deck<AgentCue>>(function*(provide) {
-    const owned = new Deck<AgentCue>();
-    try {
-      yield* provide(owned);
-    } finally {
-      owned.clear();
-    }
-  });
-  const protocolCues = new Deck<AgentCue>();
-  const revery = new Revery(hby.db, { cues: protocolCues });
-  const tvy = reger ? new Tevery({ db: hby.db, reger, cues: protocolCues, rvy: revery }) : undefined;
-  const vdr = reger ? new VdrRegery(hby, { reger, cues: protocolCues, tvy, now: () => clock.now() }) : null;
+  // The output of every protocol processor, and the inputs of the workers its requests go to. Made before those who
+  // write to them, so a request is held from the moment it is made, whichever worker starts first.
+  const output = new Deck<ProtocolOutput>();
+  const responses = new Deck<ResponderPacket>(), queries = new Deck<QuerySenderPacket>();
+  const revery = new Revery(hby.db, { requests: output });
+  const tvy = reger ? new Tevery({ db: hby.db, reger, requests: output, rvy: revery }) : undefined;
+  const vdr = reger ? new VdrRegery(hby, { reger, requests: output, tvy, now: () => clock.now() }) : null;
   // Reverse scope teardown joins borrowed output evidence before its backing stores close.
   const replyStreams = yield* resource<ReplyStreams>(function*(provide) {
     const streams = new ReplyStreams();
@@ -436,21 +427,29 @@ export function* createAgentRuntime(
   // Compose the shared semantic handlers before input owners or network delivery.
   /** Preserve the composed clock receiver when passing a plain epoch-time callback. */
   const now = () => clock.now();
-  const kramer = options.kram ? new Kramer(hby.db, { config: options.kram, cues: protocolCues, now }) : undefined;
+  const kramer = options.kram ? new Kramer(hby.db, { config: options.kram, requests: output, now }) : undefined;
   const kvy = new Kevery(hby.db, {
-    cues: protocolCues,
+    requests: output,
     rvy: revery,
     messagePolicy: options.messagePolicy,
     kramer,
     now,
   });
-  const exc = new Exchanger(hby, { cues: protocolCues, now });
-  const registry = acdc ? new RegistryObserver(hby.db, acdc.store, protocolCues) : null;
+  const exc = new Exchanger(hby, { requests: output, now });
+  const registry = acdc ? new RegistryObserver(hby.db, acdc.store, output) : null;
   const ownerWork = new WorkPort(), pollerWork = new WorkPort();
   // Every runtime with a v2 registry store owns the per-identifier DH and Unblind owners: one dispatch path.
   const ipex = registry
     ? yield* resource<IpexAuxiliaries>(function*(provide) {
-      const owners = new IpexAuxiliaries(exc, registry, revery, cues, now, options.kram?.enabled === true, ownerWork);
+      const owners = new IpexAuxiliaries(
+        exc,
+        registry,
+        revery,
+        queries,
+        now,
+        options.kram?.enabled === true,
+        ownerWork,
+      );
       try {
         owners.registerReplyRoutes(revery.rtr);
         yield* provide(owners);
@@ -459,6 +458,8 @@ export function* createAgentRuntime(
       }
     })
     : null;
+  const changes = options.operationStores?.changes ?? (signaler ? signalerChangeSink(signaler) : undefined);
+  const reports = new HostReporter({ hby, notifier, changes: changes ?? null });
   const replies = new QueryReplies(), results = new ResultWatcher(clock);
   const protocol = new ProtocolProcessor(
     kvy,
@@ -467,8 +468,8 @@ export function* createAgentRuntime(
     vdr?.tvy ?? null,
     vdr?.vry ?? null,
     registry,
-    protocolCues,
-    cues,
+    output,
+    { responses, queries, reports },
     replies,
     ipex ?? undefined,
     options.relaying === true,
@@ -485,7 +486,6 @@ export function* createAgentRuntime(
     grantWalk: options.grantWalk,
   });
   // Construction adopts stored copies an earlier handler-less Exchanger left unescrowed.
-  const changes = options.operationStores?.changes ?? (signaler ? signalerChangeSink(signaler) : undefined);
   const registryRoot = options.registryRoots !== "refuse" && acdc
     ? new RegistryRoot(hby, acdc, notifier, changes)
     : null;
@@ -511,7 +511,7 @@ export function* createAgentRuntime(
       yield* postman.close();
     }
   });
-  const respondant = new Respondant(hby, postman, clock);
+  const respondant = new Respondant(hby, postman, clock, responses);
   if (mailboxer) {
     exc.addHandler(new ForwardHandler(mailboxDirector, reactor, options.relaying ? postman : null));
   }
@@ -553,7 +553,7 @@ export function* createAgentRuntime(
     mailboxDirector.registerTopic(topic);
   }
   const querying = yield* resource<WitnessInquisitor>(function*(provide) {
-    const inquisitor = new WitnessInquisitor(hby, protocol, http, clock, options.relay ?? null);
+    const inquisitor = new WitnessInquisitor(hby, protocol, http, clock, options.relay ?? null, null, queries);
     try {
       yield* provide(inquisitor);
     } finally {
@@ -596,7 +596,6 @@ export function* createAgentRuntime(
     revery,
     http,
     clock,
-    cues,
     options.relay ? { relay: options.relay, postman } : null,
   );
   oobiery.registerReplyRoutes(revery.rtr);
@@ -609,7 +608,6 @@ export function* createAgentRuntime(
     noter,
     notifier,
     signaler,
-    cues,
     kramWork: new Deck<WorkPacket>(),
     changes: changes ?? null,
     reactor,
@@ -671,9 +669,6 @@ export function* createAgentRuntime(
         },
         function*() {
           yield* mailboxDirector.close();
-        },
-        function*() {
-          cues.clear();
         },
         function*() {
           if (ownsNoter && noter?.opened) yield* noter.close(hby.temp);
@@ -805,7 +800,7 @@ export function enqueueOobi(runtime: AgentRuntime, job: OobiJob): void {
  * - it is a parser/runtime semantic switch used when the host is acting as the
  *   local controller or local witness for the received message
  * - witness hosting relies on that distinction so accepted witness-targeted
- *   events emit witness cues rather than ordinary remote receipt cues
+ *   events ask for a witness receipt and not only for an ordinary one
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
  * @param messages Complete resident wire records, processed in iterable order.
@@ -874,13 +869,13 @@ function* takeMail(runtime: AgentRuntime, batch: MailboxPollBatch): Operation<vo
  * remains active in its invoking operation until its accepted-state predicate holds.
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
- * @returns Current selected work summary; retained Poster failures/completion cues do not imply pending delivery.
+ * @returns Current selected work summary; retained Poster failures do not imply pending delivery.
  */
 export function runtimePendingState(
   runtime: AgentRuntime,
 ): RuntimePendingState {
   return {
-    cues: !runtime.cues.empty || runtime.respondant.hasPending,
+    responsesPending: runtime.respondant.hasPending,
     replyEscrow: runtime.hby.db.rpes.cnt() > 0,
     oobiQueued: runtime.hby.db.oobis.cnt() > 0,
     oobiInFlight: runtime.hby.db.coobi.cnt() > 0,
@@ -904,7 +899,7 @@ export function runtimePendingState(
  */
 export function runtimeHasPendingWork(runtime: AgentRuntime): boolean {
   const state = runtimePendingState(runtime);
-  return state.cues || state.replyEscrow
+  return state.responsesPending || state.replyEscrow
     || state.oobiQueued || state.oobiInFlight || state.multiPending
     || state.authQueued || state.authInFlight
     || state.delegationPending
@@ -914,7 +909,7 @@ export function runtimeHasPendingWork(runtime: AgentRuntime): boolean {
 
 /**
  * Return true once OOBI acceptance and its ingress/query dependencies settle.
- * This is a whole-runtime drain predicate: any unrelated pending cue, query,
+ * This is a whole-runtime drain predicate: any unrelated pending response, query,
  * delegation or OOBI keeps it false. A command or request that asked for one
  * OOBI must wait with `waitForOobi` (`app/bootstrap/oobi-resolving.ts`) instead.
  * Background receipt delivery is not remote acknowledgement of OOBI acceptance;
@@ -930,7 +925,7 @@ export function runtimeOobiConverged(
 ): boolean {
   const pending = runtimePendingState(runtime);
   return oobiTerminalState(runtime.hby.db, url).status !== "pending"
-    && !pending.cues && !pending.replyEscrow
+    && !pending.responsesPending && !pending.replyEscrow
     && !pending.oobiQueued && !pending.oobiInFlight && !pending.multiPending
     && !pending.authQueued && !pending.authInFlight && !pending.delegationPending
     && !pending.queriesPending;
@@ -968,6 +963,9 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     // oobis: whether the relay is authorized. query: the attesters and the relay. poller, publisher:
     // the mailboxes of an identifier. results: waits for a role, and for the KEL to reach every mailbox.
     endRole: [oobis, query, poller, publisher, results],
+    // results: a key-state query ends with the notice itself. Nobody else needs it: a notice is one attester's word, and
+    // what it may let go on waits for the KEL to grow, which sends `kel`.
+    keyState: [results],
     // publisher: a delegated event is posted once its authorizing seal is stored.
     anchored: [publisher],
     // escrows: a pending exchange reads its prior and responses.
@@ -1046,9 +1044,17 @@ function startedInputs(runtime: AgentRuntime): Deck<WorkPacket>[] {
   return inputs;
 }
 
+/** How the workers of one runtime run. */
+export interface RuntimeWorkerOptions {
+  /** Signs queries and responses that name no local habitat; without one the sole local habitat does. */
+  hab?: Hab;
+  /** Whether to fetch this runtime's mail; true when absent. A provider mailbox store never enables it. */
+  pollMailbox?: boolean;
+}
+
 /**
  * Start the independently progressing runtime workers and suspend until halted.
- * Compose query delivery, Poster delivery, cue routing, the responder,
+ * Compose query delivery, Poster delivery, the responder,
  * ProtocolProcessor escrows, OOBI/authentication, optional notice/mailbox workers,
  * delegation, ordinary query sending and the result watcher. The finalizer halts children in reverse
  * order; store ownership remains with the composition scope.
@@ -1060,18 +1066,11 @@ function startedInputs(runtime: AgentRuntime): Deck<WorkPacket>[] {
  * One `runAgentRuntime` at a time per store: the fact ports take one reader.
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
- * @param options Optional default query/cue signer, remote pollMailbox switch
- * (default true) and command-owned queryCues Deck. Wire queryCues before starting
- * workers; the application cue owner transfers saved notices to its sole noticer.
- * Provider storage never enables local consumption.
+ * @param options Which habitat signs, and whether to poll mailboxes.
  */
 export function* runAgentRuntime(
   runtime: AgentRuntime,
-  options: {
-    hab?: Hab;
-    pollMailbox?: boolean;
-    queryCues?: Deck<AgentCue>;
-  } = {},
+  options: RuntimeWorkerOptions = {},
 ): Operation<void> {
   runtime.querying.configure({ hab: options.hab });
   const tockMs = runtime.protocolPacing.tockMs;
@@ -1105,7 +1104,6 @@ export function* runAgentRuntime(
         ),
       ]
       : []),
-    yield* spawn(() => cueDo(runtime, options, runtime.protocolPacing)),
     yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null, tockMs)),
     yield* spawn(() => runtime.protocol.escrowDo(runtime.clock, tockMs)),
     yield* spawn(() => runtime.oobiery.oobiDo(tockMs)),

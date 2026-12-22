@@ -14,8 +14,6 @@ import {
 import { Baser } from "../../db/basing.ts";
 import { dgKey, snKey } from "../../db/core/keys.ts";
 import { makeNowIso8601 } from "../../time/mod.ts";
-import type { AgentCue } from "../cues.ts";
-import { Deck } from "../deck.ts";
 import {
   type DispatchOrdinal,
   type KeriDispatchEnvelope,
@@ -29,6 +27,7 @@ import type { Kramer } from "../mailbox/kraming.ts";
 import { normalizeMbxTopicCursor } from "../mailbox/mailbox-topics.ts";
 import { reply as replyEvent } from "../protocol-eventing.ts";
 import { KeyStateRecord, ObservedRecord } from "../records.ts";
+import { type AcknowledgeRequest, askAll, DISCARD_REQUESTS, type RequestPort } from "../requests.ts";
 import { acceptReplyDecision, type ReplyProcessDecision, Revery, Router, unverifiedReplyDecision } from "../routing.ts";
 import {
   kelEventFieldDefect,
@@ -183,13 +182,20 @@ interface EventEscrowEntry {
 
 /** Concrete log coordinates and accepted cache state for one synchronous processing turn. */
 interface EventMetadata {
-  cues: AgentCue[];
   log?: {
     event: KELEventState;
     firstSeen: ReturnType<Baser["prepareKelEventLog"]>;
     delegated: boolean;
   };
-  accepted?: { target: Kever; transition: KeverTransition; group: boolean };
+  accepted?: AcceptedEvent;
+}
+
+/** An event about to be accepted, and the live state it changes. */
+interface AcceptedEvent {
+  target: Kever;
+  transition: KeverTransition;
+  /** Whether the event is of a group this store has a member of. */
+  group: boolean;
 }
 
 /** The `aess` value: the ordinal and SAID of the delegator event that authorizes a delegated event. */
@@ -220,7 +226,8 @@ export class Kevery {
   static readonly TimeoutDelegables = HUMAN_WAIT_MS;
 
   readonly db: Baser;
-  readonly cues: Deck<AgentCue>;
+  /** Where what this processor decides somebody must do goes. */
+  readonly requests: RequestPort;
   readonly lax: boolean;
   readonly local: boolean;
   readonly rvy?: Revery;
@@ -240,7 +247,7 @@ export class Kevery {
   constructor(
     db: Baser,
     {
-      cues,
+      requests = DISCARD_REQUESTS,
       lax = true,
       local = false,
       rvy,
@@ -248,7 +255,8 @@ export class Kevery {
       kramer,
       now = Date.now,
     }: {
-      cues?: Deck<AgentCue>;
+      /** Dropped when absent: nobody does work for this processor. */
+      requests?: RequestPort;
       lax?: boolean;
       local?: boolean;
       rvy?: Revery;
@@ -259,7 +267,7 @@ export class Kevery {
     } = {},
   ) {
     this.db = db;
-    this.cues = cues ?? new Deck();
+    this.requests = requests;
     this.lax = lax;
     this.local = local;
     this.rvy = rvy;
@@ -297,16 +305,16 @@ export class Kevery {
    *
    * The returned decision is the normal typed outcome for remote processing.
    * The owning native writer covers decision, admission and durable effects;
-   * accepted live state and cues publish only after that commit returns.
+   * accepted live state, facts and requests publish only after that commit returns.
    * Caller-owned native writers are refused before evaluation or effects: this
-   * processor must own the commit that precedes live state/cue publication.
+   * processor must own the commit that precedes their publication.
    * Exceptions are reserved for invariant/corruption cases during application.
    */
   processEvent(envelope: KeverEventEnvelope): KeverDecision {
     return this.settleEventDecision(envelope);
   }
 
-  /** Commit event effects and any replay bucket change before publishing live state and cues. */
+  /** Commit event effects and any replay bucket change before publishing live state, facts and requests. */
   private settleEventDecision(envelope: KeverEventEnvelope): KeverDecision;
   private settleEventDecision(read: () => KeverEventEnvelope | null, escrow: EventEscrowEntry): KeverDecision | null;
   private settleEventDecision(
@@ -332,6 +340,7 @@ export class Kevery {
       }
     }
     let metadata: EventMetadata | undefined;
+    let isUnchanged = false;
 
     const write = () => {
       const reuse = planned && planned.version === this.db.writeVersion ? planned : undefined;
@@ -342,9 +351,10 @@ export class Kevery {
         return null;
       }
       const decision = reuse ? reuse.decision : this.decideEvent(envelope);
-      // A still-pending replay keeps its existing row and emits no additional cues.
+      // A still-pending replay keeps its existing row and asks for nothing again.
       if (escrow && decision.kind === "escrow" && decision.reason === escrow.kind) {
         this.writeSourceSealRepairs(decision);
+        isUnchanged = true;
         return decision;
       }
       metadata = this.eventMetadata(decision);
@@ -355,7 +365,7 @@ export class Kevery {
     const decision = this.db.transaction(write);
     this.publishEventState(metadata?.accepted);
     this.sendEventFacts(decision, escrow);
-    if (metadata?.cues.length) this.cues.extend(metadata.cues);
+    if (decision && !isUnchanged) this.sendEventRequests(decision, metadata);
     return decision;
   }
 
@@ -373,12 +383,12 @@ export class Kevery {
       this.applyLiveQueryDecision(envelope, decision);
       return decision;
     }
-    const isNew = this.escrowQueryNotFoundEvent(envelope);
+    this.escrowQueryNotFoundEvent(envelope);
     this.sendEscrowed("qnfs", envelope.serder.said!);
-    return isNew ? decision : { ...decision, isRepeat: true };
+    return decision;
   }
 
-  /** Recheck one exact mailbox request independently of any previously queued stream cue. */
+  /** Recheck one exact mailbox request independently of any stream request sent before. */
   isMailboxQueryAuthorized(envelope: QueryEnvelope): boolean {
     if (envelope.serder.route !== "mbx") return false;
     const query = envelope.serder.ked?.q as Record<string, unknown> | undefined;
@@ -394,7 +404,7 @@ export class Kevery {
    * KERIpy correspondence:
    * - missing continuation state would raise KERIpy's query-not-found control
    *   flow exception
-   * - unsupported routes would raise `ValidationError` and emit `invalid`
+   * - unsupported routes would raise `ValidationError` and emit `invalid`; here they are logged
    * - `keri-ts` models those as explicit live-query decisions instead
    *
    * Route outline:
@@ -403,7 +413,7 @@ export class Kevery {
    * - `mbx` schedules mailbox streaming for the requested topic cursors
    *
    * Decision rule:
-   * - `accept` means the route has enough local state to emit cues now
+   * - `accept` means the route has enough local state to answer now
    * - `escrow` means the query is well-formed but still waiting on local KEL
    *   state or route criteria
    * - `drop` means the query is malformed or unsupported and should not become
@@ -418,7 +428,8 @@ export class Kevery {
     const src = typeof query?.src === "string" ? query.src : null;
     const dest = queryReplyDest(envelope);
 
-    if (!route || !query || !pre || !src) {
+    const said = envelope.serder.said;
+    if (!route || !said || !query || !pre || !src) {
       return dropQuery("malformedQuery");
     }
 
@@ -461,14 +472,14 @@ export class Kevery {
           // than a query-not-found condition.
           return acceptQuery();
         }
-        return acceptQuery([{
-          kin: "replay",
-          querySaid: envelope.serder.said ?? undefined,
-          pre,
+        return acceptQuery({
+          kind: "answer",
+          query: said,
           src,
           dest,
-          msgs: messages,
-        }]);
+          topic: "/replay",
+          parts: [{ form: "messages", msgs: messages }],
+        });
       }
       case "ksn": {
         const kever = this.db.getKever(pre, { refresh: true });
@@ -478,18 +489,20 @@ export class Kevery {
         if (!this.db.fullyWitnessed(kever.serder)) {
           return escrowQuery("notFullyWitnessed");
         }
-        return acceptQuery([{
-          kin: "reply",
-          querySaid: envelope.serder.said ?? undefined,
-          // KERIpy answers in the query's own protocol version and serialization kind.
-          serder: replyEvent(`/ksn/${src}`, kever.state().asDict(), {
-            pre,
-            pvrsn: envelope.serder.pvrsn,
-            kind: envelope.serder.kind,
-          }),
+        // KERIpy answers in the query's own protocol version and serialization kind.
+        const notice = replyEvent(`/ksn/${src}`, kever.state().asDict(), {
+          pre,
+          pvrsn: envelope.serder.pvrsn,
+          kind: envelope.serder.kind,
+        });
+        return acceptQuery({
+          kind: "answer",
+          query: said,
           src,
           dest,
-        }]);
+          topic: "/reply",
+          parts: [{ form: "reply", serder: notice }],
+        });
       }
       case "mbx": {
         const recipient = this.db.getKever(pre, { refresh: true });
@@ -499,16 +512,15 @@ export class Kevery {
         if (!authenticatesMailboxQuery(envelope, recipient, this.db)) {
           return dropQuery("unauthorizedMailboxRequester");
         }
-        return acceptQuery([{
-          kin: "stream",
-          serder: envelope.serder,
+        return acceptQuery({
+          kind: "stream",
+          query: said,
           pre,
-          src,
           dest,
           // `mbx` runtime flow always carries the KERIpy-style topic->cursor
           // map even when a boundary caller supplied configured topic names.
           topics: normalizeMbxTopicCursor(query.topics),
-        }]);
+        });
       }
       default:
         return dropQuery("unsupportedRoute");
@@ -519,9 +531,8 @@ export class Kevery {
    * Apply one live query decision that keeps nothing; `processQuery` stores an escrowed query itself.
    *
    * Decision mapping:
-   * - `accept` emits any carried cues
-   * - `drop` suppresses malformed queries, while unsupported routes still
-   *   emit the legacy `invalid` cue for the host/runtime
+   * - `accept` sends the answer
+   * - `drop` suppresses malformed queries and logs unsupported routes
    *
    * KERIpy translation:
    * - live query `escrow` is the TS replacement for `QueryNotFoundError`
@@ -534,15 +545,11 @@ export class Kevery {
   ): void {
     switch (decision.kind) {
       case "accept":
-        this.publishQueryCues(envelope.serder, decision.cues);
+        this.sendAnswer(envelope.serder, decision);
         return;
       case "drop":
         if (decision.reason === "unsupportedRoute") {
-          this.cues.push({
-            kin: "invalid",
-            serder: envelope.serder,
-            reason: `Unsupported query route ${envelope.serder.route}.`,
-          });
+          logInvalid(envelope.serder, `Unsupported query route ${envelope.serder.route}.`);
         }
         return;
     }
@@ -584,11 +591,7 @@ export class Kevery {
     const said = serder.said;
     const local = envelope.local ?? this.local;
     if (!pre || !readPrefixer(pre) || sn === null || !said) {
-      this.cues.push({
-        kin: "invalid",
-        serder,
-        reason: "Receipt message is missing a valid receipted pre, hex sn, or said.",
-      });
+      logInvalid(serder, "Receipt message is missing a valid receipted pre, hex sn, or said.");
       return;
     }
 
@@ -988,9 +991,9 @@ export class Kevery {
     return kever.evaluateUpdate(init);
   }
 
-  /** Describe finalized log coordinates, clone notices and accepted state without executable effects. */
+  /** Describe finalized log coordinates and accepted state without executable effects. */
   private eventMetadata(decision: KeverDecision): EventMetadata {
-    if (decision.kind === "reject") return { cues: [] };
+    if (decision.kind === "reject") return {};
     if (decision.kind === "accept") {
       const kever = this.kevers.get(decision.transition.pre);
       const target = !kever || decision.transition.mode === "create"
@@ -1000,11 +1003,6 @@ export class Kevery {
       const transition = this.applyFirstSeenState(decision.transition, firstSeen.fn, firstSeen.dater.dts);
       const group = !!this.db.getHab(transition.pre)?.mid;
       return {
-        cues: [
-          ...this.logNoticeCues(decision.transition.log, firstSeen),
-          ...(decision.cues ?? []),
-          ...this.acceptanceCues(transition, group),
-        ],
         log: { event: transition.log, firstSeen, delegated: target.delegated },
         accepted: { target, transition, group },
       };
@@ -1017,10 +1015,7 @@ export class Kevery {
         delegated: kever.delegated,
       }
       : undefined;
-    return {
-      cues: [...(log ? this.logNoticeCues(log.event, log.firstSeen) : []), ...(decision.cues ?? [])],
-      log,
-    };
+    return { log };
   }
 
   /** Persist the decision and its concrete log metadata before publication. */
@@ -1062,8 +1057,8 @@ export class Kevery {
     this.db.facts.send({ kind: "escrowed", family, id });
   }
 
-  /** Publish accepted cache state; cue publication remains explicit at the processing owner. */
-  private publishEventState(accepted: EventMetadata["accepted"]): void {
+  /** Publish accepted cache state; requests are sent by the processing owner. */
+  private publishEventState(accepted: AcceptedEvent | undefined): void {
     if (!accepted) return;
     const { target, transition, group } = accepted;
     target.applyTransition(transition);
@@ -1095,13 +1090,36 @@ export class Kevery {
     }
   }
 
-  /** Describe a clone-order anomaly; storage metadata does not publish protocol work. */
-  private logNoticeCues(
-    log: KELEventState,
-    prepared: ReturnType<Baser["prepareKelEventLog"]>,
-  ): AgentCue[] {
-    if (prepared.fn === null || !log.frc || prepared.fn === Number(log.frc.f.num)) return [];
-    return [{ kin: "noticeBadCloneFN", serder: log.serder, fn: prepared.fn, firner: log.frc.f, dater: log.frc.dt }];
+  /**
+   * Send what a settled decision asks somebody to do, and log what KERIpy only notices.
+   *
+   * One accepted event makes at most one request, whatever it owes. A duplicate owes nothing: its receipt was sent when
+   * it was accepted.
+   */
+  private sendEventRequests(decision: KeverDecision, metadata: EventMetadata | undefined): void {
+    this.logEventNotices(decision, metadata);
+    if (decision.kind === "escrow") askAll(this.requests, decision.queries ?? []);
+    const { accepted } = metadata ?? {};
+    const owed = accepted ? this.acknowledgment(accepted) : null;
+    if (owed) this.requests.append(owed);
+  }
+
+  /** Log a clone replayed in another order than its first-seen ordinal claims, and signatures that were not counted. */
+  private logEventNotices(decision: KeverDecision, metadata: EventMetadata | undefined): void {
+    for (const index of decision.remoteMembered ?? []) {
+      consoleLogger.warn("A remote sender used the signature of a local group member; it was not counted", {
+        said: decisionSaid(decision),
+        index,
+      });
+    }
+    if (!metadata?.log) return;
+    const { event: { serder, frc }, firstSeen } = metadata.log;
+    if (firstSeen.fn === null || !frc || firstSeen.fn === Number(frc.f.num)) return;
+    consoleLogger.info("An event was first seen at another ordinal than its sender's", {
+      said: serder.said,
+      fn: firstSeen.fn,
+      claimed: Number(frc.f.num),
+    });
   }
 
   /** Reprocess one pass of out-of-order escrowed events. */
@@ -1429,7 +1447,7 @@ export class Kevery {
 
     if (reply.kind === "unverified") {
       this.rvy.writeReply(reply);
-      this.rvy.ask(args.diger.qb64, reply.cues);
+      this.rvy.ask(args.diger.qb64, reply.queries);
       return unverifiedReplyDecision(
         `Unverified key state notice reply ${args.serder.said ?? "<unknown>"}.`,
       );
@@ -1441,12 +1459,11 @@ export class Kevery {
         `Mismatch key state at sn=${sn} with accepted event log for ${pre}.`,
       );
     }
-    const cues: AgentCue[] = [{ kin: "keyStateSaved", ksn }];
-
     this.rvy.writeReply(reply);
     this.updateKeyState(args.aid, ksn, saider, dater);
-    if (reply.cues.length) this.rvy.cues.extend(reply.cues);
-    this.cues.extend(cues);
+    askAll(this.rvy.requests, reply.queries);
+    // Sent for every accepted notice, even one that repeats what is stored: a key-state query waits for the notice.
+    this.db.facts.send({ kind: "keyState", pre, aid: args.aid, sn, said });
     return acceptReplyDecision();
   }
 
@@ -1538,24 +1555,31 @@ export class Kevery {
     return acceptReplyDecision();
   }
 
-  /** Construct post-acceptance policy cues from prospective state without mutating group indexes. */
-  private acceptanceCues(transition: KeverTransition, group: boolean): AgentCue[] {
+  /**
+   * What this host owes the controller of an event it just accepted, or null.
+   *
+   * - a receipt, unless the event is a local identifier's or a group's this host is in
+   * - a witness receipt, when the event arrived as local input and lists a local habitat as witness
+   */
+  private acknowledgment({ transition, group }: AcceptedEvent): AcknowledgeRequest | null {
     const { pre, state, log: { serder, local } } = transition;
-    const cues: AgentCue[] = [];
-    if (!group && !this.prefixes.has(pre)) cues.push({ kin: "receipt", serder });
-    else if (!local) cues.push({ kin: "notice", serder });
-    if (local && (state.b ?? []).some((wit) => this.db.getHab(wit) !== null)) cues.push({ kin: "witness", serder });
-    return cues;
+    const isOurs = group || this.prefixes.has(pre);
+    const witness = local ? (state.b ?? []).find((wit) => this.db.getHab(wit) !== null) ?? null : null;
+    if (isOurs && !local) {
+      consoleLogger.info("An event of a local identifier came from elsewhere", { pre, said: serder.said });
+    }
+    if (isOurs && witness === null) return null;
+    return { kind: "acknowledge", serder, receipt: !isOurs, witness };
   }
 
-  /** Repair replay source seals before publishing query output. */
-  private publishQueryCues(serder: SerderKERI, cues: readonly AgentCue[] = []): void {
+  /** Repair replay source seals, then send the answer of an accepted query. */
+  private sendAnswer(serder: SerderKERI, { answer }: QueryAccept): void {
     if (serder.route === "logs") {
       const query = serder.ked?.q as Record<string, unknown> | undefined;
       const kever = typeof query?.i === "string" ? this.db.getKever(query.i) : undefined;
       if (kever) this.repairReplaySourceSeal(kever);
     }
-    if (cues.length) this.cues.extend(cues);
+    if (answer) this.requests.append(answer);
   }
 
   /**
@@ -1568,9 +1592,9 @@ export class Kevery {
    *   requester-oriented query escrow model rather than collapsing retries
    *   into the event-digest key families
    *
-   * @returns False when the same query of the same requester was already waiting.
+   * A repeat of a query that already waits shares its stored row, and so its one answer.
    */
-  private escrowQueryNotFoundEvent(envelope: QueryEnvelope): boolean {
+  private escrowQueryNotFoundEvent(envelope: QueryEnvelope): void {
     const said = envelope.serder.said;
     const requester = queryRequester(envelope);
     if (!said) {
@@ -1614,7 +1638,7 @@ export class Kevery {
     }
 
     // `qnfs.` intentionally keeps KERIpy's requester-oriented retry key shape.
-    return this.db.qnfs.add([requester, said], said);
+    this.db.qnfs.add([requester, said], said);
   }
 
   /** Remove persisted query escrow artifacts once continuation is resolved or dropped. */
@@ -1703,7 +1727,7 @@ export class Kevery {
     });
     switch (decision.kind) {
       case "accept":
-        this.publishQueryCues(serder, decision.cues);
+        this.sendAnswer(serder, decision);
         return acceptEscrow();
       case "escrow":
         return keepEscrow(
@@ -2603,7 +2627,7 @@ export class Kevery {
       this.db.delegables.rem([pre], said);
       logEscrowDecision(`Kevery DEL pre=${pre} said=${said}`, expired);
       const serder = this.db.getEvtSerder(pre, said);
-      if (serder) this.cues.push({ kin: "delegationRequestEnded", serder });
+      if (serder) this.requests.append({ kind: "delegationRequest", state: "ended", serder });
     }
   }
 
@@ -2953,7 +2977,7 @@ export class Kevery {
    *
    * The approval time starts here, not at the event's first arrival: an event that waited for signatures or witness
    * receipts first still gets the whole of it, and so does one sent again after it expired. KERIpy keeps the time of the
-   * first arrival. The `delegationRequested` cue tells the host once per stay in the escrow.
+   * first arrival. The `delegationRequest` report tells the host once per stay in the escrow.
    */
   private escrowDelegable(pre: string, said: string): void {
     const key = dgKey(pre, said);
@@ -2962,7 +2986,7 @@ export class Kevery {
     if (!added || accepted) return;
     this.db.dtss.pin(key, this.nowDater());
     const serder = this.db.getEvtSerder(pre, said);
-    if (serder) this.cues.push({ kin: "delegationRequested", serder });
+    if (serder) this.requests.append({ kind: "delegationRequest", state: "waiting", serder });
   }
 
   /**
@@ -3141,7 +3165,7 @@ export class Kevery {
    * Event-escrow replay differs from receipt/query/reply replay:
    * - the escrowed event is reconstructed back into a normal event envelope
    * - the same native writer and explicit processing path as live intake is reused
-   * - escrow movement/removal commits with event effects before state/cue publication
+   * - escrow movement/removal commits with event effects before anything is published
    *
    * @param currentEscrow Family currently retaining the event.
    * @param pre Event AID in qualified Base64 form.
@@ -3396,4 +3420,23 @@ function parseQueryOrdinal(value: unknown): number | null {
   }
   const parsed = Number.parseInt(value, 16);
   return Number.isNaN(parsed) ? null : parsed;
+}
+
+/** The event a settled decision is about, for the log; a rejected one is not named by its decision. */
+function decisionSaid(decision: KeverDecision): string | null {
+  switch (decision.kind) {
+    case "accept":
+      return decision.transition.said;
+    case "duplicate":
+      return decision.log?.serder.said ?? null;
+    case "escrow":
+      return decision.instruction.said;
+    case "reject":
+      return null;
+  }
+}
+
+/** Log a message no processor can act on, as KERIpy's habitats log its `invalid` cue. */
+function logInvalid({ said, ilk, route }: SerderKERI, reason: string): void {
+  consoleLogger.info("Invalid message", { said, ilk, route, reason });
 }

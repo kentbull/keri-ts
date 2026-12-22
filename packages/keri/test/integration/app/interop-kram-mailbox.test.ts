@@ -59,6 +59,7 @@ interface Snapshot {
   provider: string;
   sender: { event: string; witnesses: string[]; threshold: number; receipts: number[] } | null;
   rows: { said: string; cached: boolean; pending: boolean; stamp: string | null; proofs: number[] }[];
+  /** The query of every mailbox stream the provider authorized since it started. */
   streams: string[];
 }
 interface Sent {
@@ -298,7 +299,11 @@ async function exercise(
     { said: forged.said, cached: false, pending: false, stamp: null, proofs: [] },
     "a foreign-key signature cannot authenticate this sender",
   );
-  assertEquals(refused.streams.includes(first.said), false, "replay cannot dispatch another stream");
+  assertEquals(
+    refused.streams.filter((said) => said === first.said).length,
+    1,
+    "replay cannot authorize another stream",
+  );
   assertEquals(refused.streams.includes(stale.said), false);
   assertEquals(refused.streams.includes(forged.said), false);
 

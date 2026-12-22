@@ -8,8 +8,7 @@
  * Boundary rule:
  * - this module is mailbox storage/query infrastructure, not the general
  *   responder path
- * - non-`stream` cue delivery such as `reply`, `replay`, `receipt`, and
- *   `witness` belongs in `Respondant`
+ * - receipts, replays and replies belong in `Respondant`
  *
  * Current `keri-ts` difference:
  * - one runtime host receives an explicit mailbox sidecar instead of
@@ -52,8 +51,7 @@ export interface MailboxDirectorOptions {
  *   `/fwd` deliveries
  *
  * Non-responsibilities:
- * - do not absorb generic non-`stream` cue emissions as implicit local mailbox
- *   side effects
+ * - do not write other answers into a local mailbox as a side effect
  * - do not replace `Respondant` / `Poster` endpoint delivery
  *
  * KERIpy correspondence:

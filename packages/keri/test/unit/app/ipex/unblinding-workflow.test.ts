@@ -349,8 +349,7 @@ Deno.test("a discloser that lacks the KEL event anchoring a registry update hold
     assert(owner.missingSource(requester.liveOf(g)!.xid)?.includes("never received"), "it names the missing anchor");
     assertEquals(unblindingStatus(requester, g, { role: "requester" }).state, "active");
     assertEquals(unblindingStatus(responder, g, { role: "responder" }).state, "active");
-    const missing = f.presenter.runtime.cues.toArray().filter((cue) => cue.kin === "query");
-    assert(missing.length > 0, "the issuer's KEL is requested through the ordinary query cue");
+    assert(f.presenter.runtime.querying.pending.length > 0, "the issuer's KEL is asked for");
     // The events arrive; the held query is answered with no resend needed.
     for (const [sn, said] of lacking) db.kels.addOn(pre, sn, said);
     yield* drive(requester, responder, g);

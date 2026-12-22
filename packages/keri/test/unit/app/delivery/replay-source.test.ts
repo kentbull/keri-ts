@@ -4,13 +4,12 @@ import { assertEquals, assertExists, assertThrows } from "jsr:@std/assert";
 import { ReplyStreams } from "../../../../src/app/delivery/reply-streams.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { witnessQueryGet } from "../../../../src/app/witness/http-endpoints.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { DatabaseOperationError } from "../../../../src/core/errors.ts";
 import { interact } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey, onKey } from "../../../../src/db/core/keys.ts";
 import { lmdbTable } from "../../../../src/db/core/lmdber.ts";
 import { CapturedKelReplay } from "../../../../src/db/replay/kel-replay.ts";
+import { outputDeck, replayOf } from "../../../support/requests.ts";
 
 Deno.test("witness GET captures target FEL or KEL duplicate order without retaining cursors", async () => {
   await run(function*() {
@@ -127,7 +126,7 @@ Deno.test("replay sources reopen their captured extent without including later f
         throw new Error("capture/queue transfer opened event bytes");
       };
       let replay: CapturedKelReplay | null;
-      const cues = new Deck<AgentCue>();
+      const output = outputDeck();
       try {
         replay = hby.db.replay(hab.pre);
         assertExists(replay);
@@ -154,13 +153,13 @@ Deno.test("replay sources reopen their captured extent without including later f
           },
           configurable: true,
         });
-        cues.push({ kin: "replay", msgs: replay });
+        output.append(replayOf(replay));
       } finally {
         hby.db.getEvt = readBody;
         delete (hby.db as unknown as Record<string, unknown>).retainedProbe;
       }
       assertExists(replay!);
-      assertEquals(cues.pull(), { kin: "replay", msgs: replay });
+      assertEquals(output.pull(), replayOf(replay));
       hab.interact();
       // The source was captured before interaction; two independent readers see the same event identities.
       for (let attempt = 0; attempt < 2; attempt++) {

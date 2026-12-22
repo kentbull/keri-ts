@@ -13,12 +13,12 @@ import { PROTOCOL_TOCK_MS } from "../../src/app/runtime/doing.ts";
 import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "../../src/app/runtime/fact-router.ts";
 import { ResultWatcher } from "../../src/app/runtime/result-watcher.ts";
 import { type RuntimeClock, systemClock } from "../../src/app/runtime/runtime-clock.ts";
-import type { AgentCue } from "../../src/core/cues.ts";
 import { Deck } from "../../src/core/deck.ts";
 import type { Fact, FactPort } from "../../src/core/packets.ts";
 import { incept, reply } from "../../src/core/protocol-eventing.ts";
 import { Roles } from "../../src/core/roles.ts";
 import { Schemes } from "../../src/core/schemes.ts";
+import { replyOf } from "./requests.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "./runtime-fakes.ts";
 
 /** One runtime under test with the store it borrows and the clock that drives it. */
@@ -147,7 +147,7 @@ export function* failureOf(operation: () => Operation<unknown>): Operation<Error
   throw new Error("The operation was expected to fail.");
 }
 
-/** A keyless habitat, its signer not yet held, and a reply cue only it can sign. */
+/** A keyless habitat, its signer not yet held, and a reply only it can sign. */
 export function keylessReply(hby: Habery) {
   const peer = hby.makeHab("peer");
   const signer = Signer.random({ code: MtrDex.Ed25519_Seed, transferable: false });
@@ -157,8 +157,7 @@ export function keylessReply(hby: Habery) {
     sigers: [signer.sign(serder.raw, { index: 0 }) as Siger],
   });
   const body = reply("/ksn", { i: keyless.pre }, { pre: keyless.pre, pvrsn: Vrsn_2_0 });
-  const cue: AgentCue = { kin: "reply", serder: body, src: keyless.pre, dest: peer.pre };
-  return { keyless, signer, cue };
+  return { keyless, signer, answer: replyOf(body, { src: keyless.pre, dest: peer.pre }) };
 }
 
 /**

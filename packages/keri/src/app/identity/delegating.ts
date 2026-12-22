@@ -14,12 +14,12 @@
  */
 import { concatBytes, Diger, type SerderKERI } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
-import type { QueryRequest } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import { nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { DELEGATE_MAILBOX_TOPIC, REPLAY_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import type { WorkPacket } from "../../core/packets.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../core/requests.ts";
 import { Schemes } from "../../core/schemes.ts";
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
@@ -382,6 +382,7 @@ function enqueueAnchorQuery(
     q: { fn: "0", s: "0", a: eventAnchor(serder) },
     signer: communicationHab.pre,
     wits: [witness],
+    answerWithinMs: QUERY_ANSWER_LIMIT_MS,
   });
 }
 
@@ -503,7 +504,7 @@ const SEND_WAKING_PACKETS: ReadonlySet<WorkPacket["kind"]> = new Set(["signerHel
  *   delegate's witnesses so the flow stays readable against KERIpy
  *
  * Maintainer mental model:
- * - `Anchorer` owns workflow progression, not generic cue delivery and not
+ * - `Anchorer` owns workflow progression, not generic delivery and not
  *   low-level event parsing
  * - each call to `processAllOnce()` advances the durable escrows at most one
  *   phase per workflow based on currently known local state

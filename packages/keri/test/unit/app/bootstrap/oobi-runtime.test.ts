@@ -19,7 +19,6 @@ import {
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
-import { settleCues } from "../../../support/cues.ts";
 import { httpClient } from "../../../support/http-client.ts";
 
 import { inceptCommand } from "../../../../src/cli/identity/incept.ts";
@@ -360,7 +359,6 @@ Deno.test("well-known auth converges through rmfa and wkas with honest pending s
         assertEquals(runtimePendingState(runtime).authInFlight, true);
         assertEquals(runtimeOobiConverged(runtime, wellKnownUrl), false);
         yield* runtime.authenticator.processOnce();
-        yield* settleCues(runtime);
         assertEquals(hby.db.rmfa.get(wellKnownUrl)?.state, "resolved");
         assertEquals(hasWellKnownAuth(runtime.hby.db, wellKnownUrl), true);
         assertEquals(
@@ -1110,7 +1108,6 @@ Deno.test("reply-based `/oobi/controller` JSON fans out child OOBIs through moob
           oobiTerminalState(runtime.hby.db, parentUrl).status,
           "resolved",
         );
-        yield* settleCues(runtime);
         assertEquals(runtimeOobiConverged(runtime, parentUrl), true);
       } finally {
         yield* hby.close();
@@ -1251,7 +1248,6 @@ Deno.test("reply-based `/oobi/witness` JSON fans out child OOBIs through moobi",
           oobiTerminalState(runtime.hby.db, parentUrl).status,
           "resolved",
         );
-        yield* settleCues(runtime);
         assertEquals(runtimeOobiConverged(runtime, parentUrl), true);
       } finally {
         yield* hby.close();

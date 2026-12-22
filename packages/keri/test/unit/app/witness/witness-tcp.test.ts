@@ -7,7 +7,6 @@ import { createProtocolHandler } from "../../../../../hosting/src/http/protocol-
 import { type ListeningAddress, startWitnessTcpServer } from "../../../../../tufa/src/host/witness-tcp.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { incept as inceptRegistry, issue } from "../../../../src/core/protocol-vdr-eventing.ts";
@@ -19,6 +18,7 @@ import {
   temporaryHabery,
   tocks,
 } from "../../../support/packet-runtime.ts";
+import { kindsOf, owedBy } from "../../../support/requests.ts";
 
 type OperationValue<T> = T extends Generator<unknown, infer R> ? R : never;
 
@@ -51,7 +51,6 @@ function* tcpHost() {
   const controller = source.makeHab("controller", undefined, { toad: 1, wits: [witness.pre] });
   // It has no witnesses, so a query about it is answerable as soon as its event is accepted.
   const subject = source.makeHab("subject");
-  runtime.cues.clear();
   const listening = new Deck<ListeningAddress>();
   const refusals: string[] = [], sockets: Socket[] = [];
   const server = yield* spawn(() =>
@@ -148,10 +147,6 @@ function* beginUnreadAnswer({ runtime, source, controller }: TcpHost, peer: Peer
   yield* sleep(100); // Nothing shows that the socket buffers are full; too short a wait only makes the test easier.
 }
 
-function kinds(cues: Iterable<AgentCue>): string[] {
-  return [...cues].map(({ kin }) => kin);
-}
-
 Deno.test("an event's receipts are written on its own connection and owed to nobody else", async () => {
   await run(function*() {
     const host = yield* tcpHost();
@@ -167,7 +162,7 @@ Deno.test("an event's receipts are written on its own connection and owed to nob
         "the receipt, then the witness's own",
       );
       assertEquals(hby.db.wigs.get([controller.pre, said]).length, 1);
-      assertEquals([runtime.cues.empty, runtime.postman.evts.length, runtime.replies.size], [true, 0, 0]);
+      assertEquals([owedBy(runtime), runtime.postman.evts.length, runtime.replies.size], [[], 0, 0]);
     } finally {
       yield* host.close();
     }
@@ -244,7 +239,7 @@ Deno.test("a query nothing answers ends its connection after its limit, and a la
       assertEquals([refusals, runtime.replies.size, hby.db.qnfs.cnt()], [["peer"], 0, 1]);
 
       yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 1), { local: true, escrows: true });
-      assert(kinds(runtime.cues).includes("replay"), "the background workers own the late answer");
+      assert(kindsOf(owedBy(runtime)).includes("answer"), "the responder has the late answer");
     } finally {
       yield* host.close();
     }
@@ -287,7 +282,7 @@ Deno.test("a mailbox query on a TCP connection is answered with nothing and leav
       controller.interact();
       peer.socket.write(eventWire(source, controller.pre, 1));
       yield* until("the next event's receipts", () => peer.received().length === 4);
-      assertEquals([kinds(runtime.cues), runtime.replies.size], [[], 0]);
+      assertEquals([owedBy(runtime), runtime.replies.size], [[], 0]);
     } finally {
       yield* host.close();
     }
@@ -537,7 +532,7 @@ const OTHER_ASKERS: OtherAsker[] = [
 ];
 
 for (const { name, ask, isFirst } of OTHER_ASKERS) {
-  Deno.test(`a query waiting on TCP does not keep its answer from ${name} with the same query`, async () => {
+  Deno.test(`a query waiting on TCP is answered there, and not a second time for ${name} with the same query`, async () => {
     await run(function*() {
       const host = yield* tcpHost();
       const { runtime, clock, source, subject, witness } = host;
@@ -550,15 +545,13 @@ for (const { name, ask, isFirst } of OTHER_ASKERS) {
         waiting.socket.write(query);
         yield* until("the query waits", () => runtime.replies.size === 1);
         if (!isFirst) yield* ask(host, query);
-        runtime.cues.clear();
         const sent = sentBy(runtime);
         yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
         yield* tocks(clock);
         yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 1), { local: true, escrows: true });
         yield* until("the answer on the connection", () => waiting.received().length === 2);
         yield* tocks(clock);
-        const replays = sent.filter(({ topic }) => topic === "/replay");
-        assertEquals(replays.map(({ dest }) => dest), [subject.pre, subject.pre], "the inception and the interaction");
+        assertEquals(sent.filter(({ topic }) => topic === "/replay"), [], "its signer has the answer");
         assertEquals([runtime.replies.size, runtime.respondant.hasPending], [0, false]);
       } finally {
         yield* host.close();
@@ -580,7 +573,6 @@ Deno.test("someone who signs another asker's query as its own gets its own answe
       const other = yield* host.connect();
       other.socket.write(stranger.endorse(parseBytes(query)[0].body as SerderKERI));
       yield* until("the stranger's query waits", () => runtime.replies.size === 1);
-      runtime.cues.clear();
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
       yield* tocks(clock);
@@ -607,7 +599,6 @@ Deno.test("a query answered at once is sent to its asker although the same query
       const waiting = yield* host.connect();
       waiting.socket.write(query);
       yield* until("the query waits", () => runtime.replies.size === 1);
-      runtime.cues.clear();
       const sent = sentBy(runtime);
       // The state arrives with no escrow pass, so the asker's own copy is accepted while the first still waits.
       yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 1), { local: true });
@@ -641,7 +632,6 @@ Deno.test("a transaction state query on TCP is answered with the registry's stat
         });
         assertEquals(decision.kind, "accept");
       }
-      runtime.cues.clear();
       const peer = yield* host.connect();
       const routes = () => peer.frames().map(({ body }) => (body as SerderKERI).route);
       peer.socket.write(
@@ -649,7 +639,7 @@ Deno.test("a transaction state query on TCP is answered with the registry's stat
       );
       yield* until("both replies", () => routes().length === 2);
       assertEquals(routes(), [`/tsn/registry/${witness.pre}`, `/tsn/credential/${witness.pre}`]);
-      assertEquals([kinds(runtime.cues), runtime.respondant.hasPending, runtime.replies.size], [[], false, 0]);
+      assertEquals([runtime.respondant.hasPending, runtime.replies.size], [false, 0]);
     } finally {
       yield* host.close();
     }

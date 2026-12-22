@@ -8,7 +8,7 @@ import { call, type Operation, run } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
-import { QUERY_ANSWER_LIMIT_MS } from "../../../src/app/queries/witness-inquisitor.ts";
+
 import { type AgentRuntime, createAgentRuntime } from "../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../src/app/runtime/runtime-clock.ts";
 import { NO_RESPONSE } from "../../../src/app/transport/expected-response.ts";
@@ -16,7 +16,7 @@ import { NodeHttpClient } from "../../../src/app/transport/node-http-client.ts";
 import { TCPMessenger } from "../../../src/app/transport/tcp-messenger.ts";
 import { getWitnessReceiptEndpoint } from "../../../src/app/witness/receipt-client.ts";
 import { Receiptor, WitnessReceiptor } from "../../../src/app/witness/receipting.ts";
-import type { QueryRequest } from "../../../src/core/cues.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../src/core/requests.ts";
 import { Schemes } from "../../../src/core/schemes.ts";
 import { dgKey } from "../../../src/db/core/keys.ts";
 import { failureOf } from "../../support/packet-runtime.ts";
@@ -168,7 +168,15 @@ Deno.test("a query over TCP brings the whole key history, and one without an ans
       hby.db.locs.pin([node.pre, Schemes.tcp], { url: node.tcpUrl });
       const signer = hby.makeHab("asker").pre;
       const ask = (s: string) => {
-        querying.enqueue({ pre: subject, route: "logs", q: { fn: "0", s }, signer, src: node.pre, wits: [node.pre] });
+        querying.enqueue({
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+          pre: subject,
+          route: "logs",
+          q: { fn: "0", s },
+          signer,
+          src: node.pre,
+          wits: [node.pre],
+        });
         return querying.deliverOnce();
       };
       for (let asked = 0; asked < 3; asked++) yield* timed("answered logs query", ask("0"));

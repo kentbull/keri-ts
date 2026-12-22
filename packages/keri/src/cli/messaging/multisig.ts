@@ -103,7 +103,7 @@ function* resealAfterRotation(
   replicating.prompt(group);
   const { sends } = yield* replicating.processOnce();
   const lines = sends.map(rootCopyLine);
-  // The runtime's loop may have sent a copy since the rotation cue prompted it, before this pass: such a copy reads
+  // The runtime's loop may have sent a copy since the rotation prompted it, before this pass: such a copy reads
   // from the sent marker as transmitted, so the report does not depend on which of the two sent first.
   const attempted = new Set(
     sends.filter(result => result.group === group).map(result => `${result.registry}/${result.recipient}`),

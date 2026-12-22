@@ -36,14 +36,13 @@ import {
   attachmentOrdinal,
   resolveAttachmentGvrsn,
 } from "../core/attachment-countering.ts";
-import type { AgentCue } from "../core/cues.ts";
-import { Deck } from "../core/deck.ts";
 import { DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import {
   incept as inceptRegistryEvent,
   issue as issueEvent,
 } from "../core/protocol-vdr-eventing.ts";
 import { RegistryRecord } from "../core/records.ts";
+import type { RequestPort } from "../core/requests.ts";
 import { dgKey } from "../db/core/keys.ts";
 import type { Reger } from "../db/reger.ts";
 import { makeNowIso8601 } from "../time/mod.ts";
@@ -56,7 +55,8 @@ export interface RegeryOptions {
   reger: Reger;
   tvy?: Tevery;
   vry?: Verifier;
-  cues?: Deck<AgentCue>;
+  /** Where this collection's own TEL processor asks for missing evidence; dropped when absent. */
+  requests?: RequestPort;
   /** The runtime clock's epoch milliseconds for the credential verifier's escrows; the system time when absent. */
   now?: () => number;
 }
@@ -67,7 +67,6 @@ export interface RegistryOptions {
   hab: Hab;
   reger: Reger;
   tvy: Tevery;
-  cues?: Deck<AgentCue>;
   regk?: string;
   estOnly?: boolean;
 }
@@ -96,7 +95,6 @@ export interface CredentialBuildOptions {
 export interface CredentialerOptions {
   reger: Reger;
   vry: Verifier;
-  cues?: Deck<AgentCue>;
 }
 
 export interface CredentialIssueResult {
@@ -297,7 +295,6 @@ export class Regery {
   readonly reger: Reger;
   readonly tvy: Tevery;
   readonly vry: Verifier;
-  readonly cues: Deck<AgentCue>;
   readonly registries = new Map<string, Registry>();
   readonly publication: TelPublication;
 
@@ -305,9 +302,8 @@ export class Regery {
     this.hby = hby;
     this.reger = options.reger;
     this.publication = new TelPublication(hby.db, this.reger);
-    this.cues = options.cues ?? new Deck<AgentCue>();
-    this.tvy = options.tvy ?? new Tevery({ db: hby.db, reger: this.reger, cues: this.cues });
-    this.vry = options.vry ?? new Verifier(hby, { reger: this.reger, cues: this.cues, now: options.now });
+    this.tvy = options.tvy ?? new Tevery({ db: hby.db, reger: this.reger, requests: options.requests });
+    this.vry = options.vry ?? new Verifier(hby, { reger: this.reger, now: options.now });
     this.loadRegistries();
   }
 
@@ -329,7 +325,6 @@ export class Regery {
           hab,
           reger: this.reger,
           tvy: this.tvy,
-          cues: this.cues,
           regk: record.registryKey,
         }),
       );
@@ -347,7 +342,6 @@ export class Regery {
       hab,
       reger: this.reger,
       tvy: this.tvy,
-      cues: this.cues,
     });
     registry.incept(options);
     this.registries.set(name, registry);
@@ -372,7 +366,6 @@ export class Registry {
   readonly hab: Hab;
   readonly reger: Reger;
   readonly tvy: Tevery;
-  readonly cues: Deck<AgentCue>;
   regk: string | null;
   estOnly: boolean;
 
@@ -385,7 +378,6 @@ export class Registry {
     this.hab = options.hab;
     this.reger = options.reger;
     this.tvy = options.tvy;
-    this.cues = options.cues ?? new Deck<AgentCue>();
     this.regk = options.regk ?? null;
     const config = this.regk ? this.reger.states.get(this.regk)?.c ?? [] : [];
     this.estOnly = options.estOnly ?? config.includes(TraitDex.EstOnly);
@@ -492,13 +484,11 @@ export class Credentialer {
   readonly hby: Habery;
   readonly reger: Reger;
   readonly vry: Verifier;
-  readonly cues: Deck<AgentCue>;
 
   constructor(hby: Habery, options: CredentialerOptions) {
     this.hby = hby;
     this.reger = options.reger;
     this.vry = options.vry;
-    this.cues = options.cues ?? new Deck<AgentCue>();
   }
 
   create(args: {

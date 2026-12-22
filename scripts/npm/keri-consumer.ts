@@ -3,10 +3,8 @@ import type { Keeper } from "keri-ts/db";
 import { createBaser } from "keri-ts/db/lmdb";
 import {
   type AgentRuntime,
-  type AgentCue,
   Algos,
   credential,
-  Deck,
   EssrRecipient,
   FetchHttpClient,
   type Hab,
@@ -87,11 +85,10 @@ export function registryIdentity(result: RegistryResult) {
 /** Compose public query sending and independently scoped accepted-state workflows. */
 export function queries(runtime: AgentRuntime, hab: Hab, pre: string, sn: number) {
   const sender = runtime.querying;
-  const queryCues = new Deck<AgentCue>();
   return {
     sender,
-    worker: runAgentRuntime(runtime, { hab, queryCues }),
-    sequence: new SeqNoQuerier(runtime.hby.db, sender, pre, sn, { signer: hab.pre }).queryDo(),
-    state: new KeyStateNoticer(runtime.hby.db, sender, pre, queryCues, { signer: hab.pre }).queryDo(),
+    worker: runAgentRuntime(runtime, { hab }),
+    sequence: new SeqNoQuerier(runtime.hby.db, sender, runtime.results, pre, sn, { signer: hab.pre }).queryDo(),
+    state: new KeyStateNoticer(runtime.hby.db, sender, runtime.results, pre, { signer: hab.pre }).queryDo(),
   };
 }

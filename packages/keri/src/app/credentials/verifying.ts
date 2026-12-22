@@ -3,7 +3,7 @@
  *
  * KERIpy correspondence:
  * - ports `keri.vdr.verifying.Verifier` credential save, chain verification,
- *   missing registry/schema/chain escrows, and verifier cue policy
+ *   missing registry/schema/chain escrows, and the `credential` fact
  *
  * TypeScript divergence:
  * - ordinary outcomes are explicit decisions instead of exception-only control
@@ -19,8 +19,6 @@ import {
   Saider,
   SerderACDC,
 } from "cesr-ts";
-import type { AgentCue } from "../../core/cues.ts";
-import { Deck } from "../../core/deck.ts";
 import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { consoleLogger } from "../../core/logger.ts";
@@ -52,18 +50,12 @@ export type VerifierDecision =
     cause?: unknown;
   };
 
-export type VerifierCue = Extract<
-  AgentCue,
-  { kin: "telquery" | "query" | "proof" | "saved" }
->;
-
 export interface CredentialStateProvider {
   vcState(vcid: string): VcStateRecordShape | null | undefined;
 }
 
 export interface VerifierOptions {
   reger: Reger;
-  cues?: Deck<AgentCue>;
   credentialExpiryMs?: number;
   missingRegistryTimeoutMs?: number;
   missingIssuerTimeoutMs?: number;
@@ -85,7 +77,6 @@ export class Verifier {
 
   readonly hby: Habery;
   readonly reger: Reger;
-  readonly cues: Deck<AgentCue>;
   readonly credentialExpiryMs: number;
   readonly missingRegistryTimeoutMs: number;
   readonly missingIssuerTimeoutMs: number;
@@ -94,7 +85,6 @@ export class Verifier {
   constructor(hby: Habery, options: VerifierOptions) {
     this.hby = hby;
     this.reger = options.reger;
-    this.cues = options.cues ?? new Deck<AgentCue>();
     this.credentialExpiryMs = options.credentialExpiryMs ?? Verifier.DefaultCredentialExpiryMs;
     this.missingRegistryTimeoutMs = options.missingRegistryTimeoutMs ?? Verifier.DefaultMissingRegistryTimeoutMs;
     this.missingIssuerTimeoutMs = options.missingIssuerTimeoutMs ?? Verifier.DefaultMissingIssuerTimeoutMs;
@@ -131,7 +121,7 @@ export class Verifier {
     seqner: NumberPrimitive;
     saider: Diger;
   }): VerifierDecision {
-    const decision = this.settleCredential(args, false);
+    const decision = this.settleCredential(args);
     if (decision.kind === "escrow") this.sendEscrowed(decision.reason, decision.said);
     return decision;
   }
@@ -150,7 +140,7 @@ export class Verifier {
     prefixer: Prefixer;
     seqner: NumberPrimitive;
     saider: Diger;
-  }, retry: boolean): VerifierDecision {
+  }): VerifierDecision {
     const creder = args.creder;
     const said = credentialSaid(creder);
     // Parser hydration does not verify bodies; KERIpy's Serder does at parse time.
@@ -176,27 +166,24 @@ export class Verifier {
 
     const tever = teverFrom(this.tevers.get(regk));
     if (!tever) {
-      this.escrowDependency(args, retry, "missingRegistry", {
-        kin: "telquery",
-        q: { ri: regk, i: said, issr: issuer },
-      });
+      this.escrowMRE(args);
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     const state = tever.vcState(said) ?? null;
     if (!state) {
-      this.escrowDependency(args, retry, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said } });
+      this.escrowMRE(args);
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     if (this.isCredentialStateStale(state)) {
-      this.escrowDependency(args, retry, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said } });
+      this.escrowMRE(args);
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     const schemer = resolveCachedSchema(this.hby, schema);
     if (!schemer) {
-      this.escrowDependency(args, retry, "missingSchema", { kin: "query", q: { r: "schema", said: schema } });
+      this.escrowMSE(args);
       return { kind: "escrow", reason: "missingSchema", said };
     }
 
@@ -251,11 +238,11 @@ export class Verifier {
           };
         }
         if (!chainState) {
-          this.escrowDependency(args, retry, "missingChain", { kin: "proof", said: node.n });
+          this.escrowMCE(args);
           return { kind: "escrow", reason: "missingChain", said };
         }
         if (this.isCredentialStateStale(chainState)) {
-          this.escrowDependency(args, retry, "missingChain", { kin: "query", q: { r: "tels", pre: node.n } });
+          this.escrowMCE(args);
           return { kind: "escrow", reason: "missingChain", said };
         }
         if (chainState.et === Ilks.rev || chainState.et === Ilks.brv) {
@@ -269,34 +256,9 @@ export class Verifier {
       }
     }
 
-    const cue: VerifierCue = { kin: "saved", creder };
-
     this.saveCredential(args);
     this.reger.facts.send({ kind: "credential", said });
-    this.cues.push(cue);
-
     return { kind: "accept", said };
-  }
-
-  /**
-   * Persist dependency evidence before publishing its ordinary query cue.
-   *
-   * A query is asked when the credential first starts waiting on that dependency. A missing chain is also asked on
-   * every arrival. A retry that found nothing new asks nothing, or the answer would feed the next retry.
-   */
-  private escrowDependency(
-    args: Parameters<Verifier["processCredential"]>[0],
-    retry: boolean,
-    reason: VerifierEscrowReason,
-    cue: Exclude<VerifierCue, { kin: "saved" }>,
-  ): void {
-    const inserted = reason === "missingRegistry"
-      ? this.escrowMRE(args)
-      : reason === "missingSchema"
-      ? this.escrowMSE(args)
-      : this.escrowMCE(args);
-    const arrivedWithoutChain = reason === "missingChain" && !retry;
-    if (inserted || arrivedWithoutChain) this.cues.push(cue);
   }
 
   /** Missing registry escrow. */
@@ -443,7 +405,7 @@ export class Verifier {
       }
       const [creder, prefixer, seqner, saider] = this.reger.cloneCred(said);
       // Remote validation outcomes are typed; thrown failures retain their exact identity and escrow owner.
-      const decision = this.settleCredential({ creder, prefixer, seqner, saider }, true);
+      const decision = this.settleCredential({ creder, prefixer, seqner, saider });
       if (decision.kind === "accept" || decision.kind === "reject") {
         const removed = db.rem([said]);
         if (removed && decision.kind === "reject") {

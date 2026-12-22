@@ -15,12 +15,11 @@ import {
 import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { createProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
-import { cueDo } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
-import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { HUMAN_WAIT_MS } from "../../../../src/core/due.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
+import type { QueryRequest } from "../../../../src/core/requests.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { composeRuntime, elapse, flush, temporaryHabery, watching } from "../../../support/packet-runtime.ts";
@@ -253,7 +252,6 @@ Deno.test("a request waits seven days for its approver; the host is told when it
     const delegate = remote.makeHab("delegate", undefined, { delpre: delegator.pre });
     const event = delegate.kever!.serder;
     yield* spawn(() => runtime.protocol.escrowDo(clock));
-    yield* spawn(() => cueDo(runtime));
     yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, delegate.pre, 0).message);
     runtime.notifier!.add({ r: DELEGATE_REQUEST_ROUTE, src: delegate.pre, delpre: delegator.pre, ked: event.ked });
     runtime.notifier!.add({ r: "/other" });

@@ -5,6 +5,7 @@ import { call, type Operation, race, run, type Scope, spawn, suspend, type Task,
 import { createHabery } from "keri-ts/db/lmdb";
 import {
   type AgentRuntime,
+  type AnswerRequest,
   CESR_DESTINATION_HEADER,
   consoleLogger,
   createAgentRuntime,
@@ -49,6 +50,26 @@ export interface HostedWatcherOptions {
 class RequestError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
+  }
+}
+/** The body that carries one accepted query's answer: a replay as it is, or key state as watcher-hk sends it. */
+function watcherResponse(runtime: AgentRuntime, hab: Hab, { parts }: AnswerRequest): Response | null {
+  const [part] = parts;
+  const headers = { "Content-Type": "application/cesr" };
+  switch (part?.form) {
+    case "messages":
+      return new Response(runtime.replyStreams.open(part.msgs), { headers });
+    case "reply": {
+      // watcher-hk normalizes KSN query replies to v2 with the actual watcher signer.
+      const body = reply(`/ksn/${hab.pre}`, part.serder.sad!.a as Record<string, unknown>, {
+        pre: hab.pre,
+        pvrsn: Vrsn_2_0,
+        gvrsn: Vrsn_2_0,
+      });
+      return new Response(new Uint8Array(hab.endorse(body, { gvrsn: Vrsn_2_0 })), { headers });
+    }
+    default:
+      return null;
   }
 }
 /** Map only malformed client input; unexpected failures retain their actual owner. */
@@ -135,23 +156,8 @@ class HostedWatcher {
               throw new RequestError(403, "Query did not authenticate or resolve");
             }
             // An accepted query published its answer before dispatch returned; with nothing to replay it has none.
-            for (const cue of answer.pull()?.cues ?? []) {
-              if (cue.kin === "replay") {
-                response = new Response(runtime.replyStreams.open(cue.msgs), {
-                  headers: { "Content-Type": "application/cesr" },
-                });
-              } else if (cue.kin === "reply" && cue.serder) {
-                // watcher-hk normalizes KSN query replies to v2 with the actual watcher signer.
-                const body = reply(`/ksn/${hab.pre}`, cue.serder.sad!.a as Record<string, unknown>, {
-                  pre: hab.pre,
-                  pvrsn: Vrsn_2_0,
-                  gvrsn: Vrsn_2_0,
-                });
-                response = new Response(new Uint8Array(hab.endorse(body, { gvrsn: Vrsn_2_0 })), {
-                  headers: { "Content-Type": "application/cesr" },
-                });
-              }
-            }
+            const packet = answer.pull();
+            if (packet?.kind === "answer") response = watcherResponse(runtime, hab, packet) ?? response;
           }
         } finally {
           claim?.close();

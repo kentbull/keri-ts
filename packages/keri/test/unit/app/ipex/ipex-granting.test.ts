@@ -22,6 +22,7 @@ import type { Reger } from "../../../../src/db/reger.ts";
 import { Credentialer, Regery } from "../../../../src/vdr/credentialing.ts";
 import { Tevery } from "../../../../src/vdr/eventing.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { outputDeck } from "../../../support/requests.ts";
 
 const schemaSed = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -60,10 +61,11 @@ function* party(name: string, schemer: Schemer, fail?: Error): Operation<Party> 
     toad: 0,
   });
   hby.db.schema.pin(schemer.said, schemer);
-  const revery = new Revery(hby.db);
-  const tevery = new Tevery({ db: hby.db, reger, rvy: revery });
+  const output = outputDeck();
+  const revery = new Revery(hby.db, { requests: output });
+  const tevery = new Tevery({ db: hby.db, reger, rvy: revery, requests: output });
   const verifier = new Verifier(hby, { reger });
-  const protocol = protocolFixture(hby, { revery, tevery, verifier });
+  const protocol = protocolFixture(hby, { output, revery, tevery, verifier });
   loadIpexHandlers(hby, protocol.exc);
   const posted: Party["posted"] = [];
   const outcome = fail

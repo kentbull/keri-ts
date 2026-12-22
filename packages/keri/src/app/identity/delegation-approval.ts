@@ -33,8 +33,8 @@
  */
 import { Diger, type SerderKERI } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
-import type { QueryRequest } from "../../core/cues.ts";
 import { ValidationError } from "../../core/errors.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../core/requests.ts";
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import type { CounselInputs } from "../multisig/counseling.ts";
@@ -214,6 +214,7 @@ export function delegateWitnessLogsQuery(signer: string, serder: SerderKERI, wit
     route: "logs",
     q: { fn: "0", s: serder.snh },
     wits: [witness],
+    answerWithinMs: QUERY_ANSWER_LIMIT_MS,
   };
 }
 
@@ -346,7 +347,13 @@ export function requestDelegatedEvent(
     deps.querying.enqueue(
       witness
         ? delegateWitnessLogsQuery(signer, delegated, witness)
-        : { pre: request.delegate, signer, route: "logs", q: { fn: "0", s: delegated.snh! } },
+        : {
+          pre: request.delegate,
+          signer,
+          route: "logs",
+          q: { fn: "0", s: delegated.snh! },
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        },
     );
   }
   deps.changes?.push({ kind: "delegation", id: `${request.delegate}:${request.sn}` });

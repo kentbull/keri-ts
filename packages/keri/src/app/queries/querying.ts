@@ -4,7 +4,7 @@
  * Each operation expresses a particular accepted-state predicate. It enqueues
  * unsigned work with WitnessInquisitor, then observes local protocol state;
  * sending a query or receiving HTTP 204 never satisfies that predicate.
- * Composition must run the sender, cue worker and actual reply intake alongside
+ * Composition must run the sender, the fact router, the result watcher and actual reply intake alongside
  * the workflow. HTTP replies arrive through independent mailbox/direct intake;
  * TCP may process replies on the sending connection.
  *
@@ -16,8 +16,7 @@
  */
 import type { SealEvent } from "cesr-ts";
 import type { Operation } from "effection";
-import type { AgentCue } from "../../core/cues.ts";
-import type { Deck } from "../../core/deck.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../core/requests.ts";
 import type { Baser } from "../../db/basing.ts";
 import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { WatchRule } from "../runtime/watch-rule.ts";
@@ -60,6 +59,29 @@ export interface SealingEventWatch {
   readonly anchor: QueryAnchor;
 }
 
+/**
+ * Wait until an attester's notice about the key state of `pre` is accepted, from the moment the watch begins.
+ *
+ * No store can say that this happened: a notice that repeats what is stored changes nothing. So the packet itself is
+ * the evidence, and a look without one, such as the first, never finds the watch reached.
+ */
+export interface KeyStateNoticeWatch {
+  readonly kind: "keyStateNotice";
+  readonly pre: string;
+}
+
+/** The status is the sequence number the first accepted notice names. */
+export const KEY_STATE_NOTICE_WATCH: WatchRule<KeyStateNoticeWatch, number | null> = {
+  wakes: {
+    keyState: (fact, watch) => fact.pre === watch.pre,
+  },
+  key: ({ pre }) => pre,
+  read({ pre }, packets) {
+    const notice = packets?.of("keyState").find((fact) => fact.pre === pre);
+    return { status: notice?.sn ?? null, isReached: notice !== undefined };
+  },
+};
+
 /** The status is the accepted sequence number, null without key state. */
 export const KEY_SEQUENCE_WATCH: WatchRule<KeySequenceWatch, number | null> = {
   wakes: {
@@ -96,22 +118,19 @@ export const SEALING_EVENT_WATCH: WatchRule<SealingEventWatch, boolean> = {
  * The subject needs a local Kever before a notice can drive this comparison;
  * initial evidence discovery belongs to OOBI/bootstrap composition.
  *
- * keyStateSaved denotes a validated, persisted remote notice. Ordinary KEL
- * acceptance alone cannot satisfy the initial notice wait. Queued notices are
- * not correlated to a particular request or filtered for request-time freshness.
+ * A notice accepted before the workflow began does not count; a notice is not correlated with this request, so one that
+ * another query brought does.
  */
 export class KeyStateNoticer {
   private readonly options: QueryOptions;
 
   /**
-   * Bind borrowed collaborators without starting I/O or consuming cues yet.
+   * Bind borrowed collaborators without starting I/O.
    *
    * @param db Baser receiving accepted KEL updates from the independently running intake.
    * @param inquisitor Query sender over that same state; its delivery worker must run concurrently.
-   * @param results The runtime's result watcher, which tells when the KEL has caught up.
+   * @param results The runtime's result watcher, which tells when a notice was accepted and when the KEL has caught up.
    * @param pre Subject AID, distinct from the local signer and selected attester.
-   * @param cues Command-owned input Deck; this noticer is its sole consumer. The
-   * application cue owner must be wired to transfer saved notices here before I/O.
    * @param options Local signer and optional remote attesters, never transport preferences.
    */
   constructor(
@@ -119,39 +138,32 @@ export class KeyStateNoticer {
     private readonly inquisitor: WitnessInquisitor,
     private readonly results: ResultWatcher,
     readonly pre: string,
-    private readonly cues: Deck<AgentCue>,
     options: QueryOptions = {},
   ) {
     this.options = copyOptions(options);
   }
 
   /**
-   * Enqueue `ksn` and sleep on the notices. The first usable notice about `pre` fixes the target, and the KEL is
-   * then awaited directly. A notice that comes before any local key state is compared once there is some. Notices
-   * about other identifiers, and those without an ordinal, are dropped: this Deck has no other reader.
+   * Enqueue `ksn` and wait for the first accepted notice about `pre`, which fixes the target; the KEL is then awaited
+   * directly. A notice that comes before any local key state is compared once there is some.
    *
    * The caller supervises sibling sender/receiver failures and owns cancellation;
    * stopping this operation does not withdraw already enqueued requests.
    */
   *queryDo(): Operation<void> {
-    const { db, inquisitor, results, pre, cues, options } = this;
-    inquisitor.enqueue({ pre, route: "ksn", q: { fn: "0", s: "0" }, ...options });
-    const targetSn = yield* this.noticedSequence(cues);
+    const { db, inquisitor, results, pre, options } = this;
+    inquisitor.enqueue({
+      pre,
+      route: "ksn",
+      q: { fn: "0", s: "0" },
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      ...options,
+    });
+    // The watch is held before the sender can run, so the answer to this query cannot come before it.
+    const notice = yield* results.wait({ kind: "keyStateNotice", pre }, null);
     yield* results.wait({ kind: "keySequence", db, pre, sn: 0 }, null);
-    const accepted = db.getKever(pre)!.sn;
+    const accepted = db.getKever(pre)!.sn, targetSn = notice.status!;
     if (accepted < targetSn) yield* new LogQuerier(db, inquisitor, results, pre, targetSn, options).queryDo();
-  }
-
-  /** Sleep until a notice about the subject names the sequence number the remote peer holds. */
-  private *noticedSequence(cues: Deck<AgentCue>): Operation<number> {
-    while (true) {
-      yield* cues.nonEmpty();
-      const cue = cues.pull();
-      if (cue?.kin !== "keyStateSaved" || cue.ksn.i !== this.pre) continue;
-      const ordinal = cue.ksn.s;
-      const sn = typeof ordinal === "string" && ordinal.length ? parseInt(ordinal, 16) : NaN;
-      if (!Number.isNaN(sn)) return sn;
-    }
   }
 }
 
@@ -185,7 +197,13 @@ export class LogQuerier {
 
   /** Send the initial request once and remain active until accepted state reaches the target. */
   *queryDo(): Operation<void> {
-    this.inquisitor.enqueue({ pre: this.pre, route: "logs", q: { fn: "0", s: "0" }, ...this.options });
+    this.inquisitor.enqueue({
+      pre: this.pre,
+      route: "logs",
+      q: { fn: "0", s: "0" },
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      ...this.options,
+    });
     yield* this.results.wait({ kind: "keySequence", db: this.db, pre: this.pre, sn: this.targetSn }, null);
   }
 }
@@ -240,6 +258,7 @@ export class SeqNoQuerier {
       pre: this.pre,
       route: "logs",
       q: { fn: hexOrdinal(this.fn), s: hexOrdinal(this.targetSn) },
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
       ...this.options,
     });
     const watch: KeySequenceWatch = { kind: "keySequence", db: this.db, pre: this.pre, sn: this.targetSn };
@@ -295,6 +314,7 @@ export class AnchorQuerier {
         pre: this.pre,
         route: "logs",
         q: { fn: "0", s: "0", a: { ...this.anchor } },
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         src,
         ...this.options,
       });

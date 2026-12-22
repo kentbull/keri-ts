@@ -1,5 +1,5 @@
 /**
- * The packets that tell a background worker to look: what happened, never the work itself, which the store holds.
+ * The packets that tell a background worker to look: what happened, never the work itself.
  *
  * - a fact is sent where protocol state is committed, on the port of the store object it was committed to
  *   (`Baser`, `Reger`, `RegBaser`, `Mailboxer`; `Manager` for keys), so no committing instance can exist without one
@@ -7,7 +7,8 @@
  *   after the change they name
  * - the fact router is the only reader of those ports, and copies each fact to the inputs of the workers that
  *   depend on its kind
- * - a request packet is a component telling a worker about work it just gave it
+ * - a request packet is a component telling a worker about work it just gave it. The work a protocol processor decides
+ *   somebody must do, which no store holds, is in `requests.ts`
  * - a worker's own input Deck is read by that worker alone
  */
 import type { Deck } from "./deck.ts";
@@ -86,6 +87,21 @@ export interface RootFact {
 export interface HabitatFact {
   kind: "habitat";
   pre: string;
+}
+
+/**
+ * An attester's notice about the key state of `pre` was accepted.
+ *
+ * It says what the attester `aid` holds, not that the KEL grew here: the notice may be ahead of it. It is sent for every
+ * accepted notice, even one that repeats what is stored, because a key-state query waits for the notice itself.
+ */
+export interface KeyStateFact {
+  kind: "keyState";
+  pre: string;
+  aid: string;
+  /** Sequence number and SAID of the event the notice names. */
+  sn: number;
+  said: string;
 }
 
 /** Keys became usable: signers were held or imported, or the keeper's encryption changed. */
@@ -187,6 +203,7 @@ export interface KelPublicationFact {
 /** Something committed that a worker may be waiting on. */
 export type Fact =
   | KelFact
+  | KeyStateFact
   | ReceiptFact
   | LocationFact
   | EndRoleFact
@@ -222,7 +239,6 @@ export type Fact =
  * - `counseled`: a group event, or new inputs for one
  * - `tracked`: a TEL event to publish
  * - `configured`: the query sender's default signer
- * - `queried`: a query request
  * - `answered`: a peer's DH or Unblind message that an owner took
  * - `topics`: the mailbox topics to poll for changed
  * - `signalPushed`: a signal, which has an expiry to learn
@@ -235,7 +251,6 @@ export interface Requested {
     | "counseled"
     | "tracked"
     | "configured"
-    | "queried"
     | "answered"
     | "topics"
     | "signalPushed"

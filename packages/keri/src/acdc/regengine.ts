@@ -6,11 +6,11 @@ import {
   type Saider,
   SerderACDC,
 } from "cesr-ts";
-import type { AgentCue } from "../core/cues.ts";
 import type { Deck } from "../core/deck.ts";
 import { DatabaseNotOpenError, DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import { consoleLogger } from "../core/logger.ts";
-import { missingAnchorCue, type MissingAnchorQuery, missingAnchorQuery } from "../core/missing-anchor-query.ts";
+import { type MissingAnchorQuery, missingAnchorQuery, missingAnchorRequest } from "../core/missing-anchor-query.ts";
+import { DISCARD_REQUESTS, type RequestPort } from "../core/requests.ts";
 import type { Baser } from "../db/basing.ts";
 import {
   findRegistryAnchor,
@@ -41,7 +41,7 @@ export type RegistryEventDecision =
  * Borrow the issuer's accepted KEL and registry store; no keys or handles are acquired.
  * The local facade and foreign observer share this accepted-state engine.
  * Publication is atomic; binding this instance happens only after successful commit.
- * An event that first enters the anchor escrow publishes one issuer KEL `logs` query to `cues` after that write.
+ * An event that first enters the anchor escrow publishes one issuer KEL `logs` query to `requests` after that write.
  */
 export class RegistryEventer {
   constructor(
@@ -49,8 +49,8 @@ export class RegistryEventer {
     readonly issuer: string,
     readonly store: RegistryStore,
     public regk: string | null = null,
-    /** Application cue flow for missing-anchor queries; null for a local issuer, whose own KEL holds every anchor. */
-    readonly cues: Deck<AgentCue> | null = null,
+    /** Where missing-anchor queries go; dropped for a local issuer, whose own KEL holds every anchor. */
+    readonly requests: RequestPort = DISCARD_REQUESTS,
   ) {}
 
   /** Validated accepted head metadata; local construction may inspect it without duplicating acceptance checks. */
@@ -245,8 +245,10 @@ export class RegistryEventer {
   private settleEvent(serder: SerderACDC, locators: RegistrySourceLocators): RegistryEventDecision {
     const decision = this.processOne(serder, locators);
     if (decision.kind === "accept") this.processQueued();
-    // The escrow row is committed; ask the issuer's KEL holders for what the anchor needs through the ordinary cue path.
-    if (decision.kind === "escrow" && decision.query) this.cues?.push(missingAnchorCue(decision.query));
+    // The escrow row is committed; ask the issuer's KEL holders for what the anchor needs.
+    if (decision.kind === "escrow" && decision.query) {
+      this.requests.append({ kind: "ask", request: missingAnchorRequest(decision.query) });
+    }
     return decision;
   }
 

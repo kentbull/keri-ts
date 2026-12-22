@@ -36,6 +36,7 @@ import { Receiptor, WitnessReceiptor } from "../../../../src/app/witness/receipt
 import { receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { elapse, flush } from "../../../support/packet-runtime.ts";
+import { takeOwed } from "../../../support/requests.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Seed accepted local identifiers and the remote HTTP location used by witness transport. */
@@ -835,15 +836,9 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
               assertEquals(received, 2, "peer RX EOF does not end local TX");
             }
           }
-          assertEquals(
-            runtime.cues.toArray().map((cue) =>
-              cue.kin === "receipt"
-                ? [cue.kin, cue.serder.pre, cue.serder.said]
-                : [cue.kin]
-            ),
-            [["receipt", sender.pre, sender.kever!.said]],
-          );
-          runtime.cues.clear(); // Verified cues remain ordinary queued work after the conversation joins.
+          assertEquals(takeOwed(runtime), [
+            { kind: "acknowledge", serder: sender.kever!.serder, receipt: true, witness: null },
+          ]);
         } finally {
           clearTimeout(timer);
           release.resolve();

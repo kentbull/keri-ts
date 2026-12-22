@@ -26,13 +26,13 @@ import { storedExchangeMessage } from "../../../../src/app/ipex/ipex-grouping.ts
 import { IPEX_ADMIT_ROUTE, ipexGrantExn, loadIpexHandlers } from "../../../../src/app/ipex/ipexing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { attachmentCounterPayloadQb64b } from "../../../../src/core/attachment-countering.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
 import { Revery } from "../../../../src/core/routing.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { createReger } from "../../../../src/db/lmdb-stores.ts";
 import { Credentialer, CredentialWallet, Regery } from "../../../../src/vdr/credentialing.ts";
 import { Tevery } from "../../../../src/vdr/eventing.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { heldOutlets, outputDeck } from "../../../support/requests.ts";
 
 function schemaSed(): Record<string, unknown> {
   return {
@@ -214,8 +214,14 @@ async function assertCredentialArtifactIntake(genus: Versionage, envelopeGenus =
       issuerHby.db.schema.pin(schemer.said, schemer);
       holderHby.db.schema.pin(schemer.said, schemer);
 
-      const issuerRevery = new Revery(issuerHby.db);
-      const issuerTvy = new Tevery({ db: issuerHby.db, reger: issuerReger, rvy: issuerRevery });
+      const issuerOutput = outputDeck();
+      const issuerRevery = new Revery(issuerHby.db, { requests: issuerOutput });
+      const issuerTvy = new Tevery({
+        db: issuerHby.db,
+        reger: issuerReger,
+        rvy: issuerRevery,
+        requests: issuerOutput,
+      });
       const issuerVry = new Verifier(issuerHby, { reger: issuerReger });
       const rgy = new Regery(issuerHby, { reger: issuerReger, tvy: issuerTvy, vry: issuerVry });
       const registry = rgy.makeRegistry("issuer-reg", issuer);
@@ -253,6 +259,7 @@ async function assertCredentialArtifactIntake(genus: Versionage, envelopeGenus =
       }
 
       const issuerReactor = new Reactor(protocolFixture(issuerHby, {
+        output: issuerOutput,
         revery: issuerRevery,
         tevery: issuerTvy,
         verifier: issuerVry,
@@ -266,10 +273,12 @@ async function assertCredentialArtifactIntake(genus: Versionage, envelopeGenus =
       const replay = storedExchangeMessage(issuerHby, acceptedGrant, envelopeGenus);
       assertEquals(replay, grant.wire);
 
-      const revery = new Revery(holderHby.db);
-      const holderTvy = new Tevery({ db: holderHby.db, reger: holderReger, rvy: revery });
+      const output = outputDeck();
+      const revery = new Revery(holderHby.db, { requests: output });
+      const holderTvy = new Tevery({ db: holderHby.db, reger: holderReger, rvy: revery, requests: output });
       const holderVry = new Verifier(holderHby, { reger: holderReger });
       const holderReactor = new Reactor(protocolFixture(holderHby, {
+        output,
         revery,
         tevery: holderTvy,
         verifier: holderVry,
@@ -330,8 +339,14 @@ Deno.test("a holder given a grant without the issuer's KEL asks for it and accep
       issuerHby.db.schema.pin(schemer.said, schemer);
       holderHby.db.schema.pin(schemer.said, schemer);
 
-      const issuerRevery = new Revery(issuerHby.db);
-      const issuerTvy = new Tevery({ db: issuerHby.db, reger: issuerReger, rvy: issuerRevery });
+      const issuerOutput = outputDeck();
+      const issuerRevery = new Revery(issuerHby.db, { requests: issuerOutput });
+      const issuerTvy = new Tevery({
+        db: issuerHby.db,
+        reger: issuerReger,
+        rvy: issuerRevery,
+        requests: issuerOutput,
+      });
       const issuerVry = new Verifier(issuerHby, { reger: issuerReger });
       const rgy = new Regery(issuerHby, { reger: issuerReger, tvy: issuerTvy, vry: issuerVry });
       const registry = rgy.makeRegistry("issuer-reg", issuer);
@@ -352,11 +367,15 @@ Deno.test("a holder given a grant without the issuer's KEL asks for it and accep
         message: "grant",
       });
 
-      const revery = new Revery(holderHby.db);
-      const holderTvy = new Tevery({ db: holderHby.db, reger: holderReger, rvy: revery });
+      const output = outputDeck();
+      const revery = new Revery(holderHby.db, { requests: output });
+      const holderTvy = new Tevery({ db: holderHby.db, reger: holderReger, rvy: revery, requests: output });
       const holderVry = new Verifier(holderHby, { reger: holderReger });
+      const outlets = heldOutlets(holderHby);
       const holderReactor = new Reactor(protocolFixture(holderHby, {
+        output,
         revery,
+        outlets,
         tevery: holderTvy,
         verifier: holderVry,
       }));
@@ -374,14 +393,10 @@ Deno.test("a holder given a grant without the issuer's KEL asks for it and accep
       yield* holderReactor.protocol.processEscrowsOnce();
       assertEquals(holderReger.saved.get([creder.said!]), null, "Credential waits on the missing KEL");
 
-      const asked: AgentCue[] = [];
-      for (let cue = holderTvy.cues.pull(); cue; cue = holderTvy.cues.pull()) {
-        if (cue.kin === "query") asked.push(cue);
-      }
+      const asked = outlets.queries.toArray().map(({ request }) => request);
       assertEquals(asked.length, 1);
       const [query] = asked;
-      assertEquals(query.kin === "query" && query.pre, issuer.pre);
-      assertEquals(query.kin === "query" && query.route, "logs");
+      assertEquals([query.pre, query.route], [issuer.pre, "logs"]);
 
       // Answer the query as the issuer's host would: replay from the requested ordinal.
       const fn = Number.parseInt((query as { q: { fn: string } }).q.fn, 16);

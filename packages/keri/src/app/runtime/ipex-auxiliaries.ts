@@ -19,11 +19,10 @@ import type { SerderKERI } from "cesr-ts";
 import { Dhke } from "../../acdc/dhking.ts";
 import type { RegistryObserver } from "../../acdc/observing.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
-import type { AgentCue } from "../../core/cues.ts";
-import type { Deck } from "../../core/deck.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { PacketPort, WorkPacket } from "../../core/packets.ts";
+import type { AskRequest } from "../../core/requests.ts";
 import type { Revery, Router } from "../../core/routing.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab } from "../identity/habbing.ts";
@@ -45,7 +44,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
    * @param exc Exchanger shared by every owner.
    * @param registry Public registry observer shared by every owner.
    * @param rvy Reply verifier whose router the owners' routes are registered on.
-   * @param cues Application cues, where an Unblind owner asks for an issuer's KEL.
+   * @param asks The query sender's input, where an Unblind owner asks for an issuer's KEL.
    * @param now Receiver clock shared by every owner.
    * @param kram Whether KRAM is enabled; with it off, `approve` of either owner throws.
    */
@@ -53,7 +52,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     private readonly exc: Exchanger,
     private readonly registry: RegistryObserver,
     private readonly rvy: Revery,
-    private readonly cues: Deck<AgentCue>,
+    private readonly asks: PacketPort<AskRequest>,
     private readonly now: () => number,
     /** Whether the runtime's KRAM is on; DH and Unblind approval need the rows only KRAM writes. */
     private readonly kram: boolean,
@@ -126,7 +125,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       exc: this.exc,
       registry: this.registry,
       rvy: this.rvy,
-      asks: this.cues,
+      asks: this.asks,
       now: this.now,
       kram: this.kram,
     });

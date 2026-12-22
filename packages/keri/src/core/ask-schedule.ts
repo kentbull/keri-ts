@@ -5,7 +5,7 @@
  * go out on arrival and again after 8 s, doubling to 60 s, for as long as the pass still finds them. An item whose
  * pass finds none has nothing to ask, so it holds no time: a time left behind would wake its worker over and over.
  */
-import type { AgentCue } from "./cues.ts";
+import type { QueryRequest } from "./requests.ts";
 
 /** How long one waiting item's queries are left unanswered before they are asked again. */
 export interface ScheduledAsk {
@@ -27,7 +27,7 @@ export class AskSchedule {
    *
    * @param now The arrival time, or null where only the escrow pass has a clock.
    */
-  arrived(id: string, queries: readonly AgentCue[], now: number | null): void {
+  arrived(id: string, queries: readonly QueryRequest[], now: number | null): void {
     if (queries.length === 0) {
       this.asks.delete(id);
       return;
@@ -41,7 +41,7 @@ export class AskSchedule {
    *
    * @returns All of them when the wait is over, otherwise only those not asked before.
    */
-  retried(id: string, queries: readonly AgentCue[], now: number): readonly AgentCue[] {
+  retried(id: string, queries: readonly QueryRequest[], now: number): readonly QueryRequest[] {
     const ask = this.asks.get(id);
     if (!ask || queries.length === 0) {
       this.arrived(id, queries, now);
@@ -84,6 +84,6 @@ export class AskSchedule {
 }
 
 /** Two queries are the same request when their wire content is. */
-function queryKey(query: AgentCue): string {
+function queryKey(query: QueryRequest): string {
   return JSON.stringify(query);
 }

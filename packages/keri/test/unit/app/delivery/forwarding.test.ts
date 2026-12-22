@@ -55,6 +55,7 @@ import { incept } from "../../../../src/core/protocol-eventing.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import type { Mailboxer } from "../../../../src/db/mailbox/mailboxing.ts";
+import { replayOf } from "../../../support/requests.ts";
 
 /** Run the real queue worker until one message has its outcome. */
 function* deliverMessage(postman: Poster, hab: Hab, args: {
@@ -314,7 +315,7 @@ Deno.test("Local runtime defaults to no provider mailbox store", async () => {
   });
 });
 
-/** Concrete registry processors share the runtime cue flow and credential topic. */
+/** Concrete registry processors share the runtime's output and the credential topic. */
 Deno.test("Runtime composes concrete registry processors and registers /credential", async () => {
   await run(function*() {
     const hby = yield* createHabery({
@@ -327,7 +328,7 @@ Deno.test("Runtime composes concrete registry processors and registers /credenti
       const runtime = yield* createAgentRuntime(hby, new NodeHttpClient(), systemClock);
       assertEquals(runtime.protocol.tvy, runtime.vdr!.tvy);
       assertEquals(runtime.protocol.vry, runtime.vdr!.vry);
-      assertEquals(runtime.vdr!.cues, runtime.cues);
+      assertStrictEquals(runtime.vdr!.tvy.requests, runtime.protocol.rvy.requests);
       assertEquals(
         runtime.mailboxDirector.registeredTopics().includes(CREDENTIAL_MAILBOX_TOPIC),
         true,
@@ -875,7 +876,7 @@ Deno.test("Queued CESR falls back to a remote witness with introduce plus forwar
             assertEquals(forwarded.ked?.q, delivered.ked?.q);
             assertEquals(forwarded.ked?.e, delivered.ked?.e);
             hby.db.rcts.rem(receiptKey);
-            runtime.respondant.owe({ kin: "replay", msgs: [message], src: sender.pre, dest: recipient.pre });
+            runtime.respondant.work.append(replayOf([message], { src: sender.pre, dest: recipient.pre }));
             runtime.respondant.respondOnce(sender);
 
             for (let pass = 0; pass < 4 && runtime.postman.hasPending; pass++) yield* runtime.postman.process();

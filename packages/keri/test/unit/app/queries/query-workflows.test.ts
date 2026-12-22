@@ -10,8 +10,6 @@ import {
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 
 function strict<T extends object>(deps: T): T {
   return new Proxy(deps, {
@@ -35,7 +33,7 @@ Deno.test("library queries time out when accepted evidence never arrives", async
         const prefix = hby.makeHab("subject").pre;
 
         // Collaborators are the declared parts only; reaching for any runtime part fails the test.
-        const deps = strict({ hby, querying: runtime.querying, cues: new Deck<AgentCue>(), results: runtime.results });
+        const deps = strict({ hby, querying: runtime.querying, results: runtime.results });
         assertEquals(yield* queryKeyState(deps, { hab, prefix }, { timeoutMs: 50 }), {
           outcome: "timed-out",
           status: { state: "active", phase: "awaitingEvidence", scope: "process" },

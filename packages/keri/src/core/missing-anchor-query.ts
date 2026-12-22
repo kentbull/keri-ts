@@ -3,9 +3,9 @@
  *
  * Both TEL families use this shape: a recipient asks the issuer's KEL holders for the events from the first one it
  * lacks, up to the anchoring event when that event's sequence number is known. Owners build the query when an event
- * first enters its pending state and publish the cue after the write commits, never per re-processing pass.
+ * first enters its pending state and ask after the write commits, never per re-processing pass.
  */
-import type { QueryCue } from "./cues.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "./requests.ts";
 
 /**
  * Issuer KEL events a pending event is waiting for, as the `fn`/`s` filters of a `logs` query.
@@ -40,8 +40,8 @@ export function missingAnchorQuery(
   return anchor === null ? { pre, fn } : { pre, fn, s: anchor.toString(16) };
 }
 
-/** The routed query cue that asks for `query`; the existing query path sends it. */
-export function missingAnchorCue(query: MissingAnchorQuery): QueryCue {
+/** The query request that asks for `query`. */
+export function missingAnchorRequest(query: MissingAnchorQuery): QueryRequest {
   const { pre, fn, s } = query;
-  return { kin: "query", pre, route: "logs", q: s === undefined ? { fn } : { fn, s } };
+  return { pre, route: "logs", q: s === undefined ? { fn } : { fn, s }, answerWithinMs: QUERY_ANSWER_LIMIT_MS };
 }

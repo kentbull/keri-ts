@@ -16,13 +16,14 @@ import { readMailboxSseBody } from "../../../../src/app/mailbox/mailbox-sse.ts";
 import { mailboxTopicKey } from "../../../../src/app/mailbox/mailboxing.ts";
 
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
-import { settleCues } from "../../../support/cues.ts";
 
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { fetchOp, textOp, waitForServer, waitForTaskHalt } from "../../../effection-http.ts";
 import { reserveTcpPort } from "../../../http-test-support.ts";
+import { owedBy, replayIn } from "../../../support/requests.ts";
 
 const textDecoder = new TextDecoder();
 const textEncoder = new TextEncoder();
@@ -367,16 +368,15 @@ Deno.test("witness anchor logs queries forward `/replay` to a separate relay mai
       yield* waitForServer(witnessPort);
       yield* waitForServer(relayPort);
 
-      proxyRuntime.querying.enqueueCue({
-        kin: "query",
+      proxyRuntime.querying.configure({ hab: proxy });
+      proxyRuntime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: delegator.pre,
         src: witness.pre,
         route: "logs",
         q: { fn: "0", s: "0", a: seal },
         wits: [witness.pre],
-      }, proxy);
-
-      // Network response processing begins only after the cue consumer's guarded turn has ended.
+      });
       yield* proxyRuntime.querying.deliverOnce();
       assertExists(witnessRuntime.hby.db.getKever(proxy.pre));
       assertExists(
@@ -563,10 +563,9 @@ Deno.test("reopened witness `logs` queries replay remote accepted KEL state via 
       );
       try {
         yield* settleRuntimeIngress(runtime, [queryBytes]);
-        const replay = runtime.cues.toArray().find((cue) => cue.kin === "replay");
-        assertExists(replay);
-        assertEquals([...replay.msgs].length > 0, true);
-        yield* settleCues(runtime, { hab: witness });
+        const answer = owedBy(runtime).find((owed) => owed.kind === "answer");
+        assertEquals(replayIn(answer).length > 0, true);
+        runtime.respondant.respondOnce(witness);
         assertEquals(witnessHby.db.kevers.has(subjectPre), true);
       } finally {
         yield* runtime.close();

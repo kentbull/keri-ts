@@ -14,11 +14,18 @@ import {
   mailboxTopicKey,
   runAgentRuntime,
 } from "keri-ts/runtime";
-import { MemoryChangeSink } from "../../keri/src/app/runtime/workflow-contract.ts";
+import { type ChangeSink, MemoryChangeSink } from "../../keri/src/app/runtime/workflow-contract.ts";
 import { exchange } from "../../keri/src/core/protocol-eventing.ts";
 import { messagize } from "../../keri/src/core/protocol-serialization.ts";
 import { textOp } from "../../keri/test/effection-http.ts";
-import { composeRuntime, flush, type PacketRuntime, temporaryHabery } from "../../keri/test/support/packet-runtime.ts";
+import {
+  composeRuntime,
+  flush,
+  type PacketRuntime,
+  temporaryHabery,
+  tocks,
+} from "../../keri/test/support/packet-runtime.ts";
+import { owedBy, takeOwed } from "../../keri/test/support/requests.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../keri/test/support/runtime-fakes.ts";
 import { createProtocolHandler } from "../src/http/protocol-handler.ts";
 
@@ -66,7 +73,7 @@ function* streamText(response: Response, count: number): Operation<string> {
 function* mailboxHost() {
   const scene = yield* composeRuntime({ enableMailboxStore: true });
   const reader = scene.hby.makeHab("reader");
-  scene.runtime.cues.clear();
+  takeOwed(scene.runtime);
   const handler = createProtocolHandler(scene.runtime, { serviceHab: reader });
   return { ...scene, reader, handler };
 }
@@ -84,7 +91,7 @@ Deno.test("an authorized mailbox query opens its stream from its own dispatch, w
       runtime.mailboxer!.storeMsg(mailboxTopicKey(reader.pre, "/reply"), new TextEncoder().encode("stored-reply"));
       const response = yield* call(() => handler(post(poll(reader))));
       assertEquals([response.status, response.headers.get("content-type")], [200, "text/event-stream"]);
-      assertEquals([clock.pendingTimers, runtime.replies.size, runtime.cues.empty], [0, 0, true]);
+      assertEquals([clock.pendingTimers, runtime.replies.size, owedBy(runtime)], [0, 0, []]);
       const text = yield* streamText(response, 4);
       assert(text.startsWith("retry: 5000\n\n"), text);
       assert(text.includes("stored-reply"), text);
@@ -168,7 +175,7 @@ Deno.test("a mailbox query whose client goes away while it is processed leaves n
       escrows.release();
       const response = yield* call(() => pending);
       assertEquals(response.status, 408);
-      assertEquals([runtime.replies.size, runtime.cues.empty], [0, true]);
+      assertEquals([runtime.replies.size, owedBy(runtime)], [0, []]);
     } finally {
       yield* close(scene);
     }
@@ -200,7 +207,7 @@ Deno.test("only the last message of a body decides the response, and an earlier 
       const response = yield* call(() => handler(post(body)));
       assertEquals(response.status, 204);
       assertEquals(hby.db.getKever(other.pre)?.sn, 0);
-      assertEquals([runtime.replies.size, [...runtime.cues].map((cue) => cue.kin)], [0, ["receipt"]]);
+      assertEquals([runtime.replies.size, owedBy(runtime).map(({ kind }) => kind)], [0, ["acknowledge"]]);
     } finally {
       yield* source.close(true);
       yield* close(scene);
@@ -242,8 +249,56 @@ Deno.test("a message refused as late is reported to the host although a witness 
   });
 });
 
+Deno.test("a host's change sink that throws loses its own report, and the workers go on", async () => {
+  await run(function*() {
+    const seen: string[] = [];
+    const changes: ChangeSink = {
+      push(change) {
+        seen.push(change.kind);
+        throw new Error("sink failed");
+      },
+    };
+    const hby = yield* temporaryHabery();
+    const source = yield* temporaryHabery();
+    const { runtime, clock } = yield* composeOver(hby, changes);
+    const reported: unknown[][] = [], report = console.error;
+    console.error = (...args: unknown[]) => reported.push(args);
+    try {
+      const host = hby.makeHab("host"), sender = source.makeHab("sender"), other = source.makeHab("other");
+      const handler = createProtocolHandler(runtime, { serviceHab: host });
+      yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
+      yield* tocks(clock);
+      yield* textOp(yield* call(() => handler(post(acceptedEventReplayMessage(source, sender.pre, 0).message))));
+      const refused = yield* call(() => handler(post(lateExchange(sender, clock))));
+      assertEquals(refused.status, 422);
+      yield* textOp(refused);
+      yield* tocks(clock);
+      assertEquals(seen, ["kramRefused"]);
+      const accepted = yield* call(() => handler(post(acceptedEventReplayMessage(source, other.pre, 0).message)));
+      assertEquals(accepted.status, 204);
+      yield* textOp(accepted);
+      yield* tocks(clock);
+      assertEquals(runtime.results.isRunning, true, "the workers still run");
+      assertEquals(reported.length, 1, "the failure is logged");
+    } finally {
+      console.error = report;
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+/** An exchange message `sender` stamped three days ago, far outside the default 24 hour lag. */
+function lateExchange(sender: Hab, clock: ManualRuntimeClock): Uint8Array {
+  const stamp = new Date(clock.now() - 3 * 86_400_000).toISOString().replace("Z", "000+00:00");
+  const late = exchange("/late", { sender: sender.pre, stamp });
+  const wire = messagize(late, { sigers: sender.sign(late.raw, true), gvrsn: Vrsn_2_0 });
+  return concatBytes(Counter.makeGVC(Vrsn_2_0), wire);
+}
+
 /** A runtime with KRAM on and `changes` as its sink. */
-function* composeOver(hby: PacketRuntime["hby"], changes: MemoryChangeSink) {
+function* composeOver(hby: PacketRuntime["hby"], changes: ChangeSink) {
   const clock = new ManualRuntimeClock(Date.now());
   const runtime = yield* createAgentRuntime(hby, new FakeRuntimeHttpClient(), clock, {
     kram: { enabled: true },

@@ -1,5 +1,5 @@
 /**
- * The workers that sleep on packets: authentication, cue routing and query delivery. With nothing to do they arm no
+ * The workers that sleep on packets: authentication, responses and query delivery. With nothing to do they arm no
  * timer, so a missing packet leaves work unrun; no test here advances the clock past a deadline to make work run.
  * The retry times of TEL publication and delegation sends are tested here too.
  */
@@ -21,20 +21,18 @@ import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Signaler } from "../../../../src/app/notifications/signaling.ts";
 import { UNSENDABLE_QUERY_LIMIT_MS } from "../../../../src/app/queries/witness-inquisitor.ts";
 import { type AgentRuntime, createAgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
-import { cueDo } from "../../../../src/app/runtime/cue-runtime.ts";
 import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
 import type { RetryBackoff } from "../../../../src/app/runtime/retry-backoff.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
-import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { type Fact, type WorkPacket, WorkPort } from "../../../../src/core/packets.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
-import { settleCues } from "../../../support/cues.ts";
 import { keylessReply, tocks } from "../../../support/packet-runtime.ts";
 import { waitsAreSent } from "../../../support/poster-substitution.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer, slowBody } from "../../../support/runtime-fakes.ts";
@@ -240,13 +238,11 @@ Deno.test("each committing owner publishes its fact, and the router delivers it 
       hby.mgr.facts.disconnect();
       runtime.authenticator.work.clear();
       runtime.querying.work.clear();
-      runtime.cues.clear();
+      runtime.respondant.work.clear();
       yield* route(runtime);
       for (const fact of kept) hby.mgr.facts.send(fact);
       yield* flush();
-      assertEquals([runtime.cues.empty, [...runtime.respondant.work].map((packet) => packet.kind)], [true, [
-        "signerHeld",
-      ]]);
+      assertEquals([...runtime.respondant.work].map((packet) => packet.kind), ["signerHeld"]);
       assertEquals([...runtime.querying.work].map((packet) => packet.kind), ["signerHeld"]);
       assertEquals([...runtime.authenticator.work], []);
     } finally {
@@ -325,15 +321,14 @@ Deno.test("an unsignable response is parked with only its expiry pending, and ho
   await run(function*() {
     const { hby, runtime, clock } = yield* compose();
     try {
-      const { keyless, signer, cue } = keylessReply(hby);
+      const { keyless, signer, answer } = keylessReply(hby);
       yield* route(runtime);
-      yield* spawn(() => cueDo(runtime, { hab: keyless }));
       yield* spawn(() => runtime.respondant.respondDo(keyless));
-      runtime.cues.append(cue);
+      runtime.respondant.work.append(answer);
       yield* flush();
       yield* elapse(clock);
       yield* elapse(clock); // past the rest after the parking pass
-      assertEquals([runtime.cues.length, runtime.postman.evts.length, clock.pendingTimers], [0, 0, 1]);
+      assertEquals([runtime.postman.evts.length, clock.pendingTimers], [0, 1]);
       hby.mgr.hold([signer]);
       yield* flush();
       assertEquals(runtime.postman.evts.length, 1, "sent with no clock advance");
@@ -347,11 +342,10 @@ Deno.test("a parked response is dropped at its limit", async () => {
   await run(function*() {
     const { hby, runtime, clock } = yield* compose();
     try {
-      const { keyless, signer, cue } = keylessReply(hby);
+      const { keyless, signer, answer } = keylessReply(hby);
       yield* route(runtime);
-      yield* spawn(() => cueDo(runtime, { hab: keyless }));
       yield* spawn(() => runtime.respondant.respondDo(keyless));
-      runtime.cues.append(cue);
+      runtime.respondant.work.append(answer);
       yield* flush();
       yield* elapse(clock);
       yield* elapse(clock);
@@ -380,8 +374,20 @@ Deno.test("a query host that accepts and never answers holds the sender for one 
         http.requests.length === 1
           ? new Promise((_, reject) => request.signal.addEventListener("abort", () => reject(request.signal.reason)))
           : new Response(null, { status: 204 }));
-      runtime.querying.enqueue({ pre: host.pre, src: host.pre, route: "logs", q: {} });
-      runtime.querying.enqueue({ pre: host.pre, src: host.pre, route: "ksn", q: {} });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: host.pre,
+        src: host.pre,
+        route: "logs",
+        q: {},
+      });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: host.pre,
+        src: host.pre,
+        route: "ksn",
+        q: {},
+      });
       yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
       yield* flush();
       yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
@@ -405,7 +411,12 @@ Deno.test("an unsendable query is parked until a wake or its limit", async () =>
       runtime.querying.configure({ hab: signer });
       const passes = counted(runtime.querying, "deliveryPass");
       yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
-      runtime.querying.enqueue({ pre: "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao", route: "logs", q: {} });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao",
+        route: "logs",
+        q: {},
+      });
       yield* flush();
       yield* elapse(clock);
       yield* elapse(clock);
@@ -426,21 +437,20 @@ Deno.test("an unsendable query is parked until a wake or its limit", async () =>
   });
 });
 
-Deno.test("a parked cue is retried when key state is accepted", async () => {
+Deno.test("a parked response is retried when key state is accepted", async () => {
   await run(function*() {
     const { hby, runtime, clock } = yield* compose();
     const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     try {
       const sender = source.makeHab("sender");
-      const { keyless, signer, cue } = keylessReply(hby);
+      const { keyless, signer, answer } = keylessReply(hby);
       hby.mgr.hold([signer]);
       // Stands for any way acceptance makes a habitat able to sign, such as a group taking a member's contribution.
       const canSign = keyless.canSign.bind(keyless);
       keyless.canSign = () => false;
       yield* route(runtime);
-      yield* spawn(() => cueDo(runtime, { hab: keyless }));
       yield* spawn(() => runtime.respondant.respondDo(keyless));
-      runtime.cues.append(cue);
+      runtime.respondant.work.append(answer);
       yield* flush();
       for (let tock = 0; tock < 3; tock++) yield* elapse(clock);
       assertEquals(runtime.postman.evts.length, 0);
@@ -465,7 +475,7 @@ Deno.test("a parked query goes out when the key state, location and end role it 
       const passes = counted(runtime.querying, "deliveryPass");
       yield* route(runtime);
       yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
-      runtime.querying.enqueue({ pre: remote.pre, route: "logs", q: {} });
+      runtime.querying.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: remote.pre, route: "logs", q: {} });
       yield* flush();
       yield* elapse(clock);
       const facts = [
@@ -500,7 +510,7 @@ Deno.test("a query with no habitat to sign it goes out when one is created, and 
       yield* runtime.reactor.processBytes(remote.makeEndRole(remote.pre, Roles.controller, true));
       yield* route(runtime);
       yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
-      runtime.querying.enqueue({ pre: remote.pre, route: "logs", q: {} });
+      runtime.querying.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: remote.pre, route: "logs", q: {} });
       yield* flush();
       yield* elapse(clock);
       yield* elapse(clock);
@@ -512,7 +522,12 @@ Deno.test("a query with no habitat to sign it goes out when one is created, and 
 
       const canSign = signer.canSign.bind(signer);
       signer.canSign = () => false;
-      runtime.querying.enqueue({ pre: remote.pre, route: "logs", q: { s: "0" } });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: remote.pre,
+        route: "logs",
+        q: { s: "0" },
+      });
       yield* flush();
       yield* elapse(clock);
       yield* elapse(clock);
@@ -635,7 +650,7 @@ Deno.test("a receipt request sends the replay its event releases, and not the re
       }
       yield* runtime.reactor.processBytes(query, { local: true, escrows: true });
       assertEquals(hby.db.qnfs.cnt(), 1, "the query waits for the anchor");
-      yield* settleCues(runtime, { hab: witness });
+      runtime.respondant.respondOnce(witness);
       runtime.postman.evts.clear();
 
       const result = yield* witnessReceiptPost(runtime, witness, delegator.interact({ data: [seal] }));
@@ -644,7 +659,7 @@ Deno.test("a receipt request sends the replay its event releases, and not the re
       // The witness's own receipt completes the approval, so the escrow worker's next pass releases the query.
       yield* runtime.protocol.processEscrowsOnce();
       assertEquals(hby.db.qnfs.cnt(), 0, "the approval released the query");
-      yield* settleCues(runtime, { hab: witness });
+      runtime.respondant.respondOnce(witness);
       const sent = runtime.postman.evts.toArray().map(({ dest, topic }) => ({ dest, topic }));
       assert(sent.length > 0, "the replay was sent");
       assert(sent.every(({ dest, topic }) => dest === delegate.pre && topic === "/replay"), JSON.stringify(sent));

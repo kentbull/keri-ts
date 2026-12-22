@@ -140,7 +140,7 @@ export class ResultWatcher {
   private pass(packets: PacketBatch): number | null {
     const now = this.clock.now();
     for (const held of [...this.held]) {
-      if (packets.isFull || hasChangedByTime(held, now) || isNamed(held.watch, packets)) this.look(held);
+      if (packets.isFull || hasChangedByTime(held, now) || isNamed(held.watch, packets)) this.look(held, packets);
     }
     return nextAfter(now, this.changeTimes());
   }
@@ -151,10 +151,10 @@ export class ResultWatcher {
   }
 
   /** Read the state behind one watch, and answer it when it is reached or cannot be read. */
-  private look(held: HeldWatch): void {
+  private look(held: HeldWatch, packets: PacketBatch): void {
     let reading: WatchReading<unknown>;
     try {
-      reading = ruleOf(held.watch).read(held.watch);
+      reading = ruleOf(held.watch).read(held.watch, packets);
     } catch (error) {
       this.answer(held, { kind: "failed", error });
       return;

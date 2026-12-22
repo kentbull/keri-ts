@@ -31,10 +31,10 @@ import { StoreLockHeldError, type StoreLockManager, StoreLockUnsupportedError } 
 import { IDBFactory } from "npm:fake-indexeddb@6.2.5";
 import { exchange, incept } from "../../keri/src/core/protocol-eventing.ts";
 import { messagize } from "../../keri/src/core/protocol-serialization.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../keri/src/core/requests.ts";
 import { dgKey } from "../../keri/src/db/core/keys.ts";
 import { MemStoreOpener } from "../../keri/src/db/core/memstore.ts";
 import { makeNowIso8601 } from "../../keri/src/time/mod.ts";
-import { settleCues } from "../../keri/test/support/cues.ts";
 import {
   KeeperSaltMismatchError,
   openWebWallet,
@@ -625,7 +625,13 @@ Deno.test("wallet identifiers.retire", async () => {
     // The retired name derives the retired keys again, so it cannot be reused with the same salt and namespace.
     await assertRejects(() => w.identifiers.incept({ alias: "a" }), Error, "retired identifier");
     // An identifier the runtime still needs is refused with the reason, and stays.
-    w.runtime.querying.enqueue({ pre: "Esubject", signer: b.pre, route: "logs", q: {} });
+    w.runtime.querying.enqueue({
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      pre: "Esubject",
+      signer: b.pre,
+      route: "logs",
+      q: {},
+    });
     assertThrows(() => w.identifiers.retire(b.pre), Error, "signs queued queries");
     assert(w.hby.habs.has(b.pre));
   } finally {
@@ -717,7 +723,6 @@ Deno.test("a host change sink receives kramRefused for a late peer message", asy
     const signed = messagize(body, { sigers: peer.hby.habByName("sender")!.sign(body.raw, true), gvrsn: Vrsn_2_0 });
     await run(function*() {
       yield* wallet.runtime.reactor.processBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), signed));
-      yield* settleCues(wallet.runtime);
     });
     assertEquals(changes.length, 1);
     const [change] = changes;

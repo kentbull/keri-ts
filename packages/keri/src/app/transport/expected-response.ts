@@ -1,6 +1,6 @@
 /** What the caller of a TCP send expects back on the same connection, and finding it while the peer may still go on. */
 import { type CesrFrame, concatBytes, Ilks, parseFirst, ParserError, ShortageError, type Versionage } from "cesr-ts";
-import type { QueryRequest } from "../../core/cues.ts";
+import type { QueryRequest } from "../../core/requests.ts";
 import { envelopeFromFrame, hasUnsupportedNests } from "../protocol/parsering.ts";
 
 /** The receipt of one sent event by one of its witnesses. */

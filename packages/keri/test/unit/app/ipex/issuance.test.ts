@@ -19,6 +19,8 @@ import {
   waitForIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
+import { takeQueries } from "../../../support/requests.ts";
 import { deadlineOf, pastDeadline, pump, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 const grantOptions = (s: Scenario, index = 0) => ({ recipient: s.holder.habs[index].pre!, message: "Issue" });
@@ -126,11 +128,12 @@ Deno.test("a holder whose Grant support leaves out issuer KEL events asks once, 
     assert(grantWire, "the Grant went out without the issuer KEL events after the inception");
     assertEquals(holder.hby.db.getKever(hab.pre!)?.sn, 0);
 
-    const queries = [];
-    for (let cue = holder.runtime.cues.pull(); cue; cue = holder.runtime.cues.pull()) {
-      if (cue.kin === "query") queries.push(cue);
-    }
-    assertEquals(queries, [{ kin: "query", pre: hab.pre, route: "logs", q: { fn: "1" } }]);
+    assertEquals(takeQueries(holder.runtime), [{
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      pre: hab.pre,
+      route: "logs",
+      q: { fn: "1" },
+    }]);
     assertEquals(holder.rgy.store.head(reg.regid), null, "the registry inception waits for its anchoring KEL event");
 
     // Answer as the issuer's host would, replaying from the requested ordinal.
@@ -139,7 +142,7 @@ Deno.test("a holder whose Grant support leaves out issuer KEL events asks once, 
     assertEquals(holder.rgy.store.head(reg.regid)?.qb64, reg.regid);
     yield* holder.runtime.reactor.processBytes(grantWire);
     yield* holder.runtime.protocol.processEscrowsOnce();
-    assertEquals([...holder.runtime.cues].filter((cue) => cue.kin === "query"), [], "nothing more is asked");
+    assertEquals(takeQueries(holder.runtime), [], "nothing more is asked");
 
     // The issuer's first DH query reached a holder that did not hold the Grant yet; it resends after a second.
     s.clock.skew += 1100;

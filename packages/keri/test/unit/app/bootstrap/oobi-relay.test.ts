@@ -25,8 +25,6 @@ import {
 import { type RuntimeClock, systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { elapse, flush } from "../../../support/packet-runtime.ts";
@@ -327,14 +325,12 @@ Deno.test("an edge with a relay never requests a third-party origin while resolv
     try {
       // The edge runtime's Poster carries the requests; this Oobiery's client has no relay guard, so any
       // third-party fetch would reach the recording client instead of being refused.
-      const cues = new Deck<AgentCue>();
       const oobiery = new Oobiery(
         scene.edgeHby,
         runtime.protocol,
         runtime.protocol.rvy,
         http,
         new ManualRuntimeClock(),
-        cues,
         {
           relay: scene.relay,
           postman: runtime.postman,

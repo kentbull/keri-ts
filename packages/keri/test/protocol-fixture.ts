@@ -5,12 +5,12 @@ import type { Verifier } from "../src/app/credentials/verifying.ts";
 import { Exchanger } from "../src/app/exchanges/exchanging.ts";
 import type { Habery } from "../src/app/identity/habbing.ts";
 import type { AuxiliaryQueryProcessor } from "../src/app/protocol/parsering.ts";
-import { ProtocolProcessor } from "../src/app/protocol/protocol-processing.ts";
+import { ProtocolProcessor, type RequestOutlets } from "../src/app/protocol/protocol-processing.ts";
 import { QueryReplies } from "../src/app/queries/query-replies.ts";
-import type { AgentCue } from "../src/core/cues.ts";
 import { Deck } from "../src/core/deck.ts";
 import { Kevery, type MessagePolicy } from "../src/core/kel/eventing.ts";
 import { type KramConfig, Kramer } from "../src/core/mailbox/kraming.ts";
+import type { ProtocolOutput } from "../src/core/requests.ts";
 import { Revery } from "../src/core/routing.ts";
 import type { Tevery } from "../src/vdr/eventing.ts";
 
@@ -18,8 +18,8 @@ import type { Tevery } from "../src/vdr/eventing.ts";
 export function protocolFixture(
   hby: Habery,
   {
-    cues = new Deck<AgentCue>(),
-    protocolCues,
+    output = new Deck<ProtocolOutput>(),
+    outlets = null,
     revery,
     tevery,
     verifier,
@@ -30,8 +30,10 @@ export function protocolFixture(
     local = false,
     qvy,
   }: {
-    cues?: Deck<AgentCue>;
-    protocolCues?: Deck<AgentCue>;
+    /** What the processors write to; a caller that passes its own Revery passes the Deck it was made with. */
+    output?: Deck<ProtocolOutput>;
+    /** Who gets what no claim takes; dropped when absent. */
+    outlets?: RequestOutlets | null;
     revery?: Revery;
     tevery?: Tevery;
     verifier?: Verifier;
@@ -43,11 +45,10 @@ export function protocolFixture(
     qvy?: AuxiliaryQueryProcessor;
   } = {},
 ): ProtocolProcessor {
-  const output = protocolCues ?? revery?.cues ?? new Deck<AgentCue>();
-  const rvy = revery ?? new Revery(hby.db, { cues: output });
-  const kramer = kram ? new Kramer(hby.db, { cues: output, config: kram, now }) : undefined;
-  const kvy = new Kevery(hby.db, { cues: output, rvy, messagePolicy, kramer, local });
-  const exc = new Exchanger(hby, { cues: output, now });
+  const rvy = revery ?? new Revery(hby.db, { requests: output });
+  const kramer = kram ? new Kramer(hby.db, { requests: output, config: kram, now }) : undefined;
+  const kvy = new Kevery(hby.db, { requests: output, rvy, messagePolicy, kramer, local });
+  const exc = new Exchanger(hby, { requests: output, now });
   return new ProtocolProcessor(
     kvy,
     rvy,
@@ -56,7 +57,7 @@ export function protocolFixture(
     verifier ?? null,
     registry ? new RegistryObserver(hby.db, registry.store, output) : null,
     output,
-    cues,
+    outlets,
     new QueryReplies(),
     qvy,
   );
