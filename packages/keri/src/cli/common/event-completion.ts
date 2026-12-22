@@ -1,7 +1,12 @@
+import { Ilks } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
 import type { DelegationWorkflowStatus } from "../../app/identity/delegating.ts";
-import { completeEvent, type EventCompletionDeps } from "../../app/identity/event-completion.ts";
-import type { Habery } from "../../app/identity/habbing.ts";
+import {
+  completeEvent,
+  type CompleteEventOptions,
+  type EventCompletionDeps,
+} from "../../app/identity/event-completion.ts";
+import type { Hab, Habery } from "../../app/identity/habbing.ts";
 import { KelPublisher } from "../../app/mailbox/kel-publisher.ts";
 import { createProtocolProcessor } from "../../app/protocol/protocol-processing.ts";
 import { createAgentRuntime } from "../../app/runtime/agent-runtime.ts";
@@ -27,7 +32,6 @@ export function cliEventCompletionDeps(hby: Habery, http: HttpClient): CliEventC
   return {
     hby,
     publisher,
-    rotated: publisher.rotated,
     protocol: createProtocolProcessor(hby),
     http,
     clock: systemClock,
@@ -52,14 +56,23 @@ export function cliEventCompletionDeps(hby: Habery, http: HttpClient): CliEventC
  */
 export function* completeEventOrThrow(
   deps: CliEventCompletionDeps,
-  ...args: Parameters<typeof completeEvent> extends [unknown, ...infer Rest] ? Rest : never
+  hab: Hab,
+  sn: number,
+  options: CompleteEventOptions = {},
 ): Operation<{ delegationPhase: DelegationWorkflowStatus["phase"] | null }> {
-  const completion = yield* completeEvent(deps, ...args);
+  const completion = yield* completeEvent(deps, hab, sn, options);
   if (completion.outcome === "timed-out") {
     throw new Error(`Runtime did not converge within ${completion.timeoutMs}ms.`);
   }
+  const isComplete = completion.status.state === "complete";
   // No fiber runs the publisher in a one-shot command: tell the mailboxes of a completed rotation now. A
   // mailbox that cannot be reached stays owed in the marker and the poller repairs it.
-  if (!deps.publisher.rotated.empty) yield* deps.publisher.processOnce();
+  if (isComplete && isRotation(deps.hby, hab.pre, sn)) yield* deps.publisher.processOnce();
   return completion;
+}
+
+/** Whether the accepted event of `pre` at `sn` changed its keys. */
+function isRotation(hby: Habery, pre: string, sn: number): boolean {
+  const said = hby.db.kels.getLast(pre, sn), ilk = said ? hby.db.getEvtSerder(pre, said)?.ilk : null;
+  return ilk === Ilks.rot || ilk === Ilks.drt;
 }

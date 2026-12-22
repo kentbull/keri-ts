@@ -107,12 +107,12 @@ function* resealAfterRotation(
   const replicating = runtime.rootReplicator, root = runtime.registryRoot;
   if (!hby.habs.get(group) || !replicating || !root) return [];
   replicating.prompt(group);
-  const results = yield* replicating.processOnce();
-  const lines = results.map(rootCopyLine);
+  const { sends } = yield* replicating.processOnce();
+  const lines = sends.map(rootCopyLine);
   // The runtime's loop may have sent a copy since the rotation cue prompted it, before this pass: such a copy reads
   // from the sent marker as transmitted, so the report does not depend on which of the two sent first.
   const attempted = new Set(
-    results.filter(result => result.group === group).map(result => `${result.registry}/${result.recipient}`),
+    sends.filter(result => result.group === group).map(result => `${result.registry}/${result.recipient}`),
   );
   const sender = localGroupMember(hby, group).pre, from = new Date(since).toISOString();
   for (const [[, registry, recipient], marker] of [...hby.db.rrsn.getTopItemIter([group])]) {

@@ -18,7 +18,7 @@
  *
  * Deleted, and why none of it is acceptance state: `tops.` is this consumer's own poll progress against a
  * remote mailbox, not a record of anything accepted; `kpub.` records which mailboxes were told the
- * identifier's KEL, the publisher's own bookkeeping (its sweep prunes rows of non-local identifiers anyway).
+ * identifier's KEL, the publisher's own bookkeeping (it prunes the rows of an identifier that is no longer local anyway).
  * Neither takes part in reply acceptance (BADA/RUN) or replay protection.
  *
  * Kept, deliberately (BADA/RUN): the KEL and its attachments, `states.` and key-state notices, every accepted
@@ -78,7 +78,7 @@ export function retireIdentifierRefusal(runtime: AgentRuntime, pre: string): str
 
 /**
  * Retire `pre`: `Habery.retireHab` (which drops its held signers), then delete its mailbox cursors and KEL
- * publisher rows, and prompt the mailbox poller and KEL publisher. Makes no event and signs nothing.
+ * publisher rows. The habitat's removal is what stops its mailbox workers. Makes no event and signs nothing.
  *
  * @throws ValidationError with {@link retireIdentifierRefusal}'s reason, before any write.
  */
@@ -95,7 +95,5 @@ export function retireIdentifier(runtime: AgentRuntime, pre: string): RetiredIde
     hby.db.tops.trim([pre], { topive: true });
     hby.db.kpub.trim([pre], { topive: true });
   });
-  runtime.mailboxPoller.prompt(pre);
-  runtime.kelPublisher.prompt(pre);
   return { pre, name, released, mailboxes };
 }

@@ -37,7 +37,6 @@
  */
 import { Diger, Ilks, NumberPrimitive, NumDex, ParserError, type SerderKERI, Verfer } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
-import type { RotatedCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import { nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
@@ -209,12 +208,6 @@ export class Counselor {
    * @param clock Time source for fallback and retry; only `now` is used.
    * @param changes Optional sink told `{kind:"group", id:"<pre>:<sn>"}` after commits.
    * @param delegation Anchorer and query port for delegated events; omit for non-delegated hosts.
-   * @param rotated Deck that gets a record of each completed group rotation (`rot` or `drt`); the member runtime
-   *   passes its KEL publisher's, which then tells the group's mailboxes the new key state. Several members doing
-   *   so is harmless.
-   * @param groupChanges Deck that gets the prefix of a group whose establishment event completed or whose stored
-   *   members were aligned late; the member runtime shares it with its root replicator, which re-derives the
-   *   copies the group owes on its next pass instead of at its next sweep.
    */
   constructor(
     private readonly hby: Habery,
@@ -222,8 +215,6 @@ export class Counselor {
     private readonly clock: Pick<RuntimeClock, "now">,
     private readonly changes?: ChangeSink,
     private readonly delegation?: GroupDelegation,
-    private readonly rotated?: Deck<RotatedCue>,
-    private readonly groupChanges?: Deck<string>,
     private readonly receiptRetry: Readonly<RetryPolicy> = DEFAULT_RECEIPT_RETRY,
     private readonly forwarding?: GroupForwarding,
   ) {
@@ -524,7 +515,7 @@ export class Counselor {
    * KEL is missing) is left as it is and read again on a later pass, which the arriving KEL's write brings about.
    *
    * After a change, an elected member whose latest establishment event already completed owes it again to the
-   * members it now has, and the group goes on `groupChanges` so the root replicator re-derives its copies.
+   * members it now has.
    */
   private alignMembers(): void {
     const db = this.hby.db;
@@ -536,7 +527,6 @@ export class Counselor {
       this.aligned.set(pre, est.d);
       if (alignment === "unchanged") continue;
       this.changes?.push({ kind: "group", id: `${pre}:${est.s}` });
-      this.groupChanges?.push(pre);
       const event = { pre, sn: est.s, said: est.d };
       if (this.completed(pre, est.s) === est.d) this.owe(event);
     }
@@ -554,8 +544,7 @@ export class Counselor {
   }
 
   /**
-   * Record completion of a counseled event and drop its row from `table`. A completed establishment event goes on
-   * `groupChanges`, and a completed rotation on `rotated` as well.
+   * Record completion of a counseled event and drop its row from `table`.
    */
   private finish(table: Baser["gpse"], event: GroupEventRef, row: [NumberPrimitive, Diger]): void {
     const db = this.hby.db;
@@ -566,11 +555,6 @@ export class Counselor {
     this.runs.delete(this.runKey(event));
     this.changes?.push({ kind: "group", id: `${event.pre}:${event.sn}` });
     this.owe(event);
-    const serder = db.getEvtSerder(event.pre, event.said);
-    if (serder?.estive) this.groupChanges?.push(event.pre);
-    if (serder?.ilk === Ilks.rot || serder?.ilk === Ilks.drt) {
-      this.rotated?.push({ kin: "rotated", pre: event.pre, sn: event.sn, said: event.said });
-    }
   }
 
   /** Complete events whose own witness threshold is met; otherwise submit or fetch receipts. */

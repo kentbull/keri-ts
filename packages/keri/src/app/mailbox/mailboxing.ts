@@ -164,7 +164,7 @@ export interface MailboxPollEndpoint {
  * With a relay (an edge runtime) the relay is the only provider: witnesses and other mailboxes are not polled, and
  * the relay is polled once the subject has authorized it as mailbox (for a group, the group's own row, since the
  * relay stores the group's messages under that authorization). Until then the subject has no poll target; the
- * runtime prompts the poller when the role is accepted.
+ * packet of the accepted role makes the poller select it.
  *
  * @param hab Mailbox subject habitat supplying accepted roles and current witnesses.
  * @param relay The agent this runtime polls through; null polls authorized mailboxes and witnesses.
