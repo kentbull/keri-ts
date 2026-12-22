@@ -528,6 +528,7 @@ export {
   drainWitnessCues,
   processWitnessIngress,
   processWitnessIngressSource,
+  type WitnessDrainOptions,
   type WitnessIngressOptions,
 } from "../app/witness/ingress.ts";
 export { type WitnessReceiptEndpointResponse } from "../app/witness/receipt-client.ts";

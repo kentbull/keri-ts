@@ -24,60 +24,70 @@ function needsSignature(cue: AgentCue): boolean {
   return cue.kin === "receipt" || cue.kin === "witness" || cue.kin === "reply";
 }
 
+/** Whether the witness habitat answers this cue; every other cue belongs to the cue router. */
+function isWitnessWork(cue: AgentCue): boolean {
+  return needsSignature(cue) || cue.kin === "replay" || cue.kin === "query" || cue.kin === "stream";
+}
+
+/** Whether the cue asks for the receipt of the event `said`. */
+function isReceiptOf(cue: AgentCue, said: string | null): boolean {
+  return (cue.kin === "receipt" || cue.kin === "witness") && said !== null && cue.serder.said === said;
+}
+
+/** How one witness cue drain treats the cues it finds. */
+export interface WitnessDrainOptions {
+  /** SAID of the event whose receipt the caller returns itself: that receipt is signed and stored, but not sent. */
+  answered?: string | null;
+}
+
 /**
- * Route one initial witness cue batch, leaving saved key-state facts for the
- * application cue worker and its optional command-owned noticer destination.
- * An accepted mailbox end role prompts the KEL publisher and poller as the cue worker does.
- * Respondant publishes Poster work; this ingress helper never drains Poster
- * network delivery. Query network I/O stays with the independent sender.
+ * Route the witness cues present now with the hosted witness habitat.
+ *
+ * - the Deck is shared, so it may hold cues of other inputs, such as the replay an escrowed query was waiting for;
+ *   they are sent like any other
+ * - a cue the witness does not answer (a saved key state, a KRAM refusal, the router's own packet) stays on the Deck
+ *   for the cue router; removing it here would lose it
+ * - an accepted mailbox end role prompts the KEL publisher and poller, as the cue router does
+ * - this only admits work: Poster and the query sender own network delivery
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
  * @param serviceHab Optional hosted witness signer; absent selection must be unambiguous.
  * @param cues Exact runtime application Deck; foreign Decks are rejected.
- * @param options deliver defaults true: publish outgoing work for the independent senders. False performs local signing side effects only.
  */
 export function* drainWitnessCues(
   runtime: AgentRuntime,
   serviceHab: Hab | undefined,
   cues: Deck<AgentCue>,
-  { deliver = true }: { deliver?: boolean } = {},
+  { answered = null }: WitnessDrainOptions = {},
 ): Operation<void> {
   if (cues !== runtime.cues) throw new RangeError("Witness cue drain requires the runtime source deck");
   const hab = cueHab(runtime, serviceHab);
   if (!hab) return;
+  // `count` keeps this drain from meeting a cue it left on the Deck again.
   const count = cues.length;
   for (let index = 0; index < count; index++) {
     const cue = cues.peekHead();
     if (!cue) break;
-    if (cue.kin === "keyStateSaved") {
-      cues.pull();
-      cues.append(cue);
-      continue;
-    }
     if (cue.kin === "endRoleSaved") {
       cues.pull();
       promptForEndRole(runtime, cue);
       continue;
     }
-    if (needsSignature(cue) && !hab.canSign()) {
-      // It stays on the Deck for the cue router to park; `count` keeps this drain from meeting it again.
-      runtime.parkedCues.remember(cue, hab);
+    const unsignable = needsSignature(cue) && !hab.canSign();
+    if (unsignable) runtime.parkedCues.remember(cue, hab);
+    if (unsignable || !isWitnessWork(cue)) {
       cues.pull();
       cues.append(cue);
       continue;
     }
-    if (deliver) {
-      if (cue.kin === "query") {
-        runtime.querying.enqueueCue(cue, hab);
-      } else if (cue.kin === "stream") {
-        runtime.mailboxDirector.retainQueryCue(cue);
-      } else if (["receipt", "witness", "replay", "reply"].includes(cue.kin)) {
-        const msgs = [...hab.processCuesIter([cue])];
-        runtime.respondant.enqueueMsgs(hab, cue, msgs);
-      }
+    if (cue.kin === "query") {
+      runtime.querying.enqueueCue(cue, hab);
+    } else if (cue.kin === "stream") {
+      runtime.mailboxDirector.retainQueryCue(cue);
     } else {
-      // Exhaust local signing side effects without collecting discarded wire.
-      for (const _msg of hab.processCuesIter([cue])) { /* local proof persisted */ }
+      // Signing also stores the receipt, so it runs for an answered event too.
+      const msgs = [...hab.processCuesIter([cue])];
+      if (!isReceiptOf(cue, answered)) runtime.respondant.enqueueMsgs(hab, cue, msgs);
     }
     cues.pull();
   }
@@ -87,7 +97,7 @@ export function* drainWitnessCues(
 export interface WitnessIngressOptions {
   /** Accept with witness-local semantics; default false preserves ordinary ingress policy. */
   local?: boolean;
-  /** Route queries/replies through their owners; receipts use false to produce their own finite proof. */
+  /** False when the caller returns the receipt of each input event itself, so it is not also sent; default true. */
   deliver?: boolean;
 }
 
@@ -99,7 +109,7 @@ export interface WitnessIngressOptions {
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
  * @param serviceHab Hosted witness/controller habitat used for local replies.
  * @param source Creates cancellation-aware wire input owned by this operation.
- * @param options local defaults false; deliver defaults true and controls cue publication, not Poster queue draining.
+ * @param options local defaults false; deliver defaults true and governs only the receipts of the input's own events.
  */
 export function* processWitnessIngressSource(
   runtime: AgentRuntime,
@@ -142,11 +152,13 @@ export function* processWitnessIngressSource(
         signal.throwIfAborted();
         if (result.done) break;
         const frame = result.value;
+        const answered = deliver ? null : frame.body.said;
         yield* runtime.protocol.dispatch(frame, { local });
+        const drain = () => drainWitnessCues(runtime, serviceHab, runtime.cues, { answered });
         // Before anything can suspend: the cue worker reads the same Deck and would take this input's cues.
-        yield* drainWitnessCues(runtime, serviceHab, runtime.cues, { deliver });
+        yield* drain();
         yield* runtime.protocol.processEscrowsOnce();
-        yield* drainWitnessCues(runtime, serviceHab, runtime.cues, { deliver });
+        yield* drain();
       }
     } finally {
       controller.abort();

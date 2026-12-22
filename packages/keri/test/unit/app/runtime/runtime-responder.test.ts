@@ -170,7 +170,7 @@ Deno.test("app/runtime-responder - receipt cues for witness-only recipients land
         };
         runtime.cues.push(replay);
         const failed = yield* call(() =>
-          assertRejects(() => run(() => drainWitnessCues(runtime, witness, runtime.cues, { deliver: false })))
+          assertRejects(() => run(() => drainWitnessCues(runtime, witness, runtime.cues)))
         );
         assertStrictEquals(failed, failure);
         assertStrictEquals(runtime.cues.peekHead(), replay, "failed construction preserves its source cue");

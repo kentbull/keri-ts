@@ -22,7 +22,12 @@ import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
 import type { RetryBackoff } from "../../../../src/app/runtime/retry-backoff.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
-import { processWitnessIngressSource } from "../../../../src/app/witness/ingress.ts";
+import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
+import {
+  drainWitnessCues,
+  processWitnessIngress,
+  processWitnessIngressSource,
+} from "../../../../src/app/witness/ingress.ts";
 import type { AgentCue, QueryRequest } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import type { Fact } from "../../../../src/core/packets.ts";
@@ -466,6 +471,55 @@ Deno.test("witness ingress takes its own cues before an escrow retry can suspend
       assertEquals(clock.pendingTimers, 0);
     } finally {
       yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a receipt request sends the replay its event releases, and not the receipt it returns itself", async () => {
+  await run(function*() {
+    const { hby, runtime } = yield* compose();
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
+      hby.db.locs.pin([witness.pre, Schemes.http], { url: "http://witness.test/" });
+      const delegator = source.makeHab("delegator", undefined, { toad: 1, wits: [witness.pre] });
+      const delegate = source.makeHab("delegate", undefined, { toad: 0, wits: [] });
+      // The delegate waits for its delegator's approval by asking the delegator's witness for the anchoring event.
+      const seal = { i: delegate.pre, s: "0", d: delegate.pre };
+      const query = delegate.query(delegator.pre, witness.pre, { route: "logs", q: { fn: "0", s: "0", a: seal } });
+      for (const hab of [delegator, delegate]) {
+        const { message } = acceptedEventReplayMessage(source, hab.pre, 0);
+        yield* processWitnessIngress(runtime, witness, message, { local: true });
+      }
+      yield* processWitnessIngress(runtime, witness, query, { local: true });
+      assertEquals(hby.db.qnfs.cnt(), 1, "the query waits for the anchor");
+      runtime.postman.evts.clear();
+
+      const result = yield* witnessReceiptPost(runtime, witness, delegator.interact({ data: [seal] }));
+
+      assertEquals(result.kind, "accepted");
+      assertEquals(hby.db.qnfs.cnt(), 0, "the approval released the query");
+      const sent = runtime.postman.evts.toArray().map(({ dest, topic }) => ({ dest, topic }));
+      assert(sent.length > 0, "the replay was sent");
+      assert(sent.every(({ dest, topic }) => dest === delegate.pre && topic === "/replay"), JSON.stringify(sent));
+    } finally {
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a witness drain leaves the cue router's packets on the shared Deck", async () => {
+  await run(function*() {
+    const { hby, runtime } = yield* compose();
+    try {
+      const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
+      runtime.cues.clear();
+      runtime.cues.append({ kin: "routerSignable" });
+      yield* drainWitnessCues(runtime, witness, runtime.cues);
+      assertEquals(runtime.cues.toArray(), [{ kin: "routerSignable" }]);
+    } finally {
       yield* hby.close(true);
     }
   });
