@@ -28,7 +28,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/kentbull/keri-ts-tufa
-  NODE_IMAGE_TAG: 25.9.0-bookworm-slim
+  NODE_IMAGE_TAG: 24.24.0-bookworm-slim
   BINFMT_IMAGE: tonistiigi/binfmt@sha256:8f58e6214f4cc9dc83ce8f5acad1ece508eb6b20e696a8c1e9f274481982c541
   PLATFORMS: linux/amd64,linux/arm64
 
