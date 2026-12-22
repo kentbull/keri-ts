@@ -1,7 +1,7 @@
 /** The mailbox poller between packets: which endpoints it starts and stops, and that an idle one holds no timer. */
 import { type Operation, run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
-import type { Hab } from "../../../../src/app/identity/habbing.ts";
+import { Hab } from "../../../../src/app/identity/habbing.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import {
@@ -37,6 +37,12 @@ function mailboxOf({ hby, runtime, clock }: PacketRuntime, hab: Hab, name = "mai
     allow: (allowed: boolean) => accept(hab.makeEndRole(host.pre, Roles.mailbox, allowed)),
     polls: (url: string) => http.requests.filter((request) => request.url === url).length,
   };
+}
+
+/** A local group of `member` and one more identifier, which either can sign for. */
+function groupOf({ hby }: PacketRuntime, member: Hab): Hab {
+  const members = [member.pre, hby.makeHab("other").pre], terms = { isith: "1", nsith: "1", toad: 0 };
+  return hby.makeGroupHab("group", member, members, undefined, undefined, terms).hab;
 }
 
 Deno.test("a poller with nothing to poll arms no timer", async () => {
@@ -127,5 +133,54 @@ Deno.test("retiring an identifier stops its worker; the other's goes on", async 
     yield* elapse(clock, HOUR_MS);
     assertEquals(polls(retired), before);
     assert(polls(kept) > others);
+  });
+});
+
+for (const subject of ["its own", "its group's"]) {
+  Deno.test(`an identifier removed and joined again in one batch signs the polls of ${subject} mail as its new habitat`, async () => {
+    await run(function*() {
+      const scene = yield* composeRuntime(), { hby, runtime, clock } = scene, first = hby.makeHab("subject");
+      hby.db.locs.pin(["EMailbox", Schemes.http], { url: "http://mailbox.test/" });
+      const polled = subject === "its own" ? first : groupOf(scene, first);
+      hby.db.ends.pin([polled.pre, Roles.mailbox, "EMailbox"], { allowed: true });
+      runtime.mailboxPoller.registerTopic("/challenge");
+      yield* polling(scene);
+      const byFirst = counted(first, "query");
+      yield* elapse(clock, HOUR_MS);
+      const before = byFirst();
+      assert(before > 0);
+      const { db, ks, mgr, cf, rtr, rvy, kevery } = hby;
+      const second = new Hab(first.name, db, ks, mgr, cf, rtr, rvy, kevery, undefined, first.pre);
+      const bySecond = counted(second, "query");
+      hby.habs.delete(first.pre);
+      runtime.mailboxPoller.work.append({ kind: "habitat", pre: first.pre });
+      hby.habs.set(second.pre, second);
+      runtime.mailboxPoller.work.append({ kind: "habitat", pre: second.pre });
+      yield* tocks(clock);
+      yield* elapse(clock, HOUR_MS);
+      assertEquals(byFirst(), before, "the removed habitat asks for nothing more");
+      assert(bySecond() > 0, "the new one does");
+    });
+  });
+}
+
+Deno.test("a member's key event leaves the worker of its group in place, and a waiting one looks at its signer again", async () => {
+  await run(function*() {
+    const scene = yield* composeRuntime(), { hby, runtime, clock } = scene, url = "http://group.test/";
+    const member = hby.makeHab("member"), group = groupOf(scene, member);
+    hby.db.locs.pin(["EMailbox", Schemes.http], { url });
+    hby.db.ends.pin([group.pre, Roles.mailbox, "EMailbox"], { allowed: true });
+    const canSign = member.canSign.bind(member);
+    let isKnown = false;
+    member.canSign = () => isKnown && canSign();
+    runtime.mailboxPoller.registerTopic("/challenge");
+    yield* polling(scene);
+    const polls = () =>
+      (runtime.http as FakeRuntimeHttpClient).requests.filter((request) => request.url === url).length;
+    assertEquals(polls(), 0, "the member cannot sign yet");
+    isKnown = true;
+    member.interact();
+    yield* tocks(clock);
+    assert(polls() > 0);
   });
 });

@@ -181,7 +181,8 @@ export class MailboxPoller {
    * The local identifiers whose endpoints the packets may have changed; null means all of them.
    *
    * - `topics`: no topic means nothing is polled
-   * - `kel`: the identifier's witnesses, and the groups it signs the polls of
+   * - `kel`: the identifier's witnesses. The groups it signs the polls of keep theirs; their workers are only told
+   *   that it may be able to sign ({@link tellSigners})
    * - `endRole`: the identifier's mailboxes
    * - `location`: whoever polls at that endpoint, or did
    * - `habitat`: the identifier, the groups it signs for, and whoever polls at it, whose mail this runtime may now
@@ -192,8 +193,11 @@ export class MailboxPoller {
     workers: ReadonlyMap<string, EndpointWorker>,
   ): ReadonlySet<string> | null {
     if (packets.isFull || packets.has("topics")) return null;
-    const named = new Set(packets.of("endRole").map(({ cid }) => cid));
-    for (const { pre } of [...packets.of("kel"), ...packets.of("habitat")]) {
+    const named = new Set([
+      ...packets.of("endRole").map(({ cid }) => cid),
+      ...packets.of("kel").map(({ pre }) => pre),
+    ]);
+    for (const { pre } of packets.of("habitat")) {
       named.add(pre);
       for (const group of localGroupsOf(this.hby, pre)) named.add(group);
     }
@@ -271,9 +275,10 @@ export class MailboxPoller {
     for (const [key, worker] of [...workers]) {
       if (only && !only.has(worker.target.targetPre)) continue;
       const poll = wanted.get(key);
-      // A subject that was removed and joined again has the same key and another habitat.
-      const isCurrent = poll?.target.hab === worker.target.hab && poll.target.signerHab === worker.target.signerHab;
-      if (isCurrent) continue;
+      // The worker signs with its habitat for as long as it lives. A group whose local member was replaced has
+      // another one, and so has an identifier that was removed and joined again.
+      const isSameSigner = poll?.target.signerHab === worker.target.signerHab;
+      if (isSameSigner) continue;
       yield* worker.task.halt();
       workers.delete(key);
     }
@@ -292,8 +297,7 @@ export class MailboxPoller {
     for (const target of this.remotePollTargets(only)) {
       for (const endpoint of mailboxPollEndpoints(target.hab, this.relay)) {
         if (this.deliveredOnArrival(target.targetPre, endpoint.eid)) continue;
-        // The signer is part of the identity: a group whose local member was replaced gets a new worker.
-        wanted.set(`${target.targetPre}:${target.signerHab.pre}:${endpoint.key}`, { target, endpoint });
+        wanted.set(`${target.targetPre}:${endpoint.key}`, { target, endpoint });
       }
     }
     return wanted;
