@@ -58,6 +58,8 @@ flowchart TD
 ```
 
 `processCuesOnce` / `cueDo` live at composition and implement that routing.
+`cueDo` sleeps on the cue Deck. A cue whose habitat cannot sign waits in `runtime.parkedCues` until a signer is held or
+key state is accepted, and is dropped after an hour. Another caller of `processCuesOnce` leaves such a cue on the Deck.
 A query command passes its queryCues Deck explicitly to the worker before I/O;
 one noticer consumes it, and witness drains leave saved notices for that route.
 The noticer retains unrelated/unusable cues with cooperative pull/match/append

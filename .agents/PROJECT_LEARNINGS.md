@@ -57,6 +57,10 @@ Application boundaries select optional owners before effects; subordinate helper
 concrete dependencies, not root lookup guards. Finite commands run the host workers under elapsed deadlines and join them before
 store teardown; phase-specific tests invoke actual component operations.
 
+Background workers sleep on an input Deck of packets and their own due times, not on polls, write counters or sweeps
+([flow scheduling](../docs/plans/runtime/FLOW_SCHEDULING_PLAN.md)). State that a worker depends on is announced by a
+fact sent where it is committed; a missing packet is a bug for a test to catch.
+
 No application accounting, quotas, estimates, synthetic leases or no-op policy
 hooks. Only a minimal private socket constraint with observed production evidence
 could be justified. Outboxes and unsupported mailbox-consumer/KRAM business
