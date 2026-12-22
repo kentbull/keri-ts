@@ -496,10 +496,11 @@ export function* createAgentRuntime(
       poller: pollerWork,
       clock,
     });
+    yield* spawn(() => director.mailDo());
     try {
       yield* provide(director);
     } finally {
-      yield* call(() => director.close());
+      yield* director.close();
     }
   });
   const postman = yield* resource<Poster>(function*(provide) {
@@ -669,7 +670,7 @@ export function* createAgentRuntime(
           yield* call(() => Promise.resolve(replyStreams.close()));
         },
         function*() {
-          yield* call(() => mailboxDirector.close());
+          yield* mailboxDirector.close();
         },
         function*() {
           cues.clear();
@@ -996,13 +997,14 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     // escrows: misfits and Grants wait on a local habitat. oobis, query: a habitat to sign with. delegation: the
     // delegate's habitat. multisig: the group's members. tel: the issuer's habitat.
     // poller, publisher: whose mail to fetch and whose KEL to post. owners: a Grant's local party, a group's members.
-    habitat: [escrows, oobis, delegation, multisig, ...tel, query, poller, publisher, owners],
+    // results: nothing is owed to the mailboxes of an identifier that was retired.
+    habitat: [escrows, oobis, delegation, multisig, ...tel, query, poller, publisher, owners, results],
     // Each has work parked until it can sign.
     signerHeld: [escrows, oobis, delegation, multisig, responder, query, poller, owners],
     // multisig: a group event waits for its delegation to finish. results: so does a wait for the delegation.
     delegated: [multisig, results],
-    // multisig: a group event whose delegation ended unapproved ends with it.
-    delegationEnded: [multisig],
+    // multisig: a group event whose delegation ended unapproved ends with it. results: so does a wait for the delegation.
+    delegationEnded: [multisig, results],
     // The pruner: a staged message sets its next expiry.
     staged: [runtime.kramWork],
     // The streams serving the topic send it on.

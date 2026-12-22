@@ -749,9 +749,10 @@ neither deletes provider rows nor changes forwarding/query authorization.
 
 Provider SSE reads only on demand and closes each LMDB iterator before suspension.
 One demanded row is framed in 64 KiB output chunks without rejecting larger rows.
-Query responses own nested readers; direct responses are tracked by the director.
-An open stream sleeps on its own Deck, which the director feeds with each `mailStored`
-fact of its topics, and closes after 60 seconds without mail.
+Query responses own nested readers; the director serves direct responses in the
+runtime's scope. An open stream sleeps on its own Deck, which carries its reader's
+demand and which the director feeds with each `mailStored` fact of its topics, and
+closes after 60 seconds without mail.
 Close ends open streams and rejects new direct/query responses before stores
 close. Keep exact nonnegative safe cursor ordinals and unmatched correlation order.
 

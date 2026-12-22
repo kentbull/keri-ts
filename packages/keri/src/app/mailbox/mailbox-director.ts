@@ -15,40 +15,19 @@
  * - one runtime host receives an explicit mailbox sidecar instead of
  *   discovering mailbox storage through `Habery`
  */
-import { run } from "npm:effection@^3.6.0";
+import { type Operation, spawn } from "npm:effection@^3.6.0";
 import { Deck } from "../../core/deck.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { MbxTopicCursor } from "../../core/mailbox/mailbox-topics.ts";
 import type { Fact, PacketPort, WorkPacket } from "../../core/packets.ts";
 import type { Mailboxer } from "../../db/mailbox/mailboxing.ts";
 import type { Habery } from "../identity/habbing.ts";
-import { packetOrDue } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import { MailboxStream } from "./mailbox-stream.ts";
 import { mailboxQueryTopics, mailboxTopicKey, updateMailboxRemoteCursor } from "./mailboxing.ts";
 
-/** Shared encoder for SSE mailbox stream framing. */
-const textEncoder = new TextEncoder();
-/** Transport pull granularity; it does not restrict complete mailbox message size. */
-const STREAM_CHUNK_BYTES = 65536;
-
-/** How long a stream without new mail stays open, in milliseconds; the client then polls again. */
-export const MAILBOX_STREAM_IDLE_MS = 60_000;
-
-/** The SSE reconnect hint, in milliseconds. */
-const STREAM_RETRY_HINT_MS = 5_000;
-
-/** What a stream's own Deck carries: mail was stored for one of its topics, or its response was closed. */
-interface StreamPacket {
-  kind: "mail" | "closed";
-}
-
-/** One open response stream. */
-interface MailboxStream {
-  /** Keys of the topics it serves. */
-  readonly topics: ReadonlySet<string>;
-  /** Its input, read by the stream alone. */
-  readonly input: Deck<StreamPacket>;
-}
+/** Mail was stored, or a response stream was opened and wants serving. */
+type DirectorPacket = Fact | { readonly kind: "opened"; readonly stream: MailboxStream };
 
 /** What a director is composed of besides its Habery. */
 export interface MailboxDirectorOptions {
@@ -94,16 +73,13 @@ export class MailboxDirector {
    * Registered protocol topics, copied from construction input and extended by registerTopic.
    */
   private readonly topics: Set<string>;
-  /** Input for the facts of stored mail: each open stream of the topic gets it on its own Deck. */
-  readonly mail: PacketPort<Fact> = { append: (fact) => this.deliverMail(fact) };
+  /** The director's input for the facts of stored mail and its new streams, read by {@link mailDo} alone. */
+  readonly mail: Deck<DirectorPacket> = new Deck();
+  /** The open streams; each has its own Deck. */
   private readonly streams = new Set<MailboxStream>();
   private readonly clock: RuntimeClock;
   /** Told when the topics to poll for change. */
   private readonly poller: PacketPort<WorkPacket> | undefined;
-  /**
-   * Live response finalizers joined before the provider store can close.
-   */
-  private readonly streamCleanups = new Set<() => Promise<void>>();
   /**
    * Terminal stream admission state.
    */
@@ -124,12 +100,38 @@ export class MailboxDirector {
     this.clock = clock;
   }
 
+  /**
+   * Serve the response streams and copy each fact of stored mail to the streams of its topic. The runtime runs it for
+   * as long as it is open, so every stream lives and ends inside the runtime's scope.
+   */
+  *mailDo(): Operation<void> {
+    try {
+      while (true) {
+        yield* this.mail.nonEmpty();
+        const packet = this.mail.pull()!;
+        if (packet.kind === "opened") yield* spawn(() => this.serve(packet.stream));
+        if (packet.kind === "mailStored") this.copyToStreams(packet.topic);
+      }
+    } finally {
+      this.closed = true;
+      // Streams this loop did not come to serve; the others ended with their own loop.
+      for (const stream of this.streams) stream.end();
+      this.streams.clear();
+    }
+  }
+
+  /** Run one stream to its end. */
+  private *serve(stream: MailboxStream): Operation<void> {
+    try {
+      yield* stream.serveDo();
+    } finally {
+      this.streams.delete(stream);
+    }
+  }
+
   /** Tell the open streams of one topic that mail was stored for it. */
-  private deliverMail(fact: Fact): number {
-    if (fact.kind !== "mailStored") return 0;
-    let told = 0;
-    for (const { topics, input } of this.streams) if (topics.has(fact.topic)) told = input.append({ kind: "mail" });
-    return told;
+  private copyToStreams(topic: string): void {
+    for (const { topics, input } of this.streams) if (topics.has(topic)) input.append({ kind: "mail" });
   }
 
   /**
@@ -159,15 +161,12 @@ export class MailboxDirector {
     return [...this.topics];
   }
 
-  /** Stop every request-owned mailbox stream before its backing store closes. */
-  async close(): Promise<void> {
+  /** End every response stream and return once none reads the store, which may then close. */
+  *close(): Operation<void> {
     this.closed = true;
-    const outcomes = await Promise.allSettled(
-      [...this.streamCleanups].map((cleanup) => Promise.resolve().then(cleanup)),
-    );
-    const failures = outcomes.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
-    if (failures.length === 1) throw failures[0];
-    if (failures.length) throw new AggregateError(failures, "Mailbox stream cleanup failed");
+    const open = [...this.streams];
+    for (const { input } of open) input.append({ kind: "closed" });
+    for (const stream of open) yield* stream.ended();
   }
 
   /**
@@ -249,138 +248,26 @@ export class MailboxDirector {
   }
 
   /**
-   * Return a server-sent-event stream over mailbox topics until {@link MAILBOX_STREAM_IDLE_MS} pass without mail,
-   * or until its reader or the director closes it.
+   * Open a server-sent-event stream over mailbox topics. It lasts until a minute passes without mail, or until its
+   * reader or the director closes it.
    *
    * SSE policy:
    * - emit one initial `retry:` hint
    * - stream ordered mailbox payloads as `id/event/data`
    * - sleep on the stream's own Deck for new mail; close when the idle time ends without any
    *
-   * New mail reaches an open stream through the runtime's fact router, so a host that runs no workers serves what is
-   * stored and then waits out the idle time.
-   *
    * @param pre AID whose mailbox or accepted state is addressed.
    * @param topicCursor Next wanted insertion ordinal for each requested topic; copied before streaming.
-   * @returns Demand-driven response in 64 KiB chunks, tracked until EOF, cancellation or director close. Database
-   *   iterators close before awaiting HTTP demand.
+   * @returns Demand-driven response in 64 KiB chunks, served by {@link mailDo}.
    * @throws ValidationError for a malformed cursor, which a remote query may carry.
    */
   streamMailbox(pre: string, topicCursor: MbxTopicCursor): ReadableStream<Uint8Array> {
     if (this.closed) throw new Error("Mailbox stream is closed");
-    const cursors = this.cursor(pre, topicCursor), clock = this.clock;
-    const topics = new Set(Object.keys(cursors).map((topic) => mailboxTopicKey(pre, topic)));
-    const entry: MailboxStream = { topics, input: new Deck<StreamPacket>() };
-    let closed = false;
-    let stream: ReadableStreamDefaultController<Uint8Array>;
-    let retry = true;
-    let parts: Uint8Array[] = [];
-    let offset = 0;
-    let idleAt = clock.now() + MAILBOX_STREAM_IDLE_MS;
-    let pending: Promise<void> | undefined;
-    let closing: Promise<void> | undefined;
-    /** Closing wakes a pending pull before its database owner is released. */
-    const stop = () => {
-      if (closed) return;
-      closed = true;
-      this.streams.delete(entry);
-      entry.input.append({ kind: "closed" });
-      parts = [];
-    };
-    /** Remove this direct stream from shutdown tracking after its pending pull settles. */
-    const finish = () => {
-      this.streamCleanups.delete(close);
-    };
-    /** Wake and join the pending pull once before forgetting this response owner. */
-    const cleanup = (): Promise<void> => {
-      stop();
-      return closing ??= Promise.resolve(pending).finally(finish);
-    };
-    /** Runtime shutdown completes the response even when its consumer still holds a reader. */
-    const close = (): Promise<void> => {
-      if (!closed) {
-        stop();
-        stream.close();
-      }
-      return cleanup();
-    };
-    const readable = new ReadableStream<Uint8Array>({
-      /**
-       * Bind the Web stream controller before response demand begins.
-       *
-       * @param controller Web response controller retained for later pulls/shutdown.
-       */
-      start(controller) {
-        stream = controller;
-      },
-      pull: async (controller) => {
-        let finished!: () => void;
-        pending = new Promise<void>((resolve) => {
-          finished = resolve;
-        });
-        try {
-          if (retry) {
-            retry = false;
-            controller.enqueue(textEncoder.encode(`retry: ${STREAM_RETRY_HINT_MS}\n\n`));
-            return;
-          }
-          while (!closed) {
-            if (parts.length) {
-              const part = parts[0];
-              const end = Math.min(part.length, offset + STREAM_CHUNK_BYTES);
-              controller.enqueue(part.slice(offset, end));
-              offset = end;
-              if (offset === part.length) {
-                parts.shift();
-                offset = 0;
-              }
-              return;
-            }
-            // Emptied before the look, with nothing between them that suspends, so mail stored later is not missed.
-            entry.input.clear();
-            for (const [topic, start] of Object.entries(cursors)) {
-              // Take one stored item, then release the LMDB iterator before suspending on HTTP demand.
-              const items = this.topicIter(pre, topic, start);
-              let item: { idx: number; msg: Uint8Array } | undefined;
-              try {
-                item = items.next().value;
-              } finally {
-                items.return(undefined);
-              }
-              if (!item) continue;
-              parts = [
-                textEncoder.encode(`id: ${item.idx}\nevent: ${topic}\nretry: ${STREAM_RETRY_HINT_MS}\ndata: `),
-                item.msg,
-                textEncoder.encode("\n\n"),
-              ];
-              cursors[topic] = item.idx + 1;
-              idleAt = clock.now() + MAILBOX_STREAM_IDLE_MS;
-              break;
-            }
-            if (parts.length) continue;
-            if (clock.now() >= idleAt) {
-              stop();
-              controller.close();
-              return;
-            }
-            await run(() => packetOrDue(clock, [entry.input], idleAt));
-          }
-        } catch (error) {
-          if (!closed) {
-            stop();
-            controller.error(error);
-          }
-        } finally {
-          finished();
-          pending = undefined;
-          if (closed) finish();
-        }
-      },
-      cancel: cleanup,
-    }, { highWaterMark: 0 });
-    this.streams.add(entry);
-    this.streamCleanups.add(close);
-    return readable;
+    const cursors = this.cursor(pre, topicCursor);
+    const stream = new MailboxStream({ mailboxer: this.requireMailboxer(), clock: this.clock, pre, cursors });
+    this.streams.add(stream);
+    this.mail.append({ kind: "opened", stream });
+    return stream.readable;
   }
 
   /**

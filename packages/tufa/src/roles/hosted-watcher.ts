@@ -326,7 +326,7 @@ class HostedWatcher {
       const close of [
         () => call(() => this.publicHandler.close?.()),
         () => call(() => Promise.resolve(this.runtime.replyStreams.close())),
-        () => call(() => this.runtime.mailboxDirector.close()),
+        () => this.runtime.mailboxDirector.close(),
         () => call(() => Promise.allSettled([...this.requests])),
         () => this.runtime.close(),
         () => this.hby.close(),
