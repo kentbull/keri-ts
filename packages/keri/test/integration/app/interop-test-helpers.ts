@@ -1357,10 +1357,38 @@ export async function runTufaWithTimeout(
 }
 
 /**
+ * Make libsodium findable by a KERIpy process whose `HOME` is a temporary test directory.
+ *
+ * pysodium locates libsodium with `ctypes.util.find_library`, which on macOS searches
+ * `$HOME/lib`, `/usr/local/lib` and `/usr/lib`. Apple Silicon Homebrew installs to
+ * `/opt/homebrew/lib`, so a temporary `HOME` hides it. Exporting `DYLD_FALLBACK_LIBRARY_PATH`
+ * does not help because the `/bin/sh` `kli` launcher is protected by SIP, which drops
+ * `DYLD_*` variables. Does nothing off macOS or when no known library exists.
+ */
+export async function linkLibsodiumIntoHome(home: string): Promise<void> {
+  if (Deno.build.os !== "darwin") {
+    return;
+  }
+  const candidates = [
+    "/opt/homebrew/lib/libsodium.dylib",
+    "/usr/local/lib/libsodium.dylib",
+    `${Deno.env.get("HOME")}/lib/libsodium.dylib`,
+  ];
+  for (const library of candidates) {
+    if (await pathExists(library)) {
+      await Deno.mkdir(`${home}/lib`, { recursive: true });
+      await Deno.symlink(library, `${home}/lib/libsodium.dylib`);
+      return;
+    }
+  }
+}
+
+/**
  * Create the shared temp-home context used by live KLI/Tufa interop tests.
  */
 export async function createInteropContext(): Promise<InteropContext> {
   const home = await Deno.makeTempDir({ prefix: "tufa-kli-home-" });
+  await linkLibsodiumIntoHome(home);
   const denoDir = await detectDenoDir();
   const baseEnv: Record<string, string> = {
     ...Deno.env.toObject(),
@@ -1644,6 +1672,7 @@ export async function startKeriPyWitnessHarness(
   const children: SpawnedChild[] = [];
   try {
     home = await Deno.makeTempDir({ prefix: "keripy-witness-home-" });
+    await linkLibsodiumIntoHome(home);
     configRoot = await Deno.makeTempDir({ prefix: "keripy-witness-config-" });
     const base = options.base
       ?? `interop-wits-${crypto.randomUUID().slice(0, 8)}`;
@@ -1738,6 +1767,7 @@ export async function startKeriPyWitnessDemoHarness(
 ): Promise<KeriPyWitnessHarness> {
   await ensurePinnedKeripyFixtures();
   const home = await Deno.makeTempDir({ prefix: "keripy-witness-demo-home-" });
+  await linkLibsodiumIntoHome(home);
   const base = `interop-demo-wits-${crypto.randomUUID().slice(0, 8)}`;
   const kliCommand = options.kliCommand ?? ctx.kliCommand;
   const useBase = options.useBase ?? true;

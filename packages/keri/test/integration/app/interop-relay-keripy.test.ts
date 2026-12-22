@@ -54,6 +54,7 @@ import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/p
 import { loadNests } from "../../../src/db/exchange/exchange-nests.ts";
 import { openLmdbRegistry } from "../../../src/db/lmdb-stores.ts";
 import {
+  linkLibsodiumIntoHome,
   randomPort,
   resolveKeripyRuntime,
   spawnChild,
@@ -256,6 +257,7 @@ async function withKeriPyPeer(profile: Profile, body: (peer: KeriPyRelayPeer) =>
   if (!root || !python) throw new Error(`The ${profile} KERIpy peer requires ${prefix}_ROOT and ${prefix}_PYTHON.`);
   const home = await Deno.makeTempDir({ prefix: `relay-keripy-${profile}-` });
   try {
+    await linkLibsodiumIntoHome(home);
     const env: Record<string, string> = {
       ...Deno.env.toObject(),
       HOME: home,
