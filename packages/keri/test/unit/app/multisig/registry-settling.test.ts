@@ -20,8 +20,9 @@ Deno.test("a registry event moves from awaiting-anchor to accepted as the anchor
       const wires: Uint8Array[] = [];
       const proposing = depsFor(p.left, p.receiver, []);
       exchangesThroughStream(p.receiver.postman);
-      p.receiver.postman.sendStream =
-        ((evt: { msgs: Uint8Array[] }) => (wires.push(...evt.msgs), { ...evt, kin: "stream" })) as never;
+      p.receiver.postman.sendStream = ((
+        evt: { msgs: Uint8Array[] },
+      ) => (wires.push(...evt.msgs), { ...evt, kin: "stream", outcomes: null })) as never;
       const proposed = yield* proposeRegistryEvent(
         proposing,
         p.group,

@@ -8,7 +8,7 @@
 
 import { concatBytes, type Versionage, Vrsn_1_0, Vrsn_2_0 } from "cesr-ts";
 import { call, type Operation, run, sleep, spawn } from "npm:effection@^3.6.0";
-import { Poster } from "../../src/app/delivery/forwarding.ts";
+import { Poster, type PosterOutcomes } from "../../src/app/delivery/forwarding.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery, openHabery } from "../../src/app/identity/habbing.ts";
 import { collectKelSubmission } from "../../src/app/mailbox/kel-submission.ts";
 import { postMailboxAdminCesr, postMailboxAdminMultipart } from "../../src/app/mailbox/mailbox-admin.ts";
@@ -20,6 +20,7 @@ import { HTTPMessenger } from "../../src/app/transport/http-messenger.ts";
 import { HTTPStreamMessenger } from "../../src/app/transport/http-stream-messenger.ts";
 import { TransportError } from "../../src/app/transport/transport-error.ts";
 import { sendWitnessMessage } from "../../src/app/witness/receipt-client.ts";
+import { Deck } from "../../src/core/deck.ts";
 import { exchange } from "../../src/core/exchange/protocol-exchanging.ts";
 import { Roles } from "../../src/core/roles.ts";
 import { indexedDbOpener } from "../../src/db/indexeddb.ts";
@@ -124,9 +125,9 @@ function* post(s: Session, topic: string, msg: Uint8Array, dest = s.recipient.pr
   const poster = new Poster(s.hby, null, null, http, systemClock, null);
   const worker = yield* spawn(() => poster.deliverDo());
   try {
-    const outcome = yield* poster.wait(
-      poster.send({ src: s.sender.pre, dest, topic, msg }, { notify: true }),
-    );
+    const outcomes: PosterOutcomes = new Deck();
+    poster.send({ src: s.sender.pre, dest, topic, msg }, outcomes);
+    const outcome = yield* poster.wait(outcomes, 30_000);
     return outcome.kin === "sent" ? { ok: true, observed: "posted" } : failure(outcome.error);
   } finally {
     yield* worker.halt();

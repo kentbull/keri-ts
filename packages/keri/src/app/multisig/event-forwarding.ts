@@ -6,7 +6,8 @@
  * replay, which a member takes through ordinary intake, on the `/replay` topic a mailbox member polls.
  */
 import type { Operation } from "npm:effection@^3.6.0";
-import type { Poster } from "../delivery/forwarding.ts";
+import { Deck } from "../../core/deck.ts";
+import { DELIVERY_WAIT_MS, type Poster, type PosterOutcomes } from "../delivery/forwarding.ts";
 import { acceptedEventReplayMessage, type Habery } from "../identity/habbing.ts";
 import type { GroupEventRef, GroupForwarding } from "./counseling.ts";
 import { localGroupMember } from "./group-members.ts";
@@ -23,11 +24,11 @@ export function groupEventForwarding(hby: Habery, postman: Poster): GroupForward
       for (const recipient of members) {
         const ref = { recipient, exnSaid: event.said, payloadSaid: event.said };
         try {
-          const outcome = yield* postman.wait(
-            postman.send({ src: sender.pre!, dest: recipient, topic: "/replay", msg: message }, { notify: true }),
-          );
+          const answers: PosterOutcomes = new Deck();
+          postman.send({ src: sender.pre!, dest: recipient, topic: "/replay", msg: message }, answers);
+          const outcome = yield* postman.wait(answers, DELIVERY_WAIT_MS);
           outcomes.push(
-            outcome.kin === "failed"
+            outcome.kin !== "sent"
               ? failedGroupDelivery(ref, outcome.error)
               : { ...ref, outcome: "delivered", deliveries: [...outcome.deliveries] },
           );

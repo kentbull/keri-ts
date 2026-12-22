@@ -14,7 +14,7 @@ import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { Roles } from "../../../../src/core/roles.ts";
-import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
+import { exchangesThroughSend, waitsAreSent, waitsFail } from "../../../support/poster-substitution.ts";
 
 function makeTransferableHab(hby: Habery, name: string): Hab {
   return hby.makeHab(name, undefined, {
@@ -68,11 +68,9 @@ Deno.test("endpoint-roleing proposes group endpoint roles through /multisig/rpy"
         assertEquals(hby.db.exns.get([serder.said!])?.raw, serder.raw);
         sent.push({ recipient: evt.dest, exnSaid: serder.said!, payloadSaid: (serder.ked!.e as { d: string }).d });
         sends++;
-        return { ...evt, kin: "msg" };
+        return { ...evt, kin: "msg", outcomes: null };
       };
-      runtime.postman.wait = function*(evt) {
-        return { kin: "sent", evt, deliveries: ["https://mailbox.test/"] };
-      };
+      waitsAreSent(runtime.postman, "https://mailbox.test/");
 
       const result = yield* proposeGroupEndpointRole(hby, runtime.protocol, runtime.postman, group, {
         eid: remote.pre,
@@ -90,9 +88,7 @@ Deno.test("endpoint-roleing proposes group endpoint roles through /multisig/rpy"
 
       const failure = new Error("mailbox refused the proposal");
       sends = 0;
-      runtime.postman.wait = function*(evt) {
-        return { kin: "failed", evt, deliveries: [], error: failure };
-      };
+      waitsFail(runtime.postman, failure);
       const refused = yield* proposeGroupEndpointRole(hby, runtime.protocol, runtime.postman, group, {
         eid: remote.pre,
         role: Roles.mailbox,

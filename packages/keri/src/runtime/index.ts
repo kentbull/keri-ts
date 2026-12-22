@@ -164,11 +164,17 @@ export {
   type RegistryResult,
 } from "../app/credentials/credential-workflows.ts";
 export {
+  DELIVERY_WAIT_MS,
   Poster,
   type PosterEvent,
+  type PosterFailed,
   type PosterMsg,
   type PosterOutcome,
+  type PosterOutcomes,
+  type PosterSent,
   type PosterStream,
+  type PosterTimedOut,
+  type PosterWaitResult,
 } from "../app/delivery/forwarding.ts";
 export {
   assertRelay,

@@ -1,5 +1,6 @@
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { outcomeOf } from "../../../support/poster-outcomes.ts";
 /**
  * Exercise queued ordinary/stream delivery, forwarding wire and provider storage.
  * Alias resolution is exercised at Organizer; accepted endpoint records drive
@@ -69,8 +70,8 @@ function* deliverMessage(postman: Poster, hab: Hab, args: {
       msg: args.message,
       topic: args.topic ?? "",
       replies: Boolean(reactor),
-    }, { notify: true });
-    const outcome = yield* postman.wait(evt);
+    }, new Deck());
+    const outcome = yield* outcomeOf(postman, evt);
     if (outcome.kin === "failed") throw outcome.error;
     return outcome;
   } finally {
@@ -1177,9 +1178,9 @@ Deno.test("Poster direct sends report partial failure and complete only after ev
               dest: recipient.pre,
               topic: "/receipt",
               msgs: [message],
-            }, { notify: true });
+            }, new Deck());
             yield* runtime.postman.process();
-            const outcome = yield* runtime.postman.wait(evt);
+            const outcome = yield* outcomeOf(runtime.postman, evt);
             if (outcome.kin === "failed") throw outcome.error;
             return outcome;
           };
@@ -1196,10 +1197,10 @@ Deno.test("Poster direct sends report partial failure and complete only after ev
               : message;
             const source = { src: sender.pre, dest: recipient.pre, topic: "/receipt" };
             const evt = kind === "stream"
-              ? runtime.postman.sendStream({ ...source, msgs: [msg] }, { notify: true })
-              : runtime.postman.send({ ...source, msg }, { notify: true });
+              ? runtime.postman.sendStream({ ...source, msgs: [msg] }, new Deck())
+              : runtime.postman.send({ ...source, msg }, new Deck());
             yield* runtime.postman.process();
-            const result = yield* runtime.postman.wait(evt);
+            const result = yield* outcomeOf(runtime.postman, evt);
             assertEquals(result.kin, "failed");
             if (kind === "stream") assertEquals(methods, ["PUT", "PUT"]);
             else assertEquals(methods.every(method => method === "POST"), true);
@@ -1259,13 +1260,14 @@ Deno.test("Poster prepares qualified legacy and v2 messages with their actual fo
           const [child] = parseBytes(sender.endorse(body, { pipelined: false, gvrsn: version }));
           const message = yield* call(() => collectPayload(framePayload(child)));
           forwardedFrames.length = 0;
-          const evt = postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg: message }, {
-            notify: true,
-          });
+          const evt = postman.send(
+            { src: sender.pre, dest: recipient.pre, topic: "/credential", msg: message },
+            new Deck(),
+          );
           // Source signatures precede rotation; only the outer delivery is constructed later.
           sender.rotate();
           yield* postman.process();
-          assertEquals((yield* postman.wait(evt)).kin, "sent");
+          assertEquals((yield* outcomeOf(postman, evt)).kin, "sent");
           const forwarded = forwardedFrames.at(-1);
           if (!forwarded) throw new Error("Expected the queued forwarding POST");
           assertEquals((forwarded.body as SerderKERI).route, "/fwd");
@@ -1329,11 +1331,11 @@ Deno.test("ordinary Poster traverses direct roles before one random mailbox and 
       const ends = sender.endsFor(recipient.pre);
       for (const fraction of [0, 0.999]) {
         attempts.length = 0;
-        const evt = postman.send({ src: sender.pre, dest: recipient.pre, topic: "/replay", msg }, { notify: true });
+        const evt = postman.send({ src: sender.pre, dest: recipient.pre, topic: "/replay", msg }, new Deck());
         Math.random = () => fraction;
         yield* postman.process();
         Math.random = random;
-        const result = yield* postman.wait(evt);
+        const result = yield* outcomeOf(postman, evt);
         assertEquals(result.kin, "sent");
         const direct = [EndpointRoles.controller, EndpointRoles.agent].flatMap((role) =>
           Object.values(ends[role]).map((urls) => ({ url: urls.https, route: "logs" }))
@@ -1344,11 +1346,12 @@ Deno.test("ordinary Poster traverses direct roles before one random mailbox and 
       }
       attempts.length = 0;
       methods.length = 0;
-      const stream = postman.sendStream({ src: sender.pre, dest: recipient.pre, topic: "/replay", msgs: [msg, msg] }, {
-        notify: true,
-      });
+      const stream = postman.sendStream(
+        { src: sender.pre, dest: recipient.pre, topic: "/replay", msgs: [msg, msg] },
+        new Deck(),
+      );
       yield* postman.process();
-      assertEquals((yield* postman.wait(stream)).kin, "sent");
+      assertEquals((yield* outcomeOf(postman, stream)).kin, "sent");
       assertEquals(methods, ["PUT", "PUT"], "one PUT for each selected direct controller endpoint");
       assertEquals(
         attempts,
@@ -1393,15 +1396,13 @@ Deno.test("poster reports an unsignable forward as failed and delivers later eve
     );
     try {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
-      const unsignable = postman.send({ src: keyless.pre, dest: recipient.pre, topic: "/replay", msg }, {
-        notify: true,
-      });
-      const later = postman.send({ src: sender.pre, dest: recipient.pre, topic: "/replay", msg }, { notify: true });
+      const unsignable = postman.send({ src: keyless.pre, dest: recipient.pre, topic: "/replay", msg }, new Deck());
+      const later = postman.send({ src: sender.pre, dest: recipient.pre, topic: "/replay", msg }, new Deck());
       for (let pass = 0; pass < 4 && postman.hasPending; pass++) yield* postman.process();
-      const failed = yield* postman.wait(unsignable);
+      const failed = yield* outcomeOf(postman, unsignable);
       assertEquals(failed.kin, "failed");
       assert(failed.kin === "failed" && String(failed.error).includes("cannot sign now"));
-      assertEquals((yield* postman.wait(later)).kin, "sent");
+      assertEquals((yield* outcomeOf(postman, later)).kin, "sent");
       assert(bodies.length > 0, "the signable event was posted");
       assertEquals(
         bodies.filter((body) => body.includes(keyless.pre)),
@@ -1436,7 +1437,7 @@ Deno.test("a message the Poster cannot prepare fails that delivery and the next 
     try {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
       const queue = (bytes: Uint8Array) =>
-        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/replay", msg: bytes }, { notify: true });
+        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/replay", msg: bytes }, new Deck());
       // Not CESR at all; a message followed by opaque bytes; two messages where a forward wraps exactly one.
       const unpreparable = [
         queue(new TextEncoder().encode("####")),
@@ -1445,7 +1446,7 @@ Deno.test("a message the Poster cannot prepare fails that delivery and the next 
       ];
       for (let pass = 0; pass < 4 && postman.hasPending; pass++) yield* postman.process();
       for (const evt of unpreparable) {
-        const outcome = yield* postman.wait(evt);
+        const outcome = yield* outcomeOf(postman, evt);
         assertEquals(outcome.kin, "failed");
         assert(outcome.kin === "failed" && outcome.error instanceof UnsendableMessageError, String(outcome));
       }
@@ -1454,7 +1455,7 @@ Deno.test("a message the Poster cannot prepare fails that delivery and the next 
       queue(concatBytes(msg, msg));
       const later = queue(msg);
       for (let pass = 0; pass < 4 && postman.hasPending; pass++) yield* postman.process();
-      assertEquals((yield* postman.wait(later)).kin, "sent");
+      assertEquals((yield* outcomeOf(postman, later)).kin, "sent");
       assert(bodies.length > 0, "the preparable event was posted");
     } finally {
       yield* postman.close();
@@ -1490,13 +1491,13 @@ Deno.test("a recipient location the HTTP client refuses fails that delivery and 
     );
     try {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
-      const first = postman.send({ src: sender.pre, dest: refused.pre, topic: "", msg }, { notify: true });
-      const next = postman.send({ src: sender.pre, dest: reachable.pre, topic: "", msg }, { notify: true });
+      const first = postman.send({ src: sender.pre, dest: refused.pre, topic: "", msg }, new Deck());
+      const next = postman.send({ src: sender.pre, dest: reachable.pre, topic: "", msg }, new Deck());
       for (let pass = 0; pass < 4 && postman.hasPending; pass++) yield* postman.process();
-      const failed = yield* postman.wait(first);
+      const failed = yield* outcomeOf(postman, first);
       assert(failed.kin === "failed" && failed.error instanceof AggregateError, String(failed));
       assertEquals(failed.deliveries, []);
-      assertEquals((yield* postman.wait(next)).kin, "sent");
+      assertEquals((yield* outcomeOf(postman, next)).kin, "sent");
       assertEquals(urls, ["http://reachable.test/"]);
     } finally {
       yield* postman.close();
@@ -1521,11 +1522,9 @@ Deno.test("a local provider different from the sender stores without a URL even 
     );
     try {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
-      const evt = runtime.postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, {
-        notify: true,
-      });
+      const evt = runtime.postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, new Deck());
       yield* runtime.postman.process();
-      const result = yield* runtime.postman.wait(evt);
+      const result = yield* outcomeOf(runtime.postman, evt);
       assertEquals(result.kin, "failed");
       if (result.kin === "failed") assertEquals(result.error instanceof ValidationError, true);
       assertEquals(result.deliveries, [`local-mailbox:${provider.pre}`]);
@@ -1555,9 +1554,9 @@ Deno.test("Poster stores locally for a recipient whose agent is a local habitat"
     );
     try {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
-      const evt = runtime.postman.send({ src: sender.pre, dest: edge.pre, topic: "/multisig", msg }, { notify: true });
+      const evt = runtime.postman.send({ src: sender.pre, dest: edge.pre, topic: "/multisig", msg }, new Deck());
       yield* runtime.postman.process();
-      const result = yield* runtime.postman.wait(evt);
+      const result = yield* outcomeOf(runtime.postman, evt);
       assertEquals([result.kin, result.deliveries], ["sent", [`local-mailbox:${agent.pre}`]]);
       assertEquals(runtime.mailboxer!.getTopicMsgs(`${edge.pre}/multisig`), [msg]);
     } finally {
@@ -1603,9 +1602,7 @@ Deno.test("queued streams keep all source messages ordered at one randomly selec
     const random = Math.random;
     let choices = 0;
     try {
-      const evt = postman.sendStream({ src: sender.pre, dest: recipient.pre, topic: "/replay", msgs }, {
-        notify: true,
-      });
+      const evt = postman.sendStream({ src: sender.pre, dest: recipient.pre, topic: "/replay", msgs }, new Deck());
       msgs[0].fill(0);
       Math.random = () => {
         choices++;
@@ -1613,7 +1610,7 @@ Deno.test("queued streams keep all source messages ordered at one randomly selec
       };
       yield* postman.process();
       Math.random = random;
-      const result = yield* postman.wait(evt);
+      const result = yield* outcomeOf(postman, evt);
       assertEquals(result.kin, "sent");
       assertEquals(evt.msg, original, "admission captures complete signed source bytes");
       assertEquals(choices, 1, "one relay is chosen for the entire batch");

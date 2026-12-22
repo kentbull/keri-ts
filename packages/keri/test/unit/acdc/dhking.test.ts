@@ -60,6 +60,7 @@ import { systemClock } from "../../../src/app/runtime/runtime-clock.ts";
 import { readCesrRequestBytes } from "../../../src/app/transport/cesr-http.ts";
 import { FetchHttpClient } from "../../../src/app/transport/http-client.ts";
 import { Receiptor } from "../../../src/app/witness/receipting.ts";
+import { Deck } from "../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../src/core/dispatch.ts";
 import { ValidationError } from "../../../src/core/errors.ts";
 import { interact as interactEvent, query as queryEvent, reply } from "../../../src/core/protocol-eventing.ts";
@@ -1065,9 +1066,9 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
       dest: issuer.pre,
       topic: "credential",
       msg: consented.wire,
-    }, { notify: true });
+    }, new Deck());
     yield* recipient.runtime.postman.process();
-    assertEquals((yield* recipient.runtime.postman.wait(delivery)).kin, "sent");
+    assertEquals((yield* recipient.runtime.postman.wait(delivery.outcomes!, 30_000)).kin, "sent");
     yield* call(() => recipient.wallet.recordAdmission(prepared.grant, consented.admit.said!, { consent: true }));
     assertEquals(recipient.wallet.inventory().held.map(record => record.grant), [prepared.grant]);
   });

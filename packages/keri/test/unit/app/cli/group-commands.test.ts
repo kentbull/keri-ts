@@ -32,7 +32,7 @@ function countSigns(s: Scenario) {
     return sign(...args);
   }) as typeof sign;
   exchangesThroughSend(s.runtime.postman);
-  s.runtime.postman.send = evt => ({ ...evt, kin: "msg" });
+  s.runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
   return counts;
 }
 

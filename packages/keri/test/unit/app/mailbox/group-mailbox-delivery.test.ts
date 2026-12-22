@@ -23,10 +23,12 @@ import type { GroupEventRef } from "../../../../src/app/multisig/counseling.ts";
 import { listGroupProposals } from "../../../../src/app/multisig/proposals.ts";
 import { type AgentRuntime, createAgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
+import { outcomeOf } from "../../../support/poster-outcomes.ts";
 import { FakeRuntimeHttpClient } from "../../../support/runtime-fakes.ts";
 import { approvalDepsOf, approvePending } from "../multisig/approve-pending.ts";
 import { learn } from "../multisig/proposal-fixture.ts";
@@ -219,8 +221,8 @@ function groupSigned(group: Group, serder: SerderKERI): Uint8Array {
 
 /** Send `msg` from `src` to `dest` on the challenge topic and require that the Poster delivered it. */
 function* deliver(party: Party, src: string, dest: string, msg: Uint8Array): Operation<string[]> {
-  const evt = party.runtime.postman.send({ src, dest, topic: "/challenge", msg }, { notify: true });
-  const outcome = yield* party.runtime.postman.wait(evt);
+  const evt = party.runtime.postman.send({ src, dest, topic: "/challenge", msg }, new Deck());
+  const outcome = yield* outcomeOf(party.runtime.postman, evt);
   if (outcome.kin !== "sent") throw new Error(`Delivery failed: ${String(outcome.error)}`);
   return outcome.deliveries;
 }
@@ -276,9 +278,9 @@ Deno.test("A group's mailbox role is proposed by one member, approved by the oth
       const msg = sender.hab.endorse(challengeExn(sender.hab.pre, group.pre, words));
       const evt = sender.runtime.postman.send(
         { src: sender.hab.pre, dest: group.pre, topic: "/challenge", msg },
-        { notify: true },
+        new Deck(),
       );
-      const outcome = yield* sender.runtime.postman.wait(evt);
+      const outcome = yield* outcomeOf(sender.runtime.postman, evt);
       assertEquals(outcome.kin, "sent");
       for (const member of group.members) yield* received(member, sender.hab.pre, words);
 

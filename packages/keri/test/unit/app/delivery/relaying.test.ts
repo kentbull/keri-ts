@@ -36,10 +36,12 @@ import type { TcpDialer } from "../../../../src/app/transport/tcp-dialer.ts";
 import type { TCPMessenger } from "../../../../src/app/transport/tcp-messenger.ts";
 import type { TCPStreamMessenger } from "../../../../src/app/transport/tcp-stream-messenger.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { EndpointRoles, Roles } from "../../../../src/core/roles.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
 import { settleCues } from "../../../support/cues.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { outcomeOf } from "../../../support/poster-outcomes.ts";
 
 const RELAY_OOBI_ORIGIN = "http://agent-oobi.test";
 const RELAY_URL = "http://agent.test:5642/";
@@ -83,7 +85,7 @@ function authorize(hby: Habery, pre: string, relay: Relay): void {
 function* deliverAll(postman: Poster, admitted: ReturnType<Poster["send"]>[]): Operation<PosterOutcome[]> {
   for (let pass = 0; pass < 4 && postman.hasPending; pass++) yield* postman.process();
   const outcomes: PosterOutcome[] = [];
-  for (const evt of admitted) outcomes.push(yield* postman.wait(evt));
+  for (const evt of admitted) outcomes.push(yield* outcomeOf(postman, evt));
   return outcomes;
 }
 
@@ -201,8 +203,8 @@ Deno.test("Poster with a relay forwards every recipient to the relay", async () 
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
       assert(postman.canReach(sender.pre, unknown.pre), "a resolved relay reaches every recipient");
       const outcomes = yield* deliverAll(postman, [
-        postman.send({ src: sender.pre, dest: served.pre, topic: "/credential", msg }, { notify: true }),
-        postman.send({ src: sender.pre, dest: unknown.pre, topic: "/credential", msg }, { notify: true }),
+        postman.send({ src: sender.pre, dest: served.pre, topic: "/credential", msg }, new Deck()),
+        postman.send({ src: sender.pre, dest: unknown.pre, topic: "/credential", msg }, new Deck()),
       ]);
       assertEquals(outcomes.map(({ kin, deliveries }) => ({ kin, deliveries })), [
         { kin: "sent", deliveries: [RELAY_URL] },
@@ -242,7 +244,7 @@ Deno.test("a relay already given the sender's latest establishment is not re-int
     const deliver = function*(s: string) {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: { s } });
       const [outcome] = yield* deliverAll(postman, [
-        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, { notify: true }),
+        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, new Deck()),
       ]);
       assertEquals(outcome.kin, "sent");
       return kelEvents(received.splice(0), sender.pre);
@@ -273,7 +275,7 @@ Deno.test("Poster sends directly when the recipient is the relay", async () => {
     try {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
       const [outcome] = yield* deliverAll(postman, [
-        postman.send({ src: sender.pre, dest: relay.aid, topic: "", msg }, { notify: true }),
+        postman.send({ src: sender.pre, dest: relay.aid, topic: "", msg }, new Deck()),
       ]);
       assertEquals(outcome.kin, "sent");
       assertEquals(outcome.deliveries, [RELAY_URL]);
@@ -301,7 +303,7 @@ Deno.test("group source wraps with the local member", async () => {
     try {
       const msg = member.query(member.pre, member.pre, { route: "logs", q: {} });
       const [outcome] = yield* deliverAll(postman, [
-        postman.send({ src: group.hab.pre!, dest: recipient.pre, topic: "/multisig", msg }, { notify: true }),
+        postman.send({ src: group.hab.pre!, dest: recipient.pre, topic: "/multisig", msg }, new Deck()),
       ]);
       assertEquals(outcome.kin, "sent");
       const wrappers = received.flatMap(forwards);
@@ -324,9 +326,7 @@ Deno.test("stream admission wraps each frame for the relay", async () => {
     const postman = new Poster(hby, null, null, recordingHttp(received), systemClock, relay);
     try {
       const msgs = ["0", "1"].map((s) => sender.query(sender.pre, sender.pre, { route: "logs", q: { s } }));
-      const stream = postman.sendStream({ src: sender.pre, dest: recipient.pre, topic: "/replay", msgs }, {
-        notify: true,
-      });
+      const stream = postman.sendStream({ src: sender.pre, dest: recipient.pre, topic: "/replay", msgs }, new Deck());
       const [outcome] = yield* deliverAll(postman, [stream]);
       assertEquals(outcome.kin, "sent");
       assertEquals(outcome.deliveries, [RELAY_URL]);
@@ -355,7 +355,7 @@ Deno.test("unreachable relay yields a failed outcome", async () => {
     try {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
       const [outcome] = yield* deliverAll(postman, [
-        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, { notify: true }),
+        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, new Deck()),
       ]);
       assert(outcome.kin === "failed");
       assertInstanceOf(outcome.error, TransportError);
@@ -380,8 +380,8 @@ Deno.test("Poster with an unresolved relay fails with RelayUnresolvedError and s
       assertEquals(postman.canReach(sender.pre, recipient.pre), false);
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
       const [toRecipient, toRelay] = yield* deliverAll(postman, [
-        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, { notify: true }),
-        postman.send({ src: sender.pre, dest: relay.aid, topic: "", msg }, { notify: true }),
+        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, new Deck()),
+        postman.send({ src: sender.pre, dest: relay.aid, topic: "", msg }, new Deck()),
       ]);
       for (const outcome of [toRecipient, toRelay]) {
         assert(outcome.kin === "failed");
@@ -408,7 +408,7 @@ Deno.test("a relay whose location the HTTP client refuses reads as unresolved", 
       assertEquals(relayEndpoint(hby, relay), null);
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
       const [outcome] = yield* deliverAll(postman, [
-        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, { notify: true }),
+        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, new Deck()),
       ]);
       assert(outcome.kin === "failed");
       assertInstanceOf(outcome.error, RelayUnresolvedError);
@@ -449,7 +449,7 @@ Deno.test("Poster with an unauthorized relay fails with RelayUnauthorizedError a
       assert(postman.canReach(sender.pre, relay.aid), "the relay itself needs no authorization");
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
       const [toRecipient] = yield* deliverAll(postman, [
-        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, { notify: true }),
+        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, new Deck()),
       ]);
       assert(toRecipient.kin === "failed");
       assertInstanceOf(toRecipient.error, RelayUnauthorizedError);
@@ -458,7 +458,7 @@ Deno.test("Poster with an unauthorized relay fails with RelayUnauthorizedError a
       // A revoked role is not an authorization either.
       hby.db.ends.pin([sender.pre, Roles.mailbox, relay.aid], { allowed: false });
       const [revoked] = yield* deliverAll(postman, [
-        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, { notify: true }),
+        postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, new Deck()),
       ]);
       assert(revoked.kin === "failed");
       assertInstanceOf(revoked.error, RelayUnauthorizedError);
@@ -485,7 +485,7 @@ Deno.test("a group source is relayed once its member has authorized the relay", 
     try {
       const msg = member.query(member.pre, member.pre, { route: "logs", q: {} });
       const send = () =>
-        postman.send({ src: group.hab.pre!, dest: recipient.pre, topic: "/multisig", msg }, { notify: true });
+        postman.send({ src: group.hab.pre!, dest: recipient.pre, topic: "/multisig", msg }, new Deck());
       const [refused] = yield* deliverAll(postman, [send()]);
       assert(refused.kin === "failed");
       assertInstanceOf(refused.error, RelayUnauthorizedError);
@@ -511,7 +511,7 @@ Deno.test("an edge authorizes its relay as mailbox and then sends through it", a
     try {
       const msg = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
       const send = () =>
-        runtime.postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, { notify: true });
+        runtime.postman.send({ src: sender.pre, dest: recipient.pre, topic: "/credential", msg }, new Deck());
       const [before] = yield* deliverAll(runtime.postman, [send()]);
       assert(before.kin === "failed");
       assertInstanceOf(before.error, RelayUnauthorizedError);

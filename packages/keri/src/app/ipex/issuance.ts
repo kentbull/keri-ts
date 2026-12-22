@@ -81,10 +81,11 @@ import { type DerivedUpdateStore, RegistryCustody } from "../../acdc/custody.ts"
 import { Dhke, grantTransactionId, registryUncommitted, resumableExchange } from "../../acdc/dhking.ts";
 import { QUERY_RESEND_MS } from "../../acdc/query-resend.ts";
 import type { Regery } from "../../acdc/registraring.ts";
+import { Deck } from "../../core/deck.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import { timestampMicros } from "../../time/mod.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { DELIVERY_WAIT_MS, type Poster, type PosterOutcomes } from "../delivery/forwarding.ts";
 import type { ExchangeInput, Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
@@ -213,16 +214,16 @@ export function posterDelivery(
     *deliver({ src, dest, msg, topic = CREDENTIAL_MAILBOX_TOPIC, sender }) {
       const event = { src, dest, topic };
       const frames = parseBytes(msg), last = frames[frames.length - 1];
-      const sent = sender && last
-        ? postman.sendExchange(
+      const outcomes: PosterOutcomes = new Deck();
+      if (sender && last) {
+        postman.sendExchange(
           { ...event, sender, genus: last.gvrsn ?? last.body.gvrsn ?? last.body.pvrsn, msgs: [msg] },
-          { notify: true },
-        )
-        : frames.length > 1
-        ? postman.sendStream({ ...event, msgs: [msg] }, { notify: true })
-        : postman.send({ ...event, msg }, { notify: true });
-      const outcome = yield* postman.wait(sent);
-      if (outcome.kin === "failed") throw outcome.error;
+          outcomes,
+        );
+      } else if (frames.length > 1) postman.sendStream({ ...event, msgs: [msg] }, outcomes);
+      else postman.send({ ...event, msg }, outcomes);
+      const outcome = yield* postman.wait(outcomes, DELIVERY_WAIT_MS);
+      if (outcome.kin !== "sent") throw outcome.error;
       return outcome.deliveries;
     },
   };

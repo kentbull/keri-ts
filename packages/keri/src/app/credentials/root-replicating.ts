@@ -8,11 +8,12 @@
  * harmless.
  */
 import { parseBytes } from "cesr-ts";
-import { action, type Operation, race } from "effection";
+import type { Operation } from "effection";
 import { type RegistryRoot, RootUnverified } from "../../acdc/salting.ts";
+import { Deck } from "../../core/deck.ts";
 import { AppError, ValidationError } from "../../core/errors.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import type { Poster, PosterOutcomes } from "../delivery/forwarding.ts";
 import type { Hab } from "../identity/habbing.ts";
 import { localGroupMember } from "../multisig/group-members.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
@@ -30,22 +31,21 @@ export type RootDelivery<C extends RootCopy = RootCopy> =
 
 /**
  * Send each copy from `sender` to its recipient's `credential` mailbox, in
- * order, and return one outcome per copy. A failed copy does not stop later
- * copies. The caller runs `postman.deliverDo` for the duration; Poster wait
- * misuse or closure still throws.
+ * order, and return one outcome per copy, waiting at most `timeoutMs` for each.
+ * A failed copy does not stop later copies. The caller runs `postman.deliverDo`
+ * for the duration.
  */
 export function* deliverRegistryRoots<C extends RootCopy>(
   postman: Poster,
   sender: string,
   copies: readonly C[],
+  timeoutMs: number,
 ): Operation<RootDelivery<C>[]> {
   const outcomes: RootDelivery<C>[] = [];
   for (const copy of copies) {
-    const event = postman.send(
-      { src: sender, dest: copy.recipient, topic: CREDENTIAL_MAILBOX_TOPIC, msg: copy.wire },
-      { notify: true },
-    );
-    const outcome = yield* postman.wait(event);
+    const answers: PosterOutcomes = new Deck();
+    postman.send({ src: sender, dest: copy.recipient, topic: CREDENTIAL_MAILBOX_TOPIC, msg: copy.wire }, answers);
+    const outcome = yield* postman.wait(answers, timeoutMs);
     outcomes.push(
       outcome.kin === "sent"
         ? { kin: "sent", copy, deliveries: outcome.deliveries }
@@ -53,17 +53,6 @@ export function* deliverRegistryRoots<C extends RootCopy>(
     );
   }
   return outcomes;
-}
-
-/** Run `operation` for at most `milliseconds` of `clock` time; null when the budget ends first. */
-function* within<T>(clock: RuntimeClock, milliseconds: number, operation: Operation<T>): Operation<T | null> {
-  return yield* race([
-    operation,
-    action<null>(resolve => {
-      const timer = clock.setTimeout(() => resolve(null), Math.max(milliseconds, 0));
-      return () => clock.clearTimeout(timer);
-    }),
-  ]);
 }
 
 /** How one copy attempt ended: `deferred` and `failed` may succeed later; `refused` never will. */
@@ -130,17 +119,13 @@ export function* replicateRootCopy(
       throw error;
     }
     result.exchange = parseBytes(wire)[0].body.said!;
-    const outcome = yield* within(
-      clock,
-      deadline - clock.now(),
-      deliverRegistryRoots(postman, sender.pre!, [{ recipient, wire }]),
-    );
-    if (!outcome) throw new ValidationError("registry root copies did not complete within their budget");
-    if (outcome[0].kin === "failed") {
-      result.error = outcome[0].error ?? "delivery failed";
+    const remainingMs = Math.max(0, deadline - clock.now());
+    const [outcome] = yield* deliverRegistryRoots(postman, sender.pre!, [{ recipient, wire }], remainingMs);
+    if (outcome.kin === "failed") {
+      result.error = outcome.error ?? "delivery failed";
     } else {
       result.kin = "sent";
-      result.deliveries = outcome[0].deliveries;
+      result.deliveries = outcome.deliveries;
     }
   } catch (error) {
     if (!(error instanceof AppError)) throw error;

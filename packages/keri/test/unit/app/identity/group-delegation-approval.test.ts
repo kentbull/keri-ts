@@ -21,7 +21,7 @@ import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
-import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
+import { exchangesThroughSend, waitsAreSent } from "../../../support/poster-substitution.ts";
 import { approvePending } from "../multisig/approve-pending.ts";
 import { type Scenario, scenario } from "../multisig/proposal-fixture.ts";
 
@@ -142,7 +142,7 @@ Deno.test("a group delegator confirms through the CLI's library calls while a se
         // The first member proposes; the proposal wrapper is what the other member receives.
         const wrappers: Uint8Array[] = [];
         exchangesThroughSend(s.runtime.postman);
-        s.runtime.postman.send = evt => (wrappers.push(evt.msg), { ...evt, kin: "msg" });
+        s.runtime.postman.send = evt => (wrappers.push(evt.msg), { ...evt, kin: "msg", outcomes: null });
         const sent = yield* proposeGroupDelegationApproval(
           {
             hby: s.left,
@@ -163,10 +163,8 @@ Deno.test("a group delegator confirms through the CLI's library calls while a se
         const peer = yield* createAgentRuntime(s.right, new FetchHttpClient(), systemClock, {});
         try {
           exchangesThroughSend(peer.postman);
-          peer.postman.send = evt => ({ ...evt, kin: "msg" });
-          peer.postman.wait = function*(evt) {
-            return { kin: "sent", evt, deliveries: ["test"] };
-          };
+          peer.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
+          waitsAreSent(peer.postman, "test");
           yield* peer.reactor.processBytes(wrappers[0]!, { local: true });
           const wrapperSaid = new TextDecoder().decode(wrappers[0]!).match(/"d":"([^"]+)"/)![1]!;
           const approved = yield* approvePending(s.right, peer, { said: wrapperSaid });

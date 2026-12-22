@@ -22,7 +22,7 @@ import { DELEGATE_MAILBOX_TOPIC, REPLAY_MAILBOX_TOPIC } from "../../core/mailbox
 import type { WorkPacket } from "../../core/packets.ts";
 import { Schemes } from "../../core/schemes.ts";
 import { dgKey } from "../../db/core/keys.ts";
-import { type Poster } from "../delivery/forwarding.ts";
+import { DELIVERY_WAIT_MS, type Poster, type PosterOutcomes } from "../delivery/forwarding.ts";
 import { createExchangeMessage } from "../exchanges/exchange-messaging.ts";
 import type { ExchangeAttachment, Exchanger, ExchangeRouteHandler } from "../exchanges/exchanging.ts";
 import { isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
@@ -844,28 +844,29 @@ export class Anchorer {
       embeds: { evt: message },
     });
     const postman = this.postman;
-    const requesting = postman.sendExchange({
+    const outcomes: PosterOutcomes = new Deck();
+    postman.sendExchange({
       src: communicationHab.pre,
       dest: delpre,
       topic: DELEGATE_MAILBOX_TOPIC,
       sender: communicationHab.pre,
       genus: request.gvrsn ?? request.pvrsn,
       msgs: [msg],
-    }, { notify: true });
+    }, outcomes);
     // Admission alone cannot release the next send or the delegation phase transition.
-    const requested = yield* postman.wait(requesting);
-    if (requested.kin === "failed") {
+    const requested = yield* postman.wait(outcomes, DELIVERY_WAIT_MS);
+    if (requested.kin !== "sent") {
       this.sendFailed(workflowId(serder), requested.error);
       return retainedForDelegator(pre, said, requested.error);
     }
-    const replay = postman.send({
+    postman.send({
       src: communicationHab.pre,
       dest: delpre,
       msg: message,
       topic: DELEGATE_MAILBOX_TOPIC,
-    }, { notify: true });
-    const replayed = yield* postman.wait(replay);
-    if (replayed.kin === "failed") {
+    }, outcomes);
+    const replayed = yield* postman.wait(outcomes, DELIVERY_WAIT_MS);
+    if (replayed.kin !== "sent") {
       this.sendFailed(workflowId(serder), replayed.error);
       return retainedForDelegator(pre, said, replayed.error);
     }
@@ -1071,14 +1072,15 @@ export class Anchorer {
     const approvedEvent = eventReplayMessage(this.hby, kever.serder);
     if (kever.delpre) {
       const postman = this.postman;
-      const evt = postman.send({
+      const outcomes: PosterOutcomes = new Deck();
+      postman.send({
         src: transportHab.pre,
         dest: kever.delpre,
         topic: REPLAY_MAILBOX_TOPIC,
         msg: approvedEvent,
-      }, { notify: true });
-      const outcome = yield* postman.wait(evt);
-      if (outcome.kin === "failed") {
+      }, outcomes);
+      const outcome = yield* postman.wait(outcomes, DELIVERY_WAIT_MS);
+      if (outcome.kin !== "sent") {
         return {
           kind: "unreachable",
           witness: kever.delpre,

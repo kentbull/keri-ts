@@ -177,10 +177,11 @@ function* send(context: Replication, options: RegistryRootOptions): Operation<vo
   } else if (prepared.length) {
     const delivering = yield* spawn(() => runtime.postman.deliverDo());
     try {
-      // One copy per call keeps the per-copy deadline and stops at the first failure, before any output.
+      // One copy per call applies the command's deadline to each and stops at the first failure, before any output.
       for (const copy of prepared) {
         check(context);
-        const [outcome] = yield* deliverRegistryRoots(runtime.postman, member.pre!, [copy]);
+        const remainingMs = Math.max(0, context.deadline - runtime.clock.now());
+        const [outcome] = yield* deliverRegistryRoots(runtime.postman, member.pre!, [copy], remainingMs);
         if (outcome.kin === "failed") throw outcome.error;
       }
     } finally {

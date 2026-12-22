@@ -9,10 +9,10 @@
  * delivery carries the group's key state ahead of the exchange.
  */
 import { Dater, parseBytes, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, run } from "effection";
+import { type Operation, run } from "effection";
 import { assert, assertEquals, assertInstanceOf, assertMatch } from "jsr:@std/assert";
 import { Regery } from "../../../../src/acdc/registraring.ts";
-import { Poster, type PosterEvent, type PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
+import { Poster } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import {
@@ -29,6 +29,7 @@ import { KramRefusedError } from "../../../../src/core/errors.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { encodeDateTimeToDater, makeNowIso8601 } from "../../../../src/time/mod.ts";
+import { waitsAreSent } from "../../../support/poster-substitution.ts";
 import { KRAM, TestClock } from "./issuance-fixtures.ts";
 
 /** The exchange lifetime and drift of `KRAM`, in ms: a message stamped now is fresh, one a quarter hour on is not. */
@@ -56,8 +57,7 @@ interface Group {
  */
 function deliveringPoster(hby: Habery, clock: TestClock): Poster {
   const poster = new Poster(hby, null, null, new FetchHttpClient(), clock, null);
-  poster.wait = (evt: PosterEvent): Operation<PosterOutcome> =>
-    call(() => Promise.resolve({ kin: "sent", evt, deliveries: [] } as PosterOutcome));
+  waitsAreSent(poster);
   return poster;
 }
 
