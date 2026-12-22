@@ -12,10 +12,12 @@ export {
   VerifierCueBaser,
   type VerifierCueBaserOptions,
   type VerifierCueCounts,
+  type VerifierDeadLetter,
+  VerifierDeadLetterRecord,
 } from "./src/cue-store.ts";
 export {
   validatorsFromVerifierConfig,
   type VerifierBusinessValidator,
   type VerifierBusinessValidatorContext,
 } from "./src/policy.ts";
-export type { VerifierWebhookBody } from "./src/webhook.ts";
+export type { VerifierWebhookAction, VerifierWebhookBody, VerifierWebhookFailure } from "./src/webhook.ts";

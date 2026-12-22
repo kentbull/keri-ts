@@ -445,7 +445,9 @@ revocation, and rack prevents repeated revocation delivery. Verifier run sends;
 hook demo is only a sample receiver. VerifierAgent takes a required RuntimeClock:
 local issuance/revocation Daters, webhook headers, expiry and the webhook attempt limit all use it. Credential/TEL timestamps remain source evidence.
 Only a queued row that lacks evidence expires. A refused webhook, and Grant evidence that did not verify yet, are tried
-again for as long as the Grant is held: 1 s doubling to 5 minutes, with the due time in the sidecar's `retries.` table.
+again after 1 s doubling to 5 minutes, with the due time in the sidecar's `retries.` table. Evidence goes on for as long
+as the Grant is held. A webhook refused after a 5 minute wait too moves to the `dead.` table, which is history for
+reports; it names the Grants it covered, so a later Grant for the same credential is delivered anew.
 A credential revoked before its presentation was delivered is reported as revoked and never as issued.
 
 ACDC v2 verifier work uses the exact retained authenticated Grant view, with Grant-keyed

@@ -836,7 +836,7 @@ Standalone command entrypoints choose the minimal protocol composition explicitl
 
 VerifierAgent receives a required RuntimeClock alongside its HttpClient. Local issuance
 and both revocation admission paths persist Daters from that clock, which also gives webhook
-headers, expiry and the 30 second limit of each webhook request. Keep accepted credential/TEL
+headers, retry and dead-letter times, expiry and the 30 second limit of each webhook request. Keep accepted credential/TEL
 timestamps in payloads. A ready attempt still sends before applying post-refusal
 expiry, and elapsed time equal to the configured window remains eligible. Persisted
 records keep wall time across reopen; expiration does not add a terminal tombstone
