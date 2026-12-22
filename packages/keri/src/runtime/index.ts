@@ -528,6 +528,7 @@ export {
   drainWitnessCues,
   processWitnessIngress,
   processWitnessIngressSource,
+  settleWitnessFrame,
   type WitnessDrainOptions,
   type WitnessIngressOptions,
 } from "../app/witness/ingress.ts";

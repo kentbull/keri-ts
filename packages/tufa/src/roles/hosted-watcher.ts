@@ -18,6 +18,7 @@ import {
   runAgentRuntime,
   SeqNoQuerier,
   settleRuntimeIngress,
+  settleWitnessFrame,
   systemClock,
   ValidationError,
 } from "keri-ts/runtime";
@@ -121,7 +122,7 @@ class HostedWatcher {
       for (const frame of frames) {
         const slot = frame.body.ilk === "qry" ? runtime.protocol.replies.reserve(frame.body.said!) : undefined;
         try {
-          const result = yield* runtime.protocol.dispatch(frame, { local: false, escrows: true });
+          const result = yield* settleWitnessFrame(runtime, hab, frame, { local: false });
           if (frame.body.ilk === "qry") {
             if (result.decision?.kind !== "accept") {
               throw new RequestError(403, "Query did not authenticate or resolve");
@@ -216,7 +217,7 @@ class HostedWatcher {
       }
       const state = event.sad!.a as Record<string, unknown>;
       if (state.i !== aid) throw new RequestError(400, "Witness replied about another identifier");
-      const result = yield* this.runtime.protocol.dispatch(frame, { local: false, escrows: true });
+      const result = yield* settleWitnessFrame(this.runtime, this.hab, frame, { local: false });
       const accepted = this.hby.db.knas.get([aid, witness]);
       if (result.decision?.kind !== "accept" || !accepted || accepted.qb64 !== state.d) {
         throw new RequestError(403, "Witness key state did not verify");

@@ -7,6 +7,7 @@ import {
   processCuesOnce,
   type QueryReply,
   rethrowCleanupFailure,
+  settleWitnessFrame,
   UnsupportedTelReplayError,
 } from "keri-ts/runtime";
 import { socketBytes, writeCesrTcpSocket } from "keri-ts/runtime/node";
@@ -230,7 +231,7 @@ function* processWitnessSocket(
                 slot?.close();
               }
             });
-            const { decision } = yield* runtime.protocol.dispatch(frame, { local: true, escrows: true });
+            const { decision } = yield* settleWitnessFrame(runtime, serviceHab, frame, { local: true });
             // SAIDs do not include signatures: this exact dispatch must authorize its output.
             if (
               body.ilk === Ilks.qry

@@ -10,6 +10,7 @@ import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/ide
 import { type AgentRuntime, createAgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { MAX_TIMER_MS, packetOrDue } from "../../../../src/app/runtime/doing.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { settleWitnessFrame } from "../../../../src/app/witness/ingress.ts";
 import { AskSchedule } from "../../../../src/core/ask-schedule.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
@@ -421,3 +422,36 @@ for (const inline of ["processEscrowsOnce", "dispatch"] as const) {
     });
   });
 }
+
+Deno.test("a hosted frame's cues are answered by its habitat before a suspended escrow pass", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* composeRuntime();
+    const source = yield* temporaryHabery();
+    try {
+      const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
+      hby.makeHab("other", undefined, { toad: 0, wits: [] }); // so the cue worker has no signer of its own to choose
+      const controller = source.makeHab("controller", undefined, { toad: 1, wits: [witness.pre] });
+      controller.interact();
+      // The exchange pass suspends, as one with stored work does.
+      runtime.exc.processEscrows = function*() {
+        yield* flush();
+        return null;
+      };
+      yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      for (const sn of [1, 0]) {
+        const { message } = acceptedEventReplayMessage(source, controller.pre, sn);
+        for (const frame of parseBytes(message)) {
+          yield* settleWitnessFrame(runtime, witness, frame, { local: true });
+        }
+      }
+      const receipts = (sn: number) =>
+        hby.db.wigs.get([controller.pre, hby.db.kels.getLast(controller.pre, sn)!]).length;
+      assertEquals([receipts(0), receipts(1)], [1, 1], "the event the escrow pass released is receipted too");
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});

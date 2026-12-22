@@ -1,9 +1,10 @@
 /** Compose witness intake, local receipt production and cue publication within the host-owned lifetime. */
-import { parse } from "cesr-ts";
+import { type CesrFrame, parse } from "cesr-ts";
 import { call, ensure, type Operation } from "npm:effection@^3.6.0";
 import type { AgentCue } from "../../core/cues.ts";
 import { type Deck } from "../../core/deck.ts";
 import { type Hab } from "../identity/habbing.ts";
+import type { ProtocolDispatchResult } from "../protocol/protocol-processing.ts";
 import { rethrowCleanupFailure } from "../runtime/abortable.ts";
 import type { AgentRuntime } from "../runtime/agent-runtime.ts";
 import { promptForEndRole } from "../runtime/cue-runtime.ts";
@@ -102,6 +103,38 @@ export interface WitnessIngressOptions {
 }
 
 /**
+ * Dispatch one frame for a hosted habitat and answer its cues with that habitat, then do the same for what an escrow
+ * pass releases.
+ *
+ * A host uses this instead of `dispatch({ escrows: true })`, which suspends in the escrow pass with the frame's cues
+ * still on the Deck the cue worker reads, so that worker would answer them with a habitat of its own choosing.
+ *
+ * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
+ * @param serviceHab Hosted habitat that signs the replies.
+ * @param frame One complete inbound frame.
+ * @param options Witness intake and local-production policy, as for processWitnessIngressSource.
+ * @returns The dispatch decision for the frame.
+ */
+export function* settleWitnessFrame(
+  runtime: AgentRuntime,
+  serviceHab: Hab,
+  frame: CesrFrame,
+  { local = false, deliver = true }: WitnessIngressOptions = {},
+): Operation<ProtocolDispatchResult> {
+  const answered = deliver ? null : frame.body.said;
+  const drain = () => drainWitnessCues(runtime, serviceHab, runtime.cues, { answered });
+  const result = yield* runtime.protocol.dispatch(frame, { local });
+  // Before anything can suspend: the cue worker reads the same Deck and would take this input's cues.
+  yield* drain();
+  // The full pass publishes what KEL escrows release and then suspends, so those are released and answered first.
+  runtime.protocol.processKelReplyEscrowsOnce();
+  yield* drain();
+  yield* runtime.protocol.processEscrowsOnce();
+  yield* drain();
+  return result;
+}
+
+/**
  * Own one witness input and settle each frame before requesting more input.
  * Each complete frame publishes its prepared replies before requesting more input.
  * Source abort and cleanup belong to this input scope.
@@ -151,14 +184,7 @@ export function* processWitnessIngressSource(
         pending = undefined;
         signal.throwIfAborted();
         if (result.done) break;
-        const frame = result.value;
-        const answered = deliver ? null : frame.body.said;
-        yield* runtime.protocol.dispatch(frame, { local });
-        const drain = () => drainWitnessCues(runtime, serviceHab, runtime.cues, { answered });
-        // Before anything can suspend: the cue worker reads the same Deck and would take this input's cues.
-        yield* drain();
-        yield* runtime.protocol.processEscrowsOnce();
-        yield* drain();
+        yield* settleWitnessFrame(runtime, serviceHab, result.value, { local, deliver });
       }
     } finally {
       controller.abort();
