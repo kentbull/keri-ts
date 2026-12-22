@@ -1,3 +1,5 @@
+import { type Operation, withResolvers } from "npm:effection@^3.6.0";
+
 /**
  * Double-ended queue with KERIpy-like naming.
  *
@@ -11,8 +13,6 @@
  *   the flow-based handoff seam between long-running Effection operations
  * - a worker sleeps in `nonEmpty()` while there is nothing to read
  */
-import { type Operation, withResolvers } from "npm:effection@^3.6.0";
-
 export class Deck<T> implements Iterable<T> {
   #items: T[] = [];
   /** The reader asleep in `nonEmpty()`, if any. */

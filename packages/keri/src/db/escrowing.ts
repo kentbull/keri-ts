@@ -44,6 +44,14 @@ export interface BrokerOptions {
   timeout?: number;
 }
 
+/** Bounds and outputs of one {@link Broker.retryStateNotices} page. */
+export interface BrokerRetryOptions {
+  maxRows?: number;
+  now?: string;
+  /** Collects the SAIDs removed as terminal. */
+  dropped?: Set<string>;
+}
+
 /**
  * Collection of databases for transaction state notices (TSNs) and TSN escrow
  * handling.
@@ -63,14 +71,6 @@ export interface BrokerOptions {
  *   removes only its family index, retaining artifacts other families may use
  * - storage/corruption failures propagate without discarding retryable evidence
  */
-/** Bounds and outputs of one {@link Broker.retryStateNotices} page. */
-export interface BrokerRetryOptions {
-  maxRows?: number;
-  now?: string;
-  /** Collects the SAIDs removed as terminal. */
-  dropped?: Set<string>;
-}
-
 export class Broker {
   readonly db: DBer;
   readonly timeout: number;
