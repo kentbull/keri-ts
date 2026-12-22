@@ -12,7 +12,7 @@
  * A refused webhook, and evidence that did not suffice yet, are tried again after 1 s, doubling to 5 minutes, at a
  * stored time. Each has a window that begins with its first failure, and its last try is at the end of it. A webhook
  * that fails then is kept as a dead letter, and a Grant whose evidence fails then is kept as failed; neither is tried
- * again.
+ * again. An ACDC v2 Grant that is refused for a reason that later evidence cannot change is kept as failed at once.
  *
  * `Notifier` rows are intentionally not consumed here; they remain operator
  * visibility, matching the roadmap contract.
@@ -38,9 +38,9 @@ import {
   type WorkPacket,
 } from "keri-ts/runtime";
 import { type Operation } from "npm:effection@^3.6.0";
-import type { AcdcV2Verifier } from "./acdc-v2.ts";
+import type { AcdcV2Observation, AcdcV2Verifier } from "./acdc-v2.ts";
 import type { VerifierCueBaser, VerifierEvidenceReason, VerifierStep } from "./cue-store.ts";
-import { validateCredential, type VerifierBusinessValidator } from "./policy.ts";
+import { validateCredential, type VerifierBusinessValidator, type VerifierPolicyRefusal } from "./policy.ts";
 import {
   postWebhook,
   type VerifierWebhookAction,
@@ -59,6 +59,11 @@ const RETRY_MAX_MS = 5 * 60 * 1_000;
 const DEFAULT_WEBHOOK_WINDOW_MS = 24 * 60 * 60 * 1_000;
 /** How long after its first failure evidence is taken in, when the options do not say: KERIpy's escrow timeout. */
 const DEFAULT_EVIDENCE_WINDOW_MS = 60 * 60 * 1_000;
+/** Why a revocation webhook of an ACDC v2 Grant could not be tried. */
+const UNCONFIRMED_REVOCATION: VerifierWebhookFailure = {
+  status: null,
+  reason: "The observer does not confirm the revocation now.",
+};
 
 /** One webhook that is ready to be sent, and the ready row it is sent from. */
 interface WebhookDelivery {
@@ -77,10 +82,15 @@ interface WebhookDelivery {
 interface AwaitedEvidence {
   /** SAID of the Grant. */
   grant: string;
-  /** SAID of the credential it presents. */
-  credential: string;
+  /** SAID of the credential it presents; null when an ACDC v2 Grant discloses none. */
+  credential: string | null;
   /** SAID that its workflow rows are kept by: of the credential, or of the Grant for ACDC v2. */
   row: string;
+}
+
+/** One Grant of the older credential format, which always names its credential. */
+interface AwaitedCredential extends AwaitedEvidence {
+  credential: string;
 }
 
 /** A try of one step that just failed, with those that failed before it. */
@@ -101,13 +111,13 @@ export interface VerifierAgentProcessResult {
   presentationsReady: number;
   revocationsReady: number;
   webhooksSent: number;
-  /** Refused tries, the last try of a webhook that is given up included. */
+  /** Failed tries, the last try of a webhook that is given up included. */
   webhooksFailed: number;
   /** Webhooks given up in this pass, each now a dead letter. */
   webhooksDeadLettered: number;
-  /** Grants that ended in this pass because their evidence did not verify within its window. */
+  /** Grants that ended in this pass because they were refused or their evidence did not verify within its window. */
   evidenceFailed: number;
-  /** Business-policy refusals in this pass; accepted protocol evidence remains valid and saved. */
+  /** Grants and credentials refused in this pass; accepted protocol evidence remains valid and saved. */
   rejected: number;
 }
 
@@ -311,7 +321,7 @@ export class VerifierAgent {
    */
   private *takeInEvidence(
     grant: SerderKERI,
-    awaited: AwaitedEvidence,
+    awaited: AwaitedCredential,
     result: VerifierAgentProcessResult,
   ): Operation<void> {
     const isVerified = () => this.reger.saved.get([awaited.credential]) !== null;
@@ -323,7 +333,7 @@ export class VerifierAgent {
   }
 
   /** What a credential waits for in escrow; what it waited for at the last try when the escrows have dropped it. */
-  private missingEvidence({ grant, credential }: AwaitedEvidence): VerifierEvidenceReason {
+  private missingEvidence({ grant, credential }: AwaitedCredential): VerifierEvidenceReason {
     if (this.reger.mre.get([credential]) !== null) return "missingRegistry";
     if (this.reger.mse.get([credential]) !== null) return "missingSchema";
     if (this.reger.mce.get([credential]) !== null) return "missingChain";
@@ -339,11 +349,18 @@ export class VerifierAgent {
     result: VerifierAgentProcessResult,
   ): void {
     const failed = this.failedTry("evidence", awaited.grant, reason);
-    if (!this.isWindowOver(failed)) {
-      this.postpone(failed);
-      return;
-    }
-    const { grant, credential, row } = awaited, { failures, firstFailedAt, failedAt } = failed;
+    if (this.isWindowOver(failed)) this.endGrant(awaited, reason, result);
+    else this.postpone(failed);
+  }
+
+  /** End the work on a Grant now, and keep why, in one transaction. */
+  private endGrant(
+    awaited: AwaitedEvidence,
+    reason: VerifierEvidenceReason,
+    result: VerifierAgentProcessResult,
+  ): void {
+    const { grant, credential, row } = awaited;
+    const { failures, firstFailedAt, failedAt } = this.failedTry("evidence", grant, reason);
     this.cdb.transaction(() => {
       this.cdb.failedEvidence.pin([grant], {
         grant,
@@ -359,7 +376,7 @@ export class VerifierAgent {
     result.evidenceFailed += 1;
   }
 
-  /** Whether the evidence of a Grant did not verify within its window, which ends the work on that Grant. */
+  /** Whether a Grant was refused or its evidence did not verify within its window, which ends the work on it. */
   private hasEvidenceFailed(grantSaid: string): boolean {
     return this.cdb.failedEvidence.get([grantSaid]) !== null;
   }
@@ -383,53 +400,92 @@ export class VerifierAgent {
         result.grantsQueued++;
       }
       const verification = yield* this.acdcV2.verifyCurrent(said), creder = verification.credential;
-      if (verification.kind === "missing") {
-        // After the presentation was delivered, a missing observation only means that no revocation is known.
-        const isAwaited = this.cdb.ack.get([said]) === null;
-        if (isAwaited) {
-          const credential = requireString(creder?.said ?? null, "credential SAID");
-          this.evidenceLacked({ grant: said, credential, row: said }, "missingObservation", result);
-        }
+      const { kind, observations } = verification,
+        awaited = { grant: said, credential: creder?.said ?? null, row: said };
+      if (this.cdb.ack.get([said])) {
+        // The presentation was delivered. Whatever else its evidence says now, only a revocation is still reported.
+        if (kind === "revoked" && creder) yield* this.reportAcdcV2("rev", grant, creder, observations, result);
+        else this.revocationUnconfirmed(grant, observations, result);
+        continue;
+      }
+      if (kind === "missing") {
+        this.evidenceLacked(awaited, "missingObservation", result);
+        continue;
+      }
+      if (kind !== "issued" || !creder) {
+        result.rejected++;
+        this.endGrant(awaited, kind === "revoked" ? "revoked" : verification.refusal ?? "noCredential", result);
+        continue;
+      }
+      const refusal = this.policyRefusal(creder);
+      if (refusal) {
+        result.rejected++;
+        // A validator reads the live stores, so evidence that arrives later may satisfy it.
+        if (refusal.kind === "policyRefused") this.evidenceLacked(awaited, refusal.kind, result);
+        else this.endGrant(awaited, refusal.kind, result);
         continue;
       }
       this.forgetRetry("evidence", said);
-      if (verification.kind === "refused" || !creder) {
-        this.dropPresentation(said);
-        result.rejected++;
-        continue;
-      }
-      const action = verification.kind === "revoked" ? "rev" : "iss";
-      if (action === "rev" && !this.cdb.ack.get([said])) {
-        this.dropPresentation(said);
-        result.rejected++;
-        continue;
-      }
-      if (action === "iss" && this.cdb.ack.get([said])) continue;
-      if (
-        action === "iss"
-        && validateCredential(creder, this.validators, { hby: this.hby, reger: this.reger }, this.requireKnownSchemas)
-      ) {
-        this.cdb.iss.rem([said]);
-        result.rejected++;
-        continue;
-      }
-      const ready = this.readyWebhooks(action);
-      const waiting = [...ready.getTopItemIter([said, ""])][0];
-      const dater = this.cdb.iss.get([said])
-        ?? (waiting ? new Dater({ qb64: waiting[0][1] }) : nowDater(this.clock.now()));
-      ready.pin([said, dater.qb64], creder);
-      this.cdb.snd.pin([said], new Prefixer({ qb64: creder.issuer! }));
-      this.cdb.iss.rem([said]);
-      if (action === "iss") result.presentationsReady++;
-      else result.revocationsReady++;
-      const payload = webhookBody(creder, action, null);
-      payload.data.grant = said;
-      payload.data.presenter = grant.pre;
-      payload.data.verifier = this.acdcV2.hab.pre;
-      payload.data.observations = verification.observations;
-      if (!this.isDue(action, said)) continue;
-      yield* this.post({ action, said, admittedAt: dater.qb64, creder, grants: [said], payload }, result);
+      yield* this.reportAcdcV2("iss", grant, creder, observations, result);
     }
+  }
+
+  /** Make the webhook of an ACDC v2 Grant ready from a current observation, and send it when it is due. */
+  private *reportAcdcV2(
+    action: VerifierWebhookAction,
+    grant: SerderKERI,
+    creder: SerderACDC,
+    observations: AcdcV2Observation[],
+    result: VerifierAgentProcessResult,
+  ): Operation<void> {
+    const said = requireString(grant.said, "Grant SAID"), ready = this.readyWebhooks(action);
+    const waiting = [...ready.getTopItemIter([said, ""])][0];
+    const dater = this.cdb.iss.get([said])
+      ?? (waiting ? new Dater({ qb64: waiting[0][1] }) : nowDater(this.clock.now()));
+    ready.pin([said, dater.qb64], creder);
+    this.cdb.snd.pin([said], new Prefixer({ qb64: creder.issuer! }));
+    this.cdb.iss.rem([said]);
+    if (action === "iss") result.presentationsReady++;
+    else result.revocationsReady++;
+    if (!this.isDue(action, said)) return;
+    yield* this.post(this.acdcV2Delivery(action, grant, dater.qb64, creder, observations), result);
+  }
+
+  /**
+   * Count a failed try of a revocation webhook that is due while the observer does not confirm the revocation. The
+   * revocation was authenticated before, so what is owed is the delivery, and it ends with the webhook's own window.
+   */
+  private revocationUnconfirmed(
+    grant: SerderKERI,
+    observations: AcdcV2Observation[],
+    result: VerifierAgentProcessResult,
+  ): void {
+    const said = requireString(grant.said, "Grant SAID"), waiting = [...this.cdb.revk.getTopItemIter([said, ""])][0];
+    if (!waiting || !this.isDue("rev", said)) return;
+    const [[, admittedAt], creder] = waiting;
+    const delivery = this.acdcV2Delivery("rev", grant, admittedAt, creder, observations);
+    this.deliveryFailed(delivery, UNCONFIRMED_REVOCATION, result);
+  }
+
+  /** The webhook of one ACDC v2 Grant, which names the Grant, its presenter and what was observed. */
+  private acdcV2Delivery(
+    action: VerifierWebhookAction,
+    grant: SerderKERI,
+    admittedAt: string,
+    creder: SerderACDC,
+    observations: AcdcV2Observation[],
+  ): WebhookDelivery {
+    const said = requireString(grant.said, "Grant SAID"), payload = webhookBody(creder, action, null);
+    payload.data.grant = said;
+    payload.data.presenter = grant.pre;
+    payload.data.verifier = this.acdcV2!.hab.pre;
+    payload.data.observations = observations;
+    return { action, said, admittedAt, creder, grants: [said], payload };
+  }
+
+  /** Why the operator's policy refuses a credential; null when it does not. */
+  private policyRefusal(creder: SerderACDC): VerifierPolicyRefusal | null {
+    return validateCredential(creder, this.validators, { hby: this.hby, reger: this.reger }, this.requireKnownSchemas);
   }
 
   /**
@@ -489,13 +545,7 @@ export class VerifierAgent {
         this.cdb.iss.rem([said]);
         continue;
       }
-      const rejection = validateCredential(
-        creder,
-        this.validators,
-        { hby: this.hby, reger: this.reger },
-        this.requireKnownSchemas,
-      );
-      if (rejection) {
+      if (this.policyRefusal(creder)) {
         this.cdb.iss.rem([said]);
         rejected += 1;
         continue;
@@ -633,10 +683,19 @@ export class VerifierAgent {
       result.webhooksSent += 1;
       return;
     }
+    this.deliveryFailed(delivery, { status: outcome.status, reason: outcome.reason }, result);
+  }
+
+  /** Store that a try of a webhook failed: it is tried again, or it ends as a dead letter. */
+  private deliveryFailed(
+    delivery: WebhookDelivery,
+    failure: VerifierWebhookFailure,
+    result: VerifierAgentProcessResult,
+  ): void {
     result.webhooksFailed += 1;
-    const failed = this.failedTry(action, said, outcome.reason);
+    const failed = this.failedTry(delivery.action, delivery.said, failure.reason);
     if (this.isWindowOver(failed)) {
-      this.giveUp(delivery, failed, { status: outcome.status, reason: outcome.reason });
+      this.giveUp(delivery, failed, failure);
       result.webhooksDeadLettered += 1;
     } else this.postpone(failed);
   }

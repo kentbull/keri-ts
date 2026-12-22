@@ -77,7 +77,9 @@ responsibilities into one vague "VC" layer.
   protocol serialization. Duplicate revocations produce no second webhook.
 - A webhook that still fails 24 hours after its first failure is given up and kept as a dead letter
   ([rule](../runtime/WAITING_WORK_POLICY.md#the-end-of-a-verifier-webhook)). A Grant whose evidence did not verify
-  within an hour is kept as failed ([rule](../runtime/WAITING_WORK_POLICY.md#the-end-of-a-grants-evidence)).
+  within an hour is kept as failed ([rule](../runtime/WAITING_WORK_POLICY.md#the-end-of-a-grants-evidence)), and an
+  ACDC v2 Grant that is refused for good at once
+  ([rule](../runtime/WAITING_WORK_POLICY.md#a-refused-acdc-v2-grant)).
 
 ## Legacy TEL backing boundary
 

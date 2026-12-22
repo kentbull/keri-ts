@@ -128,16 +128,16 @@ send again. Each retry has a stored due time, so waiting costs almost nothing.
 
 Waits for a result, and work outside the runtime's own workers:
 
-| Work                                                            | Waits to receive                                                                                                           | Deadline                                                                                                                                              | At the deadline                                         |
-| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| Wait on stored state (`waitFor...`, `resolveOobi`, query waits) | the facts its [rule](../../adr/adr-0013-simple-component-flows.md#a-wait-on-stored-state-goes-to-the-result-watcher) names | required from the caller; null only where the caller races it with its own limit                                                                      | `timed-out`; the work goes on                           |
-| Bootstrap of a Habery's configured URLs                         | the end of each OOBI job and authentication                                                                                | the caller's `timeoutMs`                                                                                                                              | `timeout` with the URLs that are left                   |
-| Catch-up of a hosted watcher with an ahead KEL                  | the key state at that sequence number                                                                                      | 10 s (`AHEAD_KEL_TIMEOUT_MS`)                                                                                                                         | the observation is stored with the error                |
-| Introduction before a DID document is resolved                  | the end of each OOBI                                                                                                       | 30 s for all of them                                                                                                                                  | the request is answered `notFound`                      |
-| Mailbox stream on the server                                    | mail for one of its topics                                                                                                 | 60 s without mail (`MAILBOX_STREAM_IDLE_MS`)                                                                                                          | stream closed; the client polls again                   |
-| Verifier webhook                                                | a 2xx answer                                                                                                               | 24 hours after its first failure (`webhookWindowMs`, [below](#the-end-of-a-verifier-webhook)); at once when the Grant it reports is not held any more | dead letter: stored as failed and never retried         |
-| Evidence of a Grant a verifier holds                            | the credential to be verified, or a current observation for ACDC v2                                                        | 1 hour after the first failed take-in (`evidenceWindowMs`, [below](#the-end-of-a-grants-evidence))                                                    | the Grant is stored as failed and never looked at again |
-| Boot-service teardown of a closed session                       | each backend's answer to the delete                                                                                        | **no deadline**                                                                                                                                       | none; retried 5 s doubling to 300 s                     |
+| Work                                                            | Waits to receive                                                                                                           | Deadline                                                                                                                                                                          | At the deadline                                         |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| Wait on stored state (`waitFor...`, `resolveOobi`, query waits) | the facts its [rule](../../adr/adr-0013-simple-component-flows.md#a-wait-on-stored-state-goes-to-the-result-watcher) names | required from the caller; null only where the caller races it with its own limit                                                                                                  | `timed-out`; the work goes on                           |
+| Bootstrap of a Habery's configured URLs                         | the end of each OOBI job and authentication                                                                                | the caller's `timeoutMs`                                                                                                                                                          | `timeout` with the URLs that are left                   |
+| Catch-up of a hosted watcher with an ahead KEL                  | the key state at that sequence number                                                                                      | 10 s (`AHEAD_KEL_TIMEOUT_MS`)                                                                                                                                                     | the observation is stored with the error                |
+| Introduction before a DID document is resolved                  | the end of each OOBI                                                                                                       | 30 s for all of them                                                                                                                                                              | the request is answered `notFound`                      |
+| Mailbox stream on the server                                    | mail for one of its topics                                                                                                 | 60 s without mail (`MAILBOX_STREAM_IDLE_MS`)                                                                                                                                      | stream closed; the client polls again                   |
+| Verifier webhook                                                | a 2xx answer                                                                                                               | 24 hours after its first failure (`webhookWindowMs`, [below](#the-end-of-a-verifier-webhook)); at once when the Grant it reports is not held any more                             | dead letter: stored as failed and never retried         |
+| Evidence of a Grant a verifier holds                            | the credential to be verified, or a current observation for ACDC v2                                                        | 1 hour after the first failed take-in (`evidenceWindowMs`, [below](#the-end-of-a-grants-evidence)); at once when an ACDC v2 Grant is [refused](#a-refused-acdc-v2-grant) for good | the Grant is stored as failed and never looked at again |
+| Boot-service teardown of a closed session                       | each backend's answer to the delete                                                                                        | **no deadline**                                                                                                                                                                   | none; retried 5 s doubling to 300 s                     |
 
 ### The end of a verifier webhook
 
@@ -152,6 +152,10 @@ Waits for a result, and work outside the runtime's own workers:
   row holds the action, the credential, the Grants it reported, the body that was sent, the number of failures, the
   first and the last time, and the last failure. It survives a restart, and nothing retries, rewrites or removes it.
 - It wakes nothing. An ACDC v2 Grant with a dead letter is not observed any more either.
+- A revocation webhook of an ACDC v2 Grant is sent only while the observer confirms the revocation. When a try is due
+  and the observer is silent or shows something else, that try counts as failed, with that reason and no HTTP status.
+  The revocation was authenticated before, so what is owed is the delivery: it ends with this window and not with the
+  one for evidence, and it is delivered when the observer comes back in time.
 - A new Grant for the same credential is a new presentation: it is delivered with tries of its own, for the
   presentation and the revocation alike. The old dead letter stays as history, also when that delivery succeeds.
 - `VerifierCueBaser.deadLetters()` reads them for reports, and `tufa verifier run --once` prints them as
@@ -165,8 +169,11 @@ Waits for a result, and work outside the runtime's own workers:
   the same 3600 s (`vdr/verifying.py:55-58`, judged at `:732`).
 - `VerifierAgentOptions.evidenceWindowMs` and `tufa verifier run --evidence-window-ms` set another window.
 - An ACDC v2 Grant waits for a current observation of its registries by the same rule. It is also asked for at the
-  observer's own interval. A Grant whose presentation was delivered is observed for a revocation, which has no end.
-- When the last try fails, one transaction stores the failure and removes the pending work. The row holds the Grant, the
+  observer's own interval. A Grant whose presentation was delivered is observed for a revocation, which has no end. It
+  is not ended when its chain is refused later, because its revocation would then go unreported.
+- An ACDC v2 Grant that is refused does not wait when nothing that arrives later can change the verdict: see
+  [the table](#a-refused-acdc-v2-grant).
+- When the last try fails, or the Grant is refused for good, one transaction stores the failure and removes the pending work. The row holds the Grant, the
   credential, what was missing, the number of failures, and the first and the last time. It survives a restart, and
   nothing retries, rewrites or removes it.
 - It wakes nothing. Evidence that arrives later does not bring the Grant back, and a revocation of its credential is not
@@ -175,6 +182,20 @@ Waits for a result, and work outside the runtime's own workers:
   `failedEvidence`.
 - They have a table apart from the dead letters: what failed is a Grant and not a delivery, so they have no action,
   body or HTTP answer.
+
+### A refused ACDC v2 Grant
+
+This holds until the presentation was delivered. The reason is the one stored with the failure.
+
+| Refusal                                                                                                        | Reason               | End                 | Why                                                                                 |
+| -------------------------------------------------------------------------------------------------------------- | -------------------- | ------------------- | ----------------------------------------------------------------------------------- |
+| The Grant discloses no credential                                                                              | `noCredential`       | at once             | the Grant is signed as it is                                                        |
+| The credentials form no well-shaped graph, or one breaks its own schema                                        | `invalidDisclosure`  | at once             | the disclosed bytes and the schema are fixed by their SAIDs                         |
+| A proof, a registry state or an edge does not hold, for example because a credential it depends on was revoked | `chainRefused`       | at once             | it contradicts accepted events, and a revocation is final                           |
+| The credential was revoked before the presentation was delivered                                               | `revoked`            | at once             | a revocation is final                                                               |
+| The credential names no schema, or one without a validator while `requireKnownSchemas` is set                  | `unknownSchema`      | at once             | only another configuration changes it                                               |
+| The validator of its schema refuses it                                                                         | `policyRefused`      | the evidence window | a validator reads the live stores, so evidence that arrives later may satisfy it    |
+| The registry of a credential it depends on shows only its inception                                            | `missingObservation` | the evidence window | the update that issues the credential may still arrive, so it is not refused at all |
 
 ## Open questions
 

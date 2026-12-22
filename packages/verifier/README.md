@@ -28,6 +28,12 @@ ends as failed: `cdb.evidenceFailures()` lists the Grant, its credential, what w
 and when, and `tufa verifier run --once` prints that list as `failedEvidence`. Evidence
 that arrives later does not bring it back; a new Grant for the credential starts anew.
 
+An ACDC v2 Grant that is refused ends as failed at once when nothing that arrives later can change that. The reason
+names the refusal: `noCredential`, `invalidDisclosure`, `chainRefused`, `revoked` or `unknownSchema`. A credential that
+a schema's validator refuses is checked again until the evidence window ends (`policyRefused`), because a validator may
+read evidence that arrives later. After the presentation was delivered, only a revocation is still looked for, without
+an end.
+
 | Option of `VerifierAgent` | Flag of `tufa verifier run` | Default             |
 | ------------------------- | --------------------------- | ------------------- |
 | `webhookWindowMs`         | `--webhook-window-ms`       | 86400000 (24 hours) |
@@ -70,8 +76,9 @@ the same credential distinct. Every attempted ACDC v2 delivery rechecks current
 policy: a previously ready webhook cannot bypass a later opaque head. Historical
 accepted views and delivered markers remain history after revocation. ACDC v2
 payloads identify the Grant, presenter, verifier and configured observations.
-Transport failures retain ordinary pending webhook work until its last try; genuine cleanup/storage
-failures remain visible. No exactly-once delivery is claimed.
+Transport failures retain ordinary pending webhook work until its last try. A due revocation webhook that the
+observer does not confirm counts as a failed try, so it too ends as a dead letter with `webhookWindowMs`.
+Genuine cleanup/storage failures remain visible. No exactly-once delivery is claimed.
 
 `tufa verifier run --acdc-v2 --alias NAME --config verifier.json --hook URL`
 composes this owner with `runtime.http`. Observation selection and freshness are
