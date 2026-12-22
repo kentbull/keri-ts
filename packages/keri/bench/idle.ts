@@ -9,8 +9,8 @@
  *   `query` (the default) a query whose signer is absent, `cue` a reply cue whose signer is not held, `delegation` a
  *   delegated inception its delegator never anchors, `tel` a registry event whose issuer key state is unknown.
  *
- * Timer wakes are those of the runtimes' `RuntimeClock`. Passes are those of the queue and store workers, the TEL
- * publisher excluded; signal expiry is included.
+ * Timer wakes are those of the runtimes' `RuntimeClock`. Passes are those of every background worker except the
+ * TEL publisher and the KRAM pruner.
  */
 import { Diger, MtrDex, NumberPrimitive, type Siger, Signer, Vrsn_2_0 } from "cesr-ts";
 import { ensure, main, type Operation, sleep, spawn } from "effection";
@@ -103,7 +103,7 @@ function countCalls(target: object, name: string, count: () => void): void {
   };
 }
 
-/** Count the passes of the runtime's queue and store workers. */
+/** Count the passes of the runtime's workers. */
 function countPasses(runtime: AgentRuntime, count: () => void): void {
   countCalls(runtime.postman, "process", count);
   countCalls(runtime.querying, "deliveryPass", count);
@@ -112,6 +112,10 @@ function countPasses(runtime: AgentRuntime, count: () => void): void {
   countCalls(runtime.authenticator, "processOnce", count);
   countCalls(runtime.delegating, "processAllOnce", count);
   countCalls(runtime.counselor, "processOnce", count);
+  countCalls(runtime.kelPublisher, "processOnce", count);
+  countCalls(runtime.mailboxPoller, "namedSubjects", count);
+  // The owners' pass begins with the issuance owner's.
+  if (runtime.operations) countCalls(runtime.operations.issuance, "processOnce", count);
   if (runtime.signaler) countCalls(runtime.signaler, "processOnce", count);
   // A cue pass is a free function; it reads the cue Deck's length once.
   const cues = runtime.cues;
