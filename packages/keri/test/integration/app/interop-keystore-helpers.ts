@@ -2,7 +2,7 @@ import { action, type Operation } from "effection";
 import { t } from "../../../../cesr/mod.ts";
 import { type Habery } from "../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
-import { resolveKeripyRuntime, tufaCommand } from "./interop-test-helpers.ts";
+import { linkLibsodiumIntoHome, resolveKeripyRuntime, tufaCommand } from "./interop-test-helpers.ts";
 
 /** Exit status and decoded diagnostics from one CLI invocation. */
 interface CmdResult {
@@ -198,6 +198,7 @@ async function detectDenoDir(): Promise<string | undefined> {
  */
 export async function createScenarioContext(): Promise<ScenarioContext> {
   const home = await Deno.makeTempDir({ prefix: "tufa-keystore-interop-home-" });
+  await linkLibsodiumIntoHome(home);
   const denoDir = await detectDenoDir();
   const env = {
     ...Deno.env.toObject(),
