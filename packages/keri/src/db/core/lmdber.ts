@@ -552,9 +552,11 @@ export class LMDBer extends BaseDBer {
     const env = this.requireEnv();
 
     try {
-      this.writing(env).transactionSync(() => {
-        env.putSync(b("__version__"), b(val));
-      });
+      this.write(() =>
+        env.transactionSync(() => {
+          env.putSync(b("__version__"), b(val));
+        })
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new DatabaseOperationError(
@@ -597,7 +599,7 @@ export class LMDBer extends BaseDBer {
   transaction<T>(fn: () => T): T {
     // Opening a write transaction takes the environment's writer lock whether or not `fn` writes, so callers
     // read first and open one only when there is something to write.
-    return this.writing(this.requireEnv()).transactionSync(fn);
+    return this.write(() => this.requireEnv().transactionSync(fn));
   }
 
   /**
@@ -619,12 +621,16 @@ export class LMDBer extends BaseDBer {
   private commits = 0;
 
   /**
-   * Count one write transaction through this handle and return the environment to write through. A write
-   * inside an open writer borrows it and opens nothing, so only the outermost one counts.
+   * Run `act`, which writes through the environment. An outermost write is one transaction: it is counted
+   * before it runs and beats `pulse` once it has committed. A write inside an open writer borrows it, so it
+   * neither counts nor beats.
    */
-  private writing(env: ReturnType<LMDBer["requireEnv"]>): ReturnType<LMDBer["requireEnv"]> {
-    if (!this.inWriteTransaction) this.commits++;
-    return env;
+  private write<T>(act: () => T): T {
+    if (this.inWriteTransaction) return act();
+    this.commits++;
+    const result = act();
+    this.pulse.beat();
+    return result;
   }
 
   /** Counts the write transactions this handle opened without reading the store; other processes' commits are not seen. */
@@ -706,13 +712,15 @@ export class LMDBer extends BaseDBer {
 
   protected putRow(table: Table, key: Uint8Array, val: Uint8Array): void {
     assertRowFits(table, key, val);
-    this.writing(this.requireEnv());
-    lmdbTable(table).putSync(key, val);
+    this.requireEnv();
+    this.write(() => lmdbTable(table).putSync(key, val));
   }
 
   protected removeRow(table: Table, key: Uint8Array, val?: Uint8Array): boolean {
-    this.writing(this.requireEnv());
-    return val === undefined ? lmdbTable(table).removeSync(key) : lmdbTable(table).removeSync(key, val);
+    this.requireEnv();
+    return this.write(() =>
+      val === undefined ? lmdbTable(table).removeSync(key) : lmdbTable(table).removeSync(key, val)
+    );
   }
 
   /*
@@ -740,15 +748,17 @@ export class LMDBer extends BaseDBer {
     try {
       // An existing row ends the call without a write transaction; the writer re-checks before it inserts.
       if (!this.inWriteTransaction && !isAbsentKey(key) && db.get(key) != null) return false;
-      const result = this.writing(env).transactionSync(() => {
-        const existing = db.get(key);
-        if (existing !== null && existing !== undefined) {
-          return false;
-        }
-        assertRowFits(db, key, val);
-        db.put(key, val);
-        return true;
-      });
+      const result = this.write(() =>
+        env.transactionSync(() => {
+          const existing = db.get(key);
+          if (existing !== null && existing !== undefined) {
+            return false;
+          }
+          assertRowFits(db, key, val);
+          db.put(key, val);
+          return true;
+        })
+      );
       return result;
     } catch (error) {
       throw this.formatDbKeyError(error);
@@ -770,10 +780,12 @@ export class LMDBer extends BaseDBer {
     const env = this.requireEnv();
 
     try {
-      this.writing(env).transactionSync(() => {
-        assertRowFits(db, key, val);
-        db.put(key, val);
-      });
+      this.write(() =>
+        env.transactionSync(() => {
+          assertRowFits(db, key, val);
+          db.put(key, val);
+        })
+      );
       return true;
     } catch (error) {
       throw this.formatDbKeyError(error);
@@ -832,21 +844,23 @@ export class LMDBer extends BaseDBer {
     try {
       // A row that is not there ends the call without a write transaction; the writer re-checks before it removes.
       if (!this.inWriteTransaction && this.isAbsentRow(db, key, val)) return false;
-      const result = this.writing(env).transactionSync(() => {
-        if (val !== undefined) {
-          // An empty key must still fail, but an over-long one can only be absent.
-          if (key.length > MAX_KEY_BYTES) return false;
-          // An empty duplicate can never be stored, so it is always absent.
-          if (val.length === 0 && (db as { dupSort?: boolean }).dupSort) return false;
-          return db.removeSync(key, val);
-        }
+      const result = this.write(() =>
+        env.transactionSync(() => {
+          if (val !== undefined) {
+            // An empty key must still fail, but an over-long one can only be absent.
+            if (key.length > MAX_KEY_BYTES) return false;
+            // An empty duplicate can never be stored, so it is always absent.
+            if (val.length === 0 && (db as { dupSort?: boolean }).dupSort) return false;
+            return db.removeSync(key, val);
+          }
 
-        const exists = db.get(key) !== null && db.get(key) !== undefined;
-        if (exists) {
-          db.removeSync(key);
-        }
-        return exists;
-      });
+          const exists = db.get(key) !== null && db.get(key) !== undefined;
+          if (exists) {
+            db.removeSync(key);
+          }
+          return exists;
+        })
+      );
       return result;
     } catch (error) {
       throw this.formatDbKeyError(error);
@@ -955,11 +969,13 @@ export class LMDBer extends BaseDBer {
         return false;
       }
 
-      this.writing(env).transactionSync(() => {
-        for (const key of keys) {
-          db.remove(key);
-        }
-      });
+      this.write(() =>
+        env.transactionSync(() => {
+          for (const key of keys) {
+            db.remove(key);
+          }
+        })
+      );
 
       return true;
     } catch (error) {
@@ -1039,18 +1055,20 @@ export class LMDBer extends BaseDBer {
     const items = [...vals];
     // Values that are all stored already end the call without a write transaction.
     if (!this.inWriteTransaction && items.every((val) => existing.has(bytesHex(val)))) return items.length === 0;
-    this.writing(env).transactionSync(() => {
-      for (const val of items) {
-        const vh = bytesHex(val);
-        if (existing.has(vh)) {
-          result = false;
-          continue;
+    this.write(() =>
+      env.transactionSync(() => {
+        for (const val of items) {
+          const vh = bytesHex(val);
+          if (existing.has(vh)) {
+            result = false;
+            continue;
+          }
+          assertRowFits(db, key, val);
+          db.putSync(key, val);
+          existing.add(vh);
         }
-        assertRowFits(db, key, val);
-        db.putSync(key, val);
-        existing.add(vh);
-      }
-    });
+      })
+    );
     return result;
   }
 

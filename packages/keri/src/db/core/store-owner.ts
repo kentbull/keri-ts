@@ -8,6 +8,7 @@
 
 import type { Operation } from "npm:effection@^3.6.0";
 import { DatabaseNotOpenError, DatabaseOperationError } from "../../core/errors.ts";
+import type { Pulse } from "../../core/pulse.ts";
 import type { DBer, StoreIdentity } from "./dber.ts";
 import type { LMDBer } from "./lmdber.ts";
 
@@ -111,6 +112,11 @@ export abstract class StoreOwner {
   /** Writes made through this handle, counted without a store read (see `Dber.writeActivity`). */
   get writeActivity(): number {
     return this.store.writeActivity;
+  }
+
+  /** Beats after each outermost commit made through this handle (see `BaseDBer.pulse`). */
+  get pulse(): Pulse {
+    return this.store.pulse;
   }
 
   transaction<T>(fn: () => T): T {

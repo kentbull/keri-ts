@@ -9,6 +9,7 @@
 import { b, bytesEqual, bytesHex, t } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
 import type { Logger } from "../../core/logger.ts";
+import { Pulse } from "../../core/pulse.ts";
 import { onKey, splitOnKey, suffix, unsuffix } from "./keys.ts";
 
 declare const tableBrand: unique symbol;
@@ -177,6 +178,12 @@ export abstract class BaseDBer {
    * an idle owner opens none; an in-memory backend counts commits that wrote rows.
    */
   abstract get writeActivity(): number;
+  /**
+   * Beats after each outermost commit this handle made, never for one that threw or rolled back and never for
+   * a nested transaction. Like {@link writeActivity} it does not see another process's commits, and LMDB beats
+   * for a write transaction that wrote nothing while an in-memory backend does not.
+   */
+  readonly pulse: Pulse = new Pulse();
   /** Complete when every earlier commit is durable, or fail with the recorded persistence failure. */
   abstract flushed(): Operation<void>;
   /** Discard any retained read view so later reads observe the latest commit. */

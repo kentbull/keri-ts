@@ -1,3 +1,5 @@
+import { Pulse } from "./pulse.ts";
+
 /**
  * Double-ended queue with KERIpy-like naming.
  *
@@ -9,9 +11,13 @@
  * - `pull()` removes from the head, matching KERIpy cue processing loops
  * - the class intentionally stays small and synchronous because it is used as
  *   the flow-based handoff seam between long-running Effection operations
+ * - `pulse` beats on every operation that adds items, so a consumer can sleep
+ *   until there is work; removals do not beat
  */
 export class Deck<T> implements Iterable<T> {
   #items: T[] = [];
+  /** Beats after items are added. */
+  readonly pulse: Pulse = new Pulse();
   /** Create a queue with optional initial contents. */
   constructor(initial?: Iterable<T>) {
     if (initial) this.extend(initial);
@@ -30,6 +36,7 @@ export class Deck<T> implements Iterable<T> {
   /** Append one item to the tail. */
   append(item: T): number {
     this.#items.push(item);
+    this.pulse.beat();
     return this.#items.length;
   }
 
@@ -41,6 +48,7 @@ export class Deck<T> implements Iterable<T> {
   /** Prepend one item to the head. */
   prepend(item: T): number {
     this.#items.unshift(item);
+    this.pulse.beat();
     return this.#items.length;
   }
 
@@ -62,6 +70,7 @@ export class Deck<T> implements Iterable<T> {
     }
     // Collect first so a failing iterator leaves the queue intact.
     for (const item of pending) this.#items.push(item);
+    if (pending.length > 0) this.pulse.beat();
     return this.#items.length;
   }
 

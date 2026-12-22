@@ -711,6 +711,7 @@ export {
 export { incept, interact, query, reply, rotate } from "../core/protocol-eventing.ts";
 export { messageAttachmentGroups, messagize } from "../core/protocol-serialization.ts";
 export { incept as inceptRegistry, issue, revoke } from "../core/protocol-vdr-eventing.ts";
+export { type Cancel, Pulse, type Resume } from "../core/pulse.ts";
 export {
   type BlindedImageTuple,
   type BlindedStateQuadrupleTuple,
@@ -1114,6 +1115,7 @@ export {
 
 // Fixed-tock doers.
 export { type DoerPacing, type DoerPass, doEvery } from "../app/runtime/doing.ts";
+export { mark, type Marks, untilChanged } from "../app/runtime/waking.ts";
 
 // Operations owners composed by the runtime.
 export {

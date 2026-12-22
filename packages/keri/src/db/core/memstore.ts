@@ -283,6 +283,7 @@ export class MemStore extends BaseDBer {
         if (changes.length > 0) {
           this.#writeVersion += 1;
           this.committed(changes);
+          this.pulse.beat();
         }
         this.#undo.length = 0;
       }

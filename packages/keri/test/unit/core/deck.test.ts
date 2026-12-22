@@ -29,3 +29,21 @@ Deno.test("Deck extend leaves the queue intact when its producer fails", () => {
   deck.extend([2, 3]);
   assertEquals(deck.toArray(), [1, 2, 3]);
 });
+
+Deno.test("Deck pulse beats when items are added and not when they are removed", () => {
+  const deck = new Deck<number>();
+  const beats = (act: () => unknown) => {
+    const before = deck.pulse.count;
+    act();
+    return deck.pulse.count - before;
+  };
+
+  assertEquals(beats(() => deck.append(1)), 1);
+  assertEquals(beats(() => deck.push(2)), 1);
+  assertEquals(beats(() => deck.prepend(0)), 1);
+  assertEquals(beats(() => deck.extend([3, 4])), 1);
+  assertEquals(beats(() => deck.extend([])), 0);
+  assertEquals(beats(() => deck.pull()), 0);
+  assertEquals(beats(() => deck.pop()), 0);
+  assertEquals(beats(() => deck.clear()), 0);
+});

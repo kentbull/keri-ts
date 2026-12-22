@@ -21,6 +21,7 @@ import {
 } from "cesr-ts";
 import { b, ParserError } from "cesr-ts";
 import { ValidationError } from "../../core/errors.ts";
+import { Pulse } from "../../core/pulse.ts";
 import { Keeper, type PrePrm, type PrePrmShape, type PreSit, type PreSitShape, PubLot } from "../../db/keeping.ts";
 
 /**
@@ -494,7 +495,9 @@ export class Manager {
    * Borrowed, volatile signers keyed by qualified public key (`hold()`).
    * Never written to the Keeper and never consulted by `Keeper` rows.
    */
-  private readonly held = new Map<string, Signer>();
+  private readonly heldSigners = new Map<string, Signer>();
+  /** Beats when `hold()` adds a signer, so work skipped while a habitat could not sign can sleep until then. */
+  readonly signerPulse: Pulse = new Pulse();
 
   constructor(args: ManagerArgs) {
     // Before any default pin below can write over lost state.
@@ -786,7 +789,9 @@ export class Manager {
       }
       batch.set(signer.verfer.qb64, signer);
     }
-    for (const [pub, signer] of batch) this.held.set(pub, signer);
+    const before = this.heldSigners.size;
+    for (const [pub, signer] of batch) this.heldSigners.set(pub, signer);
+    if (this.heldSigners.size > before) this.signerPulse.beat();
   }
 
   /**
@@ -797,13 +802,13 @@ export class Manager {
    * is ordinary state: background loops read it before they sign and skip what cannot be signed yet.
    */
   hasSigner(pub: string): boolean {
-    if (this.held.has(pub)) return true;
+    if (this.heldSigners.has(pub)) return true;
     return this.ks.pris.has(pub);
   }
 
   /** Resolve one signer by qualified public key: held first, then the Keeper's `pris.`. */
   private getSignerByPub(pub: string): Signer {
-    const held = this.held.get(pub);
+    const held = this.heldSigners.get(pub);
     if (held) return held;
     const signer = this.ks.pris.get(pub, this.signerDecrypter());
     if (!signer) {
@@ -1415,7 +1420,7 @@ export class Manager {
       }
       return deleted;
     });
-    return { deleted, released: current.filter((pub) => this.held.delete(pub)) };
+    return { deleted, released: current.filter((pub) => this.heldSigners.delete(pub)) };
   }
 
   /**

@@ -415,6 +415,42 @@ export function storeContract(open: OpenStore, backend: Backend): void {
     assertEquals(store.writeVersion > outer, true);
   });
 
+  test("pulse beats once per outermost commit and never for a rolled back one", (store) => {
+    // LMDB also beats for a write transaction that wrote nothing, so an empty commit is not asserted.
+    const plain = store.openTable("p.");
+    const beats = (fn: () => unknown): number => {
+      const before = store.pulse.count;
+      try {
+        fn();
+      } catch { /* a rollback is the point */ }
+      return store.pulse.count - before;
+    };
+    assertEquals(beats(() => store.putVal(plain, b("k"), b("v"))), 1);
+    assertEquals(beats(() => store.setVal(plain, b("k"), b("w"))), 1);
+    assertEquals(beats(() => store.delVal(plain, b("k"))), 1);
+    assertEquals(beats(() => store.getVal(plain, b("k"))), 0);
+    assertEquals(
+      beats(() =>
+        store.transaction(() => {
+          const before = store.pulse.count;
+          store.transaction(() => store.setVal(plain, b("n"), b("1")));
+          store.setVal(plain, b("n2"), b("1"));
+          assertEquals(store.pulse.count, before, "nothing beats inside the outermost transaction");
+        })
+      ),
+      1,
+    );
+    assertEquals(
+      beats(() =>
+        store.transaction(() => {
+          store.setVal(plain, b("r"), b("1"));
+          throw new Error("rollback");
+        })
+      ),
+      0,
+    );
+  });
+
   test("a closed store refuses every operation with DatabaseNotOpenError", async (store) => {
     const { plain, dups } = seeded(store);
     await run(() => store.close());

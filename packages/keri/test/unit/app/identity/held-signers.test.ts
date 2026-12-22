@@ -104,6 +104,24 @@ Deno.test("held signer signs through pubs and verfers and writes nothing to the 
   });
 });
 
+Deno.test("holding a new signer beats the signer pulse, holding it again does not", async () => {
+  await run(function*() {
+    const ks = yield* openKeeper();
+    try {
+      const manager = new Manager({ ks, salt });
+      const signer = signerOf(true);
+      manager.hold([]);
+      assertEquals(manager.signerPulse.count, 0);
+      manager.hold([signer]);
+      assertEquals(manager.signerPulse.count, 1);
+      manager.hold([signer]);
+      assertEquals(manager.signerPulse.count, 1);
+    } finally {
+      yield* ks.close(true);
+    }
+  });
+});
+
 Deno.test("a held key is matched only by the encoding it was held under", async () => {
   await run(function*() {
     const ks = yield* openKeeper();
