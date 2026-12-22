@@ -428,6 +428,15 @@ export class RegistryRoot implements ExchangeRouteHandler {
     return gkever ? contribution(this.hby.db, member, gkever.verfers)?.key ?? null : null;
   }
 
+  /**
+   * The registries of `gid` whose root reached the local member as another member's copy. A pure read of the stored
+   * exchanges: a root that is held and not among them was retained by this member's own work.
+   */
+  copied(gid: string): Set<string> {
+    const member = this.hby.db.getHab(gid)?.mid;
+    return member ? copiedRoots(this.hby, gid, member) : new Set();
+  }
+
   /** Return the registry SAIDs with a root retained locally for `gid`. */
   held(gid: string): string[] {
     const found: string[] = [];
@@ -864,4 +873,15 @@ export class RegistryRoot implements ExchangeRouteHandler {
     }
     return items;
   }
+}
+
+/** The registries whose root `member` of `group` was sent in a `/registry/root` copy; reads the stored exchanges. */
+export function copiedRoots(hby: Habery, group: string, member: string): Set<string> {
+  const registries = new Set<string>();
+  for (const [, copy] of hby.db.exns.getTopItemIter()) {
+    if (copy.route !== RegistryRoot.Route || copy.pre === member || copy.sad?.ri !== member) continue;
+    const data = copy.sad?.a as { gid?: string; rd?: string } | undefined;
+    if (data?.gid === group && typeof data.rd === "string") registries.add(data.rd);
+  }
+  return registries;
 }

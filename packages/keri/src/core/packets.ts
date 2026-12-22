@@ -135,14 +135,49 @@ export type Fact =
 /**
  * A worker was given work by a local component.
  *
- * - `begun`: a delegation workflow
+ * - `begun`: a delegation workflow, or an IPEX operation
+ * - `released`: an operation that a pass skipped because another caller was stepping it
  * - `counseled`: a group event, or new inputs for one
  * - `tracked`: a TEL event to publish
  * - `configured`: the query sender's default signer
  * - `queried`: a query request
+ * - `answered`: a peer's DH or Unblind message that an owner took
+ * - `topics`: the mailbox topics to poll for changed
+ * - `signalPushed`: a signal, which has an expiry to learn
  */
 export interface Requested {
-  kind: "begun" | "counseled" | "tracked" | "configured" | "queried";
+  kind:
+    | "begun"
+    | "released"
+    | "counseled"
+    | "tracked"
+    | "configured"
+    | "queried"
+    | "answered"
+    | "topics"
+    | "signalPushed";
+}
+
+/** A caller asked a worker to look at one identifier again; what it asked for is kept in the worker. */
+export interface PromptedPacket {
+  kind: "prompted";
+  pre: string;
+}
+
+/**
+ * What one poll of a mailbox said about the mailbox's standing toward the polling identifier.
+ *
+ * - `served`: it is evidently reachable, so a publication to it that was given up is tried again
+ * - `unauthorized`: it answered 403, so it cannot authenticate the identifier against the KEL it holds; the
+ *   publisher forgets what it was given and posts the KEL again
+ */
+export interface PolledPacket {
+  kind: "polled";
+  outcome: "served" | "unauthorized";
+  /** The polled identifier (the group, for a group's mailbox). */
+  pre: string;
+  /** The mailbox's AID. */
+  mailbox: string;
 }
 
 /** A packet a worker puts on its own Deck or composition puts there first: start, or the last pass got somewhere. */
@@ -151,7 +186,37 @@ export interface OwnPacket {
 }
 
 /** What a worker's input Deck carries. */
-export type WorkPacket = Fact | Requested | OwnPacket;
+export type WorkPacket = Fact | Requested | PromptedPacket | PolledPacket | OwnPacket;
+
+/** One kind of packet, picked out of {@link WorkPacket}. */
+export type PacketOf<K extends WorkPacket["kind"]> = Extract<WorkPacket, { kind: K }>;
+
+/**
+ * The packets one pass answers.
+ *
+ * A pass always looks at what it holds in memory. It scans stored rows for new work only when a packet names some,
+ * or when {@link PacketBatch.isFull} says that nothing was looked at before.
+ */
+export class PacketBatch {
+  /** Everything has to be looked at: the worker just started, or a caller runs one pass by itself. */
+  static readonly full: PacketBatch = new PacketBatch([{ kind: "started" }]);
+
+  readonly isFull: boolean;
+
+  constructor(private readonly packets: readonly WorkPacket[]) {
+    this.isFull = this.has("started");
+  }
+
+  /** Whether a packet of `kind` is among them. */
+  has(kind: WorkPacket["kind"]): boolean {
+    return this.packets.some((packet) => packet.kind === kind);
+  }
+
+  /** The packets of one kind, oldest first. */
+  of<K extends WorkPacket["kind"]>(kind: K): PacketOf<K>[] {
+    return this.packets.filter((packet): packet is PacketOf<K> => packet.kind === kind);
+  }
+}
 
 /** An output connection: the append end of another component's input Deck. */
 export type PacketPort<T> = Pick<Deck<T>, "append">;
@@ -179,5 +244,31 @@ export class FactPort {
   /** Hand `fact` to the reader, if any. */
   send(fact: Fact): void {
     this.reader?.append(fact);
+  }
+}
+
+/**
+ * The input of a worker whose loop may not be running.
+ *
+ * The loop connects its own Deck. With no loop a packet is discarded, so a process that begins operations and runs no
+ * workers accumulates nothing, and a loop that starts later finds them because it looks at everything first.
+ */
+export class WorkPort implements PacketPort<WorkPacket> {
+  private reader: Deck<WorkPacket> | null = null;
+
+  /** Connect the one reader; a second loop over the same input is a composition error. */
+  connect(reader: Deck<WorkPacket>): void {
+    if (this.reader) throw new Error("A worker has one loop, and this one is already running.");
+    this.reader = reader;
+  }
+
+  /** Disconnect the reader, so a later loop may connect. */
+  disconnect(): void {
+    this.reader = null;
+  }
+
+  /** Hand `packet` to the running loop, if any; the result is how many wait. */
+  append(packet: WorkPacket): number {
+    return this.reader?.append(packet) ?? 0;
   }
 }

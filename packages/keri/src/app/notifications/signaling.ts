@@ -1,6 +1,8 @@
 import { MtrDex, Salter } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
-import { type DoerPacing, doEvery, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { earliest } from "../../core/due.ts";
+import { WorkPort } from "../../core/packets.ts";
+import { type PassResult, PROTOCOL_TOCK_MS, workerDo } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
 
 const textEncoder = new TextEncoder();
@@ -132,32 +134,39 @@ export function signal<T extends SignalAttrs = SignalAttrs>(
   });
 }
 
-/** Milliseconds between passes that expire old signals. */
-const SIGNAL_TOCK_MS = 1000;
+/** Construction choices of a {@link Signaler}. */
+export interface SignalerOptions {
+  signals?: readonly Signal[];
+  signalTimeoutMs?: number;
+  /** The clock that dates and expires signals (epoch ms); a runtime passes its own. */
+  now?: () => number;
+}
 
 /** Transient reload hints with KERIpy-style collapse keys and expiry. */
 export class Signaler {
   static readonly SignalTimeoutMs = 10 * 60 * 1000;
   readonly signalTimeoutMs: number;
-  readonly signals: Signal[];
+  /** Input of the loop that expires signals. */
+  readonly work = new WorkPort();
+  private readonly signals: Signal[];
+  private readonly now: () => number;
   private closed = false;
 
-  constructor({ signals = [], signalTimeoutMs = Signaler.SignalTimeoutMs }: {
-    signals?: readonly Signal[];
-    signalTimeoutMs?: number;
-  } = {}) {
+  constructor({ signals = [], signalTimeoutMs = Signaler.SignalTimeoutMs, now = Date.now }: SignalerOptions = {}) {
     if (!Number.isFinite(signalTimeoutMs) || signalTimeoutMs < 0) throw new RangeError("Invalid signal timeout");
     this.signalTimeoutMs = signalTimeoutMs;
     this.signals = [...signals];
+    this.now = now;
   }
 
   /** Replace the first matching collapse key in place, otherwise append. */
   push<T extends SignalAttrs>(attrs: T, topic: string, options: { ckey?: string; dt?: string | Date } = {}): Signal<T> {
     if (this.closed) throw new Error("Signaler is closed");
-    const created = signal(attrs, topic, options);
+    const created = signal(attrs, topic, { ...options, dt: options.dt ?? new Date(this.now()) });
     const index = options.ckey === undefined ? -1 : this.signals.findIndex((current) => current.ckey === options.ckey);
     if (index >= 0) this.signals[index] = created;
     else this.signals.push(created);
+    this.work.append({ kind: "signalPushed" });
     return created;
   }
 
@@ -168,13 +177,15 @@ export class Signaler {
     return this.signals.length;
   }
 
-  processOnce(now = Date.now()): number {
-    const before = this.signals.length;
+  /** Drop the signals whose time is up; the result is when the next one's is. */
+  processOnce(now: number = this.now()): PassResult {
+    let dueAt: number | null = null;
     for (let index = this.signals.length - 1; index >= 0; index--) {
-      const time = new Date(this.signals[index]!.datetime).getTime();
-      if (Number.isNaN(time) || now - time > this.signalTimeoutMs) this.signals.splice(index, 1);
+      const expiresAt = new Date(this.signals[index]!.datetime).getTime() + this.signalTimeoutMs;
+      if (Number.isNaN(expiresAt) || now >= expiresAt) this.signals.splice(index, 1);
+      else dueAt = earliest(dueAt, expiresAt);
     }
-    return before - this.signals.length;
+    return { dueAt, progressed: false };
   }
 
   /** Drop transient wakeups without changing durable notices. */
@@ -187,15 +198,12 @@ export class Signaler {
     this.clear();
   }
 
-  *signalDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
-    // Only time releases work here: signals expire after ten minutes. A slower host tock is still honored.
-    const tockMs = Math.max(pacing.tockMs, SIGNAL_TOCK_MS);
-    return yield* doEvery(
-      clock,
-      tockMs,
-      function*(this: Signaler) {
-        this.processOnce();
-      }.bind(this),
-    );
+  /** Expire signals until halted: sleep until one is pushed or the earliest expiry held. */
+  *signalDo(clock: RuntimeClock = systemClock, tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
+    // deno-lint-ignore no-this-alias -- Generator callbacks have no lexical this.
+    const self = this;
+    return yield* workerDo(this.work, clock, tockMs, function*() {
+      return self.processOnce(clock.now());
+    });
   }
 }

@@ -167,9 +167,11 @@ Deno.test("Signaler preserves collapse order, empty keys, ordinary values and ex
   signaler.push({ value: "first" }, "/first", { ckey: "", dt: new Date(0) });
   signaler.push({}, "/second", { dt: new Date(50) });
   signaler.push({ value: "replacement" }, "/replace", { ckey: "", dt: new Date(100) });
-  assertEquals(signaler.signals.map((item) => item.topic), ["/replace", "/second"]);
-  assertEquals(signaler.processOnce(150), 0, "expiry cutoff is inclusive");
-  assertEquals(signaler.processOnce(151), 1);
+  assertEquals(signaler.list().map((item) => item.topic), ["/replace", "/second"]);
+  assertEquals(signaler.processOnce(149).dueAt, 150, "the earliest expiry held is the next time to look");
+  assertEquals(signaler.count(), 2);
+  assertEquals(signaler.processOnce(150).dueAt, 200, "a signal ends at its expiry, not after it");
+  assertEquals(signaler.count(), 1);
   signaler.push({ value: "x".repeat(65537), values: Array(5000).fill(1) }, "/large");
   assertEquals(signaler.count(), 2);
   signaler.clear();
