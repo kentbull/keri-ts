@@ -695,6 +695,8 @@ Deno.test("v2 KERI/ACDC group Unblind elects a rootless sender after exact proof
         registry: unanswered.runtime.protocol.registry!,
         now,
       });
+    // The query was seen on its way; this presenter may still be taking it in.
+    while ([...unanswered.runtime.hby.db.heldu.getTopItemIter()].length === 0) yield* sleep(10);
     const [waiting, late] = [ownerAt(Date.now), ownerAt(() => endsAt)];
     assertEquals([waiting.awaitingReply(), waiting.dueAt()], [[], endsAt]);
     assertEquals(late.awaitingReply().map((owed) => owed.grant), [grant.said!]);
