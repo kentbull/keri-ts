@@ -29,7 +29,7 @@ import type { Operation } from "effection";
 import type { RegistryRoot } from "../../acdc/salting.ts";
 import { nextAfter } from "../../core/due.ts";
 import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { OpenSends, type Poster } from "../delivery/forwarding.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
 import type { PassResult } from "../runtime/doing.ts";
@@ -109,6 +109,8 @@ export class RootReplicator {
   readonly #pending = new Map<string, Pending>();
   /** Who is sending each copy, so an overlapping pass skips it. */
   readonly #turns = new Map<string, OperationTurn>();
+  /** The copies given to the Poster whose outcome is not known yet. */
+  readonly #sends: OpenSends;
   readonly #dirty = new Set<string>();
   /** Groups that retained a root. A root that arrived as a copy is left to whoever sent it. */
   readonly #retained = new Set<string>();
@@ -118,6 +120,7 @@ export class RootReplicator {
 
   constructor(deps: RootReplicatorDeps) {
     this.#deps = deps;
+    this.#sends = new OpenSends(deps.postman);
   }
 
   /** Re-derive `group`'s owed copies on the next pass and retry its failed copies at once. */
@@ -209,7 +212,7 @@ export class RootReplicator {
     this.#turns.set(id, turn);
     try {
       const key = root.contributor(group, recipient);
-      const result = yield* replicateRootCopy(root, postman, clock, group, registry, recipient, deadline);
+      const result = yield* replicateRootCopy(root, postman, clock, group, registry, recipient, deadline, this.#sends);
       if (result.kin === "sent" && key) {
         root.hby.db.rrsn.pin([group, registry, recipient], { key, dt: new Date(clock.now()).toISOString() });
       }

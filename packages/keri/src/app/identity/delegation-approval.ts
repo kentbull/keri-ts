@@ -232,7 +232,7 @@ export function pinApprovalSeal(hby: Habery, hab: Hab, delegated: SerderKERI, ap
     throw new ValidationError("Approving event material is incomplete.");
   }
   hby.db.aess.pin(dgKey(delegated.pre, delegated.said), [approving.sner, new Diger({ qb64: approving.said })]);
-  hab.kvy.processEscrowDelegables();
+  hab.kvy.acceptApprovedDelegables();
 }
 
 /**
@@ -471,4 +471,24 @@ export function dismissDelegation(deps: DelegationDismissDeps, request: Delegati
     if (page.length < 25) break;
   }
   return stale.filter((rid) => deps.notifier.remove(rid)).length;
+}
+
+/** Collaborators of {@link endDelegationRequest}. */
+export interface EndedDelegationDeps {
+  readonly hby: Habery;
+  /** The controller notice store; null when the host keeps no notices. */
+  readonly notifier: DelegationDismissDeps["notifier"] | null;
+  readonly changes: ChangeSink | null;
+}
+
+/**
+ * Follow up a request that left the `delegables.` escrow because nobody approved it in time: remove its notices,
+ * which nothing could answer any more, and tell the host. The delegate can send its event again.
+ */
+export function endDelegationRequest({ hby, notifier, changes }: EndedDelegationDeps, delegated: SerderKERI): void {
+  const pre = delegated.pre;
+  if (!pre) return;
+  const request = requestFromEscrow(hby.db, delegated, pre);
+  if (request && notifier) dismissDelegation({ notifier }, request);
+  changes?.push({ kind: "delegation", id: `${pre}:${delegated.sn}` });
 }

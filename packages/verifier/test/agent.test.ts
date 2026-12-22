@@ -162,7 +162,7 @@ async function assertIssuanceWebhook(gvrsn: Versionage): Promise<void> {
         runtime.protocol,
         runtime.cues,
         runtime.http,
-        () => runtime.clock.now(),
+        runtime.clock,
         {},
         { hook: "http://example.test/hook", gvrsn },
       );
@@ -176,7 +176,7 @@ async function assertIssuanceWebhook(gvrsn: Versionage): Promise<void> {
           runtime.protocol,
           runtime.cues,
           runtime.http,
-          () => runtime.clock.now(),
+          runtime.clock,
           { [schema]: () => false },
           { hook: "http://example.test/hook", gvrsn },
         );
@@ -262,7 +262,7 @@ Deno.test("VerifierAgent queues revocation cues and sends revocation webhook", a
         runtime.protocol,
         runtime.cues,
         runtime.http,
-        () => runtime.clock.now(),
+        runtime.clock,
         {},
         { hook: "http://example.test/hook" },
       );
@@ -380,7 +380,7 @@ Deno.test("VerifierAgent rescans persisted revoked credentials after cue loss", 
         runtime.protocol,
         runtime.cues,
         runtime.http,
-        () => runtime.clock.now(),
+        runtime.clock,
         {},
         { hook: "http://example.test/hook" },
       );
@@ -462,7 +462,7 @@ Deno.test("VerifierAgent uses one wall clock for webhook admission, headers and 
         runtime.protocol,
         runtime.cues,
         http,
-        () => clock.now(),
+        clock,
         {},
         { hook: "https://hook.test/", timeoutMs },
       );
@@ -475,13 +475,13 @@ Deno.test("VerifierAgent uses one wall clock for webhook admission, headers and 
       assertExists(attrs.dt);
       assertEquals(requests[0]!.data.issueTimestamp, attrs.dt);
 
-      // Equality stays eligible. A later request samples current time without changing admission.
-      clock.advance(timeoutMs);
+      // One millisecond before its limit the row stays. A later request samples current time without changing admission.
+      clock.advance(timeoutMs - 1);
       yield* agent.processOnce();
       assertReadyTime(cdb.recv, fixture.creder.said!, admittedAt);
       assertEquals(requests[1]!.headers.get("sally-timestamp"), new Date(clock.now()).toISOString());
 
-      // Sending still precedes the existing post-refusal expiry decision.
+      // Sending still precedes the existing post-refusal expiry decision, which falls exactly at the limit.
       clock.advance(1);
       yield* agent.processOnce();
       assertEquals(requests.length, 3);

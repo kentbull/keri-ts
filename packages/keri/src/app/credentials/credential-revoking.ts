@@ -1,6 +1,7 @@
 /** Legacy NoBackers revocation, member fanout and explicit delivery of completed evidence. */
 import { Diger, Ilks, type SerderACDC, SerderKERI, TraitDex, type Verfer } from "cesr-ts";
 import type { Operation } from "effection";
+import { Deck } from "../../core/deck.ts";
 import { DatabaseOperationError, ValidationError } from "../../core/errors.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import { messagize } from "../../core/protocol-serialization.ts";
@@ -8,7 +9,7 @@ import { dgKey } from "../../db/core/keys.ts";
 import type { Regery } from "../../vdr/credentialing.ts";
 import type { TelProcessDecision } from "../../vdr/eventing.ts";
 import { telAnchorMatches } from "../../vdr/tel-anchor.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { DELIVERY_WAIT_MS, type Poster, type PosterOutcomes } from "../delivery/forwarding.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { Organizer } from "../identity/organizing.ts";
 import type { GroupEventRef } from "../multisig/counseling.ts";
@@ -136,7 +137,7 @@ export function* deliverCredentialRevocation(
     if (!groupAnchorLead(hby, hab, anchor)) return [];
     sender = localGroupMember(hby, issuer);
   }
-  const deliveries: string[] = [];
+  const deliveries: string[] = [], outcomes: PosterOutcomes = new Deck();
   const messages = [
     ...hby.db.clonePreIter(issuer),
     ...reger.clonePreIter(creder.regid!),
@@ -145,9 +146,9 @@ export function* deliverCredentialRevocation(
   for (const recipient of recipients) {
     const dest = new Organizer(hby.db, hby.signator).resolveRecipient(recipient);
     for (const msg of messages) {
-      const evt = postman.send({ src: sender.pre, dest, msg, topic: CREDENTIAL_MAILBOX_TOPIC }, { notify: true });
-      const outcome = yield* postman.wait(evt);
-      if (outcome.kin === "failed") throw outcome.error;
+      postman.send({ src: sender.pre, dest, msg, topic: CREDENTIAL_MAILBOX_TOPIC }, outcomes);
+      const outcome = yield* postman.wait(outcomes, DELIVERY_WAIT_MS);
+      if (outcome.kin !== "sent") throw outcome.error;
       deliveries.push(...outcome.deliveries);
     }
   }

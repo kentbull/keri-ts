@@ -1,7 +1,13 @@
 /** Business notification JSON and one scoped status-only HTTP attempt. */
 import type { SerderACDC } from "cesr-ts";
-import { call, type Operation } from "effection";
-import { type HttpClient, TransportError, type VcStateRecordShape } from "keri-ts/runtime";
+import type { Operation } from "effection";
+import {
+  type HttpClient,
+  type RuntimeClock,
+  TransportError,
+  type VcStateRecordShape,
+  withinAttempt,
+} from "keri-ts/runtime";
 import { credentialSchema } from "./policy.ts";
 
 export interface VerifierWebhookBody {
@@ -47,23 +53,23 @@ function revocationPayload(creder: SerderACDC, state: VcStateRecordShape | null)
 /** Return HTTP success only after response cleanup; no receipt or exactly-once delivery is inferred. */
 export function* postWebhook(
   http: HttpClient,
-  now: () => number,
+  clock: RuntimeClock,
   hook: string,
   body: VerifierWebhookBody,
 ): Operation<boolean> {
   const raw = JSON.stringify(body);
   try {
-    return yield* call(function*() {
-      const response = yield* http.open(hook, {
+    return yield* withinAttempt(clock, http, function*(limited) {
+      const response = yield* limited.open(hook, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           "sally-resource": String(body.data.schema ?? ""),
-          "sally-timestamp": new Date(now()).toISOString(),
+          "sally-timestamp": new Date(clock.now()).toISOString(),
         },
         body: raw,
       });
-      // Returning from this call scope closes the unread response before publishing success.
+      // Returning from the attempt closes the unread response before publishing success.
       return response.ok;
     });
   } catch (error) {

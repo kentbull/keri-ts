@@ -69,7 +69,9 @@ import {
   waitForPresentation,
 } from "keri-ts/runtime";
 import type { RegBaser } from "../../../src/acdc/regbasing.ts";
+import type { PosterOutcomes } from "../../../src/app/delivery/forwarding.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
+import { Deck } from "../../../src/core/deck.ts";
 import { loadNests } from "../../../src/db/exchange/exchange-nests.ts";
 import { openLmdbRegistry } from "../../../src/db/lmdb-stores.ts";
 import {
@@ -177,6 +179,7 @@ function adminDeps(runtime: AgentRuntime): MailboxAdminDeps {
   return {
     hby: runtime.hby,
     http: runtime.http,
+    clock: runtime.clock,
     reactor: runtime.reactor,
     protocol: runtime.protocol,
   };
@@ -511,10 +514,10 @@ function* credentialNode(credential: SerderACDC): Operation<Uint8Array> {
 function* sendRevocation(edge: Edge, sender: Hab, issuer: string, regk: string, py: KeriPyRelayPeer): Operation<void> {
   const msgs = [...edge.hby.db.clonePreIter(issuer, 0, Vrsn_2_0), ...edge.runtime.acdc!.store.cloneTelIter(regk)];
   const postman = edge.runtime.postman;
-  const outcome = yield* postman.wait(
-    postman.sendStream({ src: sender.pre!, dest: py.pre, msgs, topic: "credential" }, { notify: true }),
-  );
-  assert(outcome.kin !== "failed", `the revocation evidence was not sent: ${JSON.stringify(outcome)}`);
+  const outcomes: PosterOutcomes = new Deck();
+  postman.sendStream({ src: sender.pre!, dest: py.pre, msgs, topic: "credential" }, outcomes);
+  const outcome = yield* postman.wait(outcomes, 30_000);
+  assert(outcome.kin === "sent", `the revocation evidence was not sent: ${JSON.stringify(outcome)}`);
 }
 
 /** Wait for the KERIpy peer to accept the revoked head, then check that it reads the credential as revoked. */

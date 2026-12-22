@@ -27,7 +27,7 @@ Deno.test("root replicating: a failed middle copy is reported while later copies
     }));
     const delivering = yield* spawn(() => issuer.runtime.postman.deliverDo());
     try {
-      const outcomes = yield* deliverRegistryRoots(issuer.runtime.postman, issuer.hab.pre!, copies);
+      const outcomes = yield* deliverRegistryRoots(issuer.runtime.postman, issuer.hab.pre!, copies, 30_000);
       assertEquals(outcomes.map(outcome => outcome.kin), ["sent", "failed", "sent"]);
       outcomes.forEach((outcome, index) => assertStrictEquals(outcome.copy, copies[index]));
       const failed = outcomes[1];

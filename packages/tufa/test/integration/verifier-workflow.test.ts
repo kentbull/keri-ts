@@ -558,7 +558,7 @@ Deno.test("ACDC workflow: tufa issuer -> holder -> verifier with revoke webhook"
             receiver.protocol,
             receiver.cues,
             http,
-            () => now,
+            { ...systemClock, now: () => now },
             {},
             { hook: `${hook.origin}/hook`, acdcV2 },
           );

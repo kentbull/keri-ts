@@ -35,6 +35,7 @@ import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
 import type { WaitResult } from "../runtime/workflow-contract.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { buildCesrStreamRequest } from "../transport/cesr-http.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { kelHeads, pinKelPublished } from "./kel-publishing.ts";
@@ -47,6 +48,8 @@ export interface MailboxAdminDeps {
   readonly hby: Habery;
   /** Borrowed HTTP implementation used for the provider admin request. */
   readonly http: HttpClient;
+  /** Runtime clock that limits each request to the provider. */
+  readonly clock: RuntimeClock;
   /** Parser/dispatcher that accepts the signed reply into local state. */
   readonly reactor: Reactor;
   /** Escrow processing over the same database as `hby`. */
@@ -161,6 +164,7 @@ export function* completeMailboxAdmin(
   const established = kelHeads(deps.hby, hab.pre);
   const response = yield* postMailboxAdmin(
     deps.http,
+    deps.clock,
     endpointUrl,
     mailbox,
     collectKelSubmission(deps.hby, hab.pre),
@@ -263,29 +267,32 @@ export function* waitForMailboxState(
  */
 function* postMailboxAdmin(
   http: HttpClient,
+  clock: RuntimeClock,
   url: string,
   mailbox: string,
   submission: KelSubmission,
   rpy: Uint8Array,
 ): Operation<MailboxAdminResponse> {
-  const raw = yield* postMailboxAdminCesr(http, url, mailbox, concatBytes(submission.replay, rpy));
+  const raw = yield* postMailboxAdminCesr(http, clock, url, mailbox, concatBytes(submission.replay, rpy));
   if (raw.ok || (raw.status !== 406 && raw.status !== 415)) return raw;
-  return yield* postMailboxAdminMultipart(http, url, mailbox, submission, rpy);
+  return yield* postMailboxAdminMultipart(http, clock, url, mailbox, submission, rpy);
 }
 
 /** Send finite administrative CESR bytes with `CESR-DESTINATION` selecting the hosted mailbox. */
 export function* postMailboxAdminCesr(
   http: HttpClient,
+  clock: RuntimeClock,
   url: string,
   mailbox: string,
   bytes: Uint8Array,
 ): Operation<MailboxAdminResponse> {
   const request = buildCesrStreamRequest(bytes, { destination: mailbox });
-  const response = yield* http.request(mailboxAdminUrl(url), {
-    method: "POST",
-    headers: request.headers,
-    body: request.body,
-  });
+  const response = yield* withinAttempt(clock, http, (limited) =>
+    limited.request(mailboxAdminUrl(url), {
+      method: "POST",
+      headers: request.headers,
+      body: request.body,
+    }));
   // Administrative JSON/diagnostics are finite metadata, not an unbounded stream.
   return { ok: response.ok, status: response.status, body: new TextDecoder().decode(response.body) };
 }
@@ -296,6 +303,7 @@ export function* postMailboxAdminCesr(
  */
 export function* postMailboxAdminMultipart(
   http: HttpClient,
+  clock: RuntimeClock,
   url: string,
   mailbox: string,
   submission: Pick<KelSubmission, "kel" | "delkel">,
@@ -312,10 +320,11 @@ export function* postMailboxAdminMultipart(
   const prepared = new Response(form);
   prepared.headers.set("CESR-DESTINATION", mailbox);
   const bytes = yield* call(() => prepared.arrayBuffer());
-  const response = yield* http.request(mailboxAdminUrl(url), {
-    method: "POST",
-    headers: prepared.headers,
-    body: bytes,
-  });
+  const response = yield* withinAttempt(clock, http, (limited) =>
+    limited.request(mailboxAdminUrl(url), {
+      method: "POST",
+      headers: prepared.headers,
+      body: bytes,
+    }));
   return { ok: response.ok, status: response.status, body: decoder.decode(response.body) };
 }

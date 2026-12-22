@@ -93,7 +93,7 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
           runtime.protocol,
           runtime.cues,
           runtime.http,
-          () => runtime.clock.now(),
+          runtime.clock,
           validatorsFromVerifierConfig(config),
           {
             hook,

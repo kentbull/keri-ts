@@ -159,6 +159,7 @@ function adminDeps(runtime: AgentRuntime): MailboxAdminDeps {
   return {
     hby: runtime.hby,
     http: runtime.http,
+    clock: runtime.clock,
     reactor: runtime.reactor,
     protocol: runtime.protocol,
   };

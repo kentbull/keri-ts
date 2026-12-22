@@ -19,10 +19,13 @@ export const suites: Record<string, TestSuite> = {
   "app-fast-parallel-a": {
     jobs: 3,
     files: [
+      "test/unit/app/transport/attempt.test.ts",
+      "test/unit/app/transport/silent-peers.test.ts",
       "test/unit/app/transport/byte-source.test.ts",
       "test/unit/app/transport/cesr-egress.test.ts",
       "test/unit/app/delivery/replay-source.test.ts",
       "test/unit/app/identity/delegation-approval.test.ts",
+      "test/unit/app/identity/delegation-waits.test.ts",
       "test/unit/app/identity/challenge-wait.test.ts",
       "test/unit/app/credentials/tel-completion.test.ts",
       "test/unit/app/transport/httping.test.ts",

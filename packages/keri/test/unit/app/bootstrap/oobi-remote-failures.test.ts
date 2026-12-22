@@ -11,6 +11,7 @@ import { Oobiery, oobiRequestExn, OobiRequestHandler } from "../../../../src/app
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient, type HttpClient } from "../../../../src/app/transport/http-client.ts";
 import type { AgentCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
@@ -44,7 +45,7 @@ function withOobiScene(http: HttpClient, body: (scene: OobiScene) => Operation<v
       const source = sourceHby.makeHab("source");
       const cues = new Deck<AgentCue>();
       const reactor = new Reactor(protocolFixture(hby));
-      const oobiery = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, cues);
+      const oobiery = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, systemClock, cues);
       yield* body({ hby, source, oobiery, cues, protocolCues: reactor.protocol.cues });
     } finally {
       yield* sourceHby.close(true);
@@ -271,7 +272,7 @@ Deno.test("a refused or unreachable well-known URL ends that authentication and 
       const refused = `http://user:secret@127.0.0.1:${closed}/.well-known/keri/oobi/${cid}`;
       const unreachable = `http://127.0.0.1:${closed}/.well-known/keri/oobi/${cid}`;
       for (const url of [refused, unreachable]) hby.db.mfa.pin(url, { state: "auth-pending", cid });
-      const authenticator = new Authenticator(hby, new FetchHttpClient());
+      const authenticator = new Authenticator(hby, new FetchHttpClient(), systemClock);
       yield* authenticator.processOnce();
       yield* authenticator.processOnce();
       for (const [url, state] of [[refused, "url-refused"], [unreachable, "transport-failed"]]) {

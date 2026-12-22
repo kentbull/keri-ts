@@ -17,6 +17,7 @@ import { createAgentRuntime, settleRuntimeIngress } from "../../../src/app/runti
 import { systemClock } from "../../../src/app/runtime/runtime-clock.ts";
 import { buildCesrStreamRequest } from "../../../src/app/transport/cesr-http.ts";
 import { FetchHttpClient } from "../../../src/app/transport/http-client.ts";
+import { Deck } from "../../../src/core/deck.ts";
 import { DELEGATE_MAILBOX_TOPIC } from "../../../src/core/mailbox/mailbox-topics.ts";
 import {
   addKliMailbox,
@@ -730,9 +731,9 @@ async function postTufaGroupDelegationRequest(args: {
               dest: args.delegatorPre,
               topic: DELEGATE_MAILBOX_TOPIC,
               msg: outgoing,
-            }, { notify: true });
-            const outcome = yield* postman.wait(evt);
-            if (outcome.kin === "failed") throw outcome.error;
+            }, new Deck());
+            const outcome = yield* postman.wait(evt.outcomes!, 30_000);
+            if (outcome.kin !== "sent") throw outcome.error;
           }
         });
         return group;

@@ -1,5 +1,11 @@
 /** Times at which a worker has to look again because nothing will tell it to: expiries and retry times. */
 
+/**
+ * Seven days: how long work that waits for a person waits. People act by hand and in different time zones. KERIpy has
+ * no limit that applies to such work.
+ */
+export const HUMAN_WAIT_MS = 7 * 24 * 60 * 60 * 1_000;
+
 /** The earliest of the given epoch-millisecond times, or null when none of them is set. */
 export function earliest(...times: readonly (number | null)[]): number | null {
   let first: number | null = null;

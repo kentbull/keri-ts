@@ -1,5 +1,7 @@
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
+import { Dater } from "../../../../../cesr/mod.ts";
+import { DELEGATE_REQUEST_ROUTE } from "../../../../src/app/identity/delegating.ts";
 import {
   approveDelegation,
   type DelegationApprovalDeps,
@@ -10,13 +12,18 @@ import {
   settleDelegationApproval,
   waitForDelegationApproval,
 } from "../../../../src/app/identity/delegation-approval.ts";
+import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { createProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
+import { cueDo } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import type { QueryRequest } from "../../../../src/core/cues.ts";
+import { HUMAN_WAIT_MS } from "../../../../src/core/due.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { makeNowIso8601 } from "../../../../src/time/mod.ts";
+import { composeRuntime, elapse, flush, temporaryHabery } from "../../../support/packet-runtime.ts";
 
 /** A delegator store plus a template store that authors delegated inceptions. */
 function* delegationFixture() {
@@ -44,6 +51,7 @@ function* delegationFixture() {
     });
     hby.db.putEvtSerder(dip.pre!, dip.said!, dip.raw);
     hby.db.sigs.put(dgKey(dip.pre!, dip.said!), template.sign(dip.raw, true));
+    hby.db.dtss.put(dgKey(dip.pre!, dip.said!), new Dater({ dts: makeNowIso8601() }));
     hby.db.delegables.add([dip.pre!], dip.said!);
     return { delegate: dip.pre!, sn: 0, said: dip.said!, ilk: "dip", delegator: delegatorPre };
   }
@@ -236,4 +244,39 @@ Deno.test("dismissDelegation removes only the matching controller notices", () =
   };
   assertEquals(dismissDelegation({ notifier: notifier as never }, request), 1);
   assertEquals(removed, ["a"]);
+});
+
+Deno.test("a request waits seven days for its approver; then its notice goes and the host is told", async () => {
+  await run(function*() {
+    const changes = new MemoryChangeSink();
+    const { hby, runtime, clock } = yield* composeRuntime({ operationStores: { changes } });
+    const remote = yield* temporaryHabery();
+    const delegator = hby.makeHab("delegator");
+    const delegate = remote.makeHab("delegate", undefined, { delpre: delegator.pre });
+    const event = delegate.kever!.serder;
+    yield* spawn(() => runtime.protocol.escrowDo(clock));
+    yield* spawn(() => cueDo(runtime));
+    yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, delegate.pre, 0).message);
+    runtime.notifier!.add({ r: DELEGATE_REQUEST_ROUTE, src: delegate.pre, delpre: delegator.pre, ked: event.ked });
+    runtime.notifier!.add({ r: "/other" });
+    yield* flush();
+
+    // The rows are read again long after the 1200 s of KERIpy, which no KERIpy node applies.
+    yield* elapse(clock, HUMAN_WAIT_MS - 60_000);
+    runtime.protocol.work.append({ kind: "started" });
+    yield* elapse(clock);
+    assertEquals(listPendingDelegations(hby).length, 1);
+    assertEquals(runtime.notifier!.list(0, 25).length, 2);
+
+    yield* elapse(clock, 60_000);
+    yield* elapse(clock);
+    assertEquals(listPendingDelegations(hby).length, 0);
+    assertEquals(runtime.notifier!.list(0, 25).map((note) => note.pad.a["r"]), ["/other"]);
+    assertEquals(changes.changes.filter(({ kind }) => kind === "delegation"), [
+      { kind: "delegation", id: `${delegate.pre}:0` },
+    ]);
+    yield* runtime.close();
+    yield* hby.close(true);
+    yield* remote.close(true);
+  });
 });

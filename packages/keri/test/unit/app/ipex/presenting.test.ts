@@ -10,11 +10,11 @@
  * owner holds that wait as data and signs the member's contribution itself once it reads the update accepted.
  */
 import { parseBytes, type SerderACDC, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, run } from "effection";
+import { type Operation, run } from "effection";
 import { assert, assertEquals, assertMatch, assertNotEquals, assertThrows } from "jsr:@std/assert";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { type RegistryEventRef, registryEventStatus } from "../../../../src/app/credentials/registry-settling.ts";
-import type { Poster, PosterEvent, PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
+import type { Poster, PosterEvent } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { exportApplyThread, listApplyThreads, replaySources } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
@@ -490,12 +490,17 @@ interface GroupPresenter {
 
 /** Poster whose sends all succeed at once and are recorded; the group's own steps, not delivery, are under test. */
 function recordingPoster(sent: Uint8Array[]): Poster {
-  const done = (evt: PosterEvent): PosterOutcome => ({ kin: "sent", evt, deliveries: [] });
   return {
-    send: (evt: PosterEvent & { msg: Uint8Array }) => (sent.push(evt.msg), { ...evt, kin: "msg" }),
-    sendStream: (evt: PosterEvent & { msgs: Uint8Array[] }) => (sent.push(...evt.msgs), { ...evt, kin: "stream" }),
-    sendExchange: (evt: PosterEvent & { msgs: Uint8Array[] }) => (sent.push(...evt.msgs), { ...evt, kin: "exchange" }),
-    wait: (evt: PosterEvent): Operation<PosterOutcome> => call(() => Promise.resolve(done(evt))),
+    send: (evt: PosterEvent & { msg: Uint8Array }) => (sent.push(evt.msg), { ...evt, kin: "msg", outcomes: null }),
+    sendStream: (
+      evt: PosterEvent & { msgs: Uint8Array[] },
+    ) => (sent.push(...evt.msgs), { ...evt, kin: "stream", outcomes: null }),
+    sendExchange: (
+      evt: PosterEvent & { msgs: Uint8Array[] },
+    ) => (sent.push(...evt.msgs), { ...evt, kin: "exchange", outcomes: null }),
+    *wait() {
+      return { kin: "sent", deliveries: [] };
+    },
   } as unknown as Poster;
 }
 

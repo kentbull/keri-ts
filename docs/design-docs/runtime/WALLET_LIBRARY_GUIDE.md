@@ -273,7 +273,7 @@ Defined in `app/runtime/workflow-contract.ts` and followed by every library work
 - Owners publish a `WorkflowChange` (`kind`, `id`) to a `ChangeSink` after commit. The sink is a
   hint: consumers re-read status. A sink must not throw into a workflow. The one exception is
   `KramRefusedChange`, which carries its facts (see below).
-- Nothing in an operation blocks on a remote without a timeout.
+- Nothing in an operation blocks on a remote without a timeout. The [waiting-work policy](WAITING_WORK_POLICY.md) lists them.
 
 ### Refused remote messages
 
@@ -460,8 +460,9 @@ Group work is a set of explicit library calls plus the `Counselor`.
 - **Counselor.** `runtime.counselor` completes group events on KERIpy's `gpse`, `gpwe`, `cgms`
   rows: signature stage, witness receipts judged against the event's own witness set, and
   delegation. It acts only on events registered with `start` or `supply`, survives restarts, never
-  signs, and lets a non-elected member submit receipts after `fallbackAfterMs`. Observe it with
-  `waitForGroupEvent`. A group habitat is held across a reopen even while its inception is
+  signs, and lets a non-elected member submit receipts after `fallbackAfterMs`. An event that does
+  not complete within seven days is no longer counseled and reads `unknown`; `start` takes it up again
+  ([waiting-work policy](WAITING_WORK_POLICY.md)). Observe it with `waitForGroupEvent`. A group habitat is held across a reopen even while its inception is
   unaccepted.
 - **Issuance and Admit.** A group issues or receives a v2 DH credential through `runtime.operations.issuance`. The
   group is derived from the Grant, the proposal or the credential's registry, not passed in:

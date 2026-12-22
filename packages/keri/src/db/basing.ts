@@ -291,6 +291,8 @@ export class Baser extends StoreOwner {
   public rrsn!: Komer<RootSentRecord>;
   /** keri-ts only. The KEL a mailbox was last given: (identifier, mailbox) -> establishment SAID, time and outcome. */
   public kpub!: Komer<KelPublishedRecord>;
+  /** keri-ts only. When a delegation or group workflow began here: (identifier, event SAID) -> time; see `HumanWaits`. */
+  public wbeg!: CesrSuber<Dater>;
   public chas!: CesrIoSetSuber<Diger>; // Accepted signed challenge-response exchange SAIDs.
   public reps!: CesrIoSetSuber<Diger>; // Successful signed challenge-response exchange SAIDs.
   public wkas!: IoSetKomer<WellKnownAuthN>; // Authorized well-known OOBI records.
@@ -730,6 +732,9 @@ export class Baser extends StoreOwner {
 
     // KEL last given to each mailbox, keyed by identifier and mailbox.
     this.kpub = new Komer<KelPublishedRecord>(this.store, { subkey: "kpub.", recordClass: KelPublishedRecord });
+
+    // Begin times of the workflows that wait for people, keyed by identifier and event SAID.
+    this.wbeg = new CesrSuber<Dater>(this.store, { subkey: "wbeg.", ctor: Dater });
 
     // Accepted signed challenge-response exchange-message SAIDs keyed by the
     // signer prefix.
@@ -1240,15 +1245,19 @@ export class Baser extends StoreOwner {
     return next;
   }
 
-  /** Fix prospective FEL metadata before the processing owner admits follow-up work or writes. */
-  prepareKelEventLog(args: KELEventState): { fn: number | null; dater: Dater } {
+  /**
+   * Fix prospective FEL metadata before the processing owner admits follow-up work or writes.
+   *
+   * @param nowMs The first-seen time (epoch ms) of an event that carries none.
+   */
+  prepareKelEventLog(args: KELEventState, nowMs: number): { fn: number | null; dater: Dater } {
     const pre = args.serder.pre;
     if (!pre || !args.serder.said || args.serder.sn === null) {
       throw new ValidationError("logEvent requires pre, said, and sn.");
     }
     return {
       fn: args.first ? this.nextFelOrdinal(pre) : null,
-      dater: args.frc?.dt ?? new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
+      dater: args.frc?.dt ?? new Dater({ dts: makeNowIso8601(new Date(nowMs)) }),
     };
   }
 

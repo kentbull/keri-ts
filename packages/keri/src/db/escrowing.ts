@@ -185,7 +185,7 @@ export class Broker {
         }
         const stamp = timestampMicros(dater.dts);
         if (stamp === null) throw new Error("Corrupt Broker retry timestamp.");
-        const decision = when - stamp > BigInt(ttl) ? dropEscrow("stale") : processReply({
+        const decision = when - stamp >= BigInt(ttl) ? dropEscrow("stale") : processReply({
           aid: parts[2],
           diger,
           serder,

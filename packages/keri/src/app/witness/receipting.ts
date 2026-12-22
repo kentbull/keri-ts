@@ -226,6 +226,7 @@ export class Receiptor {
               witness,
               message,
               this.http,
+              this.clock,
               auths[witness],
               this.gvrsn,
             )
@@ -238,6 +239,7 @@ export class Receiptor {
               eventSn,
               said,
               this.http,
+              this.clock,
               this.gvrsn,
             );
           }
@@ -345,7 +347,7 @@ export class Receiptor {
     }
 
     const response = yield* call(() =>
-      getWitnessReceiptEndpoint(hab, witness, { pre, sn: eventSn, said }, this.http, this.gvrsn)
+      getWitnessReceiptEndpoint(hab, witness, { pre, sn: eventSn, said }, this.http, this.clock, this.gvrsn)
     );
     if (response.kind !== "accepted") {
       return false;

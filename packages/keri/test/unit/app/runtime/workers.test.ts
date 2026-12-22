@@ -5,7 +5,8 @@
  */
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
-import { MtrDex, Signer } from "../../../../../cesr/mod.ts";
+import { concatBytes, MtrDex, Signer } from "../../../../../cesr/mod.ts";
+import { AUTH_KEY_STATE_LIMIT_MS } from "../../../../src/app/bootstrap/authenticating.ts";
 import { publishPendingTel } from "../../../../src/app/credentials/tel-publishing.ts";
 import { Poster } from "../../../../src/app/delivery/forwarding.ts";
 import { PARKED_RESPONSE_LIMIT_MS } from "../../../../src/app/delivery/respondant.ts";
@@ -24,6 +25,7 @@ import { cueDo } from "../../../../src/app/runtime/cue-runtime.ts";
 import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
 import type { RetryBackoff } from "../../../../src/app/runtime/retry-backoff.ts";
+import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
 import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
@@ -33,8 +35,9 @@ import { Schemes } from "../../../../src/core/schemes.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
 import { settleCues } from "../../../support/cues.ts";
-import { keylessReply } from "../../../support/packet-runtime.ts";
-import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import { keylessReply, tocks } from "../../../support/packet-runtime.ts";
+import { waitsAreSent } from "../../../support/poster-substitution.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer, slowBody } from "../../../support/runtime-fakes.ts";
 
 /** Let every pending microtask and settled promise run. */
 function* flush(): Operation<void> {
@@ -82,7 +85,7 @@ Deno.test("the authentication worker runs for its packets, one tock apart, and a
       yield* route(runtime);
       runtime.authenticator.work.clear();
       const passes = counted(runtime.authenticator, "processOnce");
-      yield* spawn(() => runtime.authenticator.authDo(clock));
+      yield* spawn(() => runtime.authenticator.authDo());
       runtime.authenticator.work.append({ kind: "started" });
       yield* flush();
       assertEquals([passes(), clock.pendingTimers], [1, 1], "a pass at start, then one tock");
@@ -108,7 +111,7 @@ Deno.test("a well-known job queued before its identifier is known is authenticat
     try {
       const sender = source.makeHab("sender");
       yield* route(runtime);
-      yield* spawn(() => runtime.authenticator.authDo(clock));
+      yield* spawn(() => runtime.authenticator.authDo());
       yield* flush();
       yield* elapse(clock);
       const url = `http://auth.test/.well-known/keri/oobi/${sender.pre}`;
@@ -117,12 +120,93 @@ Deno.test("a well-known job queued before its identifier is known is authenticat
       assertEquals([hby.db.woobi.cnt(), hby.db.rmfa.cnt()], [1, 0], "it waits for the key state");
       yield* elapse(clock);
       yield* elapse(clock);
-      assertEquals(clock.pendingTimers, 0, "waiting arms no timer");
+      assertEquals(clock.pendingTimers, 1, "the only timer is the time it is given up");
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, sender.pre, 0).message);
       yield* flush();
       for (let pass = 0; pass < 3; pass++) yield* elapse(clock);
       assertEquals([hby.db.woobi.cnt(), hby.db.mfa.cnt(), hby.db.rmfa.cnt()], [0, 0, 1]);
       assertEquals(clock.pendingTimers, 0);
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a well-known job whose identifier stays unknown is given up when its stored time is over", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      yield* spawn(() => runtime.authenticator.authDo());
+      const url = `http://auth.test/.well-known/keri/oobi/${source.makeHab("sender").pre}`;
+      hby.db.woobi.pin(url, { date: "2020-01-01T00:00:00.000Z", state: "queued" });
+      runtime.authenticator.work.append({ kind: "started" });
+      yield* tocks(clock);
+      assertEquals(hby.db.woobi.cnt(), 1, "the date it was queued with does not end it");
+      const since = Date.parse(hby.db.woobi.get(url)!.date!);
+      yield* elapse(clock, since + AUTH_KEY_STATE_LIMIT_MS - clock.now() - 1);
+      assertEquals(hby.db.woobi.cnt(), 1);
+      yield* elapse(clock, 1);
+      assertEquals([hby.db.woobi.cnt(), hby.db.rmfa.get(url)?.state], [0, "key-state-timeout"]);
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("an OOBI host that accepts and never answers holds the worker for one attempt only", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    try {
+      const silent = "http://silent.test/oobi", next = "http://next.test/oobi";
+      const http = runtime.http as FakeRuntimeHttpClient;
+      http.registerOrigin(silent, silentPeer);
+      http.registerOrigin(next, () => new Response(null, { status: 404 }));
+      runtime.oobiery.resolve(silent);
+      yield* spawn(() => runtime.oobiery.oobiDo());
+      runtime.oobiery.work.append({ kind: "started" });
+      yield* flush();
+      runtime.oobiery.resolve(next);
+      yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
+      assertEquals(hby.db.eoobi.cnt(), 0);
+      yield* elapse(clock, 1);
+      yield* tocks(clock);
+      assertEquals(hby.db.eoobi.get(silent)?.state, "transport-failed");
+      assertEquals(hby.db.eoobi.get(next)?.state, "http-404");
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a key event log that arrives slowly but steadily resolves, though it takes minutes", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const controller = source.makeHab("controller");
+      for (let sn = 1; sn <= 40; sn++) controller.interact();
+      const log = concatBytes(...source.db.clonePreIter(controller.pre));
+      const url = `http://slow.test/oobi/${controller.pre}/controller`;
+      const headers = { "Content-Type": "application/cesr", "Keri-Aid": controller.pre };
+      const pieces = 40, chunkSize = Math.ceil(log.length / pieces);
+      (runtime.http as FakeRuntimeHttpClient).registerOrigin(
+        "http://slow.test",
+        () => new Response(slowBody(clock, log, { chunkSize, everyMs: 5_000 }), { headers }),
+      );
+      runtime.oobiery.resolve(url);
+      yield* spawn(() => runtime.oobiery.oobiDo());
+      runtime.oobiery.work.append({ kind: "started" });
+      yield* flush();
+      for (let piece = 0; piece < pieces; piece++) yield* elapse(clock, 5_000);
+      yield* tocks(clock);
+      assertEquals(hby.db.roobi.get(url)?.state, "resolved");
+      assertEquals(hby.db.getKever(controller.pre)?.sn, 40);
     } finally {
       yield* runtime.close();
       yield* source.close(true);
@@ -278,6 +362,36 @@ Deno.test("a parked response is dropped at its limit", async () => {
       yield* flush();
       assertEquals(runtime.postman.evts.length, 0, "nothing was kept to send");
     } finally {
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a query host that accepts and never answers holds the sender for one attempt only", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    try {
+      const host = hby.makeHab("host");
+      hby.db.locs.pin([host.pre, Schemes.http], { url: "http://host.test/" });
+      hby.db.ends.pin([host.pre, Roles.controller, host.pre], { allowed: true });
+      runtime.querying.configure({ hab: hby.makeHab("signer") });
+      const http = runtime.http as FakeRuntimeHttpClient;
+      http.registerOrigin("http://host.test", (request) =>
+        http.requests.length === 1
+          ? new Promise((_, reject) => request.signal.addEventListener("abort", () => reject(request.signal.reason)))
+          : new Response(null, { status: 204 }));
+      runtime.querying.enqueue({ pre: host.pre, src: host.pre, route: "logs", q: {} });
+      runtime.querying.enqueue({ pre: host.pre, src: host.pre, route: "ksn", q: {} });
+      yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
+      yield* flush();
+      yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
+      assertEquals(http.requests.length, 1);
+      yield* elapse(clock, 1);
+      yield* tocks(clock);
+      assert(http.requests.length > 1, "the request behind it was sent");
+      assertEquals(runtime.querying.hasPendingWork(), false);
+    } finally {
+      yield* runtime.close();
       yield* hby.close(true);
     }
   });

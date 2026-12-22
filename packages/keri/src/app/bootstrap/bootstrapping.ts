@@ -6,6 +6,7 @@ import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { createProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "../runtime/fact-router.ts";
+import { systemClock } from "../runtime/runtime-clock.ts";
 import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Authenticator, hasWellKnownAuth } from "./authenticating.ts";
@@ -61,9 +62,9 @@ export function resolveBootstrap(
     if (selected.oobis.size === 0 && selected.woobi.size === 0) return { kind: "complete" };
 
     const protocol = createProtocolProcessor(hby);
-    const oobiery = new Oobiery(hby, protocol, protocol.rvy, http, protocol.cues);
+    const oobiery = new Oobiery(hby, protocol, protocol.rvy, http, systemClock, protocol.cues);
     oobiery.registerReplyRoutes();
-    const authenticator = new Authenticator(hby, http);
+    const authenticator = new Authenticator(hby, http, systemClock);
     const escrows = protocol.work, oobis = oobiery.work, auth = authenticator.work;
     // Both waits, on the controller's key state and on evidence arriving in separate responses, are packets.
     const wiring: FactWiring = {

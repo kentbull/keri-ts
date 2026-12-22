@@ -28,7 +28,7 @@ import {
   Vrsn_1_0,
   Vrsn_2_0,
 } from "../../../../../cesr/mod.ts";
-import { type Poster, type PosterEvent, type PosterMsg } from "../../../../src/app/delivery/forwarding.ts";
+import { type Poster, type PosterMsg } from "../../../../src/app/delivery/forwarding.ts";
 import { introduce } from "../../../../src/app/delivery/introducing.ts";
 import { createConfiger } from "../../../../src/app/identity/configing.ts";
 import {
@@ -346,10 +346,10 @@ Deno.test("Anchorer uses the proxy habitat for delegated inception and retries w
       const postman = {
         send(evt: PosterMsg) {
           sent.push({ sender: evt.src, recipient: evt.dest, topic: evt.topic, message: evt.msg });
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         },
-        *wait(evt: PosterEvent) {
-          return { kin: "sent", evt, deliveries: ["mock"] };
+        *wait() {
+          return { kin: "sent", deliveries: ["mock"] };
         },
       } as unknown as Poster;
       exchangesThroughSend(postman);
@@ -492,10 +492,10 @@ Deno.test("Anchorer completes delegated inception once the delegator approval is
 
         const postman = {
           send(evt: PosterMsg) {
-            return { ...evt, kin: "msg" };
+            return { ...evt, kin: "msg", outcomes: null };
           },
-          *wait(evt: PosterEvent) {
-            return { kin: "sent", evt, deliveries: ["mock"] };
+          *wait() {
+            return { kin: "sent", deliveries: ["mock"] };
           },
         } as unknown as Poster;
         exchangesThroughSend(postman);
@@ -605,17 +605,16 @@ Deno.test("a delegator that cannot take the request does not end the delegating 
       let delegatorDown = true;
       const postman = {
         send(evt: PosterMsg) {
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         },
-        *wait(evt: PosterEvent) {
+        *wait() {
           return delegatorDown
             ? {
               kin: "failed",
-              evt,
               deliveries: [],
-              error: new ValidationError(`No end roles for ${evt.dest} to send raw CESR payload.`),
+              error: new ValidationError(`No end roles for ${delegator.pre} to send raw CESR payload.`),
             }
-            : { kin: "sent", evt, deliveries: ["mock"] };
+            : { kin: "sent", deliveries: ["mock"] };
         },
       } as unknown as Poster;
       exchangesThroughSend(postman);
@@ -673,10 +672,10 @@ Deno.test("a delegate witness that refuses or is unreachable does not end the de
         delegator.interact({ data: [{ i: witnessed.pre, s: "0", d: event.said }] });
         const postman = {
           send(evt: PosterMsg) {
-            return { ...evt, kin: "msg" };
+            return { ...evt, kin: "msg", outcomes: null };
           },
-          *wait(evt: PosterEvent) {
-            return { kin: "sent", evt, deliveries: ["mock"] };
+          *wait() {
+            return { kin: "sent", deliveries: ["mock"] };
           },
         } as unknown as Poster;
         exchangesThroughSend(postman);
@@ -838,10 +837,10 @@ Deno.test("Anchorer uses the delegate habitat for delegated rotation and queues 
       const postman = {
         send(evt: PosterMsg) {
           sent.push({ sender: evt.src, recipient: evt.dest, message: evt.msg });
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         },
-        *wait(evt: PosterEvent) {
-          return { kin: "sent", evt, deliveries: ["mock"] };
+        *wait() {
+          return { kin: "sent", deliveries: ["mock"] };
         },
       } as unknown as Poster;
       exchangesThroughSend(postman);

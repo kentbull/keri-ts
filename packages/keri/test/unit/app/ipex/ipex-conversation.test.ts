@@ -2,7 +2,7 @@ import { SerderACDC, type SerderKERI } from "cesr-ts";
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals, assertInstanceOf, assertStringIncludes } from "jsr:@std/assert";
 import { Regery } from "../../../../src/acdc/registraring.ts";
-import { Poster, type PosterEvent, type PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
+import { Poster, type PosterEvent, type PosterWaitResult } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import {
@@ -48,10 +48,11 @@ function fakePostman(fail?: Error) {
       posted.push({ kind: "exchange", dest: evt.dest, topic: evt.topic, msg: evt.msgs[evt.msgs.length - 1]! });
       return evt as unknown as PosterEvent;
     },
-    *wait(evt: PosterEvent): Operation<PosterOutcome> {
-      return fail
-        ? { kin: "failed", evt, deliveries: [], error: fail }
-        : { kin: "sent", evt, deliveries: ["http://peer.test/"] } as unknown as PosterOutcome;
+    *wait(): Operation<PosterWaitResult> {
+      const outcome = fail
+        ? { kin: "failed", deliveries: [], error: fail }
+        : { kin: "sent", deliveries: ["http://peer.test/"] };
+      return outcome as unknown as PosterWaitResult;
     },
   };
   return { posted, postman: postman as unknown as IpexSendDeps["postman"] };
@@ -352,7 +353,8 @@ Deno.test("an apply sent after the sender rotates is accepted by a receiver hold
 
       // Loopback: each admitted event's bytes go straight to the receiver's reactor.
       const postman = new Poster(sender.hby, null, null, new FetchHttpClient(), clock, null);
-      postman.wait = function*(evt: PosterEvent): Operation<PosterOutcome> {
+      postman.wait = function*(): Operation<PosterWaitResult> {
+        const evt = postman.evts.pull()!;
         yield* receiver.runtime.reactor.processBytes(evt.msg);
         yield* receiver.runtime.protocol.processEscrowsOnce();
         return { kin: "sent", evt, deliveries: ["loopback"] };

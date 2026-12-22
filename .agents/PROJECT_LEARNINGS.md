@@ -59,7 +59,8 @@ store teardown; phase-specific tests invoke actual component operations.
 
 Background workers sleep on an input Deck of packets and their own due times, not on polls, write counters or sweeps
 ([flow scheduling](../docs/plans/runtime/FLOW_SCHEDULING_PLAN.md)). State that a worker depends on is announced by a
-fact sent where it is committed; a missing packet is a bug for a test to catch.
+fact sent where it is committed; a missing packet is a bug for a test to catch. Every wait has a due time and an end
+in the [waiting-work policy](../docs/design-docs/runtime/WAITING_WORK_POLICY.md).
 
 No application accounting, quotas, estimates, synthetic leases or no-op policy
 hooks. Only a minimal private socket constraint with observed production evidence

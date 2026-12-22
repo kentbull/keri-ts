@@ -11,7 +11,7 @@ import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runti
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
-import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
+import { exchangesThroughSend, waitsAreSent } from "../../../support/poster-substitution.ts";
 
 /** Admit complete public KEL evidence without sharing private member stores. */
 export async function learn(target: Habery, member: Hab): Promise<void> {
@@ -52,10 +52,8 @@ export function* scenario(
     });
     runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
     exchangesThroughSend(runtime.postman);
-    runtime.postman.send = evt => ({ ...evt, kin: "msg" });
-    runtime.postman.wait = function*(evt) {
-      return { kin: "sent", evt, deliveries: ["test"] };
-    };
+    runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
+    waitsAreSent(runtime.postman, "test");
     const icp = messagize(local.serder, { sigers: [...local.sigers, ...remote.sigers] });
     for (const target of [runtime, right]) {
       if (target === runtime) yield* runtime.reactor.processBytes(icp, { local: true });

@@ -11,7 +11,7 @@ import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { reply as replyEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
-import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
+import { exchangesThroughSend, waitsFail } from "../../../support/poster-substitution.ts";
 import { learn, peerInteraction, readDeps, receive, type Scenario, scenario } from "./proposal-fixture.ts";
 
 /** Approval deps over a scenario; the Counselor is a recorder. */
@@ -43,7 +43,7 @@ function instrument(s: Scenario) {
   exchangesThroughSend(s.runtime.postman);
   s.runtime.postman.send = evt => {
     counts.sent.push(new TextDecoder().decode(evt.msg).match(/"d":"([^"]+)"/)?.[1] ?? "");
-    return { ...evt, kin: "msg" };
+    return { ...evt, kin: "msg", outcomes: null };
   };
   return counts;
 }
@@ -82,9 +82,7 @@ Deno.test("approveGroupProposal reports an unreachable member, still starts the 
   await run(function*() {
     yield* scenario(function*(s) {
       const { deps, started } = approvalDeps(s);
-      s.runtime.postman.wait = function*(evt) {
-        return { kin: "failed", evt, deliveries: [], error: new Error("no route to member") };
-      };
+      waitsFail(s.runtime.postman, new Error("no route to member"));
       const { signed, ixn } = yield* peerInteraction(s, []);
       const result = yield* approveGroupProposal(deps, signed.exnSaid);
       assertEquals(result.members.map(({ recipient, outcome, reason }) => [recipient, outcome, reason]), [

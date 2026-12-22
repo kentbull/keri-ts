@@ -77,8 +77,8 @@ export function retireIdentifierRefusal(runtime: AgentRuntime, pre: string): str
 }
 
 /**
- * Retire `pre`: `Habery.retireHab` (which drops its held signers), then delete its mailbox cursors and KEL
- * publisher rows. The habitat's removal is what stops its mailbox workers. Makes no event and signs nothing.
+ * Retire `pre`: `Habery.retireHab` (which drops its held signers), then delete its mailbox cursors, KEL
+ * publisher rows and workflow begin times. The habitat's removal is what stops its mailbox workers. Makes no event and signs nothing.
  *
  * @throws ValidationError with {@link retireIdentifierRefusal}'s reason, before any write.
  */
@@ -94,6 +94,7 @@ export function retireIdentifier(runtime: AgentRuntime, pre: string): RetiredIde
   hby.db.transaction(() => {
     hby.db.tops.trim([pre], { topive: true });
     hby.db.kpub.trim([pre], { topive: true });
+    hby.db.wbeg.trim([pre], { topive: true });
   });
   return { pre, name, released, mailboxes };
 }

@@ -24,6 +24,7 @@ import {
   waitForIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
+import { PacketBatch } from "../../../../src/core/packets.ts";
 import { deadlineOf, pastDeadline, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 /** One exchange up to the point where the holder has consented and the issuer has begun. */
@@ -201,6 +202,25 @@ Deno.test("a DH query nobody consented to leaves the store once its Grant has en
     assertEquals([...heldq.getTopItemIter()].length, 0);
   });
 });
+
+for (const isRestarted of [false, true]) {
+  const when = isRestarted ? "when its owner starts again after that" : "at that moment, with nobody asking";
+  Deno.test(`a DH query of an ended Grant leaves the store ${when}`, async () => {
+    await run(function*() {
+      const s = yield* scenario(), { holderHab, holderOps, grant } = yield* started(s), { heldq } = s.holder.hby.db;
+      yield* holderOps.processOnce();
+      assertEquals(heldq.cnt(), 1);
+      s.clock.skew = pastDeadline(s.holder, grant);
+      if (isRestarted) {
+        // Nothing of the Grant is left in the store, and its owner has no memory of the query.
+        yield* s.holder.runtime.protocol.processEscrowsOnce();
+        s.holder.runtime.ipex!.release(holderHab.pre!);
+        yield* s.holderOwner().processOnce();
+      } else yield* holderOps.processOnce(new PacketBatch([]));
+      assertEquals(heldq.cnt(), 0);
+    });
+  });
+}
 
 Deno.test("holder refusals: another party's Grant, a repeat, an unaccepted Grant and an unknown Grant", async () => {
   await run(function*() {

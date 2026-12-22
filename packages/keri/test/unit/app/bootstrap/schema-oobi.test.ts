@@ -5,6 +5,7 @@ import { parseSchemaReference, resolveCachedSchema } from "../../../../src/app/c
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import type { AgentCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
@@ -130,7 +131,7 @@ Deno.test("OOBI response publishes schema or failure state with its result cue",
       const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
       const cues = new Deck<AgentCue>();
       const reactor = new Reactor(protocolFixture(hby)), http = new FakeRuntimeHttpClient();
-      const oobi = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, cues);
+      const oobi = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, systemClock, cues);
       const schemer = new Schemer({ sed: schemaSed() }), url = `http://schema.test/oobi/${schemer.said}`;
       http.registerOrigin("http://schema.test", () =>
         new Response(

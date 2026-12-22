@@ -77,7 +77,7 @@ Changed:
 - A DH query that reaches an Issuee before its consent is persisted (`Baser.heldq`), so it
   survives a restart, and so does an Unblind request the discloser owes a reply to (`Baser.heldu`).
 - New durable tables, ignored by KERIpy: `rrsn.` (root copies sent, keyed group, registry,
-  recipient), `Baser.heldq` (held DH queries), `Baser.heldu` (owed Unblind requests), `kpub.` (the KEL each mailbox last accepted) and, in the registry database, `dvus.`
+  recipient), `Baser.heldq` (held DH queries), `Baser.heldu` (owed Unblind requests), `Baser.wbeg` (when a delegation or group workflow began here), `kpub.` (the KEL each mailbox last accepted) and, in the registry database, `dvus.`
   (blind-derivation coordinates). The first pass on a store from before `rrsn.` sends one root copy per other member
   per held registry once.
 - `OWNER_LOOP_MS` does not exist in any release; the owners run on one fiber with

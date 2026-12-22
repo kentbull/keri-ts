@@ -112,11 +112,6 @@ Deno.test("a cue pass admits guarded wire while Poster owns delivery and joined 
       yield* runtime.postman.process();
       assertEquals(sends, beforeSends, "absent endpoints cannot transmit");
       assertEquals(runtime.postman.hasPending, false);
-      assertEquals(
-        runtime.postman.cues.empty,
-        true,
-        "unobserved failures are reported without keeping outcome history",
-      );
     } finally {
       finish();
       yield* runtime.close();

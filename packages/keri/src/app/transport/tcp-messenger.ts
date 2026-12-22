@@ -11,9 +11,22 @@ import {
   openTcpConnection,
   sendCesrTcpSocket,
   streamCesrTcp,
+  type TcpConnection,
   type TcpSendOptions,
   type TcpSourceFactory,
 } from "./tcp-egress.ts";
+
+/** The bytes the peer sends, noting on `connection` when each chunk came so that a reply in progress is waited for. */
+async function* receivedBytes(
+  connection: TcpConnection,
+  clock: RuntimeClock,
+  signal: AbortSignal,
+): AsyncGenerator<Uint8Array> {
+  for await (const chunk of socketBytes(connection.socket, { signal })) {
+    connection.receivedAt = clock.now();
+    yield chunk;
+  }
+}
 
 /** Per-attempt choices; collaborators are required constructor dependencies. */
 export interface TCPMessengerOptions extends TcpSendOptions {
@@ -101,7 +114,7 @@ export class TCPMessenger {
           call(function*() {
             const controller = new AbortController();
             const signal = AbortSignal.any([controller.signal, connection.signal]);
-            const frames = parse(socketBytes(connection.socket, { signal }));
+            const frames = parse(receivedBytes(connection, clock, signal));
             let pending: ReturnType<typeof frames.next> | undefined;
             // Join the outstanding read before returning the parser/source iterator.
             yield* ensure(function*() {

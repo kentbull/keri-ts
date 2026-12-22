@@ -1,8 +1,8 @@
 /** An n-of-n group whose members each run their own group IPEX operations in process, on KRAM and one clock. */
 import { concatBytes, Dater, parseBytes, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation } from "effection";
+import type { Operation } from "effection";
 import { Regery } from "../../../../src/acdc/registraring.ts";
-import { Poster, type PosterEvent, type PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
+import { Poster } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { GroupIpexOperations } from "../../../../src/app/ipex/group-ipex.ts";
@@ -15,6 +15,7 @@ import type { KramConfig } from "../../../../src/core/mailbox/kraming.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { encodeDateTimeToDater, makeNowIso8601 } from "../../../../src/time/mod.ts";
+import { waitsAreSent } from "../../../support/poster-substitution.ts";
 import { KRAM } from "./issuance-fixtures.ts";
 
 /** One member of the group and its own operations. */
@@ -48,8 +49,7 @@ export interface GroupWorld {
  */
 export function deliveringPoster(hby: Habery, clock: RuntimeClock): Poster {
   const poster = new Poster(hby, null, null, new FetchHttpClient(), clock, null);
-  poster.wait = (evt: PosterEvent): Operation<PosterOutcome> =>
-    call(() => Promise.resolve({ kin: "sent", evt, deliveries: [] } as PosterOutcome));
+  waitsAreSent(poster);
   return poster;
 }
 

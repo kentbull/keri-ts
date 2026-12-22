@@ -413,7 +413,7 @@ export function* createAgentRuntime(
   const protocolCues = new Deck<AgentCue>();
   const revery = new Revery(hby.db, { cues: protocolCues });
   const tvy = reger ? new Tevery({ db: hby.db, reger, cues: protocolCues, rvy: revery }) : undefined;
-  const vdr = reger ? new VdrRegery(hby, { reger, cues: protocolCues, tvy }) : null;
+  const vdr = reger ? new VdrRegery(hby, { reger, cues: protocolCues, tvy, now: () => clock.now() }) : null;
   // Reverse scope teardown joins borrowed output evidence before its backing stores close.
   const replyStreams = yield* resource<ReplyStreams>(function*(provide) {
     const streams = new ReplyStreams();
@@ -427,7 +427,13 @@ export function* createAgentRuntime(
   /** Preserve the composed clock receiver when passing a plain epoch-time callback. */
   const now = () => clock.now();
   const kramer = options.kram ? new Kramer(hby.db, { config: options.kram, cues: protocolCues, now }) : undefined;
-  const kvy = new Kevery(hby.db, { cues: protocolCues, rvy: revery, messagePolicy: options.messagePolicy, kramer });
+  const kvy = new Kevery(hby.db, {
+    cues: protocolCues,
+    rvy: revery,
+    messagePolicy: options.messagePolicy,
+    kramer,
+    now,
+  });
   const exc = new Exchanger(hby, { cues: protocolCues, now });
   const registry = acdc ? new RegistryObserver(hby.db, acdc.store, protocolCues) : null;
   const ownerWork = new WorkPort(), pollerWork = new WorkPort();
@@ -542,7 +548,7 @@ export function* createAgentRuntime(
       yield* inquisitor.close();
     }
   });
-  const delegating = new Anchorer(hby, postman, querying, protocol, http, clock);
+  const delegating = new Anchorer(hby, postman, querying, protocol, http, clock, changes);
   const counselor = new Counselor(
     hby,
     new Receiptor(hby, protocol, http, clock, { gvrsn: options.witnessGvrsn }),
@@ -577,12 +583,13 @@ export function* createAgentRuntime(
     protocol,
     revery,
     http,
+    clock,
     cues,
-    options.relay ? { relay: options.relay, postman, clock } : null,
+    options.relay ? { relay: options.relay, postman } : null,
   );
   oobiery.registerReplyRoutes(revery.rtr);
   if (options.relay && !relayEndpoint(hby, options.relay)) oobiery.resolve(options.relay.oobi);
-  const authenticator = new Authenticator(hby, http);
+  const authenticator = new Authenticator(hby, http, clock);
   return {
     hby,
     mailboxer,
@@ -1004,6 +1011,8 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     signerHeld: [escrows, oobis, delegation, multisig, responder, query, poller, owners],
     // multisig: a group event waits for its delegation to finish.
     delegated: [multisig],
+    // multisig: a group event whose delegation ended unapproved ends with it.
+    delegationEnded: [multisig],
     // The pruner: a staged message sets its next expiry.
     staged: [runtime.kramWork],
   };
@@ -1093,8 +1102,8 @@ export function* runAgentRuntime(
     yield* spawn(() => cueDo(runtime, options, runtime.protocolPacing)),
     yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null, tockMs)),
     yield* spawn(() => runtime.protocol.escrowDo(runtime.clock, tockMs)),
-    yield* spawn(() => runtime.oobiery.oobiDo(runtime.clock, tockMs)),
-    yield* spawn(() => runtime.authenticator.authDo(runtime.clock, tockMs)),
+    yield* spawn(() => runtime.oobiery.oobiDo(tockMs)),
+    yield* spawn(() => runtime.authenticator.authDo(tockMs)),
     ...(kramer ? [yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock, tockMs))] : []),
     ...(runtime.signaler
       ? [

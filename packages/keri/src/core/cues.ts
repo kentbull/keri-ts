@@ -310,6 +310,13 @@ export interface OobiFailedCue extends CueBase {
   reason: string;
 }
 
+/** A delegated event this store held for a local delegator's approval was dropped: nobody approved it in time. */
+export interface DelegationRequestEndedCue extends CueBase {
+  kin: "delegationRequestEnded";
+  /** The delegated event. */
+  serder: SerderKERI;
+}
+
 /**
  * A remote message this receiver's KRAM refused after its sender authenticated. Transient: nothing durable backs it.
  *
@@ -363,4 +370,5 @@ export type AgentCue =
   | OobiQueuedCue
   | OobiResolvedCue
   | OobiFailedCue
-  | KramRefusedCue;
+  | KramRefusedCue
+  | DelegationRequestEndedCue;

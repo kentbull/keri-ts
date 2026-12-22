@@ -19,15 +19,22 @@ import {
   sendCesrTcp,
   sendCesrTcpSocket,
   streamCesrTcp,
+  TcpStallError,
   writeCesrTcpSocket,
 } from "../../../../src/app/transport/tcp-egress.ts";
 import { TCPMessenger } from "../../../../src/app/transport/tcp-messenger.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
-import { sendWitnessMessage } from "../../../../src/app/witness/receipt-client.ts";
+import {
+  pollWitnessReceipt,
+  sendWitnessMessage,
+  WITNESS_RECEIPT_LIMIT_MS,
+} from "../../../../src/app/witness/receipt-client.ts";
 import { Receiptor, WitnessReceiptor } from "../../../../src/app/witness/receipting.ts";
 import { receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import { elapse, flush } from "../../../support/packet-runtime.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Seed accepted local identifiers and the remote HTTP location used by witness transport. */
 function fixture(hby: Habery, url: string) {
@@ -36,6 +43,31 @@ function fixture(hby: Habery, url: string) {
   hby.db.locs.pin([witness.pre, "http"], { url });
   return { witness, controller };
 }
+
+Deno.test("a receipt a witness still escrows is asked for until the limit, ever less often", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const { witness, controller } = fixture(hby, "http://witness.test/");
+      const http = new FakeRuntimeHttpClient(), clock = new ManualRuntimeClock();
+      http.registerOrigin("http://witness.test", () => new Response(null, { status: 404 }));
+      const said = controller.kever!.said;
+      const poll = yield* spawn(() =>
+        pollWitnessReceipt(controller, witness.pre, controller.pre, 0, said, http, clock)
+      );
+      yield* flush();
+      for (const [delayMs, asked] of [[100, 2], [200, 3], [400, 4], [800, 5], [1000, 6], [1000, 7]]) {
+        yield* elapse(clock, delayMs);
+        assertEquals(http.requests.length, asked);
+      }
+      while (clock.now() < WITNESS_RECEIPT_LIMIT_MS) yield* elapse(clock, 1000);
+      const outcome = yield* poll;
+      assertEquals([outcome.kind, outcome.status, clock.pendingTimers], ["reject", 408, 0]);
+    } finally {
+      yield* hby.close(true);
+    }
+  });
+});
 
 Deno.test("witness delivery preserves authorization and retries the media type for each frame", async () => {
   const requests: Array<{ authorization: string | null; destination: string | null; type: string | null }> = [];
@@ -688,7 +720,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       },
       { enableMailboxStore: true },
     );
-    let mode = "drain", expectedSn = 0, received = 0, opened = 0;
+    let mode = "drain", expectedSn = 0, received = 0, opened = 0, replies = 0;
     let peerEOF = Promise.withResolvers<void>();
     const peers = new Set<Socket>();
     const server = createServer({ allowHalfOpen: true }, (socket) => {
@@ -698,9 +730,13 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       socket.once("end", () => peerEOF.resolve());
       const proof = acceptedEventReplayMessage(producing, sender.pre, expectedSn).message;
       if (mode === "deadline") {
-        const activity = setInterval(() => socket.write(proof), 5);
-        socket.once("close", () => clearInterval(activity));
+        // Replies for longer than the deadline, then silence without closing.
         socket.write(proof);
+        const activity = setInterval(() => {
+          socket.write(proof);
+          if (++replies === 10) clearInterval(activity);
+        }, 10);
+        socket.once("close", () => clearInterval(activity));
       } else socket.end(proof);
       socket.once("close", () => peers.delete(socket));
     });
@@ -803,11 +839,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
               assertStrictEquals(yield* call(() => assertRejects(() => Promise.resolve(task))), fault);
             } else if (mode === "deadline") {
               yield* call(() => assertRejects(() => Promise.resolve(task), Error, "drain deadline exceeded"));
-              assertEquals(
-                timers.filter((ms) => ms === 40).length,
-                1,
-                "reply activity cannot refresh the half-close deadline",
-              );
+              assertEquals(replies, 10, "a peer that keeps replying is waited for; one that stops is not");
             } else {
               yield* call(() => Promise.resolve(task));
               assertEquals(continued, true);
@@ -846,6 +878,22 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       yield* receiving.close();
     }
   });
+});
+
+Deno.test("TCP output ends when the peer reads nothing, whatever remains to send", async () => {
+  let peer: Socket | undefined;
+  const server = createServer({ pauseOnConnect: true }, (socket) => {
+    socket.on("error", () => {});
+    peer = socket;
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `tcp://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const endless = async function*() {
+    while (true) yield new Uint8Array(65536);
+  };
+  await assertRejects(() => run(() => streamCesrTcp(url, endless, systemClock, { stallTimeoutMs: 50 })), TcpStallError);
+  peer?.destroy();
+  await new Promise((resolve) => server.close(resolve));
 });
 
 Deno.test("TCP streamed output stops pulling under socket pressure and joins source cleanup", async () => {

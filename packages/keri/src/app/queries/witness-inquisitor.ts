@@ -28,6 +28,7 @@ import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { packetOrDue, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
 import { type HttpClient, isRequestableHttpUrl } from "../transport/http-client.ts";
 import { HTTPMessenger } from "../transport/http-messenger.ts";
@@ -405,7 +406,7 @@ export class WitnessInquisitor {
         }
         active.signal.throwIfAborted();
         try {
-          yield* call(() => self.postQueryMessage(packet, active));
+          yield* withinAttempt(self.clock, self.http, (limited) => self.postQueryMessage(packet, active, limited));
         } catch (error) {
           if (!(error instanceof TransportError || error instanceof CesrHttpRefusal)) throw error;
           return error;
@@ -438,13 +439,15 @@ export class WitnessInquisitor {
    *
    * @param delivery Retained signed packet including introduction and destination.
    * @param controller Sender attempt cancellation; its signal covers response parsing and cleanup.
+   * @param http Client of this attempt, which ends when it makes no progress.
    */
   private *postQueryMessage(
     delivery: QueryDelivery,
     controller: AbortController,
+    http: HttpClient,
   ): Operation<void> {
     // Only this attempt owns signed bytes; failed attempts are never automatically resubmitted.
-    const http = this.http, clock = this.clock;
+    const clock = this.clock;
     if (new URL(delivery.url).protocol === "tcp:") {
       yield* requireTcpDialer(http).messenger(delivery.url, clock, this.protocol).send(delivery.body, {
         signal: controller.signal,

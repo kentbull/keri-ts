@@ -183,6 +183,7 @@ export class ProtocolProcessor {
       local: this.kvy.local,
       lax: this.kvy.lax,
       kramer: this.kvy.kramer,
+      now: this.kvy.now,
       messagePolicy: { allowList: this.kvy.allowList, denyList: this.kvy.denyList },
     });
   }

@@ -1,5 +1,5 @@
 import { type Cigar, Diger, Ilks, ParserError, Prefixer, SerderKERI, WireParseError } from "cesr-ts";
-import { call, type Operation, resource, scoped } from "npm:effection@^3.6.0";
+import { call, type Operation, resource } from "npm:effection@^3.6.0";
 import type { AgentCue, OobiResolvedCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import { type TransIdxSigGroup } from "../../core/dispatch.ts";
@@ -32,8 +32,9 @@ import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
 import { packetOrDue, PROTOCOL_PACING } from "../runtime/doing.ts";
-import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import { type HttpClient, type HttpStreamResponse, isRequestableHttpUrl } from "../transport/http-client.ts";
 import { processMessages } from "../transport/message-source.ts";
@@ -69,8 +70,6 @@ export interface OobiRelaying {
   readonly relay: Relay;
   /** Borrowed delivery owner that hands the `/oobis` request to the relay. */
   readonly postman: Poster;
-  /** Borrowed clock that dates a job's relay wait and decides {@link RELAY_OOBI_TIMEOUT_MS}. */
-  readonly clock: RuntimeClock;
 }
 
 /**
@@ -244,6 +243,7 @@ export class Oobiery {
    * @param protocol Borrowed shared semantic owner; this component owns its fetched byte-input context.
    * @param rvy Actual shared reply verifier used for OOBI reply proof persistence.
    * @param http Borrowed HTTP implementation selected by composition.
+   * @param clock Borrowed runtime clock that limits each fetch, dates a relay wait and decides {@link RELAY_OOBI_TIMEOUT_MS}.
    * @param cues Required application result Deck supplied by composition.
    * @param relaying Relay collaborators of an edge runtime; null (a forwarder) resolves every OOBI directly.
    */
@@ -253,6 +253,7 @@ export class Oobiery {
     /** Borrowed reply verifier; route installation and proof writes share this owner. */
     private readonly rvy: Revery,
     http: HttpClient,
+    private readonly clock: RuntimeClock,
     cues: Deck<AgentCue>,
     relaying: OobiRelaying | null = null,
   ) {
@@ -356,13 +357,13 @@ export class Oobiery {
    * This mirrors the KERIpy model where OOBI resolution is its own long-running
    * doer rather than root-owned queue plumbing.
    */
-  *oobiDo(clock: RuntimeClock = systemClock, tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
+  *oobiDo(tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
     let dueAt: number | null = null;
     while (true) {
-      yield* packetOrDue(clock, [this.work], dueAt);
+      yield* packetOrDue(this.clock, [this.work], dueAt);
       this.takePackets();
-      const progressed = yield* this.processNext(clock.now());
-      yield* waitOnClock(clock, tockMs);
+      const progressed = yield* this.processNext(this.clock.now());
+      yield* waitOnClock(this.clock, tockMs);
       if (progressed) this.work.append({ kind: "progressed" });
       dueAt = earliest(...this.relayNextAt.values());
     }
@@ -465,8 +466,8 @@ export class Oobiery {
     });
     const consume = this.processResponse.bind(this);
     try {
-      const refused = yield* scoped(function*() {
-        const response = yield* http.open(url);
+      const refused = yield* withinAttempt(this.clock, http, function*(limited) {
+        const response = yield* limited.open(url);
         if (!response.ok) return response.status;
         yield* consume(kind, url, queuedRecord, meta, response);
         return null;
@@ -616,7 +617,7 @@ export class Oobiery {
     url: string,
     record: OobiRecord,
   ): Operation<void> {
-    const { relay, postman, clock } = relaying;
+    const { relay, postman } = relaying, clock = this.clock;
     const meta = { ...parseOobiUrl(url, record.oobialias ?? undefined), ...record, url };
     const path = relayOobiPath(meta);
     if (path === null) {
@@ -705,8 +706,8 @@ export class Oobiery {
     // deno-lint-ignore no-this-alias -- The scoped body borrows this OOBI worker's durable queue.
     const self = this;
     try {
-      return yield* scoped(function*(): Operation<RelayFetchResult> {
-        const response = yield* http.open(relayUrl);
+      return yield* withinAttempt(this.clock, http, function*(limited): Operation<RelayFetchResult> {
+        const response = yield* limited.open(relayUrl);
         if (response.status === 404) return "waiting";
         if (!response.ok) return response.status;
         const type = mediaType(response.headers.get("content-type") ?? "");

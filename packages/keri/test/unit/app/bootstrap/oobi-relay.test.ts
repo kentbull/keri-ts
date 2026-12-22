@@ -3,7 +3,7 @@
  * from the relay's own OOBI endpoint, and a relaying agent accepts `/oobis` only from a sender it serves.
  * The relay is scripted, except where a test says it runs a real relaying agent behind the hosting OOBI endpoint.
  */
-import { type Operation, run } from "effection";
+import { type Operation, run, spawn } from "effection";
 import { assert, assertEquals, assertExists } from "jsr:@std/assert";
 import { parseBytes, SerderKERI } from "../../../../../cesr/mod.ts";
 import { createProtocolHandler } from "../../../../../hosting/src/http/protocol-handler.ts";
@@ -23,12 +23,14 @@ import {
   settleRuntimeIngress,
 } from "../../../../src/app/runtime/agent-runtime.ts";
 import { type RuntimeClock, systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import type { AgentCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
-import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import { elapse, flush } from "../../../support/packet-runtime.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer } from "../../../support/runtime-fakes.ts";
 
 const RELAY_ORIGIN = "http://agent.test:5642";
 const RELAY_URL = `${RELAY_ORIGIN}/`;
@@ -141,6 +143,27 @@ Deno.test("job stays queued while the relay answers 404", async () => {
         `${RELAY_URL}oobi/${scene.third.pre}/controller`,
         `${RELAY_URL}oobi/${scene.third.pre}/controller`,
       ]);
+    } finally {
+      yield* runtime.close();
+    }
+  });
+});
+
+Deno.test("a relay that never answers ends the job at the attempt limit", async () => {
+  await withRelayScene(function*(scene) {
+    const clock = new ManualRuntimeClock(1_000_000), http = new FakeRuntimeHttpClient();
+    http.registerOrigin(RELAY_ORIGIN, silentPeer);
+    const runtime = yield* edgeRuntime(scene, http, clock);
+    try {
+      const url = `http://third.test:5643/oobi/${scene.third.pre}/controller`;
+      runtime.oobiery.resolve(url);
+      const pass = yield* spawn(() => runtime.oobiery.processOnce());
+      yield* flush();
+      yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
+      assertEquals(scene.edgeHby.db.eoobi.get(url), null);
+      yield* elapse(clock, 1);
+      yield* pass;
+      assertEquals(scene.edgeHby.db.eoobi.get(url)?.state, "relay-unresolved");
     } finally {
       yield* runtime.close();
     }
@@ -305,11 +328,18 @@ Deno.test("an edge with a relay never requests a third-party origin while resolv
       // The edge runtime's Poster carries the requests; this Oobiery's client has no relay guard, so any
       // third-party fetch would reach the recording client instead of being refused.
       const cues = new Deck<AgentCue>();
-      const oobiery = new Oobiery(scene.edgeHby, runtime.protocol, runtime.protocol.rvy, http, cues, {
-        relay: scene.relay,
-        postman: runtime.postman,
-        clock: new ManualRuntimeClock(),
-      });
+      const oobiery = new Oobiery(
+        scene.edgeHby,
+        runtime.protocol,
+        runtime.protocol.rvy,
+        http,
+        new ManualRuntimeClock(),
+        cues,
+        {
+          relay: scene.relay,
+          postman: runtime.postman,
+        },
+      );
       const third = scene.third.pre!, wit = scene.agent.pre!;
       const urls = [
         `http://third.test/oobi/${third}/controller`,

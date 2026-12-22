@@ -26,10 +26,10 @@ import { transportMailboxTopic } from "../mailbox/topic-routing.ts";
 import { localGroupMember } from "../multisig/group-members.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
+import { packetOrDue, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { NETWORK_ATTEMPT_LIMIT_MS, withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { messengerFrom, messengerUrl, type MessengerUrls, streamMessengerFrom } from "../transport/messengering.ts";
@@ -99,38 +99,55 @@ export type PosterKin =
   /** A counterparty exchange behind its sender's key state: every role, like "msg", sent as one stream. */
   | "exchange";
 
-/** Concrete queued operation identity, shared by execution and its optional completion waiter. */
+/** Where a producer reads what became of the messages it admitted with it, in admission order. */
+export type PosterOutcomes = Deck<PosterOutcome>;
+
+/** One queued operation; its identity tells apart repeated sends of the same SAID. */
 export interface PosterEvent extends PosterMsg {
   /** Role traversal and transport, selected by the producer operation. */
   readonly kin: PosterKin;
+  /** The producer's own Deck for this event's one outcome; null reports a failure on the console instead. */
+  readonly outcomes: PosterOutcomes | null;
 }
 
-/** Choices of one Poster admission. */
-export interface PosterSendOptions {
-  /** Retain one terminal outcome for this admission, for {@link Poster.wait}; default false. */
-  readonly notify?: boolean;
+/** Every target took the message; that is transmission, not remote protocol acceptance. */
+export interface PosterSent {
+  readonly kin: "sent";
+  /** The admitted event. */
+  readonly evt: PosterEvent;
+  /** Successful network URLs or local-mailbox:<eid> publications. */
+  readonly deliveries: string[];
 }
 
-/** Optional terminal observation of one concrete delivery attempt, not remote acceptance. */
-export type PosterOutcome =
-  | {
-    /** Terminal local attempt result; neither variant proves remote protocol acceptance. */
-    kin: "sent";
-    /** Exact admitted event identity matched by wait(evt), including repeated same-SAID sends. */
-    evt: PosterEvent;
-    /** Successful network URLs or local-mailbox:<eid> publications, including partial success. */
-    deliveries: string[];
-  }
-  | {
-    /** Terminal local attempt result; neither variant proves remote protocol acceptance. */
-    kin: "failed";
-    /** Exact admitted event identity matched by wait(evt), including repeated same-SAID sends. */
-    evt: PosterEvent;
-    /** Successful network URLs or local-mailbox:<eid> publications, including partial success. */
-    deliveries: string[];
-    /** Observed failure with original status/cause, including any aggregated target failures. */
-    error: unknown;
-  };
+/** At least one target did not take the message, or the Poster closed first. */
+export interface PosterFailed {
+  readonly kin: "failed";
+  /** The admitted event. */
+  readonly evt: PosterEvent;
+  /** The targets that did take it. */
+  readonly deliveries: string[];
+  /** Observed failure with original status/cause, including any aggregated target failures. */
+  readonly error: unknown;
+}
+
+/** What became of one admission. */
+export type PosterOutcome = PosterSent | PosterFailed;
+
+/** The waiter's own time ended first. The message is still queued or being sent, and its outcome still arrives. */
+export interface PosterTimedOut {
+  readonly kin: "timed-out";
+  /** The same fact as an error, for a caller that reports or throws what stopped it. */
+  readonly error: TransportError;
+}
+
+/** What {@link Poster.wait} returns; only `sent` has no `error`. */
+export type PosterWaitResult = PosterOutcome | PosterTimedOut;
+
+/**
+ * How long this library waits for the outcome of one message it sent: time for the four attempts of
+ * {@link NETWORK_ATTEMPT_LIMIT_MS} a recipient with several unreachable endpoints can take.
+ */
+export const DELIVERY_WAIT_MS = 4 * NETWORK_ATTEMPT_LIMIT_MS;
 
 /** Recipient policy captured synchronously from current accepted routing state for one attempt. */
 interface RawCesrRoute {
@@ -181,6 +198,9 @@ type PreparedCesrTarget =
     /** Prepared introduction/forwarding wire borrowed until this transport operation joins cleanup. */
     readonly message: Uint8Array;
   };
+
+/** A prepared target that needs a network attempt. */
+type RemoteCesrTarget = Exclude<PreparedCesrTarget, { kind: "stored" | "unsignable" }>;
 
 /**
  * A v2 message refused for a peer this node must treat as v1.
@@ -258,7 +278,7 @@ function remoteCesrTarget(
  *
  * Send to every controller and agent endpoint, then one mailbox (or provider-local
  * storage). Only recipients without those roles use one witness. Transport
- * completion and opt-in outcomes do not prove remote protocol acceptance. Finite
+ * completion and outcomes do not prove remote protocol acceptance. Finite
  * stream admissions use the first present role through the same execution owner.
  * Counterparty exchanges ({@link Poster.sendExchange}) traverse every role like an
  * ordinary message but go as one stream led by the sender's key state.
@@ -281,12 +301,6 @@ export class Poster {
   readonly clock: RuntimeClock;
   /** Runnable signed messages in admission order; the delivery worker is the sole consumer. */
   readonly evts = new Deck<PosterEvent>();
-  /** Opt-in terminal outcomes, matched by concrete admitted event identity. */
-  readonly cues = new Deck<PosterOutcome>();
-  /** Events whose callers requested one terminal observation. */
-  private readonly notifications = new Set<PosterEvent>();
-  /** Enforce one active completion observer per event. */
-  private readonly waiters = new Set<PosterEvent>();
   /** Prevent overlapping drains of the runnable queue. */
   private processing = false;
   /** Terminal admission state; closing a Poster cannot be reversed. */
@@ -330,16 +344,16 @@ export class Poster {
 
   /**
    * Admit signed source bytes; callers must observe an outcome before reporting transmission.
-   *
-   * @param evt Concrete source-message record; completion/failure lookup uses object identity, not message SAID.
    * Reserved for one CESR message that is not a counterparty exchange; exchanges use {@link sendExchange}.
    *
-   * @param options Set notify to retain one terminal outcome for this admission; default false.
+   * @param evt Concrete source-message record.
+   * @param outcomes The caller's own Deck, which receives this admission's one outcome; read it with {@link wait}.
+   *   Omitted, a failure is reported on the console.
    * @returns A fresh admitted record with copied msg bytes; admission is not transmission.
    * @throws Closed owner or unsupported reply capability rejects before queue publication.
    */
-  send(evt: PosterMsg, options: PosterSendOptions = {}): PosterEvent {
-    return this.admit(evt, "msg", options.notify ?? false);
+  send(evt: PosterMsg, outcomes: PosterOutcomes | null = null): PosterEvent {
+    return this.admit(evt, "msg", outcomes);
   }
 
   /**
@@ -347,11 +361,11 @@ export class Poster {
    * All messages share one selected direct-endpoint set or one relay for the attempt.
    *
    * @param stream Signed source messages in production order; no iterator survives admission.
-   * @param options Set notify to request the same concrete-event completion contract as send.
+   * @param outcomes The caller's own Deck for the outcome, as for {@link send}.
    * @returns Copied queued stream identity; admission does not establish delivery.
    */
-  sendStream({ msgs, ...evt }: PosterStream, options: PosterSendOptions = {}): PosterEvent {
-    return this.admit({ ...evt, msg: concatBytes(...msgs) }, "stream", options.notify ?? false);
+  sendStream({ msgs, ...evt }: PosterStream, outcomes: PosterOutcomes | null = null): PosterEvent {
+    return this.admit({ ...evt, msg: concatBytes(...msgs) }, "stream", outcomes);
   }
 
   /**
@@ -365,29 +379,28 @@ export class Poster {
    * target this whole stream; a forwarded target gets each message in its own `/fwd`.
    *
    * @param exchange Delivery addressing, the exchange's sender and genus, and the support plus exchange messages.
-   * @param options Set notify to request the same concrete-event completion contract as send.
+   * @param outcomes The caller's own Deck for the outcome, as for {@link send}.
    * @returns Copied queued identity of kind "exchange"; admission does not establish delivery.
    * @throws ValidationError when the sender has no accepted key state here; nothing is queued.
    */
-  sendExchange(exchange: PosterExchange, options: PosterSendOptions = {}): PosterEvent {
+  sendExchange(exchange: PosterExchange, outcomes: PosterOutcomes | null = null): PosterEvent {
     const { sender, genus, msgs, ...evt } = exchange;
     const selector = genus.major >= 2 ? [Counter.makeGVC(genus)] : [];
     const msg = concatBytes(...selector, ...senderKeyState(this.hby.db, sender, genus), ...msgs);
-    return this.admit({ ...evt, msg }, "exchange", options.notify ?? false);
+    return this.admit({ ...evt, msg }, "exchange", outcomes);
   }
 
   /**
    * Copy one source and atomically publish its concrete operation.
    * @param evt Resolved producer record; source bytes remain caller-owned until copied.
    * @param kin Real ordinary, finite-stream or exchange operation, not a user routing preference.
-   * @param notify Whether this admission needs one terminal observation.
+   * @param outcomes The producer's Deck for the outcome, or null.
    * @returns New identity owned by the runnable queue.
    */
-  private admit(evt: PosterMsg, kin: PosterKin, notify: boolean): PosterEvent {
+  private admit(evt: PosterMsg, kin: PosterKin, outcomes: PosterOutcomes | null): PosterEvent {
     this.ensureOpen();
     if (evt.replies && !this.protocol) throw new Error("TCP reply delivery requires a protocol processor");
-    const admitted = { ...evt, kin, msg: evt.msg.slice() };
-    if (notify) this.notifications.add(admitted);
+    const admitted: PosterEvent = { ...evt, kin, outcomes, msg: evt.msg.slice() };
     this.evts.push(admitted);
     return admitted;
   }
@@ -403,57 +416,28 @@ export class Poster {
     const pending: PosterEvent[] = [];
     for (const evt of evts) {
       if (evt.replies && !this.protocol) throw new Error("TCP reply delivery requires a protocol processor");
-      pending.push({ ...evt, kin: "msg", msg: evt.msg.slice() });
+      pending.push({ ...evt, kin: "msg", outcomes: null, msg: evt.msg.slice() });
     }
     // Publish only after every event has passed capability checks and byte copying.
     this.evts.extend(pending);
   }
 
   /**
-   * Wait for one admission without owning its delivery.
-   * The delivery worker must run independently. Cancellation removes the observer and
-   * its notification; it does not withdraw queued work or abort the attempt.
+   * Wait for the next outcome on `outcomes`, at most `timeoutMs`.
    *
-   * @param evt Exact record returned by send with notify enabled.
-   * @returns This admission's sent or failed outcome, consuming its notification.
-   * @throws Missing notification, duplicate waiter or closure before an outcome is available.
-   */
-  *wait(evt: PosterEvent): Operation<PosterOutcome> {
-    if (!this.notifications.has(evt) && ![...this.cues].some((cue) => cue.evt === evt)) {
-      throw new Error("Event was not admitted with completion notification");
-    }
-    if (this.waiters.has(evt)) throw new Error("Event already has a completion waiter");
-    this.waiters.add(evt);
-    try {
-      while (true) {
-        const outcome = this.takeOutcome(evt);
-        if (outcome) return outcome;
-        this.ensureOpen();
-        yield* runtimeTurn();
-      }
-    } finally {
-      this.notifications.delete(evt);
-      this.waiters.delete(evt);
-      const abandoned = this.takeOutcome(evt);
-      if (abandoned) this.publishOutcome(abandoned);
-    }
-  }
-
-  /**
-   * Consume only this event's outcome while preserving other observers' queue order.
+   * - the delivery worker must run independently, so never wait from the Poster's own fiber
+   * - running out of time or being halted does not withdraw the message or abort the attempt
+   * - a Deck the caller stops reading holds outcomes nobody reports, so report a `timed-out`
    *
-   * @param evt Concrete source-message record; completion/failure lookup uses object identity, not message SAID.
-   * @returns Matching outcome, or undefined; other outcome order is preserved.
+   * @param outcomes The Deck the caller gave to {@link send}, {@link sendStream} or {@link sendExchange}; only the
+   *   caller reads it.
+   * @param timeoutMs How long the caller is willing to wait, on the Poster's clock.
+   * @returns The oldest outcome not read yet, or `timed-out`.
    */
-  private takeOutcome(evt: PosterEvent): PosterOutcome | undefined {
-    let found: PosterOutcome | undefined;
-    const count = this.cues.length;
-    for (let index = 0; index < count; index++) {
-      const cue = this.cues.pull()!;
-      if (cue.evt === evt) found = cue;
-      else this.cues.push(cue);
-    }
-    return found;
+  *wait(outcomes: PosterOutcomes, timeoutMs: number): Operation<PosterWaitResult> {
+    yield* packetOrDue(this.clock, [outcomes], this.clock.now() + timeoutMs);
+    const timedOut = () => new TransportError(`The message was not sent within ${timeoutMs} ms; it is still queued.`);
+    return outcomes.pull() ?? { kin: "timed-out", error: timedOut() };
   }
 
   /**
@@ -471,7 +455,7 @@ export class Poster {
     }
   }
 
-  /** Runnable and active work determine convergence; consumable observations do not. */
+  /** Whether a message is queued or being sent. */
   get hasPending(): boolean {
     return this.processing || !this.evts.empty;
   }
@@ -481,15 +465,14 @@ export class Poster {
     if (this.closed) throw new Error("Poster is closed");
   }
 
-  /** Abort/join active I/O, report unconsumed failures, then release process-local work. */
+  /** Stop admission, abort and join active I/O, then fail every message still queued to whoever waits for it. */
   *close(): Operation<void> {
-    // Stop admission first, then abort/join before forgetting process-local work.
     this.closed = true;
     this.active?.abort();
     if (this.joined) yield* call(() => this.joined!);
-    this.evts.clear();
-    this.notifications.clear();
-    while (!this.cues.empty) this.publishOutcome(this.cues.pull()!);
+    for (let evt = this.evts.pull(); evt !== undefined; evt = this.evts.pull()) {
+      evt.outcomes?.append({ kin: "failed", evt, deliveries: [], error: new Error("Poster is closed") });
+    }
   }
 
   /** Deliver the current FIFO contents; recognized refusals publish failure and allow later work. */
@@ -535,18 +518,16 @@ export class Poster {
   }
 
   /**
-   * Publish an opted-in terminal outcome or report an unobserved failure once.
-   * This owner retains no recovery history. Cancellation and close return abandoned
-   * observations here after removing their notification, so failed work stays visible.
+   * Hand one outcome to the producer that asked for it, or report a failure nobody asked about.
    *
    * @param outcome Completed attempt, including source identity, original cause and partial delivery.
    */
   private publishOutcome(outcome: PosterOutcome): void {
-    if (this.notifications.delete(outcome.evt)) {
-      this.cues.push(outcome);
+    const { src, dest, topic, outcomes } = outcome.evt;
+    if (outcomes) {
+      outcomes.append(outcome);
     } else if (outcome.kin === "failed") {
       // Report routing context and the original error, never the signed source bytes.
-      const { src, dest, topic } = outcome.evt;
       console.error("CESR delivery failed", { src, dest, topic, deliveries: outcome.deliveries }, outcome.error);
     }
   }
@@ -561,7 +542,7 @@ export class Poster {
    * construction/storage/cleanup errors are faults and propagate so process can
    * publish or report the failed outcome before exposing the error.
    *
-   * @param evt Concrete source-message record; completion/failure lookup uses object identity, not message SAID.
+   * @param evt Admitted event; its outcome carries this same record.
    * @param deliveries Mutable accumulator of successfully delivered target URLs, retained even if a later target throws.
    * @param signal Active Poster pass cancellation; forwarded into each messenger attempt.
    * @returns Sent if every target completes; otherwise a failure with partial successes.
@@ -623,7 +604,12 @@ export class Poster {
           }
           try {
             if (target.kind !== "stored") {
-              const refusal = yield* this.sendPreparedTarget(target, evt, signal);
+              const remote = target;
+              const refusal = yield* withinAttempt(
+                this.clock,
+                this.http,
+                (limited) => this.sendPreparedTarget(remote, evt, signal, limited),
+              );
               if (refusal) {
                 failed.push(refusal);
                 continue;
@@ -652,15 +638,16 @@ export class Poster {
     return { kin: "sent", evt, deliveries };
   }
 
-  /** Execute one prepared target, adapting completed HTTP refusal to this owner's fanout outcome. */
+  /** Execute one prepared target as one network attempt, adapting completed HTTP refusal to this owner's fanout outcome. */
   private *sendPreparedTarget(
-    target: Exclude<PreparedCesrTarget, { kind: "stored" | "unsignable" }>,
+    target: RemoteCesrTarget,
     evt: PosterEvent,
     signal: AbortSignal,
+    http: HttpClient,
   ): Operation<CesrHttpRefusal | undefined> {
     if (target.kind === "tcp" && evt.replies) {
       // Explicit duplex work retains its receive owner; send-only factories need none.
-      yield* requireTcpDialer(this.http).messenger(target.url, this.clock, this.protocol).send(target.message, {
+      yield* requireTcpDialer(http).messenger(target.url, this.clock, this.protocol).send(target.message, {
         signal,
         replies: true,
       });
@@ -671,7 +658,7 @@ export class Poster {
         target.destination,
         target.urls,
         target.message,
-        this.http,
+        http,
         this.clock,
       ).send({ signal });
       if (response && !response.ok) {
@@ -687,7 +674,7 @@ export class Poster {
     const outcome = yield* messengerFrom(
       target.destination,
       target.urls,
-      this.http,
+      http,
       this.clock,
     ).send(target.message, { signal });
     if (outcome && outcome.kind === "refuse") return outcome.error;
@@ -931,13 +918,77 @@ export class Poster {
  *
  * @param postman Borrowed Poster.
  * @param exchange Addressing, sender, genus, and the support plus exchange messages in delivery order.
- * @returns Successful destination URLs; a failed concrete outcome throws its original error.
+ * @returns Successful destination URLs.
+ * @throws The original error of a failed delivery, or a TransportError when none is known after {@link DELIVERY_WAIT_MS}.
  */
 export function* deliverExchange(postman: Poster, exchange: PosterExchange): Operation<string[]> {
-  const evt = postman.sendExchange(exchange, { notify: true });
-  const outcome = yield* postman.wait(evt);
-  if (outcome.kin === "failed") throw outcome.error;
+  const outcomes: PosterOutcomes = new Deck();
+  postman.sendExchange(exchange, outcomes);
+  const outcome = yield* postman.wait(outcomes, DELIVERY_WAIT_MS);
+  if (outcome.kin !== "sent") throw outcome.error;
   return outcome.deliveries;
+}
+
+/**
+ * The sends of one owner whose outcome it has not read, each under a key that says what was sent.
+ *
+ * A wait that timed out says nothing about the message: it is still queued and its outcome still arrives. An owner
+ * that sent it again would send twice, so it asks here for the outcome of the same admission instead, and sends again
+ * only after a `failed` one.
+ */
+export class OpenSends {
+  private readonly waiting = new Map<string, OpenSend>();
+
+  constructor(private readonly postman: Pick<Poster, "wait">) {}
+
+  /** Whether what `key` names was sent and its outcome is not read yet. */
+  has(key: string): boolean {
+    return this.waiting.has(key);
+  }
+
+  /** The Deck to send what `key` names with. */
+  begin(key: string): PosterOutcomes {
+    const outcomes: PosterOutcomes = new Deck();
+    this.waiting.set(key, { outcomes, timedOut: null });
+    return outcomes;
+  }
+
+  /**
+   * The outcome of what `key` names. The first call waits at most `timeoutMs`; once that ran out, a later call only
+   * looks. Anything but `timed-out` ends the entry.
+   */
+  *outcome(key: string, timeoutMs: number): Operation<PosterWaitResult> {
+    const send = this.waiting.get(key);
+    if (!send) throw new ValidationError(`Nothing was sent for ${key}.`);
+    const result = send.timedOut
+      ? send.outcomes.pull() ?? send.timedOut
+      : yield* this.postman.wait(send.outcomes, timeoutMs);
+    if (result.kin === "timed-out") send.timedOut = result;
+    else this.waiting.delete(key);
+    return result;
+  }
+
+  /** Forget the answered sends nobody asked about again, for an owner whose keys do not always come back. */
+  forgetAnswered(): void {
+    for (const [key, { outcomes }] of [...this.waiting]) if (!outcomes.empty) this.waiting.delete(key);
+  }
+
+  /** Stop waiting for what `key` names; the message itself is not withdrawn. */
+  forget(key: string): void {
+    this.waiting.delete(key);
+  }
+
+  /** The Decks of the sends that outlasted a wait, for the owner's worker to sleep on. */
+  overdue(): PosterOutcomes[] {
+    return [...this.waiting.values()].filter((send) => send.timedOut).map((send) => send.outcomes);
+  }
+}
+
+/** One send of {@link OpenSends}. */
+interface OpenSend {
+  readonly outcomes: PosterOutcomes;
+  /** The result of the wait that ran out; null while the first wait runs. */
+  timedOut: PosterTimedOut | null;
 }
 
 /** What one forwarded delivery wraps: its final recipient, mailbox topic and one decoded source message. */

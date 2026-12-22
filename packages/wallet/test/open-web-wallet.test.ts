@@ -13,6 +13,7 @@ import {
 } from "cesr-ts";
 import { type Operation, run } from "effection";
 import { assert, assertEquals, assertInstanceOf, assertRejects, assertThrows } from "jsr:@std/assert";
+import { Deck } from "keri-ts/runtime";
 import {
   type ChangeSink,
   DatabaseNotOpenError,
@@ -1032,10 +1033,11 @@ Deno.test("a wallet opened with a relay makes requests only to the relay origin"
     const hab = w.hby.habs.get(pre)!;
     const evt = w.runtime.postman.send(
       { src: pre, dest: third, topic: "/credential", msg: hab.query(pre, pre, { route: "logs", q: {} }) },
-      { notify: true },
+      new Deck(),
     );
-    const outcome = await run(() => w.runtime.postman.wait(evt));
-    assertEquals([outcome.kin, outcome.deliveries], ["sent", [RELAY_URL]]);
+    const outcome = await run(() => w.runtime.postman.wait(evt.outcomes!, 30_000));
+    assert(outcome.kin === "sent");
+    assertEquals(outcome.deliveries, [RELAY_URL]);
     assert(requests.includes(relay.oobi) && requests.includes(`${RELAY_ORIGIN}/mailboxes`));
     assertEquals(requests.filter((url) => new URL(url).origin !== RELAY_ORIGIN), [], "only the relay was asked");
   } finally {

@@ -164,7 +164,7 @@ export function* dwsResolveCommand(args: Record<string, unknown>): Operation<voi
     function*({ runtime }) {
       const rgy = runtime.vdr;
       if (!rgy) throw new ValidationError("Legacy credential registry is unavailable in this runtime.");
-      const result = yield* resolveDidWebs(rgy, runtime.reactor, runtime.http, {
+      const result = yield* resolveDidWebs(rgy, runtime.reactor, runtime.http, runtime.clock, {
         did,
         metadata: commandArgs.meta ?? false,
         insecureHttp: commandArgs.insecureHttp ?? false,

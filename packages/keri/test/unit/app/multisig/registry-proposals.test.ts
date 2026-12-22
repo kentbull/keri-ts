@@ -17,7 +17,7 @@ import { ValidationError } from "../../../../src/core/errors.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { interact as interactEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messageAttachmentGroups, messagize } from "../../../../src/core/protocol-serialization.ts";
-import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
+import { exchangesThroughSend, waitsAreSent } from "../../../support/poster-substitution.ts";
 import { depsFor, pair, ripProposal } from "./registry-fixture.ts";
 
 Deno.test("approveGroupProposal approves a legacy registry proposal and needs its name first", async () => {
@@ -25,10 +25,8 @@ Deno.test("approveGroupProposal approves a legacy registry proposal and needs it
     yield* pair("1", function*(p) {
       const wires: Uint8Array[] = [];
       exchangesThroughSend(p.receiver.postman);
-      p.receiver.postman.send = evt => (wires.push(evt.msg), { ...evt, kin: "msg" });
-      p.receiver.postman.wait = function*(evt) {
-        return { kin: "sent", evt, deliveries: ["peer"] };
-      };
+      p.receiver.postman.send = evt => (wires.push(evt.msg), { ...evt, kin: "msg", outcomes: null });
+      waitsAreSent(p.receiver.postman, "peer");
       yield* inceptCredentialRegistry(p.receiver.vdr!, p.receiver.reactor, p.receiver.postman, p.group, {
         registryName: "proposed",
       });

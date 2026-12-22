@@ -65,7 +65,9 @@ KEL live/retried queries hold their concrete output batch before replay source-s
 repair. Failed capture construction cannot repair `aess`.
 
 `states.` is durable key-state authority; `kels.`/`fels.`/`dtss.` retain event
-history. Habery.habs and db.kevers are caches. Query/event routing must use
+history. An escrow writes `dtss` only when it is absent and with this store's time, never the
+sender's, so nothing replaces the first-seen time of an accepted event. KEL event escrows
+have no expiry yet; `delegables` ends after 7 days (`Kevery.TimeoutDelegables`; KERIpy defines 1200 s and never applies it). Habery.habs and db.kevers are caches. Query/event routing must use
 `db.getKever` read-through after reopen. KEL membership alone is not a duplicate
 when durable state trails the replayed event; repair state before short-circuiting.
 Weighted kt/nt behavior uses Tholder.satisfy, never numeric shortcuts.

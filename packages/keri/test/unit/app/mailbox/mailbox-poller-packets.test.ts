@@ -2,6 +2,7 @@
 import { type Operation, run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { Hab } from "../../../../src/app/identity/habbing.ts";
+import { MailboxPoller } from "../../../../src/app/mailbox/mailbox-poller.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import {
@@ -182,5 +183,24 @@ Deno.test("a member's key event leaves the worker of its group in place, and a w
     member.interact();
     yield* tocks(clock);
     assert(polls() > 0);
+  });
+});
+
+Deno.test("a mailbox that goes silent inside its refusal is polled again", async () => {
+  await run(function*() {
+    const scene = yield* composeRuntime(), { clock } = scene, url = "http://mailbox.test/";
+    const mailbox = mailboxOf(scene, scene.hby.makeHab("subject"));
+    const unfinished = () => new ReadableStream<Uint8Array>({ start: (body) => body.enqueue(new Uint8Array([0x7b])) });
+    const http = scene.runtime.http as FakeRuntimeHttpClient;
+    http.registerOrigin(url, () => new Response(unfinished(), { status: 503 }));
+    scene.runtime.mailboxPoller.registerTopic("/challenge");
+    yield* polling(scene);
+    yield* mailbox.at(url);
+    yield* mailbox.allow(true);
+    assertEquals(mailbox.polls(url), 1);
+    yield* elapse(clock, scene.runtime.mailboxPoller.timeoutPolicy.requestOpenTimeoutMs);
+    yield* elapse(clock, MailboxPoller.RefusalBackoff.initialMs);
+    yield* tocks(clock);
+    assertEquals(mailbox.polls(url), 2);
   });
 });

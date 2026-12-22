@@ -2,6 +2,7 @@ import { type Operation } from "npm:effection@^3.6.0";
 import type { AgentCue } from "../../core/cues.ts";
 import type { Deck } from "../../core/deck.ts";
 import { isResponseCue } from "../delivery/respondant.ts";
+import { endDelegationRequest } from "../identity/delegation-approval.ts";
 import type { Hab } from "../identity/habbing.ts";
 import type { AgentRuntime } from "./agent-runtime.ts";
 import { type DoerPacing, PROTOCOL_PACING } from "./doing.ts";
@@ -35,6 +36,7 @@ function resolveCueHab(runtime: AgentRuntime, hab?: Hab): Hab | null {
  * - query instructions go to the query sender; a relaying runtime skips one identical to a request already queued
  * - receipts, replays and replies go to the responder, which signs them or waits for their signer
  * - KRAM refusals go to the change sink
+ * - a delegation request that ended unapproved loses its notice and is reported to the change sink
  * - saved key-state notices go to the command's own query Deck, when it gave one
  * - every other cue has no consumer and is dropped
  *
@@ -49,6 +51,7 @@ export function processCuesOnce(runtime: AgentRuntime, { hab, queryCues }: CueOp
     const cue = runtime.cues.pull()!;
     if (isResponseCue(cue)) runtime.respondant.owe(cue);
     else if (cue.kin === "kramRefused") runtime.changes?.push({ kind: "kramRefused", id: cue.said, refusal: cue });
+    else if (cue.kin === "delegationRequestEnded") endDelegationRequest(runtime, cue.serder);
     else if (cue.kin === "keyStateSaved") queryCues?.append(cue);
     else if (cue.kin === "query") {
       const asker = resolveCueHab(runtime, hab);

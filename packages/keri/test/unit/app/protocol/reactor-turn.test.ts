@@ -576,6 +576,7 @@ Deno.test("OOBI result publication preserves cues appended during HTTP fetch", a
           reactor.protocol.cues.push({ kin: "replay", msgs: [new Uint8Array()] });
           return Promise.resolve(new Response(null, { status: 404 }));
         }),
+        systemClock,
         reactor.protocol.cues,
       );
       const url = "http://example.test/oobi";
@@ -895,6 +896,7 @@ Deno.test("OOBI CESR intake accepts before EOF, retains partial work through joi
             }),
           );
         }),
+        systemClock,
         resultCues,
       );
 

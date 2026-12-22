@@ -8,6 +8,7 @@ maps implemented bridges, supported version boundaries and remaining gaps; its
 future 1.x/2.x branch assessments and acceptance work.
 The [runtime contract](design-docs/runtime/INGRESS_AND_EGRESS.md) owns current cue,
 protocol, messenger, routing and lifetime behavior. The
+[waiting-work policy](design-docs/runtime/WAITING_WORK_POLICY.md) lists every wait with its deadline and its end. The
 [reliability roadmap](plans/runtime/cue-reliability-roadmap.md) records deferred
 capabilities and their evidence requirements. Completed execution plans are removed;
 Git history and pull requests retain implementation history.

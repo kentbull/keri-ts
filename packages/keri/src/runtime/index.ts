@@ -57,6 +57,7 @@ export {
 export {
   cueDo,
 } from "../app/runtime/cue-runtime.ts";
+export { NETWORK_ATTEMPT_LIMIT_MS, withinAttempt } from "../app/transport/attempt.ts";
 export {
   chunkBytes,
   collectBytes,
@@ -162,11 +163,17 @@ export {
   type RegistryResult,
 } from "../app/credentials/credential-workflows.ts";
 export {
+  DELIVERY_WAIT_MS,
   Poster,
   type PosterEvent,
+  type PosterFailed,
   type PosterMsg,
   type PosterOutcome,
+  type PosterOutcomes,
+  type PosterSent,
   type PosterStream,
+  type PosterTimedOut,
+  type PosterWaitResult,
 } from "../app/delivery/forwarding.ts";
 export {
   assertRelay,
@@ -542,6 +549,7 @@ export {
 export {
   registerWithWitness,
   type WitnessRegistration,
+  type WitnessRegistrationOptions,
   type WitnessRegistrationTarget,
 } from "../app/witness/registration.ts";
 export {

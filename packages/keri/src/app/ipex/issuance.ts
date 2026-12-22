@@ -86,14 +86,14 @@ import { type DerivedUpdateStore, RegistryCustody } from "../../acdc/custody.ts"
 import { Dhke, grantTransactionId, registryUncommitted, resumableExchange } from "../../acdc/dhking.ts";
 import { QUERY_RESEND_MS } from "../../acdc/query-resend.ts";
 import type { Regery } from "../../acdc/registraring.ts";
-import { dueMs, nextAfter } from "../../core/due.ts";
+import { dueMs, HUMAN_WAIT_MS, nextAfter } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
 import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import { timestampMicros } from "../../time/mod.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { DELIVERY_WAIT_MS, OpenSends, type Poster } from "../delivery/forwarding.ts";
 import type { ExchangeInput, Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
@@ -108,6 +108,7 @@ import {
   type Outbound,
 } from "../runtime/delivery-outbox.ts";
 import { type PassResult, waitUntil } from "../runtime/doing.ts";
+import type { IpexAuxiliaries } from "../runtime/ipex-auxiliaries.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
@@ -212,24 +213,29 @@ export interface IssuanceDelivery {
  * ({@link Poster.sendExchange}), at the genus of the final frame. Otherwise a wire of several complete messages
  * (proof support plus Grant) goes as one ordered stream, which mailbox forwarding needs; a single message goes as
  * an ordinary send, which is what a direct peer's query route expects.
+ *
+ * A caller that repeats a message whose outcome is not known yet waits for the first one; it is not sent twice.
  */
 export function posterDelivery(
   postman: Pick<Poster, "send" | "sendStream" | "sendExchange" | "wait">,
 ): IssuanceDelivery {
+  const sends = new OpenSends(postman);
   return {
     *deliver({ src, dest, msg, topic = CREDENTIAL_MAILBOX_TOPIC, sender }) {
       const event = { src, dest, topic };
       const frames = parseBytes(msg), last = frames[frames.length - 1];
-      const sent = sender && last
-        ? postman.sendExchange(
-          { ...event, sender, genus: last.gvrsn ?? last.body.gvrsn ?? last.body.pvrsn, msgs: [msg] },
-          { notify: true },
-        )
-        : frames.length > 1
-        ? postman.sendStream({ ...event, msgs: [msg] }, { notify: true })
-        : postman.send({ ...event, msg }, { notify: true });
-      const outcome = yield* postman.wait(sent);
-      if (outcome.kin === "failed") throw outcome.error;
+      const key = [src, dest, topic, last?.body.said].join("|");
+      if (!sends.has(key)) {
+        sends.forgetAnswered();
+        const outcomes = sends.begin(key);
+        if (sender && last) {
+          const genus = last.gvrsn ?? last.body.gvrsn ?? last.body.pvrsn;
+          postman.sendExchange({ ...event, sender, genus, msgs: [msg] }, outcomes);
+        } else if (frames.length > 1) postman.sendStream({ ...event, msgs: [msg] }, outcomes);
+        else postman.send({ ...event, msg }, outcomes);
+      }
+      const outcome = yield* sends.outcome(key, DELIVERY_WAIT_MS);
+      if (outcome.kin !== "sent") throw outcome.error;
       return outcome.deliveries;
     },
   };
@@ -257,7 +263,7 @@ export interface IssuanceDeps extends AdmitDeps {
   /** Registry environment; `rgy.store` is the public registry store. */
   readonly rgy: Regery;
   /** Per-identifier DH owners (`runtime.ipex`), so several identifiers can issue on one runtime. */
-  readonly dhkes: { dhke(hab: Hab): Dhke };
+  readonly dhkes: Pick<IpexAuxiliaries, "dhke" | "dropEndedQueries">;
   /** Non-secret derivation coordinates of blinded registry updates. */
   readonly derived: DerivedUpdateStore;
   /** Delivery retry delays; {@link DEFAULT_RETRY_POLICY} when absent. */
@@ -285,6 +291,8 @@ export interface LiveIssuance {
   readonly registry: string;
   /** Null while a group issuer's Grant lacks member contributions: KRAM fixes the lifetime once the group authenticates it. */
   expires: bigint | null;
+  /** When an operation ends that still has no Grant deadline (epoch ms): the group's members did not sign the Grant. */
+  readonly signBy: number;
   /** Issuer only: what the loop sends and anchors. Absent for a holder. */
   readonly issuer?: {
     readonly credential: SerderACDC;
@@ -337,6 +345,7 @@ export interface PreparedGrant {
   wire: Uint8Array;
 }
 
+const UNSIGNED = "The members of the group did not sign the Grant in time";
 const EXPIRED = "The selected Grant reached its original exchange deadline";
 const EXPIRED_LATE =
   "The selected Grant reached its original exchange deadline after the issuer's registry update arrived; a Grant is completed only while live, so ask the issuer for a new Grant";
@@ -358,8 +367,8 @@ interface GrantParty {
 
 /** A party of a pending Grant that no operation holds, looked at again until it can be taken on or the Grant ends. */
 interface Candidate extends GrantParty {
-  /** The Grant's deadline (epoch ms); null while a partial group Grant has no accepted lifetime. */
-  dueAt: number | null;
+  /** The Grant's deadline (epoch ms); for a partial group Grant, which has none yet, the end of its members' time. */
+  dueAt: number;
   /** The ids whose packets may make it resumable or followable ({@link awaitedBy}). */
   awaits: ReadonlySet<string>;
 }
@@ -455,11 +464,11 @@ export class IssuanceOperations {
 
   /** One turn of one operation: end it if its Grant did, step it if it can go on. True when the step changed it. */
   private *advanceOrEnd(op: LiveIssuance): Operation<boolean> {
-    if (reached(this.deps.clock, op.expires)) {
-      this.end(op, "expired", EXPIRED);
+    if (this.deps.clock.now() >= endOf(op)) {
+      this.end(op, "expired", op.expires === null ? UNSIGNED : EXPIRED);
       return false;
     }
-    // A habitat that cannot sign yet waits for its signer; only its Grant deadline ends the operation meanwhile.
+    // A habitat that cannot sign yet waits for its signer; only its end time ends the operation meanwhile.
     if (!canStep(op)) return false;
     const before = this.state(op);
     const { expires } = op;
@@ -490,9 +499,9 @@ export class IssuanceOperations {
 
   /** The times at which an operation or a candidate has something to do that no packet announces. */
   private *dueTimes(): Iterable<number> {
-    for (const { dueAt } of this.candidates.values()) if (dueAt !== null) yield dueAt;
+    for (const { dueAt } of this.candidates.values()) yield dueAt;
     for (const op of this.live.values()) {
-      if (op.expires !== null) yield dueMs(op.expires);
+      yield endOf(op);
       if (!canStep(op)) continue;
       const { retryAt } = op.outbox;
       if (retryAt !== null) yield retryAt;
@@ -572,12 +581,16 @@ export class IssuanceOperations {
     const looksAtAll = packets.isFull || packets.has("signerHeld");
     const look: WrapperLook = packets.isFull ? "stored" : "indexed";
     const named = this.namedByFacts(packets);
+    let hasEnded = false;
     for (const [key, candidate] of [...this.candidates]) {
-      const isOver = candidate.dueAt !== null && this.deps.clock.now() >= candidate.dueAt;
+      const isOver = this.deps.clock.now() >= candidate.dueAt;
+      if (isOver) hasEnded = true;
       const isNamed = !candidate.awaits.isDisjointFrom(named);
       if (isOver || this.isSpokenFor(key)) this.candidates.delete(key);
       else if (looksAtAll || isNamed) yield* this.consider(key, candidate, look);
     }
+    // A Grant may have ended while no process ran, so the first pass looks too.
+    if (hasEnded || packets.isFull) this.deps.dhkes.dropEndedQueries();
   }
 
   /**
@@ -620,8 +633,10 @@ export class IssuanceOperations {
     if (!parties) return;
     for (const [hab, role] of [[parties.issuer, "issuer"], [parties.holder, "holder"]] as const) {
       if (!hab || (habs && !habs.has(hab.pre!)) || this.isSpokenFor(partyKey(grant, role))) continue;
-      const awaits = awaitedBy(this.deps.hby, hab, parties.serder);
-      this.candidates.set(partyKey(grant, role), { hab, grant, role, dueAt: null, awaits });
+      const key = partyKey(grant, role), awaits = awaitedBy(this.deps.hby, hab, parties.serder);
+      // A Grant that arrives again keeps the time it was first seen with.
+      const dueAt = this.candidates.get(key)?.dueAt ?? this.deps.clock.now() + HUMAN_WAIT_MS;
+      this.candidates.set(key, { hab, grant, role, dueAt, awaits });
     }
   }
 
@@ -638,7 +653,7 @@ export class IssuanceOperations {
       return;
     }
     const deadline = deps.exc.exchangeDeadline(parties.serder), expires = deadline ? timestampMicros(deadline) : null;
-    candidate.dueAt = expires === null ? null : dueMs(expires);
+    if (expires !== null) candidate.dueAt = dueMs(expires);
     // A group's members, or the nested evidence, may have changed since the last look.
     candidate.awaits = awaitedBy(deps.hby, hab, parties.serder);
     if (resumable(deps, hab, grant, role)) {
@@ -711,6 +726,7 @@ export class IssuanceOperations {
       peer: wires ? retained.serder.sad!.ri as string : retained.serder.pre!,
       registry: credential.regid!,
       expires,
+      signBy: this.deps.clock.now() + HUMAN_WAIT_MS,
       issuer: wires ? { credential, ...wires, query: null, sent: true, supportMark: null, nextQuery: 0 } : undefined,
       phase: "rootRetained",
       exchanged: false,
@@ -750,6 +766,7 @@ export class IssuanceOperations {
       peer: group.peer,
       registry: group.registry,
       expires,
+      signBy: this.deps.clock.now() + HUMAN_WAIT_MS,
       group,
       phase,
       exchanged: false,
@@ -961,6 +978,11 @@ function isKeeperOpen(hab: Hab): boolean {
   }
 }
 
+/** When an operation ends (epoch ms): at its Grant's deadline, or while there is none when its members' time is over. */
+function endOf({ expires, signBy }: Pick<LiveIssuance, "expires" | "signBy">): number {
+  return expires === null ? signBy : dueMs(expires);
+}
+
 /** Whether the clock has reached a Grant deadline in microseconds since the epoch. */
 function reached(clock: RuntimeClock, expires: bigint | null): boolean {
   return expires !== null && BigInt(clock.now()) * 1000n >= expires;
@@ -1166,6 +1188,7 @@ export function* beginIssuance(
     peer: retained.serder.sad!.ri as string,
     registry: credential.regid!,
     expires,
+    signBy: deps.clock.now() + HUMAN_WAIT_MS,
     issuer: { credential, raw, grantWire, query, auths, sent: false, supportMark: null, nextQuery: 0 },
     phase: "exchangingKeys",
     exchanged: false,
@@ -1416,6 +1439,7 @@ export function approveIssuanceExchange(ops: IssuanceOperations, grant: string):
     peer: retained.serder.pre!,
     registry: credential.regid!,
     expires,
+    signBy: deps.clock.now() + HUMAN_WAIT_MS,
     phase: "exchangingKeys",
     exchanged: false,
     outbox: new DeliveryOutbox(ops.deps.retry),
