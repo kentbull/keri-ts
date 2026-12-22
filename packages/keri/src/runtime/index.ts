@@ -1113,7 +1113,14 @@ export {
 } from "../app/ipex/unblinding-workflow.ts";
 
 // Packets and the loop of a worker that sleeps on them.
-export { type DoerPacing, packetOrDue, type PacketSource, type PassResult, workerDo, type WorkerPass } from "../app/runtime/doing.ts";
+export {
+  type DoerPacing,
+  packetOrDue,
+  type PacketSource,
+  type PassResult,
+  workerDo,
+  type WorkerPass,
+} from "../app/runtime/doing.ts";
 export {
   type Fact,
   PacketBatch,

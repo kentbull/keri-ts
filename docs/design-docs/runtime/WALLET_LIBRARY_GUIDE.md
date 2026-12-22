@@ -158,9 +158,10 @@ every opener built on `openHabery` (`createHabery` included) takes it, and `open
 `heldSigners`. It is a list, not a callback, because holding needs nothing but the signers.
 
 Opening without a signer stays legal and does not end the runtime. Signer availability is state, read where it is
-needed: every background loop reads `Hab.canSign()` on its tock and skips an identifier that cannot sign, `health()`
+needed: every background loop reads `Hab.canSign()` in its pass and skips an identifier that cannot sign, `health()`
 reports `signer-unavailable` with `Habery.unsignable()` (derived on read), and a later `Manager.hold` lets the
-identifier act on the next tock. Held signers only grow while the store is open; retiring an identifier drops its
+identifier act at once: it sends a `signerHeld` packet, and every worker looks at what it parked. A deadline still
+passes while the signer is absent. Held signers only grow while the store is open; retiring an identifier drops its
 own (`Manager.forget`), and there is no other release.
 
 ## The wallet-level API
@@ -341,25 +342,23 @@ that holds both the requester and the responder of one Grant; that is the same r
 
 ### Pacing
 
-A background loop is one of two kinds (`app/runtime/doing.ts`). A worker that sleeps on packets wakes when its input
-Deck holds one or at the earliest retry or expiry time it holds, runs one pass, then waits at least one tock on the
-runtime clock. The other loops are fixed-tock doers (`doEvery`) that run every tock. `OwnerWake` and `operations.wake`
-do not exist. A `DoerPacing` is `{ tockMs, sweepTocks }`: a fixed-tock loop with a full sweep does it on tock 0 and
-every `sweepTocks`, and does lighter work on the tocks between.
+Every background loop is a worker with one input Deck of packets (`app/runtime/doing.ts`). It wakes when its Deck holds
+a packet or at the earliest retry or expiry time it holds, runs one pass, then waits at least one tock on the runtime
+clock. There is no sweep. A `DoerPacing` is `{ tockMs }`: the rest after each pass, so packets that keep arriving cost
+at most one pass per tock.
 
-| Loop                                                                                           | Wakes on                | Sweep                 | Runtime option    |
-| ---------------------------------------------------------------------------------------------- | ----------------------- | --------------------- | ----------------- |
-| Cue routing, responses, escrows, OOBI, authentication, delegation, counseling, TEL publication | packets and due times   | none                  | `protocolPacing`  |
-| Delivery workers (`Poster.deliverDo`, the query sender) and KRAM pruning                       | packets and due times   | none                  | `protocolPacing`  |
-| Operation owners (and the root replicator's rotation check)                                    | 50 ms (`OWNER_TOCK_MS`) | 1200 tocks (a minute) | `ownerPacing`     |
-| `KelPublisher`                                                                                 | 250 ms                  | 240 tocks (a minute)  | `publisherPacing` |
-| Signal expiry                                                                                  | 1 s                     | none                  | `protocolPacing`  |
-| Mailbox poller worker selection                                                                | 31.25 ms                | 1920 tocks            | `pollerPacing`    |
+| Loop                                                                                           | Rest after a pass       | Runtime option    |
+| ---------------------------------------------------------------------------------------------- | ----------------------- | ----------------- |
+| Cue routing, responses, escrows, OOBI, authentication, delegation, counseling, TEL publication | 31.25 ms                | `protocolPacing`  |
+| Delivery workers (`Poster.deliverDo`, the query sender) and KRAM pruning                       | 31.25 ms                | `protocolPacing`  |
+| Operation owners (and the root replicator)                                                     | 50 ms (`OWNER_TOCK_MS`) | `ownerPacing`     |
+| `KelPublisher`                                                                                 | 250 ms                  | `publisherPacing` |
+| Mailbox poller worker selection                                                                | 31.25 ms                | `pollerPacing`    |
 
 A host that must be gentler (a browser wallet in a background tab, a mobile wallet on battery) passes longer
-`DoerPacing` values; a test passes small ones. `protocolPacing.tockMs` is the rest after each pass of a packet worker.
+`DoerPacing` values; a test passes small ones.
 
-A packet worker with nothing waiting reads no store and arms no timer. `runAgentRuntime` connects the fact ports of the
+A worker with nothing waiting reads no store and arms no timer. `runAgentRuntime` connects the fact ports of the
 store objects (`Baser.facts`, `Manager.facts`, `Reger.facts`, the registry store's `facts`) to one fact router and
 sends `started` to each store worker, which gives it one look at rows already stored. A port takes one reader, so run
 one `runAgentRuntime` per store at a time. After a write that bypasses the protocol processors, the writer sends the
@@ -370,11 +369,12 @@ writes are never noticed. An embedder that runs `cueDo` itself must also run `ru
 Time-driven behavior: an unsignable receipt or reply waits 1 hour and an unsendable query 5 minutes; a reply or
 TEL query that found no signer key state is asked again after 8 s, doubling to 60 s, on a later escrow pass; a relay
 OOBI is retried every second; TEL publication and delegation sends back off from 1 s to 60 s; the delegator anchor
-query repeats every 8 s. Signals expire on a one-second tock.
-The mailbox poller no longer walks every identifier each turn: it re-selects workers on tock 0 and every sweep, when the
-topics or the number of identifiers change, and for identifiers given to `MailboxPoller.prompt`; an accepted
-`/end/role` reply puts an `endRoleSaved` cue on the runtime's cue deck, and the cue pass prompts the KEL publisher and the
-poller for a new mailbox role, so both act on it at their next tock.
+query repeats every 8 s. A signal expires at its own time (`Signaler.SignalTimeoutMs` after its `dt`). A live operation
+holds its retry, resend and Grant expiry times; a mailbox publication holds its next attempt.
+
+`openWebWallet` and `runAgentRuntime` run all of these. A host that composes an owner itself gives it a `WorkPort` and
+runs `workerDo(work, clock, tockMs, (packets) => owner.processOnce(packets))`. Calling `processOnce()` without packets
+is one full look, for a command that runs passes by hand.
 
 ### Failures, retries and what is durable
 
@@ -468,8 +468,8 @@ Group work is a set of explicit library calls plus the `Counselor`.
   `proposeGroupIssuance(ops, draft, options?)` (prepare, then the custodian's own approval in one consent),
   `approveGroupIssuance(ops, grant, options?)` (an issuer member's consent),
   `approveGroupIssuanceExchange(ops, grant, coordinator?)` (a holder group member) and `groupIssuanceProof`. A member
-  the group completed without (signing weight 0, offline, or one that left after contributing) needs no call: on its
-  `ISSUANCE_SWEEP_MS` sweep the owner begins the proof-only follow of each pending group Grant, in either role, that
+  the group completed without (signing weight 0, offline, or one that left after contributing) needs no call: when the
+  exchange, its sender's key state or witness receipts arrive the owner begins the proof-only follow of each pending group Grant, in either role, that
   this member has no live, ended or complete operation for, inside the Grant deadline, once the custodian's final
   proof wrapper is stored. The follow signs nothing, so it runs while the member cannot sign and a restart begins it
   again. It never takes the place of a member whose signature is wanted: before the proof exists the member reads
@@ -512,7 +512,7 @@ Group work is a set of explicit library calls plus the `Counselor`.
   or `{ kind: "kept", reason }`. A kept member does not fail the replacement; it is kept when it is
   still a member of another local group, a delegator, a registry issuer, or has live work, and the
   reason names which. After a replacement that retired the old member, `health()` reads `ok` once
-  the poller's and publisher's next tocks have run, with no special case.
+  the poller and the publisher have answered the `habitat` packet, with no special case.
 - **Rejoining a group after a lost store.** When a host loses its store but keeps its member (a
   held-signer member re-adopted at open with `makeSignedHab`), the group record is gone while a
   co-member still holds the group's KEL. `rejoinGroup(deps, { oobi, group, member, alias, timeoutMs })`
@@ -526,15 +526,14 @@ Group work is a set of explicit library calls plus the `Counselor`.
   `not-member`, `oobi-failed`, and `timed-out` with `waiting` set to `oobi`, `group-key-state` or
   `member-key-state`. Only `joined` writes a record; a record already naming the member returns
   `joined` with `written: false` without any I/O, and one naming a different member throws (use
-  `replaceGroupMember`). After a join the poller, KEL publisher and root replicator are prompted for
-  the group. Rejoin restores the record only; `written: true` says the credentials, registry state
+  `replaceGroupMember`). The join sends a `habitat` packet, so the poller, KEL publisher and root replicator
+  look at the group. Rejoin restores the record only; `written: true` says the credentials, registry state
   and exchanges are due from a co-member (see "Refilling an empty store from a co-member").
 - **Retiring an identifier.** `retireIdentifier(runtime, pre)` (the wallet's `identifiers.retire`)
   retires a local single-signature identifier: `Habery.retireHab` deletes its `habs.` record, its
   name and the Keeper's stored keys, and the runtime then releases its held signers, stops its
-  mailbox poll workers (they halt on the poller's next tock and leave no signer condition), deletes
-  its mailbox poll cursors (`tops.`) and its KEL publisher rows (`kpub.`), and prompts the poller and
-  the publisher. It makes no event and signs nothing. `retireIdentifierRefusal(runtime, pre)` is the
+  mailbox poll workers (the `habitat` packet makes the poller halt them, and they leave no signer condition), deletes
+  its mailbox poll cursors (`tops.`) and its KEL publisher rows (`kpub.`). It makes no event and signs nothing. `retireIdentifierRefusal(runtime, pre)` is the
   pure read behind it: before any write it refuses a group, a local group's member, a local
   habitat's delegator, a registry issuer, an identifier with a pending delegated event or pinned as a
   delegation proxy, the habitat of a live issuance or Unblind, the source of a queued Poster event,
@@ -556,12 +555,12 @@ authorized mailbox. A mailbox authenticates a poll against the KEL it holds for 
 rotation has to reach it. Telling it is the `KelPublisher`'s job (`app/mailbox/kel-publisher.ts`,
 `runtime.kelPublisher`):
 
-- **A cue and its own fiber.** Completing a rotation (`completeEvent`, and the Counselor for a group rotation)
-  pushes a `RotatedCue` onto `kelPublisher.rotated`; the publisher's fixed-tock doer (`runAgentRuntime` starts it) drains it
-  on its next tock. The cue is only a hint: what is owed is derived from state.
+- **Packets and its own fiber.** The publisher sleeps until something it depends on is committed: an accepted event or
+  late receipt of a local identifier, a stored authorizing seal, a mailbox role or address, or a new habitat. A packet
+  only says where to look: what is owed is derived from state.
 - **A durable record.** `Baser.kpub.` keeps, per (identifier, mailbox), the establishment event whose KEL the
   mailbox last answered 2xx for, and a `failed` entry when publishing used up its budget. A post is owed unless the
-  record shows the identifier's latest establishment event, so a lost cue, a bare `Hab.rotate`, a crash or a
+  record shows the identifier's latest establishment event, so a bare `Hab.rotate`, a crash or a
   one-shot host (the CLI runs a pass after a rotation) loses nothing. Groups are included.
 - **When it posts.** An event is published once it is fully witnessed and, for a delegated identifier, its
   authorizing source seal is stored. A host that cannot take a multi-message stream (KERIpy answers 400 or 406) is
@@ -570,8 +569,7 @@ rotation has to reach it. Telling it is the `KelPublisher`'s job (`app/mailbox/k
   would start more than 5 minutes after the first (`KEL_PUBLISH_BUDGET_MS`). Giving up writes `failed` to the record
   and publishes a change. The runtime never fails because a mailbox is unreachable.
 - **What re-arms a given-up entry.** A new rotation of the identifier, a successful poll of that mailbox, a
-  request from the poller's unauthorized handling (`KelPublisher.repair`), `prompt` (the library's `addMailbox` and
-  `completeGroupMailbox` prompt it), or the next runtime open (memory starts
+  new address or role of the mailbox, a 403 to a poll of it (`KelPublisher.repair`), `prompt`, or the next runtime open (memory starts
   empty, so each owed entry gets a fresh budget).
 - **Observing it.** `kelPublisher.status()` reads every (identifier, mailbox) as `published`, `pending` (being
   sent or waiting out a retry delay), `waiting` (gated: unwitnessed, unanchored or no URL) or `timed-out`, and
@@ -601,10 +599,10 @@ read authorization of `mbx` queries at all, so a poll it accepts can be refused 
 The poller is a state machine (`mailbox-poller.ts`). Each poll ends in a `PollOutcome` (`served`, `no-response`,
 `unreachable`, `unauthorized`, `refused`) and `nextPoll` turns it and the back-off state into the next action; only a
 served poll resets the back-off, and an unreachable mailbox no longer stops the runtime. The poller does not post the KEL
-itself: it pushes an `unauthorized` record for a 403 onto the KEL publisher's `polls` deck (the publisher, on its tock,
-forgets what the mailbox was given and posts it again), and the worker backs off. A successful poll pushes a `polled`
-record, which re-arms a given-up publication. `MailboxPoller.prompt(pre)` makes it re-select the workers of an identifier
-at once.
+itself: it puts a `polled` packet on the KEL publisher's input Deck. `unauthorized` (a 403) makes the publisher forget what the
+mailbox was given and post it again, and the worker backs off. `served` re-arms a given-up publication. The poller
+re-selects its workers when a packet names an identifier or endpoint it depends on: a subject's or member's key state, a
+mailbox role, an endpoint address, a habitat, a held signer or the polled topics.
 
 ## Delivering through an agent
 
@@ -670,8 +668,8 @@ that needs them.
 - A group inception that cannot reach a co-member is refused before anything is created. A proposal that is
   created and then fails to send (the network, after the route check) leaves the group habitat in place; the wallet
   offers no re-send.
-- A `KelPublisher` entry that timed out stays timed out until a new rotation, a successful poll of that mailbox, a
-  repair request, `prompt` or the next runtime open re-arms it; `health()` reports `mailbox-unreachable` meanwhile.
+- A `KelPublisher` entry that timed out stays timed out until a new rotation, a new address or role of that mailbox, a successful
+  poll of it, a repair request, `prompt` or the next runtime open re-arms it; `health()` reports `mailbox-unreachable` meanwhile.
 
 ### Fast-follow
 

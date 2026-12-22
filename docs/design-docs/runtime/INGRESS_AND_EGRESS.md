@@ -614,10 +614,10 @@ Baser sub-database `rrsn.` holds a marker for (group, registry, recipient) whose
 recipient now contributes to the group. A new member has no marker and a rekeyed member's marker holds its
 old key, so both are owed after an accepted rotation. The marker (`key`, `dt`; coordinates and a public key,
 never a root) is written when the Poster reports a copy sent, so a crash before the write costs one harmless
-resend. A pass derives a group's copies on the replicator's first pass, when its latest establishment
-changes, and when the Dhke completion cue prompts it (a wake-up, not the source of truth); at most
+resend. A pass derives a group's copies when a
+packet names the group, one of its members or a root it retained; a root that arrived as a copy is left to its sender. At most
 `RootSendsPerPass` copies are attempted per pass, a copy that cannot be prepared or delivered backs off in
-process memory, and `status()` reports it. Overlapping `processOnce` calls skip a copy already in flight.
+process memory with a stored retry time, and `status()` reports it. Overlapping `processOnce` calls skip a copy already in flight.
 Because every root holder sends, the worst case on an existing store (which has no markers) is N x (N - 1)
 copies per registry, once, and once more per rekey. `rrsn.` is keri-ts only and unknown to KERIpy.
 
