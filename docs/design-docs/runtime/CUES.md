@@ -154,25 +154,36 @@ processes receive EOF. Close joins active I/O before releasing process-local wor
 
 `QueryReplies` is the table of requests in flight that take their own answer.
 
-- The requester makes a `Deck<ReplyPacket>`, claims its key before it dispatches the request (`queryKey` for a query,
-  `eventKey` for an event's receipts), and is the Deck's only reader.
+- The requester makes a `Deck<ReplyPacket>`, claims its key before it dispatches the request, and is the Deck's only
+  reader. `requestKey(frame)` makes the key: a query's SAID and the requester that signed it, or an event's controller
+  and SAID (`eventKey`).
 - `ProtocolProcessor` is the one producer. It answers claims as it publishes, before any other reader sees a cue. One
   publication makes one packet with the whole answer, so a registry reply and its credential reply arrive together.
 - Two requests with the same key each get the answer on their own Deck.
 - A claim is correlation, not authorization: a SAID does not cover signatures, so a requester uses its answer only when
   its own dispatch decision allows it.
-- The requester closes its claim when it completes or is cancelled. An answer already on the Deck is then garbage with
-  the Deck, and a later one goes to the background workers.
+- The requester closes its claim when it completes or is cancelled, and hands every answer it did not use to
+  `Respondant.oweUnused`. A claim takes the answer from the workers before anyone knows whether the claimant may have it,
+  so a refused, failed or cancelled claimant must give it back. When another claimant used the same answer, its peer gets
+  a second copy. A later answer goes to the background workers.
+- Copies of one query share one escrowed row and one answer. When more copies wait than there are claims, because one
+  came by HTTP, arrived before the claim, or lost its connection, the answer goes to the claimants and to the background
+  workers.
 
-| Request                              | Waits                                                                        |
-| ------------------------------------ | ---------------------------------------------------------------------------- |
-| HTTP `mbx` query                     | never: the stream cue is published inside its own dispatch                   |
-| HTTP `POST /receipts`                | never: the claimed receipt is discarded, the response is made from the state |
-| Hosted watcher `ksn` and `logs`      | never                                                                        |
-| TCP event or query, answered at once | never                                                                        |
-| TCP `logs` or `ksn` query in escrow  | on its reply Deck, for 30 s after the escrow decision                        |
+| Request                              | Waits                                                                       |
+| ------------------------------------ | --------------------------------------------------------------------------- |
+| HTTP `mbx` query                     | never: the stream cue is published inside its own dispatch                  |
+| HTTP `POST /receipts`                | never: the response is made from the state, and then the claim is discarded |
+| Hosted watcher `ksn` and `logs`      | never                                                                       |
+| TCP event or query, answered at once | never                                                                       |
+| TCP `logs` or `ksn` query in escrow  | on its reply Deck, for 30 s after the escrow decision                       |
 
-A TCP connection with no such query ends after 30 s without a received byte.
+A TCP connection writes the answer to a frame before it runs the escrow pass that follows the frame. It closes the claim
+before it writes. It ends after 30 s without a received byte when no query waits, and after 30 s in which its peer took
+nothing of an answer; each 64 KiB the peer takes starts that time again. A peer that leaves ends only its own connection.
+
+Two things here have no limit on their number. Responses waiting for their signer are dropped only by age, after an hour,
+and a listener takes every connection. The runtime keeps no memory budgets, so a host that needs a cap puts it in front.
 
 Queues are ephemeral. OOBI worklists, protocol escrows, accepted evidence and
 mailbox data/cursors retain their actual durable owners. Lazy replay readers,

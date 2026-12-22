@@ -470,7 +470,7 @@ transport still aborts and joins during runtime close.
 
 A request that returns its own answer carries a reply Deck ([request answers](CUES.md#request-answers)). TCP claims the
 answer of every query and the receipts of every event; HTTP claims only the stream of an `mbx` query and the receipt a
-`/receipts` request returns. Every other HTTP query is acknowledged with 204 and answered through Respondant/Poster.
+`/receipts` request returns. An answer the claimant does not use goes to Respondant. Every other HTTP query is acknowledged with 204 and answered through Respondant/Poster.
 Duplicate TCP requests can iterate the same readonly replay reference.
 Authorization uses the exact frame signatures and current dispatch decision; an earlier matching answer cannot override
 sender refusal. A TSN pair is one packet. Missing routes permit response-only output.
@@ -591,10 +591,12 @@ the listener owns accepted sockets and supervision.
 
 Tufa tracks actual accepted handles and connection scopes through close, without
 connection-count quotas, shared allowances or busy/drop callbacks. Stopping rejects
-new handles. Each connection owns one pending parser pull plus deferred-query
-readiness, allowing replies without another inbound message. Intrinsic wire and
+new handles. Each connection owns one pending parser pull plus the reply Deck of one
+deferred query, allowing replies without another inbound message. Intrinsic wire and
 recognized peer failures close/report that connection. Infrastructure, invariant
-and cleanup failures reach the host owner. Shutdown stops acceptance, joins
+and cleanup failures reach the host owner. A write that fails because the peer left, or
+that makes no progress for 30 seconds (`stallTimeoutMs` of `writeCesrTcpSocket`), is a
+peer failure. Shutdown stops acceptance, joins
 reads/dispatch/output and socket/listener close, then releases stores.
 
 TCP sends return normal operation completion without byte/frame counters or result

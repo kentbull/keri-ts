@@ -46,7 +46,7 @@ steps in order. Deadlines and forgotten entries that the owners hold today are a
 ## PR 2c-1: requests carry their reply Deck (done)
 
 An ingress request that returns its own answer claims it with a reply Deck, and no ingress reads `runtime.cues`, which
-now has one reader. `Respondant` is a worker with its own input Deck. A TCP connection sleeps on its reads and on the
+now has one reader. An answer its claimant does not use goes back to `Respondant`. `Respondant` is a worker with its own input Deck. A TCP connection sleeps on its reads and on the
 reply Deck of the one query it retains, with a deadline of 30 seconds. This includes the two ingress waits first planned
 for PR 3b.
 

@@ -71,8 +71,8 @@ passes it with the request and is its only reader; the producer appends the whol
 
 - The requester sleeps on that Deck and on a deadline, never on the Deck alone. Where the producer answers before the
   request call returns, there is nothing to wait for and no deadline.
-- A cancelled requester gives up its claim. A producer that had already found the Deck appends to it harmlessly:
-  nothing else refers to it.
+- A claim takes the answer from its ordinary owner. A requester that is refused, fails or is cancelled gives up its
+  claim and hands any answer on its Deck back to that owner, so no answer is lost with its Deck.
 - An answer is correlated by request, which does not authorize it. The requester uses it only when its own decision
   allows.
 
