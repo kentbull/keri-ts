@@ -9,8 +9,10 @@ import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/ide
 import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { MAX_TIMER_MS, packetOrDue } from "../../../../src/app/runtime/doing.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { AskSchedule } from "../../../../src/core/ask-schedule.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
+import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { reply } from "../../../../src/core/protocol-eventing.ts";
 import { incept as inceptRegistry } from "../../../../src/core/protocol-vdr-eventing.ts";
 import {
@@ -20,6 +22,7 @@ import {
   failureOf,
   flush,
   keylessReply,
+  type PacketRuntime,
   temporaryHabery,
   tocks,
 } from "../../../support/packet-runtime.ts";
@@ -239,6 +242,44 @@ Deno.test("a cue parked before a restart is sent when its signer was held while 
       yield* tocks(clock);
       assert(sent() > 0, "the parked reply was tried again");
       assertEquals(runtime.parkedCues.dueAt, null);
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+/** An exchange carrying the first of the two signatures its sender's threshold needs, given to the runtime. */
+function* partiallySignedExchange({ hby, runtime }: PacketRuntime) {
+  const sender = hby.makeHab("sender", undefined, { icount: 2, isith: "2", ncount: 1, nsith: "1", toad: 0 });
+  const recipient = hby.makeHab("recipient", undefined, { toad: 0, wits: [] });
+  const [serder] = exchangeMessage("/challenge/response", { i: sender.pre, words: ["dede", "fifi"] }, {
+    sender: sender.pre,
+    recipient: recipient.pre,
+  });
+  const kever = sender.kever!;
+  const first = new TransIdxSigGroup(kever.prefixer, kever.sner, new Diger({ qb64: kever.said }), [
+    sender.sign(serder.raw, true)[0] as Siger,
+  ]);
+  const decision = yield* runtime.exc.processEvent({ serder, tsgs: [first] });
+  assertEquals(decision.kind, "escrow");
+  return serder.said!;
+}
+
+Deno.test("a pending exchange asks again for what it lacks, on a widening schedule", async () => {
+  await run(function*() {
+    const scene = yield* composeRuntime();
+    const { hby, runtime, clock } = scene;
+    try {
+      const asked = counted(runtime.querying, "enqueueCue");
+      yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      yield* partiallySignedExchange(scene);
+      yield* tocks(clock);
+      assertEquals(asked(), 1, "asked on arrival, and not again by the passes that follow");
+      yield* elapse(clock, AskSchedule.FirstAskMs);
+      yield* tocks(clock);
+      assertEquals(asked(), 2, "asked again when the wait is over, by the worker's own timer");
     } finally {
       yield* runtime.close();
       yield* hby.close(true);

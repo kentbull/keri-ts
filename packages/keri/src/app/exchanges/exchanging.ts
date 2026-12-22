@@ -24,6 +24,7 @@ import {
   type Versionage,
 } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
+import { AskSchedule } from "../../core/ask-schedule.ts";
 import { resolveAttachmentGvrsn } from "../../core/attachment-countering.ts";
 import type { AgentCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
@@ -352,6 +353,11 @@ export class RouteRefuser implements ExchangeRouteHandler {
   handle(): void {}
 }
 
+/** Whether a cue asks a peer for evidence. */
+function isQuery(cue: AgentCue): boolean {
+  return cue.kin === "query";
+}
+
 /**
  * Peer-to-peer XIP/EXN processor for one `Habery`.
  *
@@ -385,8 +391,8 @@ export class Exchanger {
    * restart, by design: no store keeps ejected exchanges.
    */
   private readonly ejected = new Map<string, string>();
-  /** The queries already queued for each waiting exchange, by SAID, so a retry asks only what is new. */
-  private readonly asked = new Map<string, Set<string>>();
+  /** When the queries for each pending exchange's missing evidence are due again, by SAID. */
+  private readonly asks = new AskSchedule();
   /** Bind route handlers, cues and the escrow clock to one habitat database. */
   constructor(hby: Habery, { handlers = [], cues, now = Date.now }: {
     handlers?: readonly ExchangeRouteHandler[];
@@ -508,8 +514,9 @@ export class Exchanger {
     // writer when no commit, from any process, came between, and made again when one did.
     const found = new Deck<AgentCue>(), before = this.cues.length;
     const verdict = this.decide(context, retry ? found : this.cues);
-    if (retry) this.askNew(said, found.toArray());
-    else this.rememberAsked(said, this.cues.toArray().slice(before));
+    const authenticationQueries = retry ? [] : this.cues.toArray().slice(before);
+    // A retry's queries all go through the schedule.
+    if (retry) this.cues.extend(this.asks.retried(said, found.toArray(), this.now()));
     // Sender-state queries publish while authenticating, ahead of the route's hooks; a second decision in the
     // writer repeats them into a deck nobody reads.
     const result = verdict.kind === "answer" || verdict.kind === "obsolete"
@@ -517,30 +524,31 @@ export class Exchanger {
       : this.hby.db.transaction(() =>
         this.persist(this.hby.db.writeVersion === written ? verdict : this.decide(context, new Deck<AgentCue>()))
       );
+    // Before the flush can suspend this arrival: a pass that meets the new row must see that it has been asked for.
+    if (!retry && result?.decision.kind === "escrow") {
+      this.scheduleAsks(said, [...authenticationQueries, ...result.cues.filter(isQuery)]);
+    }
     // Durable completion joins the actual LMDB flush; a transaction that wrote nothing has nothing to wait for.
     const changed = this.hby.db.writeVersion !== written;
     if (changed) yield* this.hby.db.flushed();
     if (!result) return undefined;
-    for (const cue of result.cues) this.cues.push(cue);
+    const published = retry ? result.cues.filter((cue) => !isQuery(cue)) : result.cues;
+    for (const cue of published) this.cues.push(cue);
     if (result.handling && handler) yield* call(() => handler.handle(result.handling!));
     this.sendAdmissionFact(said, result.decision, changed, retry);
     return { decision: result.decision, ejection: result.ejection };
   }
 
-  /** Queue the queries a retry found that this exchange has not asked yet. */
-  private askNew(said: string, queries: readonly AgentCue[]): void {
-    const asked = this.asked.get(said);
-    for (const query of queries) {
-      if (!asked?.has(JSON.stringify(query))) this.cues.push(query);
-    }
-    this.rememberAsked(said, queries);
+  /** Start the wait before an arrival's queries are asked again; an arrival that queued none changes nothing. */
+  private scheduleAsks(said: string, queries: readonly AgentCue[]): void {
+    if (queries.length > 0) this.asks.arrived(said, queries, this.now());
   }
 
-  private rememberAsked(said: string, queries: readonly AgentCue[]): void {
-    if (queries.length === 0) return;
-    const asked = this.asked.get(said) ?? new Set<string>();
-    for (const query of queries) asked.add(JSON.stringify(query));
-    this.asked.set(said, asked);
+  /** The queries for what one waiting attempt depends on beyond the key state authentication already asks for. */
+  private dependencyQueries(stage: ExchangeStage): AgentCue[] {
+    const cues = stage.senderQuery ? this.missingStateCues([stage.senderQuery]) : [];
+    if (stage.missingSchema) cues.push({ kin: "query", q: { r: "schema", said: stage.missingSchema } });
+    return cues;
   }
 
   /**
@@ -667,8 +675,9 @@ export class Exchanger {
         };
       }
     }
-    if (retry && verdict.kind === "stage" && this.staysPending(verdict.stage)) {
-      return answered({ decision: verdict.stage.pending!, cues: [] });
+    if (retry && verdict.kind === "stage" && verdict.stage.pending) {
+      for (const query of this.dependencyQueries(verdict.stage)) queries.push(query);
+      if (this.staysPending(verdict.stage)) return answered({ decision: verdict.stage.pending, cues: [] });
     }
     return verdict;
   }
@@ -861,9 +870,8 @@ export class Exchanger {
     if (stage.metaChanged) db.exchangeMeta.pin([said], stage.meta);
     if (pending) {
       if (newEscrow) {
-        if (stage.senderQuery) cues.push(...this.missingStateCues([stage.senderQuery]));
+        cues.push(...this.dependencyQueries(stage));
         if (stage.needsProof) cues.push({ kin: "proof", said });
-        if (missingSchema) cues.push({ kin: "query", q: { r: "schema", said: missingSchema } });
       }
       return { decision: pending, cues };
     }
@@ -945,7 +953,7 @@ export class Exchanger {
       if (schema && this.hby.db.epse.get([said])) {
         this.hby.db.facts.send({ kind: "escrowed", family: "epse", id: said });
       }
-      next = earliest(next, this.pendingExpiry(said));
+      next = earliest(next, this.pendingExpiry(said), this.asks.askAt(said, null));
       // Deliveries and I/O take a slot between escrowed messages; none is skipped.
       yield* runtimeTurn();
     }
@@ -1881,7 +1889,7 @@ export class Exchanger {
   /** Clear only dependency markers, keeping all accepted evidence and metadata intact. */
   private clearPending(serder: SerderKERI): void {
     const said = serder.said!;
-    this.asked.delete(said);
+    this.asks.forget(said);
     this.hby.db.epse.rem([said]);
     this.hby.db.epsd.rem([said]);
     this.hby.db.emse?.trim([said]);
