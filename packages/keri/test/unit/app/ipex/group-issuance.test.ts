@@ -404,11 +404,17 @@ Deno.test("a 2-of-2 group issues a v2 DH credential to a single-signature holder
 
       // --- completion, read from the stores ---
       const done: IssuanceStatus = { state: "done", role: "issuer", phase: "issued" };
-      assertEquals((yield* waitForIssuance(ops(lead), grant, { timeoutMs: BUDGET_MS })).status, done);
-      assertEquals((yield* waitForIssuance(ops(peer), grant, { timeoutMs: BUDGET_MS })).status, done);
-      const waiting = yield* waitForIssuance(ops(holder), grant, {
+      assertEquals(
+        (yield* waitForIssuance(lead.runtime.results, ops(lead), grant, { timeoutMs: BUDGET_MS })).status,
+        done,
+      );
+      assertEquals(
+        (yield* waitForIssuance(peer.runtime.results, ops(peer), grant, { timeoutMs: BUDGET_MS })).status,
+        done,
+      );
+      const waiting = yield* waitForIssuance(holder.runtime.results, ops(holder), grant, {
         timeoutMs: BUDGET_MS,
-        until: (status) => status.state !== "active" || status.needs === "admit",
+        want: "admit",
       });
       assertEquals(
         [waiting.status.state, (waiting.status as { needs?: string }).needs],
@@ -492,7 +498,10 @@ Deno.test("the group's support sent after proving carries only the anchoring eve
     const sn = lead.hab.kever!.sn;
     assertExists(yield* approvePending(peer.hby, peer.runtime, { said: bup!.said!, registryName: "group-derived" }));
     const done: IssuanceStatus = { state: "done", role: "issuer", phase: "issued" };
-    assertEquals((yield* waitForIssuance(ops(lead), grant, { timeoutMs: BUDGET_MS })).status, done);
+    assertEquals(
+      (yield* waitForIssuance(lead.runtime.results, ops(lead), grant, { timeoutMs: BUDGET_MS })).status,
+      done,
+    );
     yield* sleep(300);
     assert(received[0].includes("icp:0"), "the Grant carries the group's whole KEL");
     assertEquals(

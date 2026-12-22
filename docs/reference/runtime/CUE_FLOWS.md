@@ -89,10 +89,10 @@ in the [query contract](../../design-docs/runtime/QUERY_REPLY.md).
 3. The query command creates one Deck and passes it to both KeyStateNoticer and
    runAgentRuntime as queryCues before I/O starts. The application cue owner
    transfers keyStateSaved records there once.
-4. The noticer pulls/matches/appends one cue per cooperative turn, retaining
-   unrelated cues and matching notices lacking local state. Its first usable
-   notice either confirms accepted state is current or selects a LogQuerier target.
-   Later notices stay queued; neither queue emptiness nor HTTP success completes
+4. The noticer sleeps on that Deck, which it alone reads, and drops cues about
+   other identifiers. It holds its first usable notice until there is local state
+   to compare; that notice confirms accepted state is current or selects a
+   LogQuerier target. Neither queue emptiness nor HTTP success completes
    catch-up. Kevery emits keyStateSaved only after validating and persisting a
    received KSN. Ordinary KEL acceptance does not supply a remote notice target;
    queued notices are not correlated to a particular query request.

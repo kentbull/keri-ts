@@ -2,7 +2,9 @@
  * The packets that tell a background worker to look: what happened, never the work itself, which the store holds.
  *
  * - a fact is sent where protocol state is committed, on the port of the store object it was committed to
- *   (`Baser`, `Reger`, `RegBaser`; `Manager` for keys), so no committing instance can exist without one
+ *   (`Baser`, `Reger`, `RegBaser`, `Mailboxer`; `Manager` for keys), so no committing instance can exist without one
+ * - an operation that lives in memory (an issuance, a group event's receipts) sends its facts on the `Baser`'s port,
+ *   after the change they name
  * - the fact router is the only reader of those ports, and copies each fact to the inputs of the workers that
  *   depend on its kind
  * - a request packet is a component telling a worker about work it just gave it
@@ -120,6 +122,68 @@ export interface DelegationEnded {
   said: string;
 }
 
+/** An OOBI job ended: its terminal row, resolved or failed, was written and its queued rows are gone. */
+export interface OobiEnded {
+  kind: "oobiEnded";
+  url: string;
+}
+
+/** A TEL event finished local publication (`ctel.`). */
+export interface TelPublished {
+  kind: "telPublished";
+  pre: string;
+  sn: number;
+}
+
+/** A mailbox message was stored for `topic`, the mailbox's prefix and topic as one key. */
+export interface MailStored {
+  kind: "mailStored";
+  topic: string;
+}
+
+/** The runtime's poller took in one batch of mail and its escrow pass ran. */
+export interface MailTaken {
+  kind: "mailTaken";
+  pre: string;
+}
+
+/** An issuance this process holds began, moved, sent what it owed, or ended. */
+export interface IssuanceFact {
+  kind: "issuance";
+  grant: string;
+}
+
+/** A group IPEX message this process holds began, moved or ended, or was completed by the other members. */
+export interface GroupIpexFact {
+  kind: "groupIpex";
+  said: string;
+}
+
+/** A presentation this process holds began, had a delivery attempt, or ended. */
+export interface PresentationFact {
+  kind: "presentation";
+  said: string;
+}
+
+/** An Unblind this process holds began, moved, sent what it owed, or ended. */
+export interface UnblindingFact {
+  kind: "unblinding";
+  grant: string;
+}
+
+/** A counseled group event changed stage, was completed, superseded or given up, or a receipt attempt for it ended. */
+export interface GroupEventFact {
+  kind: "groupEvent";
+  pre: string;
+  sn: number;
+}
+
+/** Publishing the KEL of `pre` to one of its mailboxes succeeded, failed or was given up. */
+export interface KelPublicationFact {
+  kind: "kelPublication";
+  pre: string;
+}
+
 /** Something committed that a worker may be waiting on. */
 export type Fact =
   | KelFact
@@ -138,12 +202,22 @@ export type Fact =
   | AnchoredFact
   | StagedFact
   | Delegated
-  | DelegationEnded;
+  | DelegationEnded
+  | OobiEnded
+  | TelPublished
+  | MailStored
+  | MailTaken
+  | IssuanceFact
+  | GroupIpexFact
+  | PresentationFact
+  | UnblindingFact
+  | GroupEventFact
+  | KelPublicationFact;
 
 /**
  * A worker was given work by a local component.
  *
- * - `begun`: a delegation workflow, or an IPEX operation
+ * - `begun`: a delegation workflow, an IPEX operation, or an operation or session of the boot service
  * - `released`: an operation that a pass skipped because another caller was stepping it
  * - `counseled`: a group event, or new inputs for one
  * - `tracked`: a TEL event to publish
@@ -152,6 +226,7 @@ export type Fact =
  * - `answered`: a peer's DH or Unblind message that an owner took
  * - `topics`: the mailbox topics to poll for changed
  * - `signalPushed`: a signal, which has an expiry to learn
+ * - `watched`: a watch on stored state, which has a deadline to learn
  */
 export interface Requested {
   kind:
@@ -163,7 +238,8 @@ export interface Requested {
     | "queried"
     | "answered"
     | "topics"
-    | "signalPushed";
+    | "signalPushed"
+    | "watched";
 }
 
 /** A caller asked a worker to look at one identifier again; what it asked for is kept in the worker. */

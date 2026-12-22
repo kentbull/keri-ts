@@ -45,11 +45,15 @@ import {
   type Verfer,
   Vrsn_2_0,
 } from "cesr-ts";
+import type { Operation } from "effection";
 import type { ExchangeRouteHandler } from "../app/exchanges/exchanging.ts";
 import type { Hab, Habery } from "../app/identity/habbing.ts";
+import type { Manager } from "../app/identity/keeping.ts";
 import { groupWitnesserSelection, isLocalGroupHab, localGroupMember } from "../app/multisig/group-members.ts";
 import type { Notifier } from "../app/notifications/notifying.ts";
-import type { ChangeSink } from "../app/runtime/workflow-contract.ts";
+import type { ResultWatcher } from "../app/runtime/result-watcher.ts";
+import type { WatchRule } from "../app/runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../app/runtime/workflow-contract.ts";
 import { ValidationError } from "../core/errors.ts";
 import { Kever } from "../core/kel/kever.ts";
 import { exchange } from "../core/protocol-eventing.ts";
@@ -884,4 +888,40 @@ export function copiedRoots(hby: Habery, group: string, member: string): Set<str
     if (data?.gid === group && typeof data.rd === "string") registries.add(data.rd);
   }
   return registries;
+}
+
+/** Wait until this keystore retains the root of one registry for `holder`. */
+export interface RegistryRootWatch {
+  readonly kind: "registryRoot";
+  readonly mgr: Pick<Manager, "hasRegistryRoot">;
+  readonly holder: string;
+  readonly registry: string;
+}
+
+/** The status is whether the root is retained. */
+export const REGISTRY_ROOT_WATCH: WatchRule<RegistryRootWatch, boolean> = {
+  wakes: {
+    root: (fact, watch) => fact.aid === watch.holder,
+  },
+  read({ mgr, holder, registry }) {
+    const status = mgr.hasRegistryRoot(holder, registry);
+    return { status, isReached: status };
+  },
+};
+
+/** Wait choices of {@link waitForRegistryRoot}. */
+export interface RegistryRootWaitOptions {
+  /** Wall-clock budget. */
+  timeoutMs: number;
+}
+
+/** Observe until the root of `registry` is retained for `holder`, or the budget expires. Starts no worker. */
+export function* waitForRegistryRoot(
+  results: ResultWatcher,
+  { mgr }: Pick<Habery, "mgr">,
+  holder: string,
+  registry: string,
+  { timeoutMs }: RegistryRootWaitOptions,
+): Operation<WaitResult<boolean>> {
+  return yield* results.wait({ kind: "registryRoot", mgr, holder, registry }, timeoutMs);
 }

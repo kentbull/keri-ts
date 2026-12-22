@@ -1,11 +1,10 @@
 import { concatBytes, Counter, Dater, type SerderACDC, type Versionage, Vrsn_1_0, Vrsn_2_0 } from "cesr-ts";
-import { action, call, type Operation, run } from "effection";
+import { call, type Operation, run, spawn } from "effection";
 import { assertEquals, assertExists, assertStrictEquals } from "jsr:@std/assert";
 import { type Reger } from "keri-ts/db";
 import { createHabery } from "keri-ts/db/lmdb";
 import { createReger } from "keri-ts/db/lmdb";
 import {
-  type AgentCue,
   type AgentRuntime,
   createAgentRuntime,
   Credentialer,
@@ -160,7 +159,6 @@ async function assertIssuanceWebhook(gvrsn: Versionage): Promise<void> {
         verifierReger,
         cdb,
         runtime.protocol,
-        runtime.cues,
         runtime.http,
         runtime.clock,
         {},
@@ -174,7 +172,6 @@ async function assertIssuanceWebhook(gvrsn: Versionage): Promise<void> {
           verifierReger,
           cdb,
           runtime.protocol,
-          runtime.cues,
           runtime.http,
           runtime.clock,
           { [schema]: () => false },
@@ -216,7 +213,7 @@ for (const genus of [Vrsn_1_0, Vrsn_2_0]) {
     assertIssuanceWebhook(genus));
 }
 
-Deno.test("VerifierAgent queues revocation cues and sends revocation webhook", async () => {
+Deno.test("VerifierAgent sends a revocation webhook and tries a refused one again", async () => {
   await run(function*() {
     const issuerHby = yield* createHabery({
       name: `verifier-agent-rev-issuer-${crypto.randomUUID()}`,
@@ -260,7 +257,6 @@ Deno.test("VerifierAgent queues revocation cues and sends revocation webhook", a
         verifierReger,
         cdb,
         runtime.protocol,
-        runtime.cues,
         runtime.http,
         runtime.clock,
         {},
@@ -277,15 +273,6 @@ Deno.test("VerifierAgent queues revocation cues and sends revocation webhook", a
       }
       yield* runtime.protocol.processEscrowsOnce();
 
-      const revoked = runtime.cues.toArray().find((cue) => cue.kin === "revoked");
-      assertExists(revoked, "actual accepted TEL processing must produce the borrowed revocation");
-      const unrelated: AgentCue[] = [
-        { kin: "oobiQueued", url: "https://peer.test/first" },
-        { kin: "oobiFailed", url: "https://peer.test/last", reason: "gone" },
-      ];
-      const cues = runtime.cues, duplicate = { ...revoked };
-      cues.clear();
-      cues.extend([unrelated[0], revoked, unrelated[1], duplicate]);
       const pin = cdb.rev.pin;
       for (const failure of [new Error("revocation storage fault"), undefined]) {
         cdb.rev.pin = () => {
@@ -301,7 +288,6 @@ Deno.test("VerifierAgent queues revocation cues and sends revocation webhook", a
           cdb.rev.pin = pin;
         }
         assertEquals(caught, true, "storage failure must preserve its exact identity");
-        assertEquals(cues.toArray(), [unrelated[0], revoked, unrelated[1], duplicate]);
         assertEquals(cdb.rev.get([fixture.creder.said!]), null);
         assertEquals(requests.length, 1, "failed publication must not send a webhook");
       }
@@ -310,10 +296,8 @@ Deno.test("VerifierAgent queues revocation cues and sends revocation webhook", a
       assertEquals(result.webhooksFailed, 1);
       assertEquals(result.webhooksSent, 0);
       acceptRevocation = true;
-      clock.advance(500);
+      clock.advance(1_000);
       const delivered = yield* agent.processOnce();
-      assertEquals(cues.toArray(), unrelated, "unrelated cues preserve order after duplicate consumption");
-      cues.clear();
 
       assertEquals(result.revocationsQueued, 1);
       assertEquals(result.revocationsReady, 1);
@@ -334,7 +318,7 @@ Deno.test("VerifierAgent queues revocation cues and sends revocation webhook", a
   });
 });
 
-Deno.test("VerifierAgent rescans persisted revoked credentials after cue loss", async () => {
+Deno.test("VerifierAgent sends one webhook for one revocation, however often it looks", async () => {
   await run(function*() {
     const issuerHby = yield* createHabery({
       name: `verifier-agent-persisted-rev-issuer-${crypto.randomUUID()}`,
@@ -378,7 +362,6 @@ Deno.test("VerifierAgent rescans persisted revoked credentials after cue loss", 
         verifierReger,
         cdb,
         runtime.protocol,
-        runtime.cues,
         runtime.http,
         runtime.clock,
         {},
@@ -395,14 +378,13 @@ Deno.test("VerifierAgent rescans persisted revoked credentials after cue loss", 
         yield* runtime.reactor.processBytes(message);
       }
       yield* runtime.protocol.processEscrowsOnce();
-      runtime.cues.clear();
 
       const result = yield* agent.processOnce();
       assertReadyTime(cdb.revk, fixture.creder.said!, clock.now());
       assertEquals(result.webhooksFailed, 1);
       assertEquals(result.webhooksSent, 0);
       acceptRevocation = true;
-      clock.advance(500);
+      clock.advance(1_000);
       const delivered = yield* agent.processOnce();
       const repeat = yield* agent.processOnce();
 
@@ -454,13 +436,12 @@ Deno.test("VerifierAgent uses one wall clock for webhook admission, headers and 
     try {
       const fixture = issueFixture(issuerHby, issuerReger, verifierHby);
       yield* ingestGrant(runtime, fixture);
-      const timeoutMs = 1000, admittedAt = clock.now();
+      const timeoutMs = 3_000, admittedAt = clock.now();
       const agent = new VerifierAgent(
         verifierHby,
         verifierReger,
         cdb,
         runtime.protocol,
-        runtime.cues,
         http,
         clock,
         {},
@@ -475,14 +456,15 @@ Deno.test("VerifierAgent uses one wall clock for webhook admission, headers and 
       assertExists(attrs.dt);
       assertEquals(requests[0]!.data.issueTimestamp, attrs.dt);
 
-      // One millisecond before its limit the row stays. A later request samples current time without changing admission.
-      clock.advance(timeoutMs - 1);
+      // The first retry is due after a second. It samples current time without changing admission, and the row stays.
+      clock.advance(1_000);
       yield* agent.processOnce();
       assertReadyTime(cdb.recv, fixture.creder.said!, admittedAt);
       assertEquals(requests[1]!.headers.get("sally-timestamp"), new Date(clock.now()).toISOString());
 
-      // Sending still precedes the existing post-refusal expiry decision, which falls exactly at the limit.
-      clock.advance(1);
+      // Sending still precedes the existing post-refusal expiry decision, which falls exactly at the limit: the
+      // next retry would be due two seconds later, which is that time.
+      clock.advance(2_000);
       yield* agent.processOnce();
       assertEquals(requests.length, 3);
       assertEquals(requests[2]!.headers.get("sally-timestamp"), new Date(clock.now()).toISOString());
@@ -498,6 +480,68 @@ Deno.test("VerifierAgent uses one wall clock for webhook admission, headers and 
     }
   });
 });
+
+Deno.test("a running VerifierAgent wakes for accepted evidence, a retry that is due and an expiry, and for nothing else", async () => {
+  await run(function*() {
+    const issuerHby = yield* createHabery({ name: "waking-issuer", temp: true });
+    const issuerReger = yield* createReger({ name: "waking-issuer", temp: true });
+    const verifierHby = yield* createHabery({ name: "waking-verifier", temp: true });
+    const verifierReger = yield* createReger({ name: "waking-verifier", temp: true });
+    const cdb = yield* createVerifierCueBaser({ name: "waking-cues", temp: true });
+    const clock = manualClock(Date.UTC(2034, 0, 1)), startedAt = clock.now();
+    const triedAt: number[] = [];
+    const http = httpClient(() => {
+      triedAt.push(clock.now() - startedAt);
+      return Promise.resolve(new Response("refused", { status: 503 }));
+    });
+    const runtime = yield* createAgentRuntime(verifierHby, http, clock, { reger: verifierReger });
+    try {
+      const fixture = issueFixture(issuerHby, issuerReger, verifierHby);
+      const options = { hook: "https://hook.test/", timeoutMs: 10_000 };
+      const { protocol } = runtime;
+      const agent = new VerifierAgent(verifierHby, verifierReger, cdb, protocol, http, clock, {}, options);
+      let passes = 0;
+      runtime.applicationWork.connect(agent.work);
+      yield* spawn(function*() {
+        while (true) {
+          yield* agent.nextPass();
+          passes++;
+        }
+      });
+      yield* settled();
+      assertEquals([passes, triedAt], [1, []], "it looks at what is stored once, and then sleeps");
+
+      yield* ingestGrant(runtime, fixture);
+      agent.work.push({ kind: "exn", said: fixture.grant.grant.said! });
+      yield* settled();
+      assertEquals(triedAt, [0], "a packet brings it back");
+
+      const passesAfterGrant = passes;
+      clock.advance(999);
+      yield* settled();
+      assertEquals(passes, passesAfterGrant, "no pass while nothing is due");
+      for (const ms of [1, 1_999, 1, 4_000, 3_000]) {
+        clock.advance(ms);
+        yield* settled();
+      }
+      assertEquals(triedAt, [0, 1_000, 3_000, 7_000, 10_000], "the wait doubles, and ends at the expiry");
+      assertEquals([...cdb.recv.getTopItemIter()].length, 0);
+    } finally {
+      runtime.applicationWork.disconnect();
+      yield* runtime.close();
+      yield* cdb.close(true);
+      yield* verifierReger.close(true);
+      yield* verifierHby.close(true);
+      yield* issuerReger.close(true);
+      yield* issuerHby.close(true);
+    }
+  });
+});
+
+/** Let the agent's own steps finish; the manual clock stands still meanwhile. */
+function* settled(): Operation<void> {
+  for (let turn = 0; turn < 50; turn++) yield* call(() => Promise.resolve());
+}
 
 function fixedClock() {
   return {

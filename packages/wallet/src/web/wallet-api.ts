@@ -299,7 +299,7 @@ export class Identifiers {
       clock: runtime.clock,
       changes,
       *withDelegation(_hab, use) {
-        return yield* use({ anchorer: runtime.delegating, changes });
+        return yield* use({ anchorer: runtime.delegating, results: runtime.results });
       },
     };
     const base = { hab, pre: hab.pre, sn };
@@ -392,7 +392,8 @@ export class Oobis {
     const { hby, runtime, changes } = this.#scope.parts;
     return await this.#scope.go(function*(): Operation<OobiOutcome> {
       beginOobi({ oobiery: runtime.oobiery, changes }, url, { alias });
-      const waited = yield* waitForOobi({ db: hby.db, changes }, url, { timeoutMs });
+      const waited = yield* waitForOobi(runtime.results, { db: hby.db }, url, { timeoutMs });
+      changes?.push({ kind: "oobi", id: url });
       const { status } = waited;
       if (waited.outcome === "timed-out" || status.state === "pending") return { outcome: "timed-out", timeoutMs };
       if (status.state === "resolved") return { outcome: "resolved", record: status.record };
@@ -500,10 +501,10 @@ export class Mailboxes {
    */
   async waitForPublication(pre: string, options: TimeoutOptions = {}): Promise<PublicationWait> {
     const timeoutMs = options.timeoutMs ?? WALLET_TIMEOUTS.mailbox;
-    const publisher = this.#scope.parts.runtime.kelPublisher;
+    const { kelPublisher: publisher, results } = this.#scope.parts.runtime;
     return await this.#scope.go(function*() {
-      const waited = yield* publisher.waitForPublication(pre, { timeoutMs });
-      return { outcome: waited.outcome, entries: waited.status.entries.filter((entry) => entry.pre === pre) };
+      const waited = yield* publisher.waitForPublication(results, pre, { timeoutMs });
+      return { outcome: waited.outcome, entries: waited.status };
     });
   }
 }
@@ -690,7 +691,7 @@ export class Credentials {
     const vdr = runtime.vdr;
     if (!vdr) throw new ValidationError("This wallet's runtime has no credential store.");
     return await this.#scope.go(() =>
-      importCredentialStream(runtime.protocol, vdr.reger, bytes, runtime.clock, options.timeoutMs)
+      importCredentialStream(runtime.results, runtime.protocol, vdr.reger, bytes, options.timeoutMs)
     );
   }
 
@@ -754,7 +755,7 @@ export class Credentials {
    */
   async receive(grant: string, options: ReceiveOptions = {}): Promise<ReceiveResult> {
     const { timeoutMs = WALLET_TIMEOUTS.receive, message = "", deliveryTimeoutMs = WALLET_TIMEOUTS.delivery } = options;
-    const { hby, wallet } = this.#scope.parts;
+    const { hby, wallet, runtime: { results } } = this.#scope.parts;
     const ops = this.owner();
     const hab = this.holder(grant);
     if (isLocalGroupHab(hby, hab)) {
@@ -762,7 +763,7 @@ export class Credentials {
     }
     return await this.#scope.go(function*(): Operation<ReceiveOutcome> {
       let held: AdmittedCredential | undefined;
-      const received = yield* receiveIssuance(ops, {
+      const received = yield* receiveIssuance(results, ops, {
         grant,
         message,
         timeoutMs,
@@ -830,7 +831,7 @@ export class Credentials {
       // registry took one DH exchange, so that head is this credential's update.
       const tracking: TrackedIssuance = { parts, hab, credential, registry };
       tracked.set(grant, tracking);
-      const waited = yield* waitForIssuance(ops, grant, { timeoutMs });
+      const waited = yield* waitForIssuance(runtime.results, ops, grant, { timeoutMs });
       const { status } = waited;
       if (waited.outcome === "timed-out") {
         return { outcome: "timed-out", stage: "issuance", timeoutMs, grant, credential: credential.said!, status };
@@ -877,11 +878,11 @@ export class Credentials {
     if (isLocalGroupHab(this.#scope.parts.hby, this.#scope.hab(pre))) {
       return await this.#groups.present(this.#scope.hab(pre), rest as GroupPresentInput, { timeoutMs });
     }
-    const hab = this.#scope.individual(pre), ops = this.presenter();
+    const hab = this.#scope.individual(pre), ops = this.presenter(), { results } = this.#scope.parts.runtime;
     return await this.#scope.go(function*(): Operation<PresentOutcome> {
       const begun = yield* present(ops, { ...rest, hab } as PresentationInput);
       const { said, recipient } = begun;
-      const waited = yield* waitForPresentation(ops, said, { timeoutMs });
+      const waited = yield* waitForPresentation(results, ops, said, { timeoutMs });
       const { status } = waited;
       if (waited.outcome === "timed-out") return { outcome: "timed-out", said, recipient, timeoutMs, status };
       if (status.state === "done") return { outcome: "delivered", said, recipient, status };
@@ -972,7 +973,7 @@ export class Credentials {
       if (before.state !== "active" && before.state !== "done" && before.state !== "expired") {
         requestUnblind(ops, grant, { states });
       }
-      const waited = yield* waitForUnblinding(ops, grant, { timeoutMs, role: "requester" });
+      const waited = yield* waitForUnblinding(runtime.results, ops, grant, { timeoutMs, role: "requester" });
       const { status } = waited;
       if (waited.outcome === "timed-out") return { outcome: "timed-out", grant, timeoutMs, status };
       if (status.state === "done") return { outcome: "unblinded", grant, status };

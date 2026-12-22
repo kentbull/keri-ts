@@ -69,8 +69,10 @@ responsibilities into one vague "VC" layer.
 - Verifier webhooks are not notifier state. `Notifier` gives operator
   visibility; durable verifier work is driven from accepted grants, TEL state,
   saved credential indexes, and verifier cue sidecars.
-- VerifierAgent scans only the initial Deck extent, preserves unrelated cue order,
-  and requeues records when durable verifier publication fails. Webhook waits
+- VerifierAgent sleeps on its own Deck, which the host connects to
+  `runtime.applicationWork`: an accepted exchange, a registry event or a saved
+  credential makes it look at accepted state. It also wakes when a webhook is due
+  again or an ACDC v2 observer may be asked again. It reads no cues. Webhook waits
   occur in its concrete I/O operation. Verifier sidecars do not borrow Reactor's
   protocol serialization. Duplicate revocations produce no second webhook.
 
@@ -277,7 +279,7 @@ presentation because the TEL source seal and KEL anchor are separate evidence.
 
 ## Credential input ownership and finite completion
 
-`importCredentialStream(protocol, reger, bytes, clock, timeoutMs = 5000)` borrows
+`importCredentialStream(results, protocol, reger, bytes, timeoutMs = 5000)` borrows
 one configured `ProtocolProcessor` and its credential/TEL store. The finite input
 operation owns its parser and input-specific Kevery. It dispatches each complete
 frame once before pulling the next; a malformed later frame does not roll back earlier
@@ -335,6 +337,6 @@ remain in stderr diagnostics; accepted partial state remains available.
 
 `processCredentialPresentationArtifacts(protocol, artifacts)` separately consumes
 `anc`, `iss`, then `acdc`, honoring each artifact's genus selector. It advances
-escrows once after intake; recurring IPEX/VerifierAgent callers own subsequent
+escrows once after intake; the runtime's escrow worker owns subsequent
 scheduling and never enter the finite-import settlement loop. VerifierAgent borrows
 the shared processor directly. Neither operation uses Reactor.

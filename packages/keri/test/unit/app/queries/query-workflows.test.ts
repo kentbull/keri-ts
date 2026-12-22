@@ -35,7 +35,7 @@ Deno.test("library queries time out when accepted evidence never arrives", async
         const prefix = hby.makeHab("subject").pre;
 
         // Collaborators are the declared parts only; reaching for any runtime part fails the test.
-        const deps = strict({ hby, querying: runtime.querying, cues: new Deck<AgentCue>() });
+        const deps = strict({ hby, querying: runtime.querying, cues: new Deck<AgentCue>(), results: runtime.results });
         assertEquals(yield* queryKeyState(deps, { hab, prefix }, { timeoutMs: 50 }), {
           outcome: "timed-out",
           status: { state: "active", phase: "awaitingEvidence", scope: "process" },

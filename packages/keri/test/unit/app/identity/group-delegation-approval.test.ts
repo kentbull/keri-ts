@@ -130,12 +130,13 @@ Deno.test("a group delegator confirms through the CLI's library calls while a se
         const filter = { delegator: s.group };
 
         // Before the request arrives the wait observes only the delegator's escrow and expires with a typed outcome.
-        const early = yield* waitForPendingDelegation(s.left, filter, { timeoutMs: 20 });
+        const { results } = s.runtime;
+        const early = yield* waitForPendingDelegation(results, s.left, filter, { timeoutMs: 20 });
         assertEquals(early.outcome, "timed-out");
         assertEquals(early.status, []);
 
         const { dip, request } = seedDelegable(s, template);
-        const arrived = yield* waitForPendingDelegation(s.left, filter, { timeoutMs: 1_000 });
+        const arrived = yield* waitForPendingDelegation(results, s.left, filter, { timeoutMs: 1_000 });
         assertEquals(arrived.outcome, "settled");
         assertEquals(arrived.status.map(pending => pending.said), [dip.said]);
 
@@ -155,7 +156,7 @@ Deno.test("a group delegator confirms through the CLI's library calls while a se
         );
         assert(sent);
         assertEquals(wrappers.length, 1);
-        const pendingAnchor = yield* waitForDelegationAnchor(s.left, request, { timeoutMs: 20 });
+        const pendingAnchor = yield* waitForDelegationAnchor(results, s.left, request, { timeoutMs: 20 });
         assertEquals(pendingAnchor.outcome, "timed-out");
         assertEquals(pendingAnchor.status.state, "awaiting-approval");
 
@@ -181,7 +182,7 @@ Deno.test("a group delegator confirms through the CLI's library calls while a se
         }
         assertEquals(s.left.db.kels.getLast(s.group, sent.event.sn), sent.event.said);
 
-        const anchored = yield* waitForDelegationAnchor(s.left, request, { timeoutMs: 1_000 });
+        const anchored = yield* waitForDelegationAnchor(results, s.left, request, { timeoutMs: 1_000 });
         assertEquals(anchored.outcome, "settled");
         requestDelegatedEvent({ hby: s.left, querying: { enqueue: () => {} } }, request, s.alice.pre);
         assertEquals(delegationApprovalStatus(s.left, request).state, "approved");

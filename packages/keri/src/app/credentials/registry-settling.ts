@@ -21,11 +21,9 @@ import type { RegistryStore } from "../../acdc/registering.ts";
 import type { Baser } from "../../db/basing.ts";
 import type { GroupEventRef } from "../multisig/counseling.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
-import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
-import { observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
-
-/** Elapsed milliseconds between reads of a registry wait. */
-export const REGISTRY_WAIT_POLL_MS = 50;
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { WaitResult } from "../runtime/workflow-contract.ts";
 
 /** Exact registry event and the group anchor that seals it. */
 export interface RegistryEventRef {
@@ -64,12 +62,12 @@ export type RegistryEventStatus =
   | { state: "accepted" };
 
 /** Outcome of a wait; `timed-out` carries the status read at the deadline. */
-export type RegistryWaitResult = WaitResult<RegistryEventStatus, { deadline: number }>;
+export type RegistryWaitResult = WaitResult<RegistryEventStatus>;
 
-/** Wait choices; the deadline is an epoch-millisecond instant. */
+/** Wait choices. */
 export interface RegistryWaitOptions {
-  deadline: number;
-  clock?: Pick<RuntimeClock, "now">;
+  /** Wall-clock budget. */
+  timeoutMs: number;
 }
 
 /** Reference for a TEL event sealed by a known anchor. */
@@ -102,17 +100,28 @@ export function* settleRegistryEvent(deps: RegistrySettleDeps, ref: RegistryEven
   return registryEventStatus(deps, ref);
 }
 
-/** Observe the event until `accepted` or the deadline passes. Starts no worker; the host settles. */
+/** Wait until one registry event is accepted. */
+export interface RegistryEventWatch extends RegistryEventReadDeps {
+  readonly kind: "registryEvent";
+  readonly ref: RegistryEventRef;
+}
+
+export const REGISTRY_EVENT_WATCH: WatchRule<RegistryEventWatch, RegistryEventStatus> = {
+  wakes: {
+    registry: (fact, watch) => fact.regk === watch.ref.regid,
+  },
+  read(watch) {
+    const status = registryEventStatus(watch, watch.ref);
+    return { status, isReached: status.state === "accepted" };
+  },
+};
+
+/** Observe the event until `accepted` or the budget expires. Starts no worker; the host's escrow worker accepts it. */
 export function* waitForRegistryEvent(
-  deps: RegistryEventReadDeps,
+  results: ResultWatcher,
+  { db, store }: RegistryEventReadDeps,
   ref: RegistryEventRef,
-  { deadline, clock = systemClock }: RegistryWaitOptions,
+  { timeoutMs }: RegistryWaitOptions,
 ): Operation<RegistryWaitResult> {
-  const done = yield* observeUntil(() => registryEventStatus(deps, ref).state === "accepted", {
-    timeoutMs: Math.max(0, deadline - clock.now()),
-    clock,
-    pollMs: REGISTRY_WAIT_POLL_MS,
-  });
-  const status = registryEventStatus(deps, ref);
-  return done ? { outcome: "settled", status } : { outcome: "timed-out", status, deadline };
+  return yield* results.wait({ kind: "registryEvent", db, store, ref }, timeoutMs);
 }

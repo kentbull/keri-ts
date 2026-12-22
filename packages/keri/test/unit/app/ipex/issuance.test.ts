@@ -221,14 +221,14 @@ Deno.test("a holder that never replies leaves the wait timed-out; abandon is loc
     const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0), hab = s.issuer.habs[0];
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     yield* ops.processOnce();
-    const waited = yield* waitForIssuance(ops, grant, { timeoutMs: 150 });
+    const waited = yield* waitForIssuance(s.issuer.runtime.results, ops, grant, { timeoutMs: 150 });
     assertEquals(waited.outcome, "timed-out");
     assertEquals(waited.status.state, "active");
     assertEquals(waited.outcome === "timed-out" && waited.timeoutMs, 150);
     const sent = s.log.length;
     abandonIssuance(ops, grant, "no reply");
     assertEquals(issuanceStatus(ops, grant), { state: "abandoned", role: "issuer", reason: "no reply" });
-    assertEquals((yield* waitForIssuance(ops, grant, { timeoutMs: 150 })).outcome, "settled");
+    assertEquals((yield* waitForIssuance(s.issuer.runtime.results, ops, grant, { timeoutMs: 150 })).outcome, "settled");
     yield* ops.processOnce();
     assertEquals(s.log.length, sent);
     assertThrows(() => s.issuer.runtime.ipex!.dhke(hab).complete(grant), ValidationError);
@@ -499,21 +499,5 @@ Deno.test("a fresh query that reaches a peer holding a persisted one replaces it
     assertEquals(holderDh.outgoing.length, 1);
     yield* settle(s, ops, [grant]);
     assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "issued" });
-  });
-});
-
-Deno.test("a wait does not settle while the operation still owes a delivery for the step that reached its phase", async () => {
-  await run(function*() {
-    const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
-    const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
-    const outbox = ops.liveOf(grant)!.outbox;
-    outbox.enqueue({ src: s.issuer.habs[0].pre!, dest: s.holder.habs[0].pre!, msg: new Uint8Array([1]) });
-    // Any phase satisfies the condition, yet the queued message keeps the wait open.
-    const early = yield* waitForIssuance(ops, grant, { timeoutMs: 40, until: () => true });
-    assertEquals(early.outcome, "timed-out");
-    yield* ops.processOnce();
-    assertEquals(outbox.length, 0, "the owner pass delivered what was owed");
-    const late = yield* waitForIssuance(ops, grant, { timeoutMs: 40, until: () => true });
-    assertEquals(late.outcome, "settled");
   });
 });

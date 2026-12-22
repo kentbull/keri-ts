@@ -28,8 +28,10 @@ import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { humanWaitEnded } from "../runtime/human-wait.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor, type WitnessAuthMap, WitnessReceiptor } from "../witness/receipting.ts";
 import type { Anchorer, DelegationWorkflowStatus } from "./delegating.ts";
@@ -59,7 +61,9 @@ export interface ReceiptingDeps {
 export interface DelegationCollaborator {
   /** Durable delegating workflow (begin, status, completion reads). */
   readonly anchorer: Pick<Anchorer, "beginLatest" | "workflowStatus" | "complete">;
-  /** Optional sink told `{kind:"delegation", id:"<pre>:<sn>"}` on begin and completion. */
+  /** The runtime's result watcher, which the wait uses. */
+  readonly results: ResultWatcher;
+  /** Optional sink told `{kind:"delegation", id:"<pre>:<sn>"}` on begin; the Anchorer tells its own at the end. */
   readonly changes?: ChangeSink;
 }
 
@@ -130,33 +134,57 @@ export function beginDelegation(
   delegation.changes?.push({ kind: "delegation", id: `${pre}:${sn}` });
 }
 
+/** Collaborator of the delegation reads. */
+export interface DelegationReadDeps {
+  readonly anchorer: Pick<Anchorer, "workflowStatus" | "complete">;
+}
+
 /** Read the durable workflow state for one delegated event; mutates nothing. */
 export function delegationStatus(
-  delegation: DelegationCollaborator,
+  delegation: DelegationReadDeps,
   pre: string,
   sn: number,
 ): DelegationWorkflowStatus {
   return delegation.anchorer.workflowStatus(pre, snKey(sn));
 }
 
+/** Wait choices. */
+export interface DelegationWaitOptions {
+  /** Wall-clock budget; defaults to {@link DELEGATION_WAIT_TIMEOUT_MS}. */
+  timeoutMs?: number;
+}
+
 /** Outcome of waiting for a delegator's anchor. */
 export type DelegationWaitResult = WaitResult<DelegationWorkflowStatus>;
 
+/** Wait until the delegating workflow of one event is complete. */
+export interface DelegationWatch extends DelegationReadDeps {
+  readonly kind: "delegation";
+  readonly pre: string;
+  readonly sn: number;
+}
+
+export const DELEGATION_WATCH: WatchRule<DelegationWatch, DelegationWorkflowStatus> = {
+  wakes: {
+    delegated: (fact, watch) => fact.pre === watch.pre,
+  },
+  read(watch) {
+    const status = delegationStatus(watch, watch.pre, watch.sn);
+    return { status, isReached: status.complete };
+  },
+};
+
 /**
  * Observe the delegated event until the delegator's anchor is learned or the
- * deadline passes. Starts no worker.
+ * budget expires. Starts no worker.
  */
 export function* waitForDelegation(
-  delegation: DelegationCollaborator,
+  { anchorer, results }: DelegationCollaborator,
   hab: Hab,
   sn: number,
-  { timeoutMs = DELEGATION_WAIT_TIMEOUT_MS }: { timeoutMs?: number } = {},
+  { timeoutMs = DELEGATION_WAIT_TIMEOUT_MS }: DelegationWaitOptions = {},
 ): Operation<DelegationWaitResult> {
-  const done = yield* observeUntil(() => delegation.anchorer.complete(hab.pre, sn), { timeoutMs });
-  const status = delegationStatus(delegation, hab.pre, sn);
-  if (!done) return { outcome: "timed-out", status, timeoutMs };
-  delegation.changes?.push({ kind: "delegation", id: `${hab.pre}:${sn}` });
-  return { outcome: "settled", status };
+  return yield* results.wait({ kind: "delegation", anchorer, pre: hab.pre, sn }, timeoutMs);
 }
 
 /** Delegation choices for `completeEvent`; present only for delegated events. */

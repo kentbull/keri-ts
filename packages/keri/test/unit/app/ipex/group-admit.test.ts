@@ -211,11 +211,14 @@ Deno.test("a group holder admits through the library: propose, list, approve, ac
         "the derived transaction id is the one DH approved",
       );
     }
-    assertEquals((yield* waitForIssuance(issuance, grant, { timeoutMs: BUDGET_MS })).status.state, "done");
+    assertEquals(
+      (yield* waitForIssuance(issuer.runtime.results, issuance, grant, { timeoutMs: BUDGET_MS })).status.state,
+      "done",
+    );
     for (const side of holders) {
-      const waiting = yield* waitForIssuance(side.runtime.operations!.issuance, grant, {
+      const waiting = yield* waitForIssuance(side.runtime.results, side.runtime.operations!.issuance, grant, {
         timeoutMs: BUDGET_MS,
-        until: (status) => status.state !== "active" || status.needs === "admit",
+        want: "admit",
       });
       assertEquals([waiting.status.state, (waiting.status as { needs?: string }).needs], ["active", "admit"]);
       assert(side.runtime.exc.complete(grant), `${side.name} holds the accepted Grant`);
@@ -241,8 +244,8 @@ Deno.test("a group holder admits through the library: propose, list, approve, ac
     yield* approveGroupIpex(ops2, admit);
 
     // The runtime completes: both members accept, the lead delivers it to the issuer.
-    for (const ops of [ops1, ops2]) {
-      assertEquals((yield* waitForGroupIpex(ops, admit, { timeoutMs: BUDGET_MS })).status, {
+    for (const [{ runtime }, ops] of [[h1, ops1], [h2, ops2]] as const) {
+      assertEquals((yield* waitForGroupIpex(runtime.results, ops, admit, { timeoutMs: BUDGET_MS })).status, {
         state: "done",
         phase: "accepted",
       }, "the Admit reaches done");
@@ -325,8 +328,8 @@ Deno.test("a group holder admits through the library: propose, list, approve, ac
       "the second member to hold the Grant that carries the proof",
     );
     yield* approveGroupIpex(ops2, withProof.said);
-    for (const ops of [ops1, ops2]) {
-      assertEquals((yield* waitForGroupIpex(ops, withProof.said, { timeoutMs: BUDGET_MS })).status, {
+    for (const [{ runtime }, ops] of [[h1, ops1], [h2, ops2]] as const) {
+      assertEquals((yield* waitForGroupIpex(runtime.results, ops, withProof.said, { timeoutMs: BUDGET_MS })).status, {
         state: "done",
         phase: "accepted",
       }, "the presentation with proof reaches done");

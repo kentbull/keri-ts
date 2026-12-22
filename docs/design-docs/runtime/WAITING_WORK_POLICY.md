@@ -121,16 +121,17 @@ Operations on IPEX exchanges end as follows. The Grant's own deadline is the pro
 TEL publication, received roots and owed root copies have no deadline because dropping them loses something nobody would
 send again. Each retry has a stored due time, so waiting costs almost nothing.
 
-## Agreed and not in the code yet
+Waits for a result, and work outside the runtime's own workers:
 
-| Work                                              | Deadline                                    | At the deadline                       |
-| ------------------------------------------------- | ------------------------------------------- | ------------------------------------- |
-| Mailbox stream on the server                      | 60 s without mail                           | stream closed; the client polls again |
-| Waits on stored state (`waitFor...`, query waits) | required from the caller                    | `timed-out`; the work goes on         |
-| Verifier webhook retry; boot-service cleanup      | 1 s doubling to 60 s; 5 s doubling to 300 s | retry times only                      |
-
-These belong to the mailbox poller, the operation owners and the result waits of the
-[flow scheduling plan](../../plans/runtime/FLOW_SCHEDULING_PLAN.md).
+| Work                                                            | Waits to receive                                                                                                           | Deadline                                                                         | At the deadline                                      |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| Wait on stored state (`waitFor...`, `resolveOobi`, query waits) | the facts its [rule](../../adr/adr-0013-simple-component-flows.md#a-wait-on-stored-state-goes-to-the-result-watcher) names | required from the caller; null only where the caller races it with its own limit | `timed-out`; the work goes on                        |
+| Bootstrap of a Habery's configured URLs                         | the end of each OOBI job and authentication                                                                                | the caller's `timeoutMs`                                                         | `timeout` with the URLs that are left                |
+| Catch-up of a hosted watcher with an ahead KEL                  | the key state at that sequence number                                                                                      | 10 s (`AHEAD_KEL_TIMEOUT_MS`)                                                    | the observation is stored with the error             |
+| Introduction before a DID document is resolved                  | the end of each OOBI                                                                                                       | 30 s for all of them                                                             | the request is answered `notFound`                   |
+| Mailbox stream on the server                                    | mail for one of its topics                                                                                                 | 60 s without mail (`MAILBOX_STREAM_IDLE_MS`)                                     | stream closed; the client polls again                |
+| Verifier webhook                                                | a 2xx answer                                                                                                               | 10 minutes from when the row was stored (`timeoutMs`)                            | row removed; retried 1 s doubling to 60 s until then |
+| Boot-service teardown of a closed session                       | each backend's answer to the delete                                                                                        | **no deadline**                                                                  | none; retried 5 s doubling to 300 s                  |
 
 ## Open questions
 

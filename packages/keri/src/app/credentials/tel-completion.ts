@@ -15,11 +15,9 @@
  */
 import type { Operation } from "npm:effection@^3.6.0";
 import type { TelPublication } from "../../vdr/tel-publication.ts";
-import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
-import { observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
-
-/** Elapsed milliseconds between reads of a TEL wait. */
-export const TEL_WAIT_POLL_MS = 50;
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchReading, WatchRule } from "../runtime/watch-rule.ts";
+import type { WaitResult } from "../runtime/workflow-contract.ts";
 
 /** Collaborator for status and waits: the publication owner's durable facts. */
 export interface TelCompletionDeps {
@@ -40,12 +38,12 @@ export type TelEventStatus =
   | { state: "unknown"; reason: "not-tracked" };
 
 /** Outcome of a wait; `timed-out` carries the status read at the deadline. */
-export type TelWaitResult = WaitResult<TelEventStatus, { deadline: number }>;
+export type TelWaitResult = WaitResult<TelEventStatus>;
 
-/** Wait choices; the deadline is an epoch-millisecond instant so callers can start it before authoring. */
+/** Wait choices. */
 export interface TelWaitOptions {
-  deadline: number;
-  clock?: Pick<RuntimeClock, "now">;
+  /** Wall-clock budget. */
+  timeoutMs: number;
 }
 
 /** Read the status of the TEL event `pre` at `sn`; mutates nothing. */
@@ -64,34 +62,58 @@ export function issuedCredentialStatus(deps: TelCompletionDeps, said: string): T
   return status;
 }
 
-function* observe(
-  read: () => TelEventStatus,
-  { deadline, clock = systemClock }: TelWaitOptions,
-): Operation<TelWaitResult> {
-  const done = yield* observeUntil(() => read().state === "complete", {
-    timeoutMs: Math.max(0, deadline - clock.now()),
-    clock,
-    pollMs: TEL_WAIT_POLL_MS,
-  });
-  const status = read();
-  return done ? { outcome: "settled", status } : { outcome: "timed-out", status, deadline };
+/** Wait until one TEL event is complete. */
+export interface TelEventWatch extends TelCompletionDeps {
+  readonly kind: "telEvent";
+  readonly pre: string;
+  readonly sn: number;
 }
 
-/** Observe one exact TEL coordinate until complete or the deadline passes. Starts no worker. */
+/** Wait until an issued credential's TEL event is complete and the credential is saved. */
+export interface IssuedCredentialWatch extends TelCompletionDeps {
+  readonly kind: "issuedCredential";
+  readonly said: string;
+}
+
+export const TEL_EVENT_WATCH: WatchRule<TelEventWatch, TelEventStatus> = {
+  wakes: {
+    telPublished: (fact, watch) => fact.pre === watch.pre && fact.sn === watch.sn,
+  },
+  read: (watch) => readingOf(telEventStatus(watch, watch.pre, watch.sn)),
+};
+
+export const ISSUED_CREDENTIAL_WATCH: WatchRule<IssuedCredentialWatch, TelEventStatus> = {
+  wakes: {
+    // The issuance event is the first of the credential's own TEL.
+    telPublished: (fact, watch) => fact.pre === watch.said && fact.sn === 0,
+    // The credential is saved apart from its TEL event, before or after it.
+    credential: (fact, watch) => fact.said === watch.said,
+  },
+  read: (watch) => readingOf(issuedCredentialStatus(watch, watch.said)),
+};
+
+/** Both waits end when the status is `complete`. */
+function readingOf(status: TelEventStatus): WatchReading<TelEventStatus> {
+  return { status, isReached: status.state === "complete" };
+}
+
+/** Observe one exact TEL coordinate until complete or the budget expires. Starts no worker. */
 export function* waitForTelEvent(
-  deps: TelCompletionDeps,
+  results: ResultWatcher,
+  { publication }: TelCompletionDeps,
   pre: string,
   sn: number,
-  options: TelWaitOptions,
+  { timeoutMs }: TelWaitOptions,
 ): Operation<TelWaitResult> {
-  return yield* observe(() => telEventStatus(deps, pre, sn), options);
+  return yield* results.wait({ kind: "telEvent", publication, pre, sn }, timeoutMs);
 }
 
 /** Observe an issuance until its TEL event is complete and the credential is saved. Starts no worker. */
 export function* waitForIssuedCredential(
-  deps: TelCompletionDeps,
+  results: ResultWatcher,
+  { publication }: TelCompletionDeps,
   said: string,
-  options: TelWaitOptions,
+  { timeoutMs }: TelWaitOptions,
 ): Operation<TelWaitResult> {
-  return yield* observe(() => issuedCredentialStatus(deps, said), options);
+  return yield* results.wait({ kind: "issuedCredential", publication, said }, timeoutMs);
 }

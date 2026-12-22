@@ -151,7 +151,7 @@ Deno.test("rejoinGroup rebuilds the group record from accepted state", async () 
     const deps: RejoinDeps = {
       hby: w.hby,
       oobiery: w.runtime.oobiery,
-      clock: systemClock,
+      results: w.runtime.results,
       changes,
     };
     const oobi = groupOobi(ag, gid);

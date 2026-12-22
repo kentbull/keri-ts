@@ -41,7 +41,7 @@ export function cliEventCompletionDeps(hby: Habery, http: HttpClient): CliEventC
         return yield* withRuntimeWorkers(
           runtime,
           { hab, pollMailbox: true },
-          () => use({ anchorer: runtime.delegating }),
+          () => use({ anchorer: runtime.delegating, results: runtime.results }),
         );
       } finally {
         yield* runtime.close();

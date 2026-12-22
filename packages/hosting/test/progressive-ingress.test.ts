@@ -338,8 +338,8 @@ Deno.test("concurrent HTTP queries acknowledge intake and publish replay through
         let cancelling!: () => void, finish!: () => void;
         const closing = new Promise<void>((resolve) => cancelling = resolve),
           gate = new Promise<void>((resolve) => finish = resolve);
-        runtime.mailboxDirector.streamMailbox = (pre, topics, options) => {
-          const response = open(pre, topics, options);
+        runtime.mailboxDirector.streamMailbox = (pre, topics) => {
+          const response = open(pre, topics);
           const original = response.cancel.bind(response);
           response.cancel = async (reason) => {
             cancelling();

@@ -1,13 +1,14 @@
 /**
  * Idle cost of agent runtimes: CPU, timer wakes and worker passes of N runtimes with nothing to do.
  *
- * `deno task bench:idle [--runtimes=7] [--seconds=10] [--lmdb] [--stuck[=query|cue|delegation|tel]]`
+ * `deno task bench:idle [--runtimes=7] [--seconds=10] [--lmdb] [--stuck[=query|cue|delegation|tel|watch]]`
  *
  * - By default every store is in memory, so the numbers are scheduling cost and the reads the workers make.
  * - `--lmdb` uses temporary LMDB stores.
  * - `--stuck` leaves each runtime one item that waits for something that never comes, as a long-lived agent may hold:
  *   `query` (the default) a query whose signer is absent, `cue` a reply cue whose signer is not held, `delegation` a
- *   delegated inception its delegator never anchors, `tel` a registry event whose issuer key state is unknown.
+ *   delegated inception its delegator never anchors, `tel` a registry event whose issuer key state is unknown,
+ *   `watch` a wait of one hour for the key state of an identifier that is never introduced.
  *
  * Timer wakes are those of the runtimes' `RuntimeClock`. Passes are those of every background worker except the
  * TEL publisher and the KRAM pruner.
@@ -42,16 +43,22 @@ const ABSENT_SIGNER = "EAbsentSigner00000000000000000000000000000000";
 /** A key state this host never receives, so a registry event it issued stays escrowed. */
 const ABSENT_ISSUER = "EAbsentIssuer00000000000000000000000000000000";
 
+/** How long a wait of the `watch` mode lasts, in milliseconds. */
+const WATCH_LIMIT_MS = 3_600_000;
+
 /** The one item each runtime is left waiting on, or none. */
-type StuckKind = "none" | "query" | "cue" | "delegation" | "tel";
+type StuckKind = "none" | "query" | "cue" | "delegation" | "tel" | "watch";
+
+/** The kinds `--stuck` accepts. */
+const STUCK_KINDS: readonly StuckKind[] = ["query", "cue", "delegation", "tel", "watch"];
 
 /** Read `--stuck[=kind]`. */
 function stuckKind(): StuckKind {
   const arg = Deno.args.find((value) => value === "--stuck" || value.startsWith("--stuck="));
   if (arg === undefined) return "none";
-  const kind = arg.split("=")[1] ?? "query";
-  if (kind === "query" || kind === "cue" || kind === "delegation" || kind === "tel") return kind;
-  throw new RangeError("--stuck takes query, cue, delegation or tel");
+  const text = arg.split("=")[1] ?? "query", kind = STUCK_KINDS.find((known) => known === text);
+  if (kind) return kind;
+  throw new RangeError(`--stuck takes one of ${STUCK_KINDS.join(", ")}`);
 }
 
 /** A habitat whose signer this process does not hold, and a reply cue only it can sign. */
@@ -114,6 +121,7 @@ function countPasses(runtime: AgentRuntime, count: () => void): void {
   countCalls(runtime.delegating, "processAllOnce", count);
   countCalls(runtime.counselor, "processOnce", count);
   countCalls(runtime.kelPublisher, "processOnce", count);
+  countCalls(runtime.results, "pass", count);
   countCalls(runtime.mailboxPoller, "namedSubjects", count);
   // The owners' pass begins with the issuance owner's.
   if (runtime.operations) countCalls(runtime.operations.issuance, "processOnce", count);
@@ -145,6 +153,11 @@ function* startIdleRuntime(clock: RuntimeClock, count: () => void): Operation<vo
   const cueHab = leaveStuck(stuckKind(), hby, hab, runtime);
   countPasses(runtime, count);
   yield* spawn(() => runAgentRuntime(runtime, { hab: cueHab }));
+  if (stuckKind() === "watch") {
+    yield* spawn(() =>
+      runtime.results.wait({ kind: "keySequence", db: hby.db, pre: ABSENT_ISSUER, sn: 0 }, WATCH_LIMIT_MS)
+    );
+  }
 }
 
 await main(function*() {

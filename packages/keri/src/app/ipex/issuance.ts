@@ -86,7 +86,7 @@ import { type DerivedUpdateStore, RegistryCustody } from "../../acdc/custody.ts"
 import { Dhke, grantTransactionId, registryUncommitted, resumableExchange } from "../../acdc/dhking.ts";
 import { QUERY_RESEND_MS } from "../../acdc/query-resend.ts";
 import type { Regery } from "../../acdc/registraring.ts";
-import { dueMs, HUMAN_WAIT_MS, nextAfter } from "../../core/due.ts";
+import { dueMs, HUMAN_WAIT_MS, nextAfter, timestampDueMs } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
 import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
@@ -110,9 +110,11 @@ import {
 import { type PassResult, waitUntil } from "../runtime/doing.ts";
 import type { IpexAuxiliaries } from "../runtime/ipex-auxiliaries.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import type { Receiptor, WitnessAuthMap } from "../witness/receipting.ts";
 import {
   awaitsGroupProof,
@@ -137,6 +139,7 @@ import {
   type ProofSupportMark,
   storedExchangeWire,
 } from "./ipex-discloser.ts";
+import { concernsExchange } from "./ipexing.ts";
 
 /**
  * Milliseconds between the first resends of the issuer query, which the holder may have lost before consenting (a
@@ -519,12 +522,18 @@ export class IssuanceOperations {
     return group?.resend.nextAt(this.deps.clock.now(), window) ?? null;
   }
 
+  /** Say that the operation on `grant` changed: to what waits in this runtime, then to the host's sink. */
+  changed(grant: string): void {
+    this.deps.hby.db.facts.send({ kind: "issuance", grant });
+    this.deps.changes?.push({ kind: "issuance", id: grant });
+  }
+
   /** End a live operation: release its DH approval, remember why until the process ends, tell the sink. */
   end(op: LiveIssuance, state: IssuanceEndState, reason: string): void {
     this.release(op);
     const deadline = state === "expired" ? op.deadline : null;
     this.ended.set(partyKey(op.grant, op.role), { role: op.role, state, reason, ...(deadline && { deadline }) });
-    this.deps.changes?.push({ kind: "issuance", id: op.grant });
+    this.changed(op.grant);
   }
 
   /**
@@ -702,7 +711,7 @@ export class IssuanceOperations {
     this.refused.add(partyKey(grant, role));
     if (error instanceof ValidationError) return;
     this.remember(grant, { role, state: "failed", reason: message(error) });
-    this.deps.changes?.push({ kind: "issuance", id: grant });
+    this.changed(grant);
   }
 
   /** Rebuild the live entry of a resumable Grant from the stored Grant and the held roots. */
@@ -734,7 +743,7 @@ export class IssuanceOperations {
       finished: false,
       turn: new OperationTurn(this.deps.work),
     });
-    this.deps.changes?.push({ kind: "issuance", id: grant });
+    this.changed(grant);
   }
 
   /**
@@ -750,7 +759,7 @@ export class IssuanceOperations {
     const dh = this.deps.dhkes.dhke(hab), xid = dh.resume(grant, party);
     this.ended.delete(partyKey(grant, role));
     this.live.set(partyKey(grant, role), this.liveGroup(group, dh, xid, "rootRetained"));
-    this.deps.changes?.push({ kind: "issuance", id: grant });
+    this.changed(grant);
   }
 
   /** The live entry of a group operation; its lifetime is the Grant's once KRAM has accepted it, else unknown. */
@@ -825,12 +834,15 @@ export class IssuanceOperations {
 
   /** One pass: send what is queued, step only once the queue is empty, send what the step queued. */
   private *advance(op: LiveIssuance): Operation<"stepped"> {
+    const owedBefore = op.outbox.length > 0;
     if (!(yield* this.drain(op))) return "stepped";
     if (!op.finished) yield* this.step(op);
-    if ((yield* this.drain(op)) && op.finished) {
-      this.release(op);
-      this.deps.changes?.push({ kind: "issuance", id: op.grant });
-    }
+    const owedByStep = op.outbox.length > 0;
+    const isSent = yield* this.drain(op);
+    if (isSent && op.finished) this.release(op);
+    // A phase counts as reached only once nothing is owed, so an emptied outbox is a change of its own.
+    const hasSentOwed = isSent && (owedBefore || owedByStep);
+    if (hasSentOwed || (isSent && op.finished)) this.changed(op.grant);
     return "stepped";
   }
 
@@ -838,7 +850,7 @@ export class IssuanceOperations {
   setPhase(op: LiveIssuance, phase: IssuancePhase): void {
     if (op.phase === phase) return;
     op.phase = phase;
-    this.deps.changes?.push({ kind: "issuance", id: op.grant });
+    this.changed(op.grant);
   }
 
   /**
@@ -863,7 +875,7 @@ export class IssuanceOperations {
     this.ended.delete(partyKey(group.said, group.role));
     this.live.set(partyKey(group.said, group.role), this.liveGroup(group, dh, xid, phase));
     deps.work?.append({ kind: "begun" });
-    deps.changes?.push({ kind: "issuance", id: group.said });
+    this.changed(group.said);
     return { grant: group.said, xid };
   }
 
@@ -1196,7 +1208,7 @@ export function* beginIssuance(
     finished: false,
     turn: new OperationTurn(deps.work),
   });
-  deps.changes?.push({ kind: "issuance", id: grant });
+  ops.changed(grant);
   return { grant, xid };
 }
 
@@ -1386,31 +1398,63 @@ function heldRoot(deps: IssuanceDeps, hab: Hab, grant: string): boolean {
   return !!registry && hab.mgr.hasRegistryRoot(hab.pre!, registry);
 }
 
+/**
+ * What a wait on an issuance wants; an issuance that is done or ended satisfies every one.
+ * - `ended`: nothing less
+ * - `admit`: also where the holder's Admit consent is needed
+ * - `contributed`: also where an issuer member that is not the lead has given its part and the anchor is awaited
+ */
+export type IssuanceWant = "ended" | "admit" | "contributed";
+
 /** Options for {@link waitForIssuance}. */
 export interface IssuanceWaitOptions extends IssuanceParty {
   /** Wall-clock budget. */
   timeoutMs: number;
-  clock?: RuntimeClock;
-  /** Settle on this instead of any non-active state, e.g. a holder stopping where it needs the Admit consent. */
-  until?: (status: IssuanceStatus) => boolean;
+  /** Defaults to `ended`. */
+  want?: IssuanceWant;
+}
+
+/** Wait until an issuance reaches what `want` names, with every message of that step sent. */
+export interface IssuanceWatch extends IssuanceParty {
+  readonly kind: "issuance";
+  readonly ops: IssuanceOperations;
+  readonly grant: string;
+  readonly want: IssuanceWant;
+}
+
+export const ISSUANCE_WATCH: WatchRule<IssuanceWatch, IssuanceStatus> = {
+  wakes: {
+    issuance: (fact, watch) => fact.grant === watch.grant,
+    // Without a live operation the stored exchanges decide: the Grant's acceptance and its Admit.
+    exn: (fact, watch) => concernsExchange(watch.ops.deps.hby.db, fact.said, watch.grant),
+  },
+  read({ ops, grant, role, want }) {
+    const status = issuanceStatus(ops, grant, { role });
+    // A phase is not reached while the step that produced it still owes a delivery: the host would stop its workers first.
+    const isReached = isIssuanceAt(status, want) && !ops.owes(grant, role);
+    return { status, isReached, changesAt: status.state === "active" ? timestampDueMs(status.deadline) : null };
+  },
+};
+
+/** Whether `status` is what `want` names. */
+function isIssuanceAt(status: IssuanceStatus, want: IssuanceWant): boolean {
+  if (status.state !== "active") return true;
+  if (want === "ended") return false;
+  if (status.needs === "admit") return true;
+  return want === "contributed" && status.phase === "awaitingAnchor";
 }
 
 /**
- * Observe until the issuance is done or ended, or the budget expires. Starts no
+ * Observe until the issuance is where `want` says, or the budget expires. Starts no
  * worker and drives nothing: someone else must call `processOnce`.
  */
 export function* waitForIssuance(
+  results: ResultWatcher,
   ops: IssuanceOperations,
   grant: string,
-  { timeoutMs, clock = ops.deps.clock, until = (status) => status.state !== "active", role }: IssuanceWaitOptions,
+  { timeoutMs, want = "ended", role }: IssuanceWaitOptions,
 ): Operation<WaitResult<IssuanceStatus>> {
-  // A phase is not reached while the step that produced it still owes a delivery: the host would stop its workers first.
-  const settled = yield* observeUntil(() => until(issuanceStatus(ops, grant, { role })) && !ops.owes(grant, role), {
-    timeoutMs,
-    clock,
-  });
-  const status = issuanceStatus(ops, grant, { role });
-  return settled ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+  return yield* results.wait({ kind: "issuance", ops, grant, role, want }, timeoutMs);
 }
 
 /**
@@ -1446,7 +1490,7 @@ export function approveIssuanceExchange(ops: IssuanceOperations, grant: string):
     finished: false,
     turn: new OperationTurn(deps.work),
   });
-  deps.changes?.push({ kind: "issuance", id: grant });
+  ops.changed(grant);
   return { grant, xid };
 }
 
@@ -1549,6 +1593,6 @@ export function abandonIssuance(
   if (live) ops.end(live, "abandoned", reason);
   else {
     ops.remember(grant, { role: status.role, state: "abandoned", reason });
-    ops.deps.changes?.push({ kind: "issuance", id: grant });
+    ops.changed(grant);
   }
 }

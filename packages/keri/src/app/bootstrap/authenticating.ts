@@ -215,8 +215,6 @@ export class Authenticator {
       state,
       cid,
     });
-    this.sendFinished(url);
-
     if (ok && cid) {
       this.hby.db.wkas.add(cid, { url, dt: date });
       persistResolvedContact(this.hby, cid, {
@@ -224,6 +222,8 @@ export class Authenticator {
         oobi: url,
       });
     }
+    // After the contact is stored: whoever waits for this URL reads it next.
+    this.sendFinished(url);
   }
 
   /**

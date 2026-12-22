@@ -73,8 +73,7 @@ No ingress reads `runtime.cues`. A request that returns its own answer claims it
 ([request answers](#request-answers)). A `stream` cue nobody claimed has no connection to write to, so it is dropped
 with a log line.
 A query command passes its queryCues Deck explicitly to the worker before I/O;
-one noticer consumes it. The noticer retains unrelated/unusable cues with cooperative pull/match/append
-turns. There is no request freshness or broadcast promise. Future use of Channels
+one noticer consumes it. The noticer sleeps on it and drops cues about other identifiers. There is no request freshness or broadcast promise. Future use of Channels
 requires a separately justified production need.
 WitnessInquisitor resolves the local signer and remote attester, signs one
 query/introduction packet and joins its transport attempt. HTTP receives replies

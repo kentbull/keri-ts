@@ -225,7 +225,7 @@ Deno.test("a group member that did not sign accepts a completed group message", 
     const { issuer, edge, custodian } = g;
     const said = yield* proposeApply(g, edge);
     const edgeOps = edge.runtime.operations!.groupIpex, custodianOps = custodian.runtime.operations!.groupIpex;
-    assertEquals((yield* waitForGroupIpex(edgeOps, said, { timeoutMs: BUDGET_MS })).status, {
+    assertEquals((yield* waitForGroupIpex(edge.runtime.results, edgeOps, said, { timeoutMs: BUDGET_MS })).status, {
       state: "done",
       phase: "accepted",
     }, "the edge member's signature alone completes the Apply");
@@ -260,8 +260,8 @@ Deno.test("a member does not accept a group message below threshold", async () =
     assertFalse(issuer.runtime.exc.complete(said));
     // The edge member's consent adds the weight; then every member holds it and the lead delivers it.
     yield* approveGroupIpex(edgeOps, said);
-    for (const ops of [edgeOps, custodianOps]) {
-      assertEquals((yield* waitForGroupIpex(ops, said, { timeoutMs: BUDGET_MS })).status, {
+    for (const [{ runtime }, ops] of [[edge, edgeOps], [custodian, custodianOps]] as const) {
+      assertEquals((yield* waitForGroupIpex(runtime.results, ops, said, { timeoutMs: BUDGET_MS })).status, {
         state: "done",
         phase: "accepted",
       });
@@ -491,7 +491,7 @@ const SHORT_TIMEOUT_MS = 50;
 /** Import `bytes` into `receiver` through the finite credential importer. */
 function* imports(receiver: LateReceiver, bytes: Uint8Array, timeoutMs?: number): Operation<CredentialImportResult> {
   const { runtime } = receiver;
-  return yield* importCredentialStream(runtime.protocol, runtime.vdr!.reger, bytes, runtime.clock, timeoutMs);
+  return yield* importCredentialStream(runtime.results, runtime.protocol, runtime.vdr!.reger, bytes, timeoutMs);
 }
 
 /** Grant to the group, export the disclosure from the edge member's store and import it into a late receiver. */

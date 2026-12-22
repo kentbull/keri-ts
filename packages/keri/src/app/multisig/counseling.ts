@@ -54,9 +54,11 @@ import {
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { packetOrDue, type PacketSource } from "../runtime/doing.ts";
 import { HumanWaits } from "../runtime/human-wait.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, waitOnClock, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import { type ChangeSink, waitOnClock, type WaitResult } from "../runtime/workflow-contract.ts";
 import type { WitnessAuthMap } from "../witness/receipting.ts";
 import { groupSigningMembers, groupWitnesser, isLocalGroupHab, localGroupMember } from "./group-members.ts";
 import { failedGroupDelivery, type GroupDelivery, remoteGroupMembers } from "./multisig-messaging.ts";
@@ -315,6 +317,11 @@ export class Counselor {
     return times;
   }
 
+  /** Whether the group's KEL holds this event; its receipts and delegation may still be owed. */
+  isAccepted({ pre, sn, said }: GroupEventRef): boolean {
+    return this.hby.db.kels.getLast(pre, sn) === said;
+  }
+
   /** Pure read of one event's state. */
   status(event: GroupEventRef): GroupEventStatus {
     const { pre, sn, said } = event;
@@ -398,7 +405,13 @@ export class Counselor {
     });
     for (const event of pending) this.waits.finish(pre, event.said);
     for (const key of [...this.runs.keys()]) if (key.startsWith(`${pre}:`)) this.runs.delete(key);
-    for (const sn of removed) this.changes?.push({ kind: "group", id: `${pre}:${sn}` });
+    for (const sn of removed) this.changed(pre, sn);
+  }
+
+  /** Say that the counseled event of `pre` at `sn` changed: to what waits in this runtime, then to the host's sink. */
+  private changed(pre: string, sn: number): void {
+    this.hby.db.facts.send({ kind: "groupEvent", pre, sn });
+    this.changes?.push({ kind: "group", id: `${pre}:${sn}` });
   }
 
   /** Whether completed events are held in memory for forwarding, which a pass retries without any store write. */
@@ -439,7 +452,7 @@ export class Counselor {
         this.runs.delete(this.runKey(event));
         this.waits.end(event.said);
         console.error("Group event was not completed in time", { ...event, stage });
-        this.changes?.push({ kind: "group", id: `${pre}:${event.sn}` });
+        this.changed(pre, event.sn);
       }
     }
   }
@@ -514,7 +527,7 @@ export class Counselor {
         this.hby.db.gpse.rem([pre], [number, diger]);
         next.add([pre], [number, diger]);
       });
-      this.changes?.push({ kind: "group", id: `${pre}:${event.sn}` });
+      this.changed(pre, event.sn);
     }
   }
 
@@ -559,7 +572,7 @@ export class Counselor {
     if (!run.begun) {
       anchorer.begin(serder, { communicationHab: run.proxy ?? member, resumes: true });
       run.begun = true;
-      this.changes?.push({ kind: "group", id: `${event.pre}:${event.sn}` });
+      this.changed(event.pre, event.sn);
     }
   }
 
@@ -581,7 +594,7 @@ export class Counselor {
       db.gdee.rem([event.pre], row);
       db.gpwe.add([event.pre], row);
     });
-    this.changes?.push({ kind: "group", id: `${event.pre}:${event.sn}` });
+    this.changed(event.pre, event.sn);
   }
 
   /**
@@ -602,7 +615,7 @@ export class Counselor {
       if (alignment === "unattributed") continue;
       this.aligned.set(pre, est.d);
       if (alignment === "unchanged") continue;
-      this.changes?.push({ kind: "group", id: `${pre}:${est.s}` });
+      this.changed(pre, est.s);
       const event = { pre, sn: est.s, said: est.d };
       if (this.completed(pre, est.s) === est.d) this.owe(event);
     }
@@ -631,7 +644,7 @@ export class Counselor {
     });
     this.runs.delete(this.runKey(event));
     this.waits.finish(event.pre, event.said);
-    this.changes?.push({ kind: "group", id: `${event.pre}:${event.sn}` });
+    this.changed(event.pre, event.sn);
     this.owe(event);
   }
 
@@ -677,7 +690,7 @@ export class Counselor {
     }
     // Timed from the end of the attempt: a slow one must not leave the next already due.
     run.nextAt = this.clock.now() + run.delay;
-    if (!this.hby.db.fullyWitnessed(serder)) this.changes?.push({ kind: "group", id: `${event.pre}:${event.sn}` });
+    if (!this.hby.db.fullyWitnessed(serder)) this.changed(event.pre, event.sn);
   }
 
   /** Remove a stale tuple when another SAID holds its sn; true when removed. */
@@ -692,7 +705,7 @@ export class Counselor {
     table.rem([event.pre], [number, diger]);
     this.runs.delete(this.runKey(event));
     this.waits.finish(event.pre, event.said);
-    this.changes?.push({ kind: "group", id: `${event.pre}:${event.sn}` });
+    this.changed(event.pre, event.sn);
     return true;
   }
 
@@ -760,20 +773,51 @@ function hugeRaw(sn: number): Uint8Array {
   return raw;
 }
 
+/** What a wait on a counseled event wants: its acceptance in the group's KEL, or its completion. */
+export type GroupEventWant = "accepted" | "complete";
+
+/** Wait choices of {@link waitForGroupEvent}. */
+export interface GroupEventWaitOptions {
+  /** Wall-clock budget. */
+  timeoutMs: number;
+  /** Defaults to `complete`. */
+  want?: GroupEventWant;
+}
+
+/** Wait until a counseled event is accepted or complete, or is replaced at its sequence number. */
+export interface GroupEventWatch {
+  readonly kind: "groupEvent";
+  readonly counselor: Pick<Counselor, "status" | "isAccepted">;
+  readonly event: GroupEventRef;
+  readonly want: GroupEventWant;
+}
+
+export const GROUP_EVENT_WATCH: WatchRule<GroupEventWatch, GroupEventStatus> = {
+  wakes: {
+    // The Counselor moved it to another stage, completed it, or gave it up.
+    groupEvent: (fact, { event }) => fact.pre === event.pre && fact.sn === event.sn,
+    // The group's KEL accepted this event, or another one in its place.
+    kel: (fact, { event }) => fact.pre === event.pre,
+  },
+  read({ counselor, event, want }) {
+    const status = counselor.status(event);
+    if (want === "complete") return { status, isReached: status.state !== "pending" };
+    return { status, isReached: status.state === "superseded" || counselor.isAccepted(event) };
+  },
+};
+
 /** Outcome of {@link waitForGroupEvent}; the status is the one read at return. */
 export type GroupEventWait = WaitResult<GroupEventStatus>;
 
 /**
- * Observe `event` until it is no longer pending or the deadline passes. Starts
- * no worker and makes no receipt call; progress comes from `processOnce`
- * running elsewhere.
+ * Observe `event` until it is accepted or no longer pending, as `want` says, or the budget expires. Starts
+ * no worker and makes no receipt call; progress comes from `processOnce` running elsewhere.
  */
 export function* waitForGroupEvent(
-  counselor: Pick<Counselor, "status">,
+  results: ResultWatcher,
+  counselor: GroupEventWatch["counselor"],
   event: GroupEventRef,
-  { timeoutMs, clock }: { timeoutMs: number; clock?: Pick<RuntimeClock, "now"> },
+  { timeoutMs, want = "complete" }: GroupEventWaitOptions,
 ): Operation<GroupEventWait> {
-  const done = yield* observeUntil(() => counselor.status(event).state !== "pending", { timeoutMs, clock });
-  const status = counselor.status(event);
-  return done ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+  return yield* results.wait({ kind: "groupEvent", counselor, event, want }, timeoutMs);
 }

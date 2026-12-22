@@ -15,6 +15,7 @@ import {
 } from "../../../../src/app/ipex/ipex-credentialing.ts";
 import { loadIpexHandlers } from "../../../../src/app/ipex/ipexing.ts";
 import { type ProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { processMessages } from "../../../../src/app/transport/message-source.ts";
@@ -29,6 +30,7 @@ import { type Reger } from "../../../../src/db/reger.ts";
 import { Credentialer, CredentialWallet, Regery, type Registry } from "../../../../src/vdr/credentialing.ts";
 import { Tevery } from "../../../../src/vdr/eventing.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { counted, flush } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Independent issuer and recipient stores; every assertion exercises real KEL/TEL/credential processing. */
@@ -99,15 +101,18 @@ function fixture(): Operation<ImportFixture> {
   });
 }
 
+/** The importing command runs no workers: only the wait's own deadline ends it. */
+const silent = new ResultWatcher(systemClock);
+
 Deno.test("finite credential import reports ordered acceptance, duplicates, KEL/TEL support and revocation", async () => {
   await run(function*() {
     const f = yield* fixture();
     const bytes = credentialStreamBytes(f.source, f.sourceReger, f.creder, f.holder.pre);
-    const first = yield* importCredentialStream(f.protocol, f.reger, bytes, systemClock);
+    const first = yield* importCredentialStream(silent, f.protocol, f.reger, bytes);
     assertEquals(first.complete, true);
     assertEquals(first.saved, [f.creder.said]);
     assertEquals(first.unaccepted, []);
-    const again = yield* importCredentialStream(f.protocol, f.reger, bytes, systemClock);
+    const again = yield* importCredentialStream(silent, f.protocol, f.reger, bytes);
     assertEquals(again.complete, true);
     assertEquals(again.saved, []);
     assertEquals(again.unaccepted, []);
@@ -117,7 +122,7 @@ Deno.test("finite credential import reports ordered acceptance, duplicates, KEL/
       ...f.source.db.clonePreIter(f.issuer.pre),
       ...f.sourceReger.clonePreIter(f.creder.said!),
     );
-    const result = yield* importCredentialStream(f.protocol, f.reger, revocation, systemClock);
+    const result = yield* importCredentialStream(silent, f.protocol, f.reger, revocation);
     assertEquals(result.complete, true);
     assertEquals(result.saved, []);
     assertEquals(result.unaccepted, []);
@@ -168,7 +173,7 @@ Deno.test("finite credential import settles reverse chain dependencies that two 
       dispatches++;
       return yield* dispatch(...args);
     };
-    const result = yield* importCredentialStream(f.protocol, f.reger, bytes, systemClock);
+    const result = yield* importCredentialStream(silent, f.protocol, f.reger, bytes);
     assertEquals(result.complete, true);
     assertEquals(creds.every((creder) => f.reger.saved.get([creder.said!]) !== null), true);
     assertEquals(result.saved.length > 0, true);
@@ -185,10 +190,10 @@ Deno.test("finite import returns incomplete for missing schema without counting 
     const f = yield* fixture();
     f.target.db.schema.rem(f.schema.said);
     const result = yield* importCredentialStream(
+      silent,
       f.protocol,
       f.reger,
       credentialStreamBytes(f.source, f.sourceReger, f.creder, f.holder.pre),
-      systemClock,
       5,
     );
     assertEquals(result.complete, false);
@@ -214,16 +219,16 @@ Deno.test("finite import ignores unrelated existing escrows and reports only thi
     });
     f.credentialer.issue(f.registry, other);
     const first = yield* importCredentialStream(
+      silent,
       f.protocol,
       f.reger,
       credentialStreamBytes(f.source, f.sourceReger, other, f.holder.pre),
-      systemClock,
       10,
     );
     assertEquals(first.complete, false);
     // A ready target completes even while the unrelated schema escrow remains unresolved.
     const support = acceptedEventReplayMessage(f.source, f.issuer.pre, 0).message;
-    assertEquals((yield* importCredentialStream(f.protocol, f.reger, support, systemClock)).complete, true);
+    assertEquals((yield* importCredentialStream(silent, f.protocol, f.reger, support)).complete, true);
     assertExists(f.reger.mse.get([other.said!]));
 
     f.target.db.schema.pin(otherSchema.said, otherSchema);
@@ -232,13 +237,13 @@ Deno.test("finite import ignores unrelated existing escrows and reports only thi
       ...credentialSupportMessages(f.source, f.sourceReger, f.creder, f.holder.pre),
     );
     f.target.db.schema.rem(f.schema.said);
-    const unresolved = yield* importCredentialStream(f.protocol, f.reger, bytes, systemClock, 30);
+    const unresolved = yield* importCredentialStream(silent, f.protocol, f.reger, bytes, 30);
     assertEquals(unresolved.complete, false);
     assertEquals(unresolved.saved, []);
     // Shared escrow recovery is real, but its credential is outside this import's result scope.
     assertExists(f.reger.saved.get([other.said!]));
     f.target.db.schema.pin(f.schema.said, f.schema);
-    const result = yield* importCredentialStream(f.protocol, f.reger, bytes, systemClock);
+    const result = yield* importCredentialStream(silent, f.protocol, f.reger, bytes);
     assertEquals(result.complete, true);
     assertEquals(result.saved, [f.creder.said]);
   });
@@ -256,10 +261,10 @@ Deno.test("importing an IPEX grant does not admit its embedded credential", asyn
       credentialSaid: f.creder.said!,
     });
     const result = yield* importCredentialStream(
+      silent,
       f.protocol,
       f.reger,
       concatBytes(...grant.support, grant.wire),
-      systemClock,
     );
     assertEquals(result.complete, true);
     assertEquals(result.saved, []);
@@ -275,14 +280,14 @@ Deno.test("finite import reports raw credential rejection and preserves acceptan
     const warn = consoleLogger.warn, warnings: unknown[][] = [];
     consoleLogger.warn = (...args) => warnings.push(args);
     try {
-      const rejected = yield* importCredentialStream(f.protocol, f.reger, f.creder.raw, systemClock, 5);
+      const rejected = yield* importCredentialStream(silent, f.protocol, f.reger, f.creder.raw, 5);
       assertEquals(rejected.complete, false);
       assertEquals(rejected.unaccepted, [f.creder.said]);
       const partial = yield* importCredentialStream(
+        silent,
         f.protocol,
         f.reger,
         concatBytes(credentialStreamBytes(f.source, f.sourceReger, f.creder, f.holder.pre), f.creder.raw),
-        systemClock,
       );
       assertEquals(partial.complete, true, "a refused duplicate cannot override persisted acceptance");
       assertEquals(partial.saved, [f.creder.said]);
@@ -303,10 +308,10 @@ Deno.test("finite import reports raw credential rejection and preserves acceptan
       assertRejects(() =>
         run(() =>
           importCredentialStream(
+            silent,
             f.protocol,
             f.reger,
             concatBytes(kel, new TextEncoder().encode("{\"v\":\"bad\"}")),
-            systemClock,
           )
         )
       )
@@ -343,10 +348,10 @@ Deno.test("cancelling finite import joins a suspended handler before releasing i
     const later = f.source.makeHab("later");
     const task = yield* spawn(function*() {
       yield* importCredentialStream(
+        silent,
         f.protocol,
         f.reger,
         concatBytes(intro, first.msg, acceptedEventReplayMessage(f.source, later.pre, 0).message),
-        systemClock,
       );
       returned = true;
     });
@@ -382,10 +387,10 @@ Deno.test("finite import preserves the original handler failure and earlier acce
     let observed: unknown;
     try {
       yield* importCredentialStream(
+        silent,
         f.protocol,
         f.reger,
         concatBytes(acceptedEventReplayMessage(f.source, f.issuer.pre, 0).message, msg.msg),
-        systemClock,
       );
     } catch (error) {
       observed = error;
@@ -401,13 +406,13 @@ Deno.test("finite import handles receipt/reply input without inventing unaccepte
     const f = yield* fixture();
     const receiptor = f.source.makeHab("receiptor", undefined, { transferable: false });
     const support = concatBytes(...f.source.db.clonePreIter(f.issuer.pre), ...f.source.db.clonePreIter(receiptor.pre));
-    yield* importCredentialStream(f.protocol, f.reger, support, systemClock);
+    yield* importCredentialStream(silent, f.protocol, f.reger, support);
     const event = f.issuer.kever!.serder;
     const bytes = concatBytes(
       receiptor.receipt(event),
       f.issuer.reply("/loc/scheme", { eid: f.issuer.pre, scheme: "http", url: "http://issuer.test" }),
     );
-    const result = yield* importCredentialStream(f.protocol, f.reger, bytes, systemClock);
+    const result = yield* importCredentialStream(silent, f.protocol, f.reger, bytes);
     assertEquals(result, { saved: [], complete: true, unaccepted: [] });
     assertEquals(f.target.db.rcts.get(dgKey(f.issuer.pre, event.said!)).length, 1);
     assertEquals(f.target.db.locs.get([f.issuer.pre, "http"])?.url, "http://issuer.test");
@@ -420,50 +425,29 @@ Deno.test("finite import normalizes its deadline and waits for it when evidence 
     f.target.db.schema.rem(f.schema.said);
     const bytes = credentialStreamBytes(f.source, f.sourceReger, f.creder, f.holder.pre);
     for (const [input, expected] of [[undefined, 5000], [0.25, 1], [1.9, 1], [25.9, 25]] as const) {
-      const clock = new ManualRuntimeClock();
-      const schedule = clock.setTimeout.bind(clock), cancel = clock.clearTimeout.bind(clock);
-      const active = new Set<unknown>(), delays: number[] = [];
-      let yielded!: () => void;
-      const waiting = new Promise<void>((resolve) => {
-        yielded = resolve;
-      });
-      clock.setTimeout = (callback, ms) => {
-        let timer: unknown;
-        timer = schedule(() => {
-          active.delete(timer);
-          callback();
-        }, ms);
-        active.add(timer);
-        delays.push(ms);
-        if (delays.length === 2) yielded();
-        return timer;
-      };
-      clock.clearTimeout = (timer) => {
-        active.delete(timer);
-        cancel(timer);
-      };
+      const clock = new ManualRuntimeClock(), passes = counted(f.protocol, "processEscrowsOnce");
       let finished = false;
       const task = yield* spawn(function*() {
-        const result = yield* importCredentialStream(f.protocol, f.reger, bytes, clock, input);
+        const result = yield* importCredentialStream(new ResultWatcher(clock), f.protocol, f.reger, bytes, input);
         finished = true;
         return result;
       });
-      // The second timer is the first yield after a full ordinary sweep, even if it changed nothing.
-      yield* call(() => waiting);
-      assertEquals(delays, [expected, 1]);
+      yield* flush();
+      const settling = passes();
+      assertEquals(clock.pendingTimers, 1, "it sleeps on its deadline alone");
       clock.advance(expected - 1);
-      yield* call(() => Promise.resolve());
-      assertEquals(finished, false);
+      yield* flush();
+      assertEquals([finished, passes()], [false, settling], "with nothing new, no pass is repeated");
       clock.advance(1);
       assertEquals(yield* task, { saved: [], complete: false, unaccepted: [f.creder.said!] });
-      assertEquals(active.size, 0, "Deadline and sweep timers are joined/cancelled before returning");
+      assertEquals(clock.pendingTimers, 0);
     }
     for (const invalid of [0, -1, NaN, Infinity, -Infinity]) {
       yield* call(() =>
         assertRejects(
           () =>
             run(() =>
-              importCredentialStream(f.protocol, f.reger, new TextEncoder().encode("malformed"), systemClock, invalid)
+              importCredentialStream(silent, f.protocol, f.reger, new TextEncoder().encode("malformed"), invalid)
             ),
           RangeError,
           "finite and positive",
@@ -506,7 +490,7 @@ Deno.test("finite import deadline joins a post-commit escrow handler and preserv
     const msg = createExchangeMessage(f.issuer, { dest: f.holder.pre, route: "/import/settlement", payload: {} });
     const bytes = concatBytes(acceptedEventReplayMessage(f.source, f.issuer.pre, 0).message, msg.msg);
     const task = yield* spawn(function*() {
-      const result = yield* importCredentialStream(f.protocol, f.reger, bytes, clock, 5);
+      const result = yield* importCredentialStream(new ResultWatcher(clock), f.protocol, f.reger, bytes, 5);
       returned = true;
       return result;
     });

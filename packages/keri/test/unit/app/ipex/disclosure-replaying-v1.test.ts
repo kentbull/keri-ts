@@ -193,7 +193,7 @@ function* emptyReceiver(): Operation<Party> {
 /** Import `stream` into `receiver` through the finite credential importer. */
 function* imports(receiver: Party, stream: Uint8Array) {
   const { runtime } = receiver;
-  return yield* importCredentialStream(runtime.protocol, runtime.vdr!.reger, stream, runtime.clock);
+  return yield* importCredentialStream(runtime.results, runtime.protocol, runtime.vdr!.reger, stream);
 }
 
 /** What an import could change in `receiver`: its exchanges, their reply rows and its escrows. */

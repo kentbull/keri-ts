@@ -45,9 +45,11 @@ import { type WrapperLook } from "../multisig/stored-wrappers.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { PassResult } from "../runtime/doing.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import { RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import { IpexAdmitter } from "./ipex-admitting.ts";
 import { attachPresentationProof, type PreparedGrantBody } from "./ipex-discloser.ts";
 import {
@@ -375,15 +377,21 @@ export class GroupIpexOperations {
       }
       if (!exc.complete(said)) continue;
       this.unaccepted.delete(said);
-      this.deps.changes?.push({ kind: "ipex", id: said });
+      this.changed(said);
     }
+  }
+
+  /** Say that the message `said` changed: to what waits in this runtime, then to the host's sink. */
+  private changed(said: string): void {
+    this.deps.hby.db.facts.send({ kind: "groupIpex", said });
+    this.deps.changes?.push({ kind: "ipex", id: said });
   }
 
   /** End a live operation and tell the sink. */
   end(op: LiveGroupIpex, state: GroupIpexEndState, reason: string): void {
     this.live.delete(op.said);
     this.ended.set(op.said, { state, reason });
-    this.deps.changes?.push({ kind: "ipex", id: op.said });
+    this.changed(op.said);
   }
 
   /** Record an operation the user consented to. */
@@ -412,14 +420,14 @@ export class GroupIpexOperations {
       turn: new OperationTurn(this.deps.work),
     });
     this.deps.work?.append({ kind: "begun" });
-    this.deps.changes?.push({ kind: "ipex", id: said });
+    this.changed(said);
     return { said };
   }
 
   private setPhase(op: LiveGroupIpex, phase: GroupIpexPhase): void {
     if (op.phase === phase) return;
     op.phase = phase;
-    this.deps.changes?.push({ kind: "ipex", id: op.said });
+    this.changed(op.said);
   }
 
   /** Run a delivery; a failure keeps the work for a later pass until failures have lasted the bound. */
@@ -525,7 +533,7 @@ export class GroupIpexOperations {
       members: op.publication?.members ?? [],
       sent: op.deliveries,
     });
-    this.deps.changes?.push({ kind: "ipex", id: op.said });
+    this.changed(op.said);
   }
 }
 
@@ -718,22 +726,54 @@ export function groupIpexMessages(ops: GroupIpexOperations, said: string): Group
   return ops.live.get(said)?.publication?.messages ?? ops.outcomes.get(said)?.messages ?? [];
 }
 
+/**
+ * What a wait on a group IPEX message wants; a message that is accepted and delivered, or ended, satisfies both.
+ * - `ended`: nothing less
+ * - `published`: also once this member has sent its wrappers to the others
+ */
+export type GroupIpexWant = "ended" | "published";
+
 /** Options for {@link waitForGroupIpex}. */
 export interface GroupIpexWaitOptions {
   /** Wall-clock budget. */
   timeoutMs: number;
-  clock?: RuntimeClock;
-  /** Settle on this instead of any non-active state. */
-  until?: (status: GroupIpexStatus) => boolean;
+  /** Defaults to `ended`. */
+  want?: GroupIpexWant;
 }
 
-/** Observe until the message is accepted and delivered, or ended, or the budget expires. Starts no worker. */
+/** Wait until a group IPEX message reaches what `want` names. */
+export interface GroupIpexWatch {
+  readonly kind: "groupIpex";
+  readonly ops: GroupIpexOperations;
+  readonly said: string;
+  readonly want: GroupIpexWant;
+}
+
+export const GROUP_IPEX_WATCH: WatchRule<GroupIpexWatch, GroupIpexStatus> = {
+  wakes: {
+    groupIpex: (fact, watch) => fact.said === watch.said,
+    // Without a live operation the message is done when it is accepted.
+    exn: (fact, watch) => fact.said === watch.said,
+  },
+  read({ ops, said, want }) {
+    const status = groupIpexStatus(ops, said);
+    return { status, isReached: isGroupIpexAt(status, want) };
+  },
+};
+
+/** Whether `status` is what `want` names. */
+function isGroupIpexAt(status: GroupIpexStatus, want: GroupIpexWant): boolean {
+  if (status.state !== "active") return true;
+  if (want === "ended") return false;
+  return status.phase !== "publishing" && status.phase !== "awaitingRegistryUpdate";
+}
+
+/** Observe until the message is where `want` says, or the budget expires. Starts no worker. */
 export function* waitForGroupIpex(
+  results: ResultWatcher,
   ops: GroupIpexOperations,
   said: string,
-  { timeoutMs, clock = ops.deps.clock, until = (status) => status.state !== "active" }: GroupIpexWaitOptions,
+  { timeoutMs, want = "ended" }: GroupIpexWaitOptions,
 ): Operation<WaitResult<GroupIpexStatus>> {
-  const settled = yield* observeUntil(() => until(groupIpexStatus(ops, said)), { timeoutMs, clock });
-  const status = groupIpexStatus(ops, said);
-  return settled ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+  return yield* results.wait({ kind: "groupIpex", ops, said, want }, timeoutMs);
 }

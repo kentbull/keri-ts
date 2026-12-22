@@ -107,7 +107,7 @@ export function* acceptGroupDerivedProof(
   const { status } = yield* withRuntimeWorkers(
     runtime,
     { hab: member, pollMailbox: true },
-    () => waitForIssuance(ops, grant, { timeoutMs }),
+    () => waitForIssuance(runtime.results, ops, grant, { timeoutMs }),
   );
   if (status.state === "done") return true;
   if (status.state === "active") {
@@ -178,9 +178,9 @@ function* runGroupIssuance(
     runtime,
     { hab: member, pollMailbox: true },
     () =>
-      waitForIssuance(ops, grant, {
+      waitForIssuance(runtime.results, ops, grant, {
         timeoutMs,
-        until: (status) => status.state !== "active" || completed(status) || contributed(status),
+        want: request.role === "issuer" && !lead ? "contributed" : "admit",
       }),
   );
   if (!completed(status) && !contributed(status)) {

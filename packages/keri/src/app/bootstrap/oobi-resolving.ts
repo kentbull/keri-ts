@@ -14,7 +14,9 @@
 import type { Operation } from "effection";
 import type { OobiRecord } from "../../core/records.ts";
 import type { Baser } from "../../db/basing.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import { type Oobiery, oobiTerminalState } from "./oobiery.ts";
 
 /** Default wall-clock budget for one blocking resolution. */
@@ -33,19 +35,8 @@ export interface OobiBeginDeps {
   readonly changes?: ChangeSink;
 }
 
-/** Collaborators for the observe-only wait. */
-export interface OobiWaitDeps extends OobiStatusDeps {
-  /**
-   * Extra host predicate that OOBI-dependent ingress has settled, evaluated
-   * after the terminal row exists. Omitted: the terminal row alone ends the wait.
-   */
-  readonly settled?: () => boolean;
-  /** Optional sink told `{kind:"oobi", id:url}` when the wait ends in a terminal state. */
-  readonly changes?: ChangeSink;
-}
-
 /** Everything `resolveOobi` needs. */
-export interface OobiResolveDeps extends OobiBeginDeps, OobiWaitDeps {}
+export interface OobiResolveDeps extends OobiBeginDeps, OobiStatusDeps {}
 
 /** Optional controls for beginning a resolution. */
 export interface BeginOobiOptions {
@@ -97,33 +88,46 @@ export function oobiStatus(deps: OobiStatusDeps, url: string): OobiStatus {
   return { state: "failed", reason: terminal.record.state ?? "failed", record: terminal.record };
 }
 
+/** Wait until one URL is resolved or failed. */
+export interface OobiWatch extends OobiStatusDeps {
+  readonly kind: "oobi";
+  readonly url: string;
+}
+
+export const OOBI_WATCH: WatchRule<OobiWatch, OobiStatus> = {
+  wakes: {
+    // The Oobiery wrote the terminal row and removed the queued ones.
+    oobiEnded: (fact, watch) => fact.url === watch.url,
+    // A well-known URL ends with its authentication.
+    oobi: (fact, watch) => fact.table === "rmfa" && fact.url === watch.url,
+  },
+  read(watch) {
+    const status = oobiStatus(watch, watch.url);
+    return { status, isReached: status.state !== "pending" };
+  },
+};
+
 /**
- * Observe a queued URL until it is terminal (and `deps.settled`, when given) or
- * the budget expires. Starts no worker.
+ * Observe a queued URL until it is terminal or the budget expires. Starts no worker.
  *
  * @returns `settled` with a `resolved` or `failed` status (reason recorded), or `timed-out`.
  */
 export function* waitForOobi(
-  deps: OobiWaitDeps,
+  results: ResultWatcher,
+  { db }: OobiStatusDeps,
   url: string,
   { timeoutMs = OOBI_RESOLVE_TIMEOUT_MS }: WaitForOobiOptions = {},
 ): Operation<OobiResolveResult> {
-  const done = yield* observeUntil(
-    () => oobiStatus(deps, url).state !== "pending" && (deps.settled?.() ?? true),
-    { timeoutMs },
-  );
-  const status = oobiStatus(deps, url);
-  if (!done || status.state === "pending") return { outcome: "timed-out", status, timeoutMs };
-  deps.changes?.push({ kind: "oobi", id: url });
-  return { outcome: "settled", status };
+  return yield* results.wait({ kind: "oobi", db, url }, timeoutMs);
 }
 
 /** `beginOobi` then `waitForOobi`. The host must be running the Oobiery for the wait to end in a terminal state. */
 export function* resolveOobi(
+  results: ResultWatcher,
   deps: OobiResolveDeps,
   url: string,
   options: ResolveOobiOptions = {},
 ): Operation<OobiResolveResult> {
   beginOobi(deps, url, options);
-  return yield* waitForOobi(deps, url, options);
+  return yield* waitForOobi(results, deps, url, options);
 }

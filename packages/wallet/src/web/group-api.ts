@@ -122,7 +122,7 @@ function* settleEvent(
   timeoutMs: number,
   members: readonly GroupDelivery[] = [],
 ): Operation<GroupEventOutcome> {
-  const waited = yield* waitForGroupEvent(runtime.counselor, event, { timeoutMs, clock: runtime.clock });
+  const waited = yield* waitForGroupEvent(runtime.results, runtime.counselor, event, { timeoutMs });
   const { status } = waited, base = { group: event.pre, event, status, members };
   if (waited.outcome === "timed-out") return { ...base, outcome: "timed-out", timeoutMs };
   if (status.state === "complete") return { ...base, outcome: "complete" };
@@ -364,7 +364,7 @@ export class Groups {
     const deps = {
       hby: runtime.hby,
       oobiery: runtime.oobiery,
-      clock: runtime.clock,
+      results: runtime.results,
       changes,
     };
     return await this.#scope.go(() => rejoinGroup(deps, input));
@@ -667,7 +667,11 @@ export class Proposals {
           }
           throw error;
         }
-        return { id, family: "ipex", ...ipexSummary(yield* waitForGroupIpex(ipex, id, { timeoutMs })) };
+        return {
+          id,
+          family: "ipex",
+          ...ipexSummary(yield* waitForGroupIpex(runtime.results, ipex, id, { timeoutMs })),
+        };
       });
     }
     const issuance = runtime.operations?.issuance;
@@ -701,7 +705,7 @@ export class Proposals {
           origin instanceof SerderACDC && origin.regid && !parts.tracked.has(id)
           && !parts.inventory.issued.get([origin.said!])
         ) trackGroupIssuance(parts, hab, id, origin, origin.regid);
-        const waited = yield* waitForIssuance(issuance, id, { timeoutMs });
+        const waited = yield* waitForIssuance(runtime.results, issuance, id, { timeoutMs });
         // A finished issuance sends no further change, so give the recorder its try now.
         try {
           const tracking = parts.tracked.get(id);
@@ -885,10 +889,7 @@ export class GroupCredentials {
       if (status.state === "active" && status.needs === "exchange") {
         approveGroupIssuanceExchange(issuance, grant);
       }
-      const waited = yield* waitForIssuance(issuance, grant, {
-        timeoutMs,
-        until: (s) => s.state !== "active" || s.needs === "admit",
-      });
+      const waited = yield* waitForIssuance(runtime.results, issuance, grant, { timeoutMs, want: "admit" });
       status = waited.status;
       if (waited.outcome === "timed-out") return { outcome: "timed-out", grant, timeoutMs, stage: "exchange", status };
       if (status.state !== "active" && status.state !== "done") return { outcome: "ended", grant, status };
@@ -905,7 +906,7 @@ export class GroupCredentials {
           admit = (yield* proposeGroupAdmit(ipex, { hab, grant, message })).said;
         }
       }
-      const done = yield* waitForGroupIpex(ipex, admit, { timeoutMs });
+      const done = yield* waitForGroupIpex(runtime.results, ipex, admit, { timeoutMs });
       if (done.outcome === "timed-out") {
         return { outcome: "timed-out", grant, timeoutMs, stage: "admit", status: done.status };
       }
@@ -963,7 +964,7 @@ export class GroupCredentials {
         // A caller's notification must not break the issuance it reports.
       }
       const tracking = trackGroupIssuance(parts, hab, begun.grant, credential, registry.regk!);
-      const waited = yield* waitForIssuance(ops, begun.grant, { timeoutMs });
+      const waited = yield* waitForIssuance(runtime.results, ops, begun.grant, { timeoutMs });
       const base = { grant: begun.grant, credential: credential.said!, registry: registry.regk! };
       if (waited.outcome === "timed-out") return { ...base, outcome: "timed-out", timeoutMs, status: waited.status };
       if (waited.status.state === "done") {
@@ -1009,7 +1010,7 @@ export class GroupCredentials {
         default:
           throw new ValidationError(`A group cannot send the verb ${(input as { verb: string }).verb}.`);
       }
-      const waited = yield* waitForGroupIpex(ipex, begun.said, { timeoutMs });
+      const waited = yield* waitForGroupIpex(runtime.results, ipex, begun.said, { timeoutMs });
       const { status } = waited;
       if (waited.outcome === "timed-out") return { outcome: "timed-out", said: begun.said, timeoutMs, status };
       if (status.state === "done") return { outcome: "accepted", said: begun.said, status };
@@ -1049,7 +1050,7 @@ export class GroupCredentials {
         if (requester) requestUnblind(ops, grant, { states, proposer: lead });
         else answerUnblind(ops, grant, { states, proposer: lead });
       }
-      const waited = yield* waitForUnblinding(ops, grant, { timeoutMs, role });
+      const waited = yield* waitForUnblinding(runtime.results, ops, grant, { timeoutMs, role });
       const { status } = waited;
       if (waited.outcome === "timed-out") return { outcome: "timed-out" as const, grant, timeoutMs, status };
       if (status.state === "done") return { outcome: "unblinded" as const, grant, status };

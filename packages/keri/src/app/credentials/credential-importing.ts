@@ -1,13 +1,15 @@
 /** Finite credential-bundle intake; protocol owners retain and recover their own pending evidence. */
 import { Ilks, parse, SerderACDC, SerderKERI } from "cesr-ts";
-import { action, call, ensure, type Operation, race } from "npm:effection@^3.6.0";
+import { call, ensure, type Operation, race } from "npm:effection@^3.6.0";
 import { validateRip, validateUpdate } from "../../acdc/regeventing.ts";
 import type { Kevery } from "../../core/kel/eventing.ts";
 import { consoleLogger } from "../../core/logger.ts";
 import type { Reger } from "../../db/reger.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { rethrowCleanupFailure } from "../runtime/abortable.ts";
-import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { waitUntil } from "../runtime/doing.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
 import { chunkBytes } from "../transport/byte-source.ts";
 
 /** Acceptance observed after finite input cleanup and any needed local escrow recovery. */
@@ -21,7 +23,7 @@ export interface CredentialImportResult {
 }
 
 /** V2 message identities needed for existing accepted-record lookups; no wire evidence is retained here. */
-type ImportTarget =
+export type ImportTarget =
   | {
     /** Raw ACDC uses no message ilk; section messages are handled by their normal processors. */
     ilk: null;
@@ -60,7 +62,8 @@ type ImportTarget =
   };
 
 /**
- * Dispatch each frame once, then recover local dependencies through their existing escrow owners.
+ * Dispatch each frame once, then recover local dependencies through their existing escrow owners: escrow passes for as
+ * long as they accept something, then a wait for evidence that a running host's workers bring in.
  * This operation owns its parser/Kevery and starts no network, mailbox or host workers.
  * Later input failures preserve earlier accepted state. Receipts, replies and other messages still
  * use normal dispatch; absence of an importer acceptance lookup is not an additional refusal policy.
@@ -73,19 +76,19 @@ type ImportTarget =
  * and exchanges (accepted by the Exchanger; a v2 Admit also needs its Grant's reply row to name it). Importing the
  * same input again changes nothing and reports the same acceptance.
  *
+ * @param results The runtime's result watcher, whose clock the deadline is read against.
  * @param protocol Borrowed protocol dispatcher, sharing reger with its TEL/credential handlers.
  * @param reger Borrowed credential/TEL store whose accepted records establish the result.
  * @param bytes Borrowed finite CESR bundle; parser chunks are copied during intake.
- * @param clock Borrowed timer implementation for the deadline and cooperative yields between sweeps.
  * @param timeoutMs Positive finite post-EOF settlement limit in milliseconds, default 5000; floored with a one-millisecond minimum before intake.
  * @returns Accepted-record observations after joined input/handler cleanup. Settlement stops when all observed records are accepted, or the deadline expires.
  * @throws Parser, storage, handler and cleanup failures propagate with partial accepted state intact. Cancellation joins active work; a deadline cannot interrupt synchronous owner work mid-sweep.
  */
 export function* importCredentialStream(
+  results: ResultWatcher,
   protocol: ProtocolProcessor,
   reger: Reger,
   bytes: Uint8Array,
-  clock: RuntimeClock,
   timeoutMs = 5_000,
 ): Operation<CredentialImportResult> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError("Import timeout must be finite and positive");
@@ -94,32 +97,26 @@ export function* importCredentialStream(
     throw new TypeError("Credential import requires TEL and credential processors sharing its Reger");
   }
   const targets = yield* readImportTargets(protocol, reger, bytes, protocol.makeKevery());
-  /** Read current acceptance; an earlier refused duplicate cannot override a persisted accepted record. */
-  const unaccepted = () =>
-    targets.filter((target) => !importTargetAccepted(target, protocol, reger)).map(({ said }) => said);
+  // An earlier refused duplicate cannot override a persisted accepted record.
+  const watch: CredentialImportWatch = { kind: "credentialImport", protocol, reger, targets };
   let expired = false;
-  if (unaccepted().length) {
+  if (unaccepted(watch).length > 0) {
+    const { clock } = results, deadline = clock.now() + settlementMs;
     expired = yield* race([
       // Register the deadline before entering the first potentially suspending escrow owner.
-      action<boolean>((resolve) => {
-        const timer = clock.setTimeout(() => resolve(true), settlementMs);
-        return () => clock.clearTimeout(timer);
+      call(function*() {
+        yield* waitUntil(clock, deadline);
+        return true;
       }),
       call(function*() {
-        while (true) {
-          yield* protocol.processEscrowsOnce();
-          if (!unaccepted().length) return false;
-          // Yield between ordinary sweeps; acceptance or the elapsed deadline ends settlement.
-          yield* action<void>((resolve) => {
-            const timer = clock.setTimeout(() => resolve(), 1);
-            return () => clock.clearTimeout(timer);
-          });
-        }
+        yield* settleImport(watch);
+        yield* results.wait(watch, null);
+        return false;
       }),
     ]);
   }
   // The losing race child has joined cleanup before these final accepted-state reads.
-  const remaining = unaccepted();
+  const remaining = unaccepted(watch);
   if (expired) {
     consoleLogger.warn("Credential import settlement deadline expired", {
       timeoutMs: settlementMs,
@@ -134,6 +131,48 @@ export function* importCredentialStream(
     complete: remaining.length === 0,
     unaccepted: remaining,
   };
+}
+
+/** Wait until every message of one imported stream has its accepted record. */
+export interface CredentialImportWatch {
+  readonly kind: "credentialImport";
+  readonly protocol: ProtocolProcessor;
+  readonly reger: Reger;
+  readonly targets: readonly ImportTarget[];
+}
+
+/** The status is the SAIDs still unaccepted, in input order. */
+export const CREDENTIAL_IMPORT_WATCH: WatchRule<CredentialImportWatch, string[]> = {
+  wakes: {
+    kel: (fact, watch) => watch.targets.some((target) => "pre" in target && target.pre === fact.pre),
+    // A TEL event is stored under its own identifier, which need not be the registry the fact names.
+    registry: () => true,
+    credential: (fact, watch) => watch.targets.some(({ said }) => said === fact.said),
+    exn: (fact, watch) => watch.targets.some(({ said }) => said === fact.said),
+  },
+  read(watch) {
+    const status = unaccepted(watch);
+    return { status, isReached: status.length === 0 };
+  },
+};
+
+/** SAIDs of the imported messages without their accepted record. */
+function unaccepted({ protocol, reger, targets }: CredentialImportWatch): string[] {
+  return targets.filter((target) => !importTargetAccepted(target, protocol, reger)).map(({ said }) => said);
+}
+
+/**
+ * Run escrow passes until two in a row accept no imported message. One is not enough: it may only have stored what the
+ * next one needs, such as a receipt or the key state of an event outside the input.
+ */
+function* settleImport(watch: CredentialImportWatch): Operation<void> {
+  let left = unaccepted(watch).length, barren = 0;
+  while (left > 0 && barren < 2) {
+    yield* watch.protocol.processEscrowsOnce();
+    const now = unaccepted(watch).length;
+    barren = now === left ? barren + 1 : 0;
+    left = now;
+  }
 }
 
 /**

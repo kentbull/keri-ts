@@ -5,8 +5,10 @@ import type { Baser } from "../../db/basing.ts";
 import { sendExchangeMessage } from "../exchanges/exchange-messaging.ts";
 import type { ExchangeAttachment, ExchangeRouteHandler } from "../exchanges/exchanging.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
-import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
-import { observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { WaitResult } from "../runtime/workflow-contract.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { isLocalGroupHab } from "./endpoint-roleing.ts";
 import type { Hab, Habery } from "./habbing.ts";
@@ -163,9 +165,14 @@ export type ChallengeStatus =
   | { state: "waiting" }
   | { state: "received" | "verified"; response: SerderKERI };
 
+/** Collaborator of the status read: the exchange stores. A `Habery` fits. */
+export interface ChallengeReadDeps {
+  readonly db: Baser;
+}
+
 /** Read the status of `words` from `signer`; mutates nothing. */
 export function challengeStatus(
-  deps: { readonly db: Baser },
+  deps: ChallengeReadDeps,
   signer: string,
   words: readonly string[],
 ): ChallengeStatus {
@@ -179,10 +186,25 @@ export function challengeStatus(
 export interface WaitForChallengeOptions {
   /** Wall-clock budget in milliseconds; zero reads once. */
   timeoutMs: number;
-  /** Elapsed milliseconds between reads. */
-  pollMs?: number;
-  clock?: RuntimeClock;
 }
+
+/** Wait until `signer` has answered a challenge with exactly these words. */
+export interface ChallengeWatch {
+  readonly kind: "challenge";
+  readonly db: Baser;
+  readonly signer: string;
+  readonly words: readonly string[];
+}
+
+export const CHALLENGE_WATCH: WatchRule<ChallengeWatch, ChallengeStatus> = {
+  wakes: {
+    exn: (fact, watch) => watch.db.exns.get([fact.said])?.pre === watch.signer,
+  },
+  read(watch) {
+    const status = challengeStatus(watch, watch.signer, watch.words);
+    return { status, isReached: status.state !== "waiting" };
+  },
+};
 
 /**
  * Observe stored exchange messages until a response with the expected words from
@@ -190,18 +212,13 @@ export interface WaitForChallengeOptions {
  * (mailbox polling, exchange intake) is what stores the response.
  */
 export function* waitForChallengeResponse(
-  deps: { readonly db: Baser },
+  results: ResultWatcher,
+  { db }: ChallengeReadDeps,
   signer: string,
   words: readonly string[],
-  { timeoutMs, pollMs = 250, clock = systemClock }: WaitForChallengeOptions,
+  { timeoutMs }: WaitForChallengeOptions,
 ): Operation<WaitResult<ChallengeStatus>> {
-  const done = yield* observeUntil(() => challengeStatus(deps, signer, words).state !== "waiting", {
-    timeoutMs,
-    pollMs,
-    clock,
-  });
-  const status = challengeStatus(deps, signer, words);
-  return done ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+  return yield* results.wait({ kind: "challenge", db, signer, words }, timeoutMs);
 }
 
 /** Persist one verifier-confirmed challenge response in `chas.`. */

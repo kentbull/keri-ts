@@ -29,17 +29,14 @@ import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../src/
 import { ipexExnBody } from "../../../src/app/ipex/ipex-building.ts";
 import { consumeMailboxSse } from "../../../src/app/mailbox/mailbox-sse.ts";
 import { envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
-import {
-  type AgentRuntime,
-  createAgentRuntime,
-  runAgentRuntimeUntil,
-} from "../../../src/app/runtime/agent-runtime.ts";
+import { type AgentRuntime, createAgentRuntime } from "../../../src/app/runtime/agent-runtime.ts";
 import { requestFrame } from "../../../src/app/transport/cesr-egress.ts";
 import { Receiptor, WitnessReceiptor } from "../../../src/app/witness/receipting.ts";
 import { query, reply } from "../../../src/core/protocol-eventing.ts";
 import { messageAttachmentGroups, messagize } from "../../../src/core/protocol-serialization.ts";
 import { loadNests } from "../../../src/db/exchange/exchange-nests.ts";
 import { makeNowIso8601 } from "../../../src/time/mod.ts";
+import { runAgentRuntimeUntil } from "../../support/converging.ts";
 import {
   createInteropContext,
   startKeriPyWitnessHarness,

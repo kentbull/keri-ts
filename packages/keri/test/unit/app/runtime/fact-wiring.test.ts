@@ -8,7 +8,7 @@
  * Where no store change can make a habitat unable to sign, the cell stubs `canSign` and the action lifts the stub
  * along with the real commit that publishes the fact.
  */
-import { type Operation, run, spawn } from "effection";
+import { call, type Operation, run, spawn, suspend, withResolvers } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import {
   b,
@@ -18,6 +18,7 @@ import {
   NumberPrimitive,
   NumDex,
   Prefixer,
+  Salter,
   SerderACDC,
   SerderKERI,
   Siger,
@@ -28,7 +29,9 @@ import { telPublicationDo } from "../../../../src/app/credentials/tel-publishing
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { groupIpexStatus, proposeGroupIpexAfter } from "../../../../src/app/ipex/group-ipex.ts";
 import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
+import { ipexBaseline } from "../../../../src/app/mailbox/ipex-arrival.ts";
 import { kelPublisherDo } from "../../../../src/app/mailbox/kel-publisher.ts";
+import type { MailboxPollBatch } from "../../../../src/app/mailbox/mailbox-poller.ts";
 import {
   type AgentRuntime,
   type AgentRuntimeOptions,
@@ -39,19 +42,21 @@ import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo, type FactWiring } from "../../../../src/app/runtime/fact-router.ts";
 import { kramPruneDo } from "../../../../src/app/runtime/kram-pruner.ts";
 import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
+import type { ResultWatch } from "../../../../src/app/runtime/result-watches.ts";
 import { Receiptor } from "../../../../src/app/witness/receipting.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { KeriDispatchEnvelope, TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { KramPolicy } from "../../../../src/core/mailbox/kram-policy.ts";
 import { stageKram } from "../../../../src/core/mailbox/kram-staging.ts";
-import type { Fact, PacketPort } from "../../../../src/core/packets.ts";
+import type { Fact, PacketPort, WorkPacket } from "../../../../src/core/packets.ts";
 import { delcept, receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { createMailboxer } from "../../../../src/db/lmdb-stores.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import signatureFixture from "../../../fixtures/kram-signatures-927.json" with { type: "json" };
 import sourceFixture from "../../../fixtures/kram-source-auth-927.json" with { type: "json" };
@@ -78,7 +83,10 @@ type WorkerName =
   | "kram"
   | "poller"
   | "publisher"
-  | "owners";
+  | "owners"
+  | "results"
+  | "mail"
+  | "application";
 
 /** The runtime under test and a second store that authors what arrives from elsewhere. */
 interface World {
@@ -101,6 +109,10 @@ interface Cell {
   worker: WorkerName;
   arrange: (world: World) => Operation<Waiting>;
   options?: (source: Habery) => AgentRuntimeOptions;
+  /** The runtime serves a mailbox store. */
+  hasMailboxes?: boolean;
+  /** Passcode that encrypts the keeper, which registry roots require. */
+  bran?: string;
 }
 
 /** Accept the event of `pre` at `sn` that `from` holds, as intake does: no escrow pass runs. */
@@ -419,6 +431,55 @@ function ownersReleasedBy(
         },
         done,
       };
+    },
+  };
+}
+
+/** Wait for `watch` without a deadline, so only a fact can end it; `done` is whether it ended. */
+function* resultOf(world: World, watch: ResultWatch): Operation<() => boolean> {
+  let isAnswered = false;
+  yield* spawn(function*() {
+    yield* world.runtime.results.wait(watch, null);
+    isAnswered = true;
+  });
+  return () => isAnswered;
+}
+
+/** A challenge a remote signer still has to answer, and the answer. */
+function* challengeOpen(world: World) {
+  const signer = yield* knownRemote(world, "signer"), words = ["one", "two"];
+  const [serder] = exchangeMessage("/challenge/response", { i: signer.pre, words }, { sender: signer.pre });
+  const kever = signer.kever!;
+  const tsg = new TransIdxSigGroup(
+    kever.prefixer,
+    kever.sner,
+    new Diger({ qb64: kever.said }),
+    signer.sign(serder.raw, true) as Siger[],
+  );
+  function* answer(): Operation<void> {
+    yield* world.runtime.exc.processEvent({ serder, tsgs: [tsg] });
+  }
+  return { signer: signer.pre, words, answer };
+}
+
+/** An ACDC v2 registry whose inception is anchored here and not accepted yet. */
+function anchoredRegistry(world: World) {
+  const issuer = world.hby.makeHab("issuer");
+  const rip = regcept(issuer.pre, { stamp: makeNowIso8601(new Date(world.clock.now())) });
+  issuer.interact({ data: [{ i: rip.said!, s: "0", d: rip.said! }] });
+  return { issuer, rip, accept: () => world.runtime.reactor.processBytes(rip.raw) };
+}
+
+/** Application cells: the host's component gets the fact when the store commits it. */
+function toldTo(kind: FactKind, arrange: (world: World) => Operation<Waiting["act"]>): Cell {
+  return {
+    kind,
+    worker: "application",
+    *arrange(world) {
+      const inbox = new Deck<WorkPacket>();
+      const act = yield* arrange(world);
+      world.runtime.applicationWork.connect(inbox);
+      return { act, done: () => !inbox.empty };
     },
   };
 }
@@ -1003,7 +1064,229 @@ const cells: Cell[] = [
   ownersReleasedBy("signerHeld", function*(world) {
     return () => world.hby.mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
   }),
+  {
+    kind: "kel",
+    worker: "results",
+    *arrange(world) {
+      const { db } = world.hby, remote = world.source.makeHab("remote");
+      const done = yield* resultOf(world, { kind: "keySequence", db, pre: remote.pre, sn: 0 });
+      return { act: () => accept(world, remote.pre, 0), done };
+    },
+  },
+  {
+    kind: "receipt",
+    worker: "results",
+    *arrange(world) {
+      const { hab, receipt } = yield* witnessedHab(world);
+      const { db } = world.hby, anchor = { i: hab.pre, s: "0", d: hab.kever!.said };
+      hab.interact({ data: [anchor] });
+      const said = hab.kever!.said;
+      const done = yield* resultOf(world, { kind: "sealingEvent", db, pre: hab.pre, anchor });
+      return { act: () => receipt(said), done };
+    },
+  },
+  {
+    kind: "endRole",
+    worker: "results",
+    *arrange(world) {
+      const mailbox = yield* mailboxHost(world), hab = world.hby.makeHab("subject");
+      const { db } = world.hby, role = Roles.mailbox, eid = mailbox.host.pre;
+      const done = yield* resultOf(world, { kind: "endpointRole", db, cid: hab.pre, role, eid, want: "authorized" });
+      return { act: () => mailbox.authorize(hab), done };
+    },
+  },
+  {
+    kind: "exn",
+    worker: "results",
+    *arrange(world) {
+      const { signer, words, answer } = yield* challengeOpen(world);
+      const done = yield* resultOf(world, { kind: "challenge", db: world.hby.db, signer, words });
+      return { act: answer, done };
+    },
+  },
+  {
+    kind: "registry",
+    worker: "results",
+    *arrange(world) {
+      const { issuer, rip, accept: acceptEvent } = anchoredRegistry(world);
+      const regid = rip.said!, anchor = { pre: issuer.pre, sn: 1, said: issuer.kever!.said };
+      const { db } = world.hby, { store } = world.runtime.acdc!;
+      const ref = { regid, sn: 0, said: regid, anchor };
+      const done = yield* resultOf(world, { kind: "registryEvent", db, store, ref });
+      return { act: acceptEvent, done };
+    },
+  },
+  {
+    kind: "root",
+    worker: "results",
+    bran: "0123456789abcdefghijk",
+    *arrange(world) {
+      const holder = world.hby.makeHab("holder").pre, { mgr } = world.hby;
+      const registry = new Diger({ code: "E", raw: Diger.digest(b("root registry"), "E") }).qb64;
+      const done = yield* resultOf(world, { kind: "registryRoot", mgr, holder, registry });
+      return {
+        act: () =>
+          void mgr.putRegistryRoot(holder, registry, new Salter({ code: MtrDex.Salt_128, raw: new Uint8Array(16) })),
+        done,
+      };
+    },
+  },
+  {
+    kind: "credential",
+    worker: "results",
+    *arrange(world) {
+      const deps = { hby: world.hby, reger: world.runtime.vdr!.reger };
+      const { save } = acceptableCredential(world);
+      const done = yield* resultOf(world, { kind: "ipexArrival", deps, baseline: ipexBaseline(deps) });
+      return { act: save, done };
+    },
+  },
+  {
+    kind: "mailTaken",
+    worker: "results",
+    *arrange(world) {
+      const { runtime, hby } = world, deps = { hby, reger: runtime.vdr!.reger }, tally = runtime.intake;
+      const baseline = ipexBaseline(deps), hasProcessed = withResolvers<void>();
+      const batch = { pre: "EMember", messages: [] } as unknown as MailboxPollBatch;
+      // What the batch brought is stored already, and the batch is not done.
+      const taking = yield* spawn(() => tally.track(batch, () => hasProcessed.operation));
+      acceptableCredential(world).save();
+      const done = yield* resultOf(world, { kind: "ipexArrival", deps, baseline, tally });
+      return {
+        *act() {
+          hasProcessed.resolve();
+          yield* taking;
+          hby.db.facts.send({ kind: "mailTaken", pre: batch.pre });
+        },
+        done,
+      };
+    },
+  },
+  {
+    kind: "escrowed",
+    worker: "results",
+    *arrange(world) {
+      const delegator = world.hby.makeHab("delegator");
+      deliver(world.hby, delegator.pre, 0, world.source);
+      const delegate = world.source.makeHab("delegate", undefined, { delpre: delegator.pre });
+      const done = yield* resultOf(world, { kind: "pendingDelegation", db: world.hby.db, filter: {} });
+      return { act: () => accept(world, delegate.pre, 0), done };
+    },
+  },
+  {
+    kind: "delegated",
+    worker: "results",
+    *arrange(world) {
+      const { delegator, delegate, serder } = yield* delegationWaiting(world);
+      const anchorer = world.runtime.delegating;
+      world.hby.db.dune.pin([delegate.pre, "0"], serder);
+      const done = yield* resultOf(world, { kind: "delegation", anchorer, pre: delegate.pre, sn: 0 });
+      return {
+        *act() {
+          yield* approve(world, delegator, serder);
+          yield* anchorer.processAllOnce();
+        },
+        done,
+      };
+    },
+  },
+  {
+    kind: "oobiEnded",
+    worker: "results",
+    *arrange(world) {
+      const { oobiery } = world.runtime, url = "http://nowhere.test/oobi";
+      oobiery.resolve(url);
+      const done = yield* resultOf(world, { kind: "oobi", db: world.hby.db, url });
+      return { act: () => progressed(oobiery.processOnce()), done };
+    },
+  },
+  {
+    kind: "oobi",
+    worker: "results",
+    *arrange(world) {
+      const { db } = world.hby, { authenticator } = world.runtime;
+      const cid = world.source.makeHab("known").pre, url = `http://nowhere.test/.well-known/keri/oobi/${cid}`;
+      // The OOBI itself was fetched; its authentication is what is left.
+      db.mfa.pin(url, { cid, state: "fetched" });
+      const done = yield* resultOf(world, { kind: "oobi", db, url });
+      return { act: () => progressed(authenticator.processOnce()), done };
+    },
+  },
+  {
+    kind: "telPublished",
+    worker: "results",
+    *arrange(world) {
+      const { hab, receipt } = yield* witnessedHab(world), { vdr } = world.runtime, publication = vdr!.publication;
+      yield* receipt(hab.kever!.said);
+      const regk = vdr!.makeRegistry("registry", hab).regk!, anchored = hab.kever!.said;
+      const done = yield* resultOf(world, { kind: "telEvent", publication, pre: regk, sn: 0 });
+      return {
+        *act() {
+          yield* receipt(anchored);
+          for (const target of publication.pendingReceipts()) publication.receipted(target);
+          for (const target of publication.pendingPublications()) publication.published(target);
+        },
+        done,
+      };
+    },
+  },
+  {
+    kind: "groupEvent",
+    worker: "results",
+    *arrange(world) {
+      const { group } = yield* localGroup(world), { counselor } = world.runtime;
+      const event = { pre: group.pre, sn: 0, said: group.kever!.said };
+      counseled(world, "gpwe", event.pre, event.sn, event.said);
+      const done = yield* resultOf(world, { kind: "groupEvent", counselor, event, want: "complete" });
+      return {
+        // The pass goes on to forward the event, which no delivery worker here ends.
+        *act() {
+          yield* spawn(() => counselor.processOnce());
+        },
+        done,
+      };
+    },
+  },
+  {
+    kind: "kelPublication",
+    worker: "results",
+    *arrange(world) {
+      const mailbox = yield* mailboxHost(world), hab = world.hby.makeHab("subject");
+      const publisher = world.runtime.kelPublisher;
+      yield* mailbox.locate();
+      yield* mailbox.authorize(hab);
+      const done = yield* resultOf(world, { kind: "kelPublication", publisher, pre: hab.pre });
+      return { act: () => progressed(publisher.processOnce()), done };
+    },
+  },
+  {
+    kind: "mailStored",
+    worker: "mail",
+    hasMailboxes: true,
+    *arrange(world) {
+      const { mailboxDirector: director } = world.runtime, pre = world.hby.makeHab("reader").pre;
+      const reader = director.streamMailbox(pre, { "/reply": 0 }).getReader();
+      yield* call(() => reader.read()); // The retry header.
+      let isServed = false;
+      reader.read().then(({ done }) => isServed = !done);
+      return { act: () => void director.publish(pre, "/reply", b("mail")), done: () => isServed };
+    },
+  },
+  toldTo("exn", function*(world) {
+    return (yield* challengeOpen(world)).answer;
+  }),
+  toldTo("registry", function*(world) {
+    return anchoredRegistry(world).accept;
+  }),
+  toldTo("credential", function*(world) {
+    return acceptableCredential(world).save;
+  }),
 ];
+
+/** Run one pass of a worker whose result the cell does not need. */
+function* progressed(pass: Operation<unknown>): Operation<void> {
+  yield* pass;
+}
 
 /** The input of `worker` among the receivers the runtime's own table gives `kind`. */
 function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): PacketPort<Fact> {
@@ -1020,6 +1303,9 @@ function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): 
     poller: runtime.mailboxPoller.work,
     publisher: runtime.kelPublisher.work,
     owners: runtime.ownerWork,
+    results: runtime.results.work,
+    mail: runtime.mailboxDirector.mail,
+    application: runtime.applicationWork,
   };
   const receivers = factWiring(runtime)[kind] ?? [];
   const input = receivers.find((receiver) => receiver === inputs[worker]);
@@ -1058,6 +1344,10 @@ function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Ope
         work: runtime.ownerWork,
         clock,
       }, tock),
+    results: () => runtime.results.watchDo(),
+    // Neither is a loop of the runtime: a stream belongs to its response, and the host runs its own component.
+    mail: () => suspend(),
+    application: () => suspend(),
   };
   return workers[worker];
 }
@@ -1065,7 +1355,10 @@ function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Ope
 /** Whether the waiting work moved after the action, with `wiring` as the router's whole table. */
 function* moved(cell: Cell, routed: boolean): Operation<boolean> {
   const source = yield* temporaryHabery();
-  const scene = yield* composeRuntime(cell.options?.(source));
+  const mailboxer = cell.hasMailboxes
+    ? yield* createMailboxer({ name: crypto.randomUUID(), temp: true })
+    : undefined;
+  const scene = yield* composeRuntime({ ...cell.options?.(source), mailboxer }, cell.bran);
   const world: World = { ...scene, source };
   const { hby, runtime, clock } = world;
   try {
@@ -1087,6 +1380,7 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
     return result;
   } finally {
     yield* runtime.close();
+    if (mailboxer) yield* mailboxer.close(true);
     yield* source.close(true);
     yield* hby.close(true);
   }
@@ -1094,7 +1388,8 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
 
 /** Workers whose own loop gives them their first look. */
 function startsItself(worker: WorkerName): boolean {
-  return ["responder", "query", "poller", "publisher", "owners"].includes(worker);
+  const selfStarting: WorkerName[] = ["responder", "query", "poller", "publisher", "owners", "results", "mail"];
+  return selfStarting.includes(worker) || worker === "application";
 }
 
 /** Give a store worker its one look at rows already stored, as composition does. */

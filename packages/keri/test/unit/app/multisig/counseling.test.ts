@@ -38,6 +38,7 @@ import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.
 import type { AgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import type { FactWiring } from "../../../../src/app/runtime/fact-router.ts";
 import { LAST_ANSWER_WAIT_MS } from "../../../../src/app/runtime/human-wait.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { Deck } from "../../../../src/core/deck.ts";
@@ -735,13 +736,14 @@ Deno.test("waitForGroupEvent only observes and returns the status it read", asyn
     const { c, receipting } = counselor(sides[0]);
     const event = ref(created[0].serder);
     c.start(event);
-    const timedOut = yield* waitForGroupEvent(c, event, { timeoutMs: 5 });
+    const results = new ResultWatcher(systemClock);
+    const timedOut = yield* waitForGroupEvent(results, c, event, { timeoutMs: 5 });
     assertEquals(timedOut.outcome, "timed-out");
     assertEquals(timedOut.status.state, "pending");
 
     deliver(sides[0].hby, created[1]);
     yield* c.processOnce();
-    const settled = yield* waitForGroupEvent(c, event, { timeoutMs: 5 });
+    const settled = yield* waitForGroupEvent(results, c, event, { timeoutMs: 5 });
     assertEquals(settled, { outcome: "settled", status: { state: "complete" } });
     assertEquals(receipting.calls, []);
   });
@@ -869,7 +871,7 @@ Deno.test("joinGroupHab replaces a local member that left the accepted key state
         dh: { abandon: () => held.delete(row) },
       });
     }
-    Object.assign(issuance, { live, ended: new Map(), deps: {} });
+    Object.assign(issuance, { live, ended: new Map(), deps: { hby: a.hby } });
     const unblinding = Object.create(UnblindingOperations.prototype) as UnblindingOperations;
     const unblinds = new Map<string, unknown>();
     for (
@@ -883,7 +885,7 @@ Deno.test("joinGroupHab replaces a local member that left the accepted key state
         owner: { abandon: () => held.delete(row) },
       });
     }
-    Object.assign(unblinding, { live: unblinds, settled: new Map(), deps: {} });
+    Object.assign(unblinding, { live: unblinds, settled: new Map(), deps: { hby: a.hby } });
     const runtime = {
       hby: a.hby,
       operations: { issuance, unblinding },
@@ -1589,7 +1591,7 @@ Deno.test("a group's stored members follow a rotation accepted after the propose
     const { c, clock } = counselor(p);
     const event = ref(own.serder);
     c.start(event);
-    const waited = yield* waitForGroupEvent(c, event, { timeoutMs: 0, clock: { now: () => clock.t } });
+    const waited = yield* waitForGroupEvent(new ResultWatcher(systemClock), c, event, { timeoutMs: 0 });
     assertEquals(waited.outcome, "timed-out", "the proposer stops waiting");
     yield* c.processOnce();
     assertEquals(groupSigningMembers(p.hby, gid), before, "a rotation not yet accepted changes no member");
@@ -1680,7 +1682,7 @@ Deno.test("a member list aligned late is announced, and the packet makes the roo
     const facts = new Deck<Fact>();
     e.hby.db.facts.connect(facts);
     yield* c.processOnce();
-    assertEquals(facts.toArray(), [{ kind: "habitat", pre: gid }]);
+    assertEquals(facts.toArray().filter(({ kind }) => kind === "habitat"), [{ kind: "habitat", pre: gid }]);
     yield* replicator.processOnce({ packets: new PacketBatch(facts.toArray()) });
     assertEquals(owedCopies(replicator), next.slice().sort(), "the new member is owed its copy");
   });

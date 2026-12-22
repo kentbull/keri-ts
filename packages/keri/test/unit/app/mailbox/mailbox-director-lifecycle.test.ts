@@ -1,36 +1,82 @@
-import { assertEquals, assertRejects, assertStrictEquals, assertThrows } from "jsr:@std/assert";
+import { run } from "effection";
+import { assertEquals, assertRejects, assertStrictEquals, assertStringIncludes, assertThrows } from "jsr:@std/assert";
 import type { Habery } from "../../../../src/app/identity/habbing.ts";
-import { MailboxDirector } from "../../../../src/app/mailbox/mailbox-director.ts";
+import { MAILBOX_STREAM_IDLE_MS, MailboxDirector } from "../../../../src/app/mailbox/mailbox-director.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import type { Mailboxer } from "../../../../src/db/mailbox/mailboxing.ts";
+import { flush } from "../../../support/packet-runtime.ts";
+import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
-Deno.test("mailbox director stops active stream polling before its store closes", async () => {
+/** Let a stream that has work do it. */
+const settled = () => run(flush);
+
+/** The first event, as text, or null when the stream ended. */
+async function nextText(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string | null> {
+  const { value } = await reader.read();
+  return value ? new TextDecoder().decode(value) : null;
+}
+
+Deno.test("a mailbox stream serves mail stored while it is open and closes after a minute without any", async () => {
+  const clock = new ManualRuntimeClock(), stored: string[] = [];
+  const mailboxer = {
+    *cloneTopicIter(_topic: string, from: number) {
+      for (let idx = from; idx < stored.length; idx++) yield [idx, "", new TextEncoder().encode(stored[idx])];
+    },
+  } as unknown as Mailboxer;
+  const director = new MailboxDirector({} as Habery, { mailboxer, clock });
+  const reader = director.streamMailbox("aid", { "/reply": 0 }).getReader();
+  await reader.read(); // The retry header.
+
+  const header = nextText(reader);
+  await settled();
+  clock.advance(MAILBOX_STREAM_IDLE_MS - 1);
+  stored.push("first");
+  director.mail.append({ kind: "mailStored", topic: "aid/reply" });
+  assertStringIncludes((await header)!, "id: 0");
+  await nextText(reader);
+  await nextText(reader); // Payload and delimiter.
+
+  let hasEnded = false;
+  const end = nextText(reader).then((text) => {
+    hasEnded = true;
+    return text;
+  });
+  await settled();
+  clock.advance(MAILBOX_STREAM_IDLE_MS - 1);
+  await settled();
+  assertEquals(hasEnded, false, "mail starts the minute again");
+  clock.advance(1);
+  assertEquals(await end, null);
+  await director.close();
+});
+
+Deno.test("a mailbox stream reads its store once, sleeps until mail comes, and ends before the store closes", async () => {
   let open = true;
-  let polls = 0;
+  let reads = 0;
   const mailboxer = {
     *cloneTopicIter() {
       if (!open) {
-        throw new Error("mailbox store polled after close");
+        throw new Error("mailbox store read after close");
       }
-      polls += 1;
+      reads += 1;
     },
   } as unknown as Mailboxer;
   const director = new MailboxDirector({} as Habery, { mailboxer });
-  const stream = director.streamMailbox("aid", { "/challenge": 0 }, {
-    idleTimeoutMs: null,
-    pollIntervalMs: 1,
-  });
-  const reader = stream.getReader();
+  const reader = director.streamMailbox("aid", { "/challenge": 0 }).getReader();
   await reader.read(); // The retry header.
   const finished = reader.read();
 
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await settled();
+  assertEquals(reads, 1, "an empty topic is read once and then waited for");
+  director.mail.append({ kind: "mailStored", topic: "aid/challenge" });
+  await settled();
+  assertEquals(reads, 2, "stored mail of its topic wakes it");
+  director.mail.append({ kind: "mailStored", topic: "other/challenge" });
+  await settled();
+  assertEquals(reads, 2, "mail of another topic does not");
+
   await director.close();
   open = false;
-  const pollsAtClose = polls;
-  await new Promise((resolve) => setTimeout(resolve, 10));
-
-  assertEquals(polls, pollsAtClose);
   assertEquals(await finished, { value: undefined, done: true });
   assertThrows(() => director.streamMailbox("aid", { "/challenge": 0 }), Error, "closed");
 });

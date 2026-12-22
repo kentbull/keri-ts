@@ -5,7 +5,7 @@ import { runTufa } from "../../../../../tufa/test/test-helpers.ts";
 import { telEventStatus } from "../../../../src/app/credentials/tel-completion.ts";
 import { publishPendingTel } from "../../../../src/app/credentials/tel-publishing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import { createAgentRuntime, runAgentRuntimeUntil } from "../../../../src/app/runtime/agent-runtime.ts";
+import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { Receiptor } from "../../../../src/app/witness/receipting.ts";
@@ -13,6 +13,7 @@ import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { Credentialer, Regery } from "../../../../src/vdr/credentialing.ts";
+import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 
 Deno.test("TEL publication resumes receipt and dissemination escrows across reopen before completion", async () => {
   await run(function*() {

@@ -39,6 +39,7 @@ import { Anchorer, loadDelegationHandlers } from "../identity/delegating.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { loadIpexHandlers } from "../ipex/ipexing.ts";
 import { ForwardHandler } from "../mailbox/forward-handler.ts";
+import { MailboxIntakeTally } from "../mailbox/ipex-arrival.ts";
 import { KEL_PUBLISHER_PACING, KelPublisher, kelPublisherDo } from "../mailbox/kel-publisher.ts";
 import { MailboxDirector } from "../mailbox/mailbox-director.ts";
 import {
@@ -72,10 +73,10 @@ import {
   OWNER_PACING,
   type RuntimeOperations,
 } from "./operation-owners.ts";
+import { ResultWatcher } from "./result-watcher.ts";
 import type { RetryPolicy } from "./retry-backoff.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
 import { type ChangeSink, signalerChangeSink } from "./workflow-contract.ts";
-import { observeUntil } from "./workflow-contract.ts";
 
 export type { KeriDispatchEnvelope, OobiJob, TransIdxSigGroup };
 
@@ -122,6 +123,10 @@ export interface AgentRuntime {
   protocol: ProtocolProcessor;
   /** The requests in flight that take their own answer on a reply Deck. */
   replies: QueryReplies;
+  /** Waits until something is true in the stores; every wait on stored state goes through it. */
+  readonly results: ResultWatcher;
+  /** The mail this runtime's poller has taken in, and whether a batch is being processed. */
+  readonly intake: MailboxIntakeTally;
   /** Configured application exchange processor; workflows observe its durable completion. */
   exc: Exchanger;
   /** Group proposal coordinator behind the registered `/multisig/*` routes; owners share routes by child route. */
@@ -139,6 +144,11 @@ export interface AgentRuntime {
   readonly operations: RuntimeOperations | null;
   /** Input of the owners loop. */
   readonly ownerWork: WorkPort;
+  /**
+   * Input of the one component a host runs beside the workers and that acts on accepted evidence, such as the
+   * verifier agent. The host connects that component's Deck; with none connected the packets are discarded.
+   */
+  readonly applicationWork: WorkPort;
   /** Root copy replicator driven by the owners loop; null without `ipex` or under `registryRoots: "refuse"`. */
   readonly rootReplicator: RootReplicator | null;
   /** Durable OOBI job owner, independent of outgoing delivery. */
@@ -449,7 +459,7 @@ export function* createAgentRuntime(
       }
     })
     : null;
-  const replies = new QueryReplies();
+  const replies = new QueryReplies(), results = new ResultWatcher(clock);
   const protocol = new ProtocolProcessor(
     kvy,
     revery,
@@ -484,6 +494,7 @@ export function* createAgentRuntime(
     const director = new MailboxDirector(hby, {
       ...(mailboxer ? { mailboxer } : {}),
       poller: pollerWork,
+      clock,
     });
     try {
       yield* provide(director);
@@ -603,10 +614,13 @@ export function* createAgentRuntime(
     reactor,
     protocol,
     replies,
+    results,
+    intake: new MailboxIntakeTally(),
     exc,
     mux,
     ipex,
     ownerWork,
+    applicationWork: new WorkPort(),
     operations: owned?.operations ?? null,
     rootReplicator: owned?.rootReplicator ?? null,
     oobiery,
@@ -846,6 +860,12 @@ export function* settleMailboxPollBatch(
   yield* runtime.protocol.processEscrowsOnce();
 }
 
+/** Take one polled batch in: process it, count it, and announce that its escrow pass ran. */
+function* takeMail(runtime: AgentRuntime, batch: MailboxPollBatch): Operation<void> {
+  yield* runtime.intake.track(batch, () => settleMailboxPollBatch(runtime, batch));
+  runtime.hby.db.facts.send({ kind: "mailTaken", pre: batch.pre });
+}
+
 /**
  * Return the current pending-work summary for bounded command-local hosts.
  *
@@ -916,45 +936,6 @@ export function runtimeOobiConverged(
 }
 
 /**
- * Run host workers until the caller's predicate succeeds or its deadline expires.
- * The deadline uses Date.now wall time in the current implementation. The worker
- * is halted and joined on success, timeout, failure or cancellation before the
- * caller can release stores. A true predicate at entry starts no worker.
- *
- * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
- * @param done Synchronous accepted-state/completion predicate, checked before worker startup and each turn.
- * @param options Required timeoutMs plus optional signer and mailbox polling selection.
- * @throws Timeout or worker/cleanup failure propagates.
- */
-export function* runAgentRuntimeUntil(
-  runtime: AgentRuntime,
-  done: () => boolean,
-  options: {
-    hab?: Hab;
-    timeoutMs: number;
-    pollMailbox?: boolean;
-  },
-): Operation<void> {
-  if (done()) return;
-  const { timeoutMs, ...workerOptions } = options;
-  const worker = yield* spawn(() => runAgentRuntime(runtime, workerOptions));
-  try {
-    if (!(yield* observeUntil(done, { timeoutMs }))) throw new Error(`Runtime did not converge within ${timeoutMs}ms.`);
-  } finally {
-    yield* worker.halt();
-  }
-}
-
-/**
- * Yield cooperatively back to the host scheduler between runtime turns.
- *
- * Re-exported here because earlier Gate E helpers imported the scheduler
- * boundary from `agent-runtime.ts`, and the boundary still conceptually belongs
- * to the shared runtime surface even though components use it internally too.
- */
-export { runtimeTurn } from "./runtime-turn.ts";
-
-/**
  * Who depends on what: the one list of the facts each sleeping worker of `runtime` receives.
  *
  * A worker also gets what a local component asks of it directly on its own Deck.
@@ -965,6 +946,7 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
   const tel = runtime.vdr ? [runtime.vdr.publication.work] : [];
   const responder = runtime.respondant.work;
   const poller = runtime.mailboxPoller.work, publisher = runtime.kelPublisher.work, owners = runtime.ownerWork;
+  const results = runtime.results.work, application = runtime.applicationWork;
   return {
     // escrows: events, replies, queries, receipts and anchors waiting on key state. oobis: a relay job answers once
     // the key state is known, and its asker may become able to sign. auth: a well-known job waits for the key state.
@@ -972,49 +954,69 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     // tel: a publication waits for its anchor. responder: a parked response's habitat may be able to sign. query: the
     // attester and its witnesses come from key state. poller: witnesses are polled, and a key may have become the held one.
     // publisher: the mailboxes must hold it. owners: peers are authenticated and members elected from key state, and
-    // the root copies follow both.
-    kel: [escrows, oobis, auth, delegation, multisig, ...tel, responder, query, poller, publisher, owners],
+    // the root copies follow both. results: waits for a key state, an anchor, a group event or a group's members.
+    kel: [escrows, oobis, auth, delegation, multisig, ...tel, responder, query, poller, publisher, owners, results],
     // escrows: full witnessing releases anchors, query replies and exchanges. delegation, multisig, tel: each waits
     // for its event to be fully witnessed. publisher: only a fully witnessed event is posted. owners: a pending Grant
-    // is authentic once its sender's event is fully witnessed.
-    receipt: [escrows, delegation, multisig, ...tel, publisher, owners],
+    // is authentic once its sender's event is fully witnessed. results: an anchor counts once its event is fully
+    // witnessed.
+    receipt: [escrows, delegation, multisig, ...tel, publisher, owners, results],
     // oobis: the relay endpoint's address. delegation: the anchor query needs a witness URL. query: the destination.
     // poller, publisher: a mailbox or witness is reached at its URL.
     location: [oobis, delegation, query, poller, publisher],
     // oobis: whether the relay is authorized. query: the attesters and the relay. poller, publisher:
-    // the mailboxes of an identifier.
-    endRole: [oobis, query, poller, publisher],
+    // the mailboxes of an identifier. results: waits for a role, and for the KEL to reach every mailbox.
+    endRole: [oobis, query, poller, publisher, results],
     // publisher: a delegated event is posted once its authorizing seal is stored.
     anchored: [publisher],
     // escrows: a pending exchange reads its prior and responses.
     // owners: a member's contribution, a final proof, the answer to a Grant.
-    exn: [escrows, owners],
+    // results: waits for an answer, a challenge response, a group proposal or a member's copy.
+    // application: a Grant to act on.
+    exn: [escrows, owners, results, application],
     // escrows: TEL events, credentials and Grants waiting on registry state. tel: it publishes what the registry holds.
     // owners: an issuance waits for its registry update, an Unblind for the head to stay.
-    registry: [escrows, ...tel, owners],
+    // results: waits for a registry event and for an imported stream.
+    // application: a credential was issued, updated or revoked.
+    registry: [escrows, ...tel, owners, results, application],
     // owners: a Grant whose exchange retained its root can be finished, and members are owed copies of the root.
-    root: [owners],
-    // escrows: a credential waiting on a chained one.
-    credential: [escrows],
+    // results: a wait for the root of one registry.
+    root: [owners, results],
+    // escrows: a credential waiting on a chained one. results: waits for a credential to be saved.
+    // application: so does a Grant whose credential came late.
+    credential: [escrows, results, application],
     // escrows: credentials and exchanges waiting on their schema.
     schema: [escrows],
     // escrows: a newly stored row may already be releasable, and it has an expiry to learn.
-    // owners: a pending Grant is stored in the exchange escrow.
-    escrowed: [escrows, owners],
+    // owners: a pending Grant is stored in the exchange escrow. results: waits for a delegate's event to approve.
+    escrowed: [escrows, owners, results],
     // oobis: rows to resolve, and the end of a child job. auth: well-known rows to authenticate.
-    oobi: [oobis, auth],
+    // results: an OOBI with an unfinished authentication is not resolved yet.
+    oobi: [oobis, auth, results],
     // escrows: misfits and Grants wait on a local habitat. oobis, query: a habitat to sign with. delegation: the
     // delegate's habitat. multisig: the group's members. tel: the issuer's habitat.
     // poller, publisher: whose mail to fetch and whose KEL to post. owners: a Grant's local party, a group's members.
     habitat: [escrows, oobis, delegation, multisig, ...tel, query, poller, publisher, owners],
     // Each has work parked until it can sign.
     signerHeld: [escrows, oobis, delegation, multisig, responder, query, poller, owners],
-    // multisig: a group event waits for its delegation to finish.
-    delegated: [multisig],
+    // multisig: a group event waits for its delegation to finish. results: so does a wait for the delegation.
+    delegated: [multisig, results],
     // multisig: a group event whose delegation ended unapproved ends with it.
     delegationEnded: [multisig],
     // The pruner: a staged message sets its next expiry.
     staged: [runtime.kramWork],
+    // The streams serving the topic send it on.
+    mailStored: [runtime.mailboxDirector.mail],
+    // Each kind below is the end or progress of one operation, which only waits depend on.
+    oobiEnded: [results],
+    telPublished: [results],
+    mailTaken: [results],
+    issuance: [results],
+    groupIpex: [results],
+    presentation: [results],
+    unblinding: [results],
+    groupEvent: [results],
+    kelPublication: [results],
   };
 }
 
@@ -1024,6 +1026,7 @@ function factPorts(runtime: AgentRuntime): FactPort[] {
   if (runtime.vdr) ports.push(runtime.vdr.reger.facts);
   const registry = runtime.protocol.registry;
   if (registry) ports.push(registry.store.baser.facts);
+  if (runtime.mailboxer) ports.push(runtime.mailboxer.facts);
   return ports;
 }
 
@@ -1045,7 +1048,7 @@ function startedInputs(runtime: AgentRuntime): Deck<WorkPacket>[] {
  * Start the independently progressing runtime workers and suspend until halted.
  * Compose query delivery, Poster delivery, cue routing, the responder,
  * ProtocolProcessor escrows, OOBI/authentication, optional notice/mailbox workers,
- * delegation and ordinary query sending. The finalizer halts children in reverse
+ * delegation, ordinary query sending and the result watcher. The finalizer halts children in reverse
  * order; store ownership remains with the composition scope.
  *
  * Each store worker sleeps on its own input Deck. Committed changes reach it as packets through the fact router, and
@@ -1081,6 +1084,7 @@ export function* runAgentRuntime(
   for (const input of startedInputs(runtime)) input.append({ kind: "started" });
   const tasks = [
     yield* spawn(() => factRouterDo(facts, factWiring(runtime))),
+    yield* spawn(() => runtime.results.watchDo()),
     yield* spawn(() => runtime.querying.deliverDo(tockMs)),
     yield* spawn(() => runtime.postman.deliverDo(tockMs)),
     ...(runtime.vdr
@@ -1114,7 +1118,7 @@ export function* runAgentRuntime(
       ? [
         yield* spawn(function*() {
           yield* runtime.mailboxPoller.pollDo(
-            (batch) => settleMailboxPollBatch(runtime, batch),
+            (batch) => takeMail(runtime, batch),
             runtime.pollerPacing.tockMs,
           );
         }),

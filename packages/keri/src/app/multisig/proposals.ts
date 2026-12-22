@@ -26,6 +26,9 @@ import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Habery } from "../identity/habbing.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import { abortable } from "../runtime/abortable.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { WaitResult } from "../runtime/workflow-contract.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import type { CounselInputs, Counselor, GroupEventRef } from "./counseling.ts";
 import { findLocalGroupMember, groupSigningMembers, uniqueMembers } from "./group-members.ts";
@@ -98,6 +101,16 @@ export interface GroupProposalFilter {
   group?: string;
 }
 
+/** Which stored proposals {@link offeredGroupProposal} may choose. */
+export interface GroupProposalOffer extends GroupProposalFilter {
+  /** Only the proposal with this wrapper SAID, noticed or not and whatever this member's standing. */
+  readonly said?: string;
+  /** Only proposals of this kind. */
+  readonly kind?: string;
+  /** Wrapper SAIDs not to offer: declined, or not approvable. */
+  readonly skipped: ReadonlySet<string>;
+}
+
 /** Collaborators for the pure reads. */
 export interface GroupProposalReadDeps {
   readonly hby: Habery;
@@ -129,6 +142,19 @@ export interface GroupApprovalChoices extends CounselInputs {
 export interface GroupApprovalResult extends ApprovalResult {
   /** The group event now counseled, where the proposal sets one up; read its progress with `counselor.status`. */
   readonly event?: GroupEventRef;
+}
+
+/** Wait choices of {@link waitForGroupProposal}. */
+export interface GroupProposalWaitOptions {
+  /** Wall-clock budget; zero reads once. */
+  timeoutMs: number;
+}
+
+/** Wait until a stored proposal can be offered. */
+export interface GroupProposalWatch {
+  readonly kind: "groupProposal";
+  readonly deps: GroupProposalReadDeps;
+  readonly offer: GroupProposalOffer;
 }
 
 /** Collaborators for {@link dismissGroupProposal}. */
@@ -328,6 +354,62 @@ export function listGroupProposals(
  */
 export function findGroupProposal(deps: GroupProposalReadDeps, said: string): GroupProposal | null {
   return readProposal(deps, said);
+}
+
+/** Prefix of a joined group named by prefix or alias; undefined for a name not yet used, which filters nothing. */
+function joinedGroup(hby: Habery, group: string | undefined): string | undefined {
+  return group === undefined ? undefined : (hby.habByName(group) ?? hby.habs.get(group))?.pre ?? undefined;
+}
+
+/**
+ * The next proposal to offer for approval, oldest first: the one `said` names, else the first noticed one that this
+ * member has not approved. Pure. Null when none is stored.
+ *
+ * @throws ValidationError when `said` names a proposal of another kind or group.
+ */
+export function offeredGroupProposal(deps: GroupProposalReadDeps, offer: GroupProposalOffer): GroupProposal | null {
+  const { said, kind, skipped } = offer, group = joinedGroup(deps.hby, offer.group);
+  if (said !== undefined) {
+    const proposal = findGroupProposal(deps, said);
+    if (!proposal) return null;
+    if (kind !== undefined && proposal.kind !== kind) {
+      throw new ValidationError(`Multisig exchange ${said} is a ${proposal.kind} proposal, not ${kind}.`);
+    }
+    if (group !== undefined && proposal.group !== group) {
+      throw new ValidationError(`Multisig exchange ${said} belongs to group ${proposal.group}, not ${group}.`);
+    }
+    return skipped.has(said) ? null : proposal;
+  }
+  for (const proposal of listGroupProposals(deps, { group })) {
+    if (proposal.local !== "unapproved") continue;
+    if (kind !== undefined && proposal.kind !== kind) continue;
+    if (!skipped.has(proposal.said)) return proposal;
+  }
+  return null;
+}
+
+export const GROUP_PROPOSAL_WATCH: WatchRule<GroupProposalWatch, GroupProposal | null> = {
+  wakes: {
+    // The wrapper was accepted, and its handler has stored the notice that announces it.
+    exn: () => true,
+    // What a proposal is read against: the key state of its group and members, and the group's registries.
+    kel: () => true,
+    registry: () => true,
+  },
+  read({ deps, offer }) {
+    const status = offeredGroupProposal(deps, offer);
+    return { status, isReached: status !== null };
+  },
+};
+
+/** Observe until a proposal can be offered or the budget expires; see {@link offeredGroupProposal}. Starts no worker. */
+export function* waitForGroupProposal(
+  results: ResultWatcher,
+  deps: GroupProposalReadDeps,
+  offer: GroupProposalOffer,
+  { timeoutMs }: GroupProposalWaitOptions,
+): Operation<WaitResult<GroupProposal | null>> {
+  return yield* results.wait({ kind: "groupProposal", deps, offer }, timeoutMs);
 }
 
 /**

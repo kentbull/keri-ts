@@ -733,6 +733,7 @@ export class Anchorer {
     this.hby.db.facts.send({ kind: "delegated", pre, said: workflowSaid(serder) });
     this.clearWorkflowPins(serder);
     this.waits.finish(pre, workflowSaid(serder));
+    this.changes?.push({ kind: "delegation", id: `${pre}:${serder.sn}` });
   }
 
   /** Whether a send that failed for this workflow must still wait. */

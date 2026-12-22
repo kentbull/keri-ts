@@ -20,7 +20,6 @@ import {
   type Hab,
   isLocalGroupHab,
   type IssuanceOperations,
-  type IssuanceStatus,
   type KramConfig,
   Organizer,
   prepareIssuanceGrant,
@@ -109,11 +108,10 @@ function* runIssuance(
     ? yield* beginIssuance(ops, request.grant, auths)
     : approveIssuanceExchange(ops, request.grant);
   const credential = runtime.exc.retainedInput(grant, { pending: true })!.nests![0].body as SerderACDC;
-  const until = (status: IssuanceStatus) => status.state !== "active" || status.needs === "admit";
   const outcome = yield* withRuntimeWorkers(
     runtime,
     { hab, pollMailbox: true },
-    () => waitForIssuance(ops, grant, { timeoutMs, until }),
+    () => waitForIssuance(runtime.results, ops, grant, { timeoutMs, want: "admit" }),
   );
   const { status } = outcome;
   const registry = credential.regid!;

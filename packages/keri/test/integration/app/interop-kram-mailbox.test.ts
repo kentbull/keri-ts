@@ -11,11 +11,7 @@ import { decodeBase64, encodeBase64 } from "jsr:@std/encoding/base64";
 import { fromFileUrl } from "jsr:@std/path/from-file-url";
 import { type Hab, type Habery } from "../../../src/app/identity/habbing.ts";
 import { consumeMailboxSse } from "../../../src/app/mailbox/mailbox-sse.ts";
-import {
-  type AgentRuntime,
-  createAgentRuntime,
-  runAgentRuntimeUntil,
-} from "../../../src/app/runtime/agent-runtime.ts";
+import { type AgentRuntime, createAgentRuntime } from "../../../src/app/runtime/agent-runtime.ts";
 import { requestFrame } from "../../../src/app/transport/cesr-egress.ts";
 import { WitnessReceiptor } from "../../../src/app/witness/receipting.ts";
 import { TransIdxSigGroup } from "../../../src/core/dispatch.ts";
@@ -31,6 +27,7 @@ import {
   withStartedChild,
 } from "./interop-test-helpers.ts";
 
+import { runAgentRuntimeUntil } from "../../support/converging.ts";
 import { assertKeriPyWitnessStores } from "./interop-witness-helpers.ts";
 
 const PYTHON_PEER = fromFileUrl(new URL("../../fixtures/kram-mailbox-peer.py", import.meta.url));
