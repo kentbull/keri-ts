@@ -15,7 +15,7 @@ import {
   UnsupportedTelReplayError,
 } from "keri-ts/runtime";
 import { socketBytes, TcpStallError, writeCesrTcpSocket } from "keri-ts/runtime/node";
-import { createServer, type Socket } from "node:net";
+import { type AddressInfo, createServer, type Socket } from "node:net";
 
 /** How long a connection waits for the state one retained query needs. A later answer goes by the Poster. */
 const RETAINED_QUERY_LIMIT_MS = 30_000;
@@ -54,12 +54,20 @@ function awaitsState({ body }: CesrFrame, decision: FrameDecision): boolean {
   return isEscrowedQuery && ["logs", "ksn"].includes(String(body.ked?.r));
 }
 
+/** Where a listener accepts connections. */
+export interface ListeningAddress {
+  hostname: string;
+  port: number;
+}
+
 /** Concrete listener supervision and joined connection lifetimes. */
 export interface WitnessTcpOptions {
   /** Absolute deadline after genuine receive EOF, never refreshed by output activity; default 30 seconds. */
   drainTimeoutMs?: number;
   /** Observe expected connection refusal without suppressing storage/invariant failures. */
   onRefusal?: (reason: "wire" | "peer" | "unsupported-replay") => void;
+  /** Given the bound address once the listener accepts connections; with port 0 it is the only way to learn the port. */
+  listening?: Deck<ListeningAddress>;
 }
 
 /**
@@ -420,6 +428,7 @@ function* witnessTcpListener(
   {
     drainTimeoutMs = 30000,
     onRefusal = (reason) => console.warn(`Witness TCP connection refused: ${reason}`),
+    listening: bound,
   }: WitnessTcpOptions = {},
 ): Operation<void> {
   if (!Number.isSafeInteger(drainTimeoutMs) || drainTimeoutMs < 1) {
@@ -481,6 +490,7 @@ function* witnessTcpListener(
     });
     server.on("error", rejectCompletion);
     server.once("close", resolveCompletion);
+    server.once("listening", () => bound?.append({ hostname, port: (server.address() as AddressInfo).port }));
     // Observe errors before listener setup or a synchronous connection task can fail.
     completion.catch(() => {});
     try {

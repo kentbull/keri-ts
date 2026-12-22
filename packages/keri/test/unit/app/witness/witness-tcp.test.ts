@@ -1,14 +1,16 @@
 /** One TCP connection of a witness host: what it answers on its own socket, what it waits for, and when it gives up. */
-import { type CesrFrame, concatBytes, parseBytes, type SerderKERI, Vrsn_1_0 } from "cesr-ts";
+import { type CesrFrame, concatBytes, Diger, parseBytes, type SerderKERI, Vrsn_1_0 } from "cesr-ts";
 import { call, type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals, assertExists } from "jsr:@std/assert";
 import { createConnection, type Socket } from "node:net";
 import { createProtocolHandler } from "../../../../../hosting/src/http/protocol-handler.ts";
-import { startWitnessTcpServer } from "../../../../../tufa/src/host/witness-tcp.ts";
+import { type ListeningAddress, startWitnessTcpServer } from "../../../../../tufa/src/host/witness-tcp.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import type { AgentCue } from "../../../../src/core/cues.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import { incept as inceptRegistry, issue } from "../../../../src/core/protocol-vdr-eventing.ts";
 import {
   composeRuntime,
   elapse,
@@ -25,7 +27,8 @@ const LIMIT_MS = 30_000;
 /** The peer's end of one connection. */
 interface Peer {
   socket: Socket;
-  /** Every complete message received so far. */
+  /** Every complete message received so far, and what names it. */
+  frames(): CesrFrame[];
   received(): { ilk: string | null; said: string | null }[];
   closed(): boolean;
 }
@@ -49,12 +52,16 @@ function* tcpHost() {
   // It has no witnesses, so a query about it is answerable as soon as its event is accepted.
   const subject = source.makeHab("subject");
   runtime.cues.clear();
-  const port = 20000 + Math.floor(Math.random() * 20000);
+  const listening = new Deck<ListeningAddress>();
   const refusals: string[] = [], sockets: Socket[] = [];
   const server = yield* spawn(() =>
-    startWitnessTcpServer(port, "127.0.0.1", runtime, witness, { onRefusal: (reason) => refusals.push(reason) })
+    startWitnessTcpServer(0, "127.0.0.1", runtime, witness, {
+      onRefusal: (reason) => refusals.push(reason),
+      listening,
+    })
   );
-  yield* sleep(25);
+  yield* listening.nonEmpty();
+  const { port } = listening.pull()!;
   return {
     ...scene,
     source,
@@ -68,6 +75,7 @@ function* tcpHost() {
       const socket = createConnection({ port, host: "127.0.0.1" });
       sockets.push(socket);
       const parts: Uint8Array[] = [];
+      const frames = () => parts.length ? parseBytes(concatBytes(...parts)) : [];
       let connected = false, closed = false;
       socket.on("data", (part) => parts.push(Uint8Array.from(part)));
       socket.on("error", () => {});
@@ -76,7 +84,8 @@ function* tcpHost() {
       yield* until("connected", () => connected);
       return {
         socket,
-        received: () => parts.length ? parseBytes(concatBytes(...parts)).map(identity) : [],
+        frames,
+        received: () => frames().map(identity),
         closed: () => closed,
       };
     },
@@ -608,6 +617,39 @@ Deno.test("a query answered at once is sent to its asker although the same query
       yield* tocks(clock);
       const replays = sent.filter(({ topic }) => topic === "/replay");
       assertEquals(replays.map(({ dest }) => dest), [subject.pre, subject.pre]);
+    } finally {
+      yield* host.close();
+    }
+  });
+});
+
+Deno.test("a transaction state query on TCP is answered with the registry's state and then the credential's", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    const { hby, runtime, subject, witness } = host;
+    try {
+      const issuer = hby.makeHab("issuer");
+      const credential = new Diger({ code: "E", raw: Diger.digest(new TextEncoder().encode("credential"), "E") }).qb64;
+      const registry = inceptRegistry(issuer.pre, { cnfg: ["NB"] });
+      for (const event of [registry, issue(credential, registry.pre!)]) {
+        issuer.interact({ data: [{ i: event.pre, s: event.snh, d: event.said }] });
+        const { sner, said } = issuer.kever!.serder;
+        const decision = runtime.vdr!.tvy.processEvent({
+          serder: event,
+          seqner: sner!,
+          saider: new Diger({ qb64: said! }),
+        });
+        assertEquals(decision.kind, "accept");
+      }
+      runtime.cues.clear();
+      const peer = yield* host.connect();
+      const routes = () => peer.frames().map(({ body }) => (body as SerderKERI).route);
+      peer.socket.write(
+        subject.query(issuer.pre, witness.pre, { route: "tsn", q: { ri: registry.pre!, i: credential } }),
+      );
+      yield* until("both replies", () => routes().length === 2);
+      assertEquals(routes(), [`/tsn/registry/${witness.pre}`, `/tsn/credential/${witness.pre}`]);
+      assertEquals([kinds(runtime.cues), runtime.respondant.hasPending, runtime.replies.size], [[], false, 0]);
     } finally {
       yield* host.close();
     }

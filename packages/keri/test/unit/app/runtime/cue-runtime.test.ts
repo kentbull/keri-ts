@@ -404,8 +404,9 @@ Deno.test("cue pass keeps an unsignable reply cue and routes the cues behind it"
       assertEquals([runtime.cues.empty, runtime.respondant.hasPending], [true, true], "the reply waits for its signer");
       assertEquals([...runtime.postman.evts].map((evt) => evt.topic), ["/replay"], "the replay behind it went");
 
+      // No fact router runs here, so the responder reads the key manager's facts itself.
+      hby.mgr.facts.connect(runtime.respondant.work);
       hby.mgr.hold([signer]);
-      runtime.respondant.work.append({ kind: "signerHeld", pubs: [signer.verfer.qb64] });
       yield* settleCues(runtime, { hab: keyless });
       assertEquals(runtime.respondant.hasPending, false);
       assertEquals([...runtime.postman.evts].map((evt) => evt.topic), ["/replay", "/reply"]);
