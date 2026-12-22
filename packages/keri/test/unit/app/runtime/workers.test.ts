@@ -5,7 +5,7 @@
  */
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
-import { MtrDex, type Siger, Signer, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
+import { MtrDex, Signer } from "../../../../../cesr/mod.ts";
 import { publishPendingTel } from "../../../../src/app/credentials/tel-publishing.ts";
 import { Poster } from "../../../../src/app/delivery/forwarding.ts";
 import {
@@ -31,10 +31,10 @@ import {
 import type { AgentCue, QueryRequest } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import type { Fact } from "../../../../src/core/packets.ts";
-import { incept, reply } from "../../../../src/core/protocol-eventing.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
+import { keylessReply } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Let every pending microtask and settled promise run. */
@@ -170,20 +170,6 @@ Deno.test("each committing owner publishes its fact, and the router delivers it 
     }
   });
 });
-
-/** A keyless habitat, its signer not yet held, and a reply cue only it can sign. */
-function keylessReply(hby: Habery) {
-  const peer = hby.makeHab("peer");
-  const signer = Signer.random({ code: MtrDex.Ed25519_Seed, transferable: false });
-  const serder = incept([signer.verfer.qb64], { version: Vrsn_2_0, code: signer.verfer.code, nsith: "0", toad: 0 });
-  const keyless = hby.makeSignedHab("keyless", undefined, {
-    serder,
-    sigers: [signer.sign(serder.raw, { index: 0 }) as Siger],
-  });
-  const body = reply("/ksn", { i: keyless.pre }, { pre: keyless.pre, pvrsn: Vrsn_2_0 });
-  const cue: AgentCue = { kin: "reply", serder: body, src: keyless.pre, dest: peer.pre };
-  return { keyless, signer, cue };
-}
 
 Deno.test("an unsignable cue is parked with only its expiry pending, and holding the signer sends it", async () => {
   await run(function*() {

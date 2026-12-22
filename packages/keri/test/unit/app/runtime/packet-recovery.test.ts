@@ -4,8 +4,8 @@
  */
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
-import { Diger, NumberPrimitive, type Siger, TraitDex, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
-import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
+import { Diger, type Siger, TraitDex, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
+import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { MAX_TIMER_MS, packetOrDue } from "../../../../src/app/runtime/doing.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
@@ -69,15 +69,6 @@ Deno.test("a reply whose signer is known but still short of its threshold leaves
     }
   });
 });
-
-/** Anchor one TEL event in its issuer's KEL and return the source seal that names the anchor. */
-function anchored(hab: Hab, tel: { pre: string | null; snh: string | null; said: string | null }) {
-  hab.interact({ data: [{ i: tel.pre!, s: tel.snh!, d: tel.said! }] });
-  return {
-    seqner: new NumberPrimitive({ qb64: hab.kever!.sner.qb64 }),
-    saider: new Diger({ qb64: hab.kever!.said }),
-  };
-}
 
 Deno.test("a transaction-state notice that moved on to wait for its event leaves the escrow worker at rest", async () => {
   await run(function*() {

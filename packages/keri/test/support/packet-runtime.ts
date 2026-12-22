@@ -1,5 +1,6 @@
 /** Scaffolding for tests of workers that sleep on packets: a manual clock that never reaches a deadline by itself. */
 import { type Operation, scoped, sleep } from "effection";
+import { MtrDex, type Siger, Signer, Vrsn_2_0 } from "../../../cesr/mod.ts";
 import type { Habery } from "../../src/app/identity/habbing.ts";
 import { createHabery } from "../../src/app/identity/lmdb-habery.ts";
 import {
@@ -8,6 +9,8 @@ import {
   createAgentRuntime,
 } from "../../src/app/runtime/agent-runtime.ts";
 import { PROTOCOL_TOCK_MS } from "../../src/app/runtime/doing.ts";
+import type { AgentCue } from "../../src/core/cues.ts";
+import { incept, reply } from "../../src/core/protocol-eventing.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "./runtime-fakes.ts";
 
 /** One runtime under test with the store it borrows and the clock that drives it. */
@@ -69,4 +72,18 @@ export function* failureOf(operation: () => Operation<unknown>): Operation<Error
     return error as Error;
   }
   throw new Error("The operation was expected to fail.");
+}
+
+/** A keyless habitat, its signer not yet held, and a reply cue only it can sign. */
+export function keylessReply(hby: Habery) {
+  const peer = hby.makeHab("peer");
+  const signer = Signer.random({ code: MtrDex.Ed25519_Seed, transferable: false });
+  const serder = incept([signer.verfer.qb64], { version: Vrsn_2_0, code: signer.verfer.code, nsith: "0", toad: 0 });
+  const keyless = hby.makeSignedHab("keyless", undefined, {
+    serder,
+    sigers: [signer.sign(serder.raw, { index: 0 }) as Siger],
+  });
+  const body = reply("/ksn", { i: keyless.pre }, { pre: keyless.pre, pvrsn: Vrsn_2_0 });
+  const cue: AgentCue = { kin: "reply", serder: body, src: keyless.pre, dest: peer.pre };
+  return { keyless, signer, cue };
 }
