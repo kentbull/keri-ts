@@ -291,6 +291,8 @@ export class Baser extends StoreOwner {
   public rrsn!: Komer<RootSentRecord>;
   /** keri-ts only. The KEL a mailbox was last given: (identifier, mailbox) -> establishment SAID, time and outcome. */
   public kpub!: Komer<KelPublishedRecord>;
+  /** keri-ts only. When a delegation or group workflow began here: (identifier, event SAID) -> time; see `HumanWaits`. */
+  public wbeg!: CesrSuber<Dater>;
   public chas!: CesrIoSetSuber<Diger>; // Accepted signed challenge-response exchange SAIDs.
   public reps!: CesrIoSetSuber<Diger>; // Successful signed challenge-response exchange SAIDs.
   public wkas!: IoSetKomer<WellKnownAuthN>; // Authorized well-known OOBI records.
@@ -730,6 +732,9 @@ export class Baser extends StoreOwner {
 
     // KEL last given to each mailbox, keyed by identifier and mailbox.
     this.kpub = new Komer<KelPublishedRecord>(this.store, { subkey: "kpub.", recordClass: KelPublishedRecord });
+
+    // Begin times of the workflows that wait for people, keyed by identifier and event SAID.
+    this.wbeg = new CesrSuber<Dater>(this.store, { subkey: "wbeg.", ctor: Dater });
 
     // Accepted signed challenge-response exchange-message SAIDs keyed by the
     // signer prefix.

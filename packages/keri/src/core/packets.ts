@@ -113,6 +113,13 @@ export interface Delegated {
   said: string;
 }
 
+/** The delegation worker gave a delegated event up, unapproved; group counseling ends with it. */
+export interface DelegationEnded {
+  kind: "delegationEnded";
+  pre: string;
+  said: string;
+}
+
 /** Something committed that a worker may be waiting on. */
 export type Fact =
   | KelFact
@@ -130,7 +137,8 @@ export type Fact =
   | SignerHeld
   | AnchoredFact
   | StagedFact
-  | Delegated;
+  | Delegated
+  | DelegationEnded;
 
 /**
  * A worker was given work by a local component.

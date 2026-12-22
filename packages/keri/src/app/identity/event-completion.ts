@@ -27,6 +27,7 @@ import type { Operation } from "npm:effection@^3.6.0";
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
+import { humanWaitEnded } from "../runtime/human-wait.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
 import type { HttpClient } from "../transport/http-client.ts";
@@ -240,6 +241,8 @@ export type EventStatus =
     blocked?: { missing: "witnessReceipts"; have: number; of: number };
   }
   | { state: "complete" }
+  /** The delegator did not approve in time and nobody is asked any more; `beginDelegation` asks again. */
+  | { state: "expired" }
   | { state: "unknown"; reason: "no-accepted-event" };
 
 /**
@@ -247,8 +250,9 @@ export type EventStatus =
  *
  * Receipts are judged against the witness set of THAT event (not the current
  * key state) via stored `wigs`. A delegating-workflow escrow phase takes
- * precedence; a delegated event with no escrow and no anchor yet reads as
- * waiting for the delegator's anchor. Group events are not covered.
+ * precedence; a delegated event whose workflow ended unapproved is `expired`,
+ * and one whose workflow was never begun reads as waiting for the delegator's
+ * anchor. Group events are not covered.
  */
 export function eventStatus(deps: EventStatusDeps, pre: string, sn: number): EventStatus {
   const workflow = deps.anchorer?.workflowStatus(pre, snKey(sn));
@@ -257,6 +261,8 @@ export function eventStatus(deps: EventStatusDeps, pre: string, sn: number): Eve
   const said = deps.db.kels.getLast(pre, sn);
   const serder = said ? deps.db.getEvtSerder(pre, said) : null;
   if (!said || !serder) return { state: "unknown", reason: "no-accepted-event" };
+
+  if (workflow && !workflow.complete && humanWaitEnded(deps.db, pre, said)) return { state: "expired" };
 
   if (!deps.db.fullyWitnessed(serder)) {
     return {

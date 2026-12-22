@@ -542,7 +542,7 @@ export function* createAgentRuntime(
       yield* inquisitor.close();
     }
   });
-  const delegating = new Anchorer(hby, postman, querying, protocol, http, clock);
+  const delegating = new Anchorer(hby, postman, querying, protocol, http, clock, changes);
   const counselor = new Counselor(
     hby,
     new Receiptor(hby, protocol, http, clock, { gvrsn: options.witnessGvrsn }),
@@ -1011,6 +1011,8 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
 }
 
 /** The store objects whose committed facts this runtime routes. */
+    // multisig: a group event whose delegation ended unapproved ends with it.
+    delegationEnded: [multisig],
 function factPorts(runtime: AgentRuntime): FactPort[] {
   const ports = [runtime.hby.db.facts, runtime.hby.mgr.facts];
   if (runtime.vdr) ports.push(runtime.vdr.reger.facts);
