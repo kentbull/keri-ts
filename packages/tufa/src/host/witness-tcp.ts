@@ -330,7 +330,7 @@ function* processWitnessSocket(
             const claim = key === null ? null : runtime.replies.claim(key, reply);
             let isRetained = false;
             try {
-              const { decision } = yield* runtime.protocol.dispatch(frame, { local: true, escrows: true });
+              const { decision } = yield* runtime.protocol.dispatch(frame, { local: true });
               // SAIDs do not include signatures: this exact dispatch must authorize its output.
               if (!claim || !authorizesAnswer(frame, decision)) return null;
               if (awaitsState(frame, decision)) {
@@ -343,11 +343,17 @@ function* processWitnessSocket(
               if (claim && !isRetained) release(claim, reply);
             }
           };
-          /** Settle one frame: dispatch it, then write its answer. */
+          /**
+           * Settle one frame: dispatch it, write its answer, then advance the escrows it may have released.
+           *
+           * The pass can wait for I/O of its own, so the answer does not wait for it. What the pass answers goes to the
+           * claim of whoever waits for it, or to the background workers.
+           */
           const processFrame = function*(frame: CesrFrame): Operation<void> {
             if (frame.body.ilk === Ilks.qry && retained) refuse("TCP connection already has an unresolved query");
             const answer = yield* answerFrame(frame);
             if (answer) yield* sendAnswer(answer);
+            yield* runtime.protocol.processEscrowsOnce();
           };
           activeAt = runtime.clock.now();
           while (!rxEOF || retained) {

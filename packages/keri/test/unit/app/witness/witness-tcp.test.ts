@@ -473,3 +473,20 @@ Deno.test("a slow peer that keeps reading gets its whole answer, however long th
     }
   });
 });
+
+Deno.test("an event's receipts do not wait for the escrow pass that follows it", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    const { runtime, source, controller } = host;
+    try {
+      const pass = holdFirstEscrowPass(runtime);
+      const peer = yield* host.connect();
+      peer.socket.write(eventWire(source, controller.pre, 0));
+      yield* until("the escrow pass", pass.entered);
+      yield* until("the receipts", () => peer.received().length === 2);
+      pass.release();
+    } finally {
+      yield* host.close();
+    }
+  });
+});
