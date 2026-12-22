@@ -4,10 +4,10 @@
  */
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
-import { Diger, type Siger, TraitDex, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
+import { Diger, parseBytes, type Siger, TraitDex, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
 import { Exchanger } from "../../../../src/app/exchanges/exchanging.ts";
 import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/identity/habbing.ts";
-import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import { type AgentRuntime, createAgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { MAX_TIMER_MS, packetOrDue } from "../../../../src/app/runtime/doing.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { AskSchedule } from "../../../../src/core/ask-schedule.ts";
@@ -27,7 +27,7 @@ import {
   temporaryHabery,
   tocks,
 } from "../../../support/packet-runtime.ts";
-import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** A two-of-two identifier of `source` and a location reply carrying only the first of its signatures. */
 function partiallySignedLocation(source: Habery) {
@@ -391,3 +391,33 @@ Deno.test("a reply accepted by a later escrow pass keeps no ask time", async () 
     }
   });
 });
+
+for (const inline of ["processEscrowsOnce", "dispatch"] as const) {
+  Deno.test(`an inline escrow pass through ${inline} reads the runtime's clock`, async () => {
+    await run(function*() {
+      const clock = new ManualRuntimeClock(Date.now());
+      const hby = yield* temporaryHabery();
+      const runtime = yield* createAgentRuntime(hby, new FakeRuntimeHttpClient(), clock);
+      const source = yield* temporaryHabery();
+      try {
+        const { body, tsg } = partiallySignedLocation(source);
+        runtime.protocol.rvy.processReply({ serder: body, tsgs: [tsg] });
+        assertEquals(hby.db.rpes.cnt(), 1);
+        clock.advance(2 * 3_600_000);
+        if (inline === "processEscrowsOnce") {
+          yield* runtime.protocol.processEscrowsOnce();
+        } else {
+          const other = source.makeHab("other");
+          for (const frame of parseBytes(acceptedEventReplayMessage(source, other.pre, 0).message)) {
+            yield* runtime.protocol.dispatch(frame, { escrows: true });
+          }
+        }
+        assertEquals(hby.db.rpes.cnt(), 0, "the reply is stale by the runtime's clock");
+      } finally {
+        yield* runtime.close();
+        yield* source.close(true);
+        yield* hby.close(true);
+      }
+    });
+  });
+}

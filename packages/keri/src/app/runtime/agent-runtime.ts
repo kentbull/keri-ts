@@ -451,6 +451,7 @@ export function* createAgentRuntime(
     replies,
     ipex ?? undefined,
     options.relaying === true,
+    now,
   );
   const reactor = new Reactor(protocol);
   loadChallengeHandlers(hby.db, exc);

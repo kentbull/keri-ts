@@ -125,6 +125,8 @@ export class ProtocolProcessor {
    * @param qvy Optional caller-owned auxiliary query receiver; owns its authorization and lifecycle.
    * @param relaying Whether this domain is a relaying host's (the agent side of relay mode): a served sender's query
    *   about a remote subject then also publishes the host's own refresh query cue (see `relayRefreshCue`).
+   * @param now The clock an escrow pass run outside {@link ProtocolProcessor.escrowDo} judges deadlines by; a runtime
+   *   passes its own, so inline passes and the worker agree.
    * @throws TypeError for inconsistent stores or cue bindings.
    */
   constructor(
@@ -149,6 +151,7 @@ export class ProtocolProcessor {
     readonly qvy?: AuxiliaryQueryProcessor,
     /** Relaying host: served senders' queries about remote subjects refresh this host's own view of them. */
     readonly relaying: boolean = false,
+    private readonly now: () => number = Date.now,
   ) {
     if (
       protocolCues === cues || kvy.cues !== protocolCues || rvy.cues !== protocolCues
@@ -234,7 +237,7 @@ export class ProtocolProcessor {
         if (refresh) self.protocolCues.push(refresh);
         // Capture this request's facts before optional escrows can suspend or change key state.
         self.publishCues();
-        if (escrows) yield* self.advanceEscrows(Date.now());
+        if (escrows) yield* self.advanceEscrows(self.now());
         return { ...result, mailboxQueryAuthorized };
       } finally {
         self.publishCues();
@@ -249,7 +252,7 @@ export class ProtocolProcessor {
   }
 
   /** Advance configured escrow owners; each scan joins its own I/O and handler cleanup. */
-  *processEscrowsOnce(nowMs: number = Date.now()): Operation<number | null> {
+  *processEscrowsOnce(nowMs: number = this.now()): Operation<number | null> {
     try {
       return yield* this.advanceEscrows(nowMs);
     } finally {
@@ -264,7 +267,7 @@ export class ProtocolProcessor {
    * advancing unrelated exchange, credential or registry application work.
    * Full host escrow processing retains its existing family/publication order.
    */
-  processKelReplyEscrowsOnce(nowMs: number = Date.now()): number | null {
+  processKelReplyEscrowsOnce(nowMs: number = this.now()): number | null {
     try {
       return this.advanceKelReplyEscrows(nowMs);
     } finally {
