@@ -929,6 +929,68 @@ export function* deliverExchange(postman: Poster, exchange: PosterExchange): Ope
   return outcome.deliveries;
 }
 
+/**
+ * The sends of one owner whose outcome it has not read, each under a key that says what was sent.
+ *
+ * A wait that timed out says nothing about the message: it is still queued and its outcome still arrives. An owner
+ * that sent it again would send twice, so it asks here for the outcome of the same admission instead, and sends again
+ * only after a `failed` one.
+ */
+export class OpenSends {
+  private readonly waiting = new Map<string, OpenSend>();
+
+  constructor(private readonly postman: Pick<Poster, "wait">) {}
+
+  /** Whether what `key` names was sent and its outcome is not read yet. */
+  has(key: string): boolean {
+    return this.waiting.has(key);
+  }
+
+  /** The Deck to send what `key` names with. */
+  begin(key: string): PosterOutcomes {
+    const outcomes: PosterOutcomes = new Deck();
+    this.waiting.set(key, { outcomes, timedOut: null });
+    return outcomes;
+  }
+
+  /**
+   * The outcome of what `key` names. The first call waits at most `timeoutMs`; once that ran out, a later call only
+   * looks. Anything but `timed-out` ends the entry.
+   */
+  *outcome(key: string, timeoutMs: number): Operation<PosterWaitResult> {
+    const send = this.waiting.get(key);
+    if (!send) throw new ValidationError(`Nothing was sent for ${key}.`);
+    const result = send.timedOut
+      ? send.outcomes.pull() ?? send.timedOut
+      : yield* this.postman.wait(send.outcomes, timeoutMs);
+    if (result.kin === "timed-out") send.timedOut = result;
+    else this.waiting.delete(key);
+    return result;
+  }
+
+  /** Forget the answered sends nobody asked about again, for an owner whose keys do not always come back. */
+  forgetAnswered(): void {
+    for (const [key, { outcomes }] of [...this.waiting]) if (!outcomes.empty) this.waiting.delete(key);
+  }
+
+  /** Stop waiting for what `key` names; the message itself is not withdrawn. */
+  forget(key: string): void {
+    this.waiting.delete(key);
+  }
+
+  /** The Decks of the sends that outlasted a wait, for the owner's worker to sleep on. */
+  overdue(): PosterOutcomes[] {
+    return [...this.waiting.values()].filter((send) => send.timedOut).map((send) => send.outcomes);
+  }
+}
+
+/** One send of {@link OpenSends}. */
+interface OpenSend {
+  readonly outcomes: PosterOutcomes;
+  /** The result of the wait that ran out; null while the first wait runs. */
+  timedOut: PosterTimedOut | null;
+}
+
 /** What one forwarded delivery wraps: its final recipient, mailbox topic and one decoded source message. */
 interface ForwardedDelivery {
   /** Final recipient AID named by the `/fwd` modifiers. */

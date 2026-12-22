@@ -1,14 +1,16 @@
 /** `posterDelivery` hands the Poster whole wires, such as proof support plus a Grant, through a mailbox relay. */
 import { concatBytes, parseBytes, SerderKERI } from "cesr-ts";
 import { run, spawn } from "effection";
-import { assert, assertEquals } from "jsr:@std/assert";
-import { Poster } from "../../../../src/app/delivery/forwarding.ts";
+import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
+import { DELIVERY_WAIT_MS, Poster } from "../../../../src/app/delivery/forwarding.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { posterDelivery } from "../../../../src/app/ipex/issuance.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { elapse, failureOf, flush, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 Deno.test("a multi-frame wire is delivered to a mailbox-forwarded destination as one ordered stream", async () => {
   await run(function*() {
@@ -49,5 +51,31 @@ Deno.test("a multi-frame wire is delivered to a mailbox-forwarded destination as
       yield* postman.close();
       yield* hby.close(true);
     }
+  });
+});
+
+Deno.test("a message repeated while it is still queued is not sent again, and its outcome is read then", async () => {
+  await run(function*() {
+    const hby = yield* temporaryHabery(), clock = new ManualRuntimeClock();
+    const sender = hby.makeHab("sender"), recipient = hby.makeHab("recipient");
+    // No delivery worker runs, as behind recipients that never answer.
+    const postman = new Poster(hby, null, null, new FakeRuntimeHttpClient(), clock, null);
+    const delivery = posterDelivery(postman);
+    const message = {
+      src: sender.pre,
+      dest: recipient.pre,
+      msg: sender.query(sender.pre, sender.pre, { route: "logs", q: {} }),
+    };
+    const first = yield* spawn(() => failureOf(() => delivery.deliver(message)));
+    yield* flush();
+    yield* elapse(clock, DELIVERY_WAIT_MS);
+    assertStringIncludes((yield* first).message, "still queued");
+    assertStringIncludes((yield* failureOf(() => delivery.deliver(message))).message, "still queued");
+    assertEquals(postman.evts.length, 1);
+    const [queued] = postman.evts.toArray();
+    queued.outcomes!.append({ kin: "sent", evt: queued, deliveries: ["http://recipient.test/"] });
+    assertEquals(yield* delivery.deliver(message), ["http://recipient.test/"]);
+    assertEquals(postman.evts.length, 1);
+    yield* hby.close(true);
   });
 });

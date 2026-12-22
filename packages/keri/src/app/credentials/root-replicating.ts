@@ -13,7 +13,7 @@ import { type RegistryRoot, RootUnverified } from "../../acdc/salting.ts";
 import { Deck } from "../../core/deck.ts";
 import { AppError, ValidationError } from "../../core/errors.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
-import type { Poster, PosterOutcomes } from "../delivery/forwarding.ts";
+import { OpenSends, type Poster, type PosterOutcomes } from "../delivery/forwarding.ts";
 import type { Hab } from "../identity/habbing.ts";
 import { localGroupMember } from "../multisig/group-members.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
@@ -95,6 +95,9 @@ export interface RootExamination {
  * (`hinted`, so a copy that could never verify is reported, not sent). Any
  * `AppError` ends in the result; any other exception is an invariant failure and
  * escapes. The caller runs `postman.deliverDo` for the duration.
+ *
+ * Every prepared copy is a different exchange, so a caller that retries passes the same `sends`: a copy that is
+ * still queued is then waited for, and a new one is sealed only after it failed or the recipient's key changed.
  */
 export function* replicateRootCopy(
   root: RegistryRoot,
@@ -104,6 +107,7 @@ export function* replicateRootCopy(
   registry: string,
   recipient: string,
   deadline: number,
+  sends: OpenSends = new OpenSends(postman),
 ): Operation<RootCopyResult> {
   const sender = localGroupMember(root.hby, gid);
   const result: RootCopyResult = { kin: "failed", group: gid, registry, sender: sender.pre!, recipient };
@@ -111,17 +115,20 @@ export function* replicateRootCopy(
     if (clock.now() >= deadline) {
       throw new ValidationError("registry root copies did not complete within their budget");
     }
-    let wire: Uint8Array;
-    try {
-      wire = root.prepare(sender, recipient, gid, registry, { hinted: true });
-    } catch (error) {
-      result.kin = error instanceof RootUnverified ? "deferred" : "refused";
-      throw error;
+    const key = [gid, registry, recipient, root.contributor(gid, recipient)].join("|");
+    if (!sends.has(key)) {
+      let wire: Uint8Array;
+      try {
+        wire = root.prepare(sender, recipient, gid, registry, { hinted: true });
+      } catch (error) {
+        result.kin = error instanceof RootUnverified ? "deferred" : "refused";
+        throw error;
+      }
+      result.exchange = parseBytes(wire)[0].body.said!;
+      postman.send({ src: sender.pre!, dest: recipient, topic: CREDENTIAL_MAILBOX_TOPIC, msg: wire }, sends.begin(key));
     }
-    result.exchange = parseBytes(wire)[0].body.said!;
-    const remainingMs = Math.max(0, deadline - clock.now());
-    const [outcome] = yield* deliverRegistryRoots(postman, sender.pre!, [{ recipient, wire }], remainingMs);
-    if (outcome.kin === "failed") {
+    const outcome = yield* sends.outcome(key, Math.max(0, deadline - clock.now()));
+    if (outcome.kin !== "sent") {
       result.error = outcome.error ?? "delivery failed";
     } else {
       result.kin = "sent";

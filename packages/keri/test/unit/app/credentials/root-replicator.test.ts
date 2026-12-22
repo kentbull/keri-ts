@@ -127,6 +127,28 @@ Deno.test("root replicator: a group-issued registry's custodian sends its root",
   });
 });
 
+Deno.test("root replicator: a copy that is still queued is waited for and not sealed again", async () => {
+  await run(function*() {
+    const posted: Uint8Array[] = [];
+    const w = yield* posting(posted);
+    yield* seed(w);
+    yield* storeGrant(w.alice, [w.credential]);
+    reachable(w.alice, w.bob);
+    const replicating = replicator(w.alice), { postman } = w.alice.runtime;
+    // The Poster delivers nothing within these passes' own time.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      replicating.prompt(w.gid);
+      const { sends } = yield* replicating.processOnce({ timeoutMs: 1 });
+      assertEquals(recipients(sends), [[w.bob.hab.pre, "failed"]]);
+    }
+    assertEquals(postman.evts.length, 1);
+    yield* postman.process();
+    replicating.prompt(w.gid);
+    assertEquals(recipients((yield* replicating.processOnce()).sends), [[w.bob.hab.pre, "sent"]]);
+    assertEquals(posted.length, 1);
+  });
+});
+
 Deno.test("root replicator: a deferred or undelivered copy stays owed, backs off, and a later pass sends it", async () => {
   await run(function*() {
     const posted: Uint8Array[] = [];
