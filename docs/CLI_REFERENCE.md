@@ -136,7 +136,7 @@ The listener does not change mailbox query authorization or group signature thre
 | `tufa ipex list`                  | List stored IPEX EXNs.                                                                        |
 | `tufa ipex poll`                  | Poll configured credential mailboxes once.                                                    |
 | `tufa ipex join`                  | Review or explicitly approve IPEX; accepted v2 group Admit approval records wallet admission. |
-| `tufa verifier run`               | Deliver webhooks for grants and revocations; `--once` also lists the failed ones.             |
+| `tufa verifier run`               | Deliver webhooks for grants and revocations; `--once` also lists what ended as failed.        |
 | `tufa hook demo`                  | Launch a sample verifier webhook target.                                                      |
 | `tufa dws bind`                   | Bind a local AID to replacement designated-alias ACDC(s).                                     |
 | `tufa dws generate`               | Generate static `did:webs` artifacts (`did.json` + `keri.cesr`).                              |
@@ -246,6 +246,7 @@ in plaintext files.
 - Subcommands under `vc`, `ipex`, `multisig`, `mailbox`, `witness`, `dws`, `notifications`, `challenge`, `oobi`, etc. are shown in dotted form for clarity.
 - `tephra` commands are the CESR-native tooling surface (separate from the KERI protocol surface provided by `tufa`).
 - The standalone `cesr-ts` repository (`core/typescript/cesr-ts`) currently provides a minimal reference implementation and does not ship additional CLI commands in this workspace.
+- `tufa verifier run --webhook-window-ms` (default 86400000, 24 hours) is how long after its first refusal a webhook is tried, and `--evidence-window-ms` (default 3600000, 1 hour) how long the evidence of a Grant may stay incomplete. What ends then is stored; `--once` prints it as `failedWebhooks` and `failedEvidence`, and `counts` has the numbers (`dead`, `failedEvidence`).
 - For the most up-to-date flags and usage, run `tufa <command> --help` or `tephra <command> --help`.
 
 This reference is generated from the live command registration sources in `packages/tufa/src/cli/command-definitions/` and `packages/cesr/src/cli/`. Update it when new top-level commands or subcommands are added.

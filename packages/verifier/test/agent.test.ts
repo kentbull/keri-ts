@@ -23,6 +23,7 @@ import {
   type AcdcV2Verifier,
   createVerifierCueBaser,
   VerifierAgent,
+  type VerifierAgentOptions,
   type VerifierCueBaser,
 } from "../mod.ts";
 import { httpClient, manualClock } from "./fixtures.ts";
@@ -505,7 +506,7 @@ interface RunningVerifier {
 }
 
 /** Compose a {@link RunningVerifier} in the caller's scope, which closes everything it opened. */
-function runningVerifier(timeoutMs?: number): Operation<RunningVerifier> {
+function runningVerifier(options: Partial<VerifierAgentOptions> = {}): Operation<RunningVerifier> {
   return resource(function*(provide) {
     // A temporary store has one directory per name, so two runs at a time need names of their own.
     const suffix = crypto.randomUUID();
@@ -523,7 +524,7 @@ function runningVerifier(timeoutMs?: number): Operation<RunningVerifier> {
     const runtime = yield* createAgentRuntime(verifierHby, http, clock, { reger });
     const agent = new VerifierAgent(verifierHby, reger, cdb, runtime.protocol, http, clock, {}, {
       hook: "https://hook.test/",
-      timeoutMs,
+      ...options,
     });
     let passes = 0;
     try {
@@ -568,7 +569,7 @@ function* presented({ runtime, agent, fixture }: RunningVerifier): Operation<voi
 
 Deno.test("a running VerifierAgent tries a refused webhook until it is accepted, and wakes for nothing else", async () => {
   await run(function*() {
-    const verifier = yield* runningVerifier(10_000), { tries, answer, passes, elapse, cdb } = verifier;
+    const verifier = yield* runningVerifier({ timeoutMs: 10_000 }), { tries, answer, passes, elapse, cdb } = verifier;
     assertEquals([passes(), tries.length], [1, 0], "it looks at what is stored once, and then sleeps");
     yield* presented(verifier);
     assertEquals(tries, [["iss", 0]], "a packet brings it back");
@@ -585,7 +586,7 @@ Deno.test("a running VerifierAgent tries a refused webhook until it is accepted,
     yield* elapse(299);
     assertEquals(tries.length, 10, "the wait doubles up to five minutes");
     yield* elapse(1);
-    assertEquals(tries.at(-1), ["iss", 811], "the last try still counts");
+    assertEquals(tries.at(-1), ["iss", 811], "a delivery after a long outage still counts");
     assertEquals(cdb.deadLetters(), []);
     assertExists(cdb.ack.get([verifier.fixture.creder.said!]));
     assertEquals([cdb.recv.cntAll(), cdb.retries.cntAll()], [0, 0]);
@@ -648,39 +649,119 @@ Deno.test("a credential revoked before its presentation was delivered is reporte
   });
 });
 
-Deno.test("a VerifierAgent takes a Grant's evidence in again when what it lacked came after the escrows dropped it", async () => {
-  await run(function*() {
-    const verifier = yield* runningVerifier(), { runtime, agent, cdb, tries, answer, elapse, fixture } = verifier;
-    answer.status = 200;
-    const { grant, support, wire, artifacts } = fixture.grant;
-    // The issuer's KEL lets the Grant in; the registry its credential is issued in is not known yet.
-    const kel = [...fixture.issuerHby.db.clonePreIter(fixture.issuer.pre)];
-    for (const message of kel) yield* runtime.reactor.processBytes(message);
-    yield* runtime.reactor.processBytes(concatBytes(Counter.makeGVC(artifacts.acdc.genus), wire));
-    agent.work.push({ kind: "exn", said: grant.said! });
-    yield* settled();
-    assertEquals(cdb.retries.get(["evidence", grant.said!])?.failures, 1);
+/** Bring the fixture's Grant without the registry of its credential, and the packet the runtime sends for it. */
+function* presentedWithoutRegistry({ runtime, agent, cdb, fixture }: RunningVerifier): Operation<void> {
+  const { grant, wire, artifacts } = fixture.grant;
+  // The issuer's KEL lets the Grant in.
+  const kel = [...fixture.issuerHby.db.clonePreIter(fixture.issuer.pre)];
+  for (const message of kel) yield* runtime.reactor.processBytes(message);
+  yield* runtime.reactor.processBytes(concatBytes(Counter.makeGVC(artifacts.acdc.genus), wire));
+  agent.work.push({ kind: "exn", said: grant.said! });
+  yield* settled();
+  assertEquals(cdb.retries.get(["evidence", grant.said!])?.failures, 1);
+  agent.work.clear();
+}
 
-    // The agent and the escrows sleep through a day; then the escrows drop what is an hour old.
-    agent.work.clear();
-    yield* elapse(24 * 60 * 60);
-    yield* runtime.protocol.processEscrowsOnce();
-    for (const message of support) yield* runtime.reactor.processBytes(message);
-    yield* runtime.protocol.processEscrowsOnce();
-    yield* elapse(300);
-    yield* elapse(300);
-    assertEquals(tries.length, 1);
-    assertEquals(cdb.retries.cntAll(), 0);
+/** Bring the registry that {@link presentedWithoutRegistry} left out; no packet tells the agent. */
+function* registryArrived({ runtime, fixture }: RunningVerifier): Operation<void> {
+  for (const message of fixture.grant.support) yield* runtime.reactor.processBytes(message);
+}
+
+/** A time as the stored records write it. */
+const isoAt = (ms: number) => new Date(ms).toISOString().replace("Z", "000+00:00");
+
+Deno.test("evidence that arrives within the hour, up to its last moment, is taken in and its webhook delivered", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { cdb, tries, answer, elapse } = verifier;
+    answer.status = 200;
+    yield* presentedWithoutRegistry(verifier);
+    // The try at 3599 s would be followed after a longer wait; the end of the window is the earlier time.
+    yield* elapse(3_599);
+    yield* registryArrived(verifier);
+    yield* elapse(0.999);
+    assertEquals(tries, []);
+    yield* elapse(0.001);
+    assertEquals(tries, [["iss", 3_600]]);
+    assertEquals([cdb.retries.cntAll(), cdb.evidenceFailures().length], [0, 0]);
   });
 });
 
-/** The waits after which a refused webhook has had its last try, 811 seconds after the first. */
+Deno.test("a Grant whose evidence does not arrive within the hour ends as failed, and a new Grant starts anew", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { agent, cdb, clock, tries, passes, answer, elapse, fixture } = verifier;
+    const startedAt = clock.now(), first = fixture.grant.grant.said!, credential = fixture.creder.said!;
+    answer.status = 200;
+    yield* presentedWithoutRegistry(verifier);
+    yield* elapse(3_599);
+    assertEquals(cdb.evidenceFailures(), []);
+    yield* elapse(1);
+    const [failed] = cdb.evidenceFailures();
+    assertEquals(failed!.asDict(), {
+      grant: first,
+      credential,
+      reason: "missingRegistry",
+      failures: 3,
+      firstFailedAt: isoAt(startedAt),
+      endedAt: isoAt(startedAt + 3_600_000),
+    });
+    assertEquals([cdb.getCounts().failedEvidence, cdb.iss.cntAll(), cdb.retries.cntAll()], [1, 0, 0]);
+
+    // Neither time, late evidence, a packet nor a restart brings that Grant back.
+    const passesAtEnd = passes();
+    yield* elapse(24 * 60 * 60);
+    assertEquals(passes(), passesAtEnd, "nothing is left to wake for");
+    yield* registryArrived(verifier);
+    agent.work.push({ kind: "exn", said: first });
+    yield* settled();
+    const result = yield* restarted(verifier).nextPass();
+    assertEquals([result.grantsQueued, result.evidenceFailed, cdb.retries.cntAll(), tries.length], [0, 0, 0, 0]);
+
+    yield* presentedAgain(verifier, "second time");
+    assertEquals(tries.map(([action]) => action), ["iss"]);
+    assertEquals(cdb.evidenceFailures(), [failed], "the failure stays on record");
+  });
+});
+
+Deno.test("a configured evidence window outlasts the escrows, whose dropped evidence is taken in again", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier({ evidenceWindowMs: 48 * 60 * 60 * 1_000 });
+    const { runtime, cdb, tries, answer, elapse } = verifier;
+    answer.status = 200;
+    yield* presentedWithoutRegistry(verifier);
+    // The agent and the escrows sleep through a day; then the escrows drop what is an hour old.
+    yield* elapse(24 * 60 * 60);
+    yield* runtime.protocol.processEscrowsOnce();
+    yield* registryArrived(verifier);
+    yield* elapse(300);
+    assertEquals([tries.length, cdb.retries.cntAll(), cdb.evidenceFailures().length], [1, 0, 0]);
+  });
+});
+
+Deno.test("a credential whose only Grant ended as failed is not reported as revoked", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier({ evidenceWindowMs: 10_000 }), { agent, tries, elapse, fixture } = verifier;
+    yield* presentedWithoutRegistry(verifier);
+    yield* elapse(10);
+    assertEquals(verifier.cdb.evidenceFailures().length, 1);
+    yield* registryArrived(verifier);
+    yield* verifier.runtime.protocol.processEscrowsOnce();
+    assertExists(agent.reger.saved.get([fixture.creder.said!]), "the evidence was complete a moment too late");
+    yield* revoked(verifier);
+    assertEquals(tries, []);
+  });
+});
+
+/** A webhook window that ends with the try after the first five-minute wait, and the waits until then. */
+const SHORT_WINDOW = { webhookWindowMs: 811_000 };
 const WAITS_TO_LAST_TRY = [1, 2, 4, 8, 16, 32, 64, 128, 256, 300];
 
 /** Another agent over the same stores, as after a restart. */
 function restarted({ runtime, agent, cdb, clock }: RunningVerifier): VerifierAgent {
+  const { webhookWindowMs, evidenceWindowMs } = agent;
   return new VerifierAgent(runtime.hby, agent.reger, cdb, runtime.protocol, runtime.http, clock, {}, {
     hook: "https://hook.test/",
+    webhookWindowMs,
+    evidenceWindowMs,
   });
 }
 
@@ -715,22 +796,26 @@ function* presentedAgain({ runtime, agent, fixture }: RunningVerifier, message: 
   return again.grant.said!;
 }
 
-Deno.test("a webhook refused at the five-minute wait too is kept as failed and is never tried again", async () => {
+Deno.test("a webhook refused for 24 hours is kept as failed and is never tried again", async () => {
   await run(function*() {
     const verifier = yield* runningVerifier(), { cdb, clock, tries, passes, elapse, fixture } = verifier;
     const startedAt = clock.now(), credential = fixture.creder.said!;
     yield* presented(verifier);
+    // Tries at 0, 1, 3 ... 511 s, every five minutes until 86311 s, and at the end of the window.
+    const day = 24 * 60 * 60;
     for (const wait of WAITS_TO_LAST_TRY.slice(0, -1)) yield* elapse(wait);
-    assertEquals([tries.length, cdb.deadLetters().length], [10, 0], "one try is left");
-    yield* elapse(300);
-    assertEquals([tries.length, tries.at(-1)![1]], [11, 811]);
+    for (let second = 811; second < day; second += 300) yield* elapse(300);
+    assertEquals([tries.length, tries.at(-1)![1], cdb.deadLetters().length], [296, 86_311, 0]);
+    yield* elapse(88.999);
+    assertEquals([tries.length, cdb.deadLetters().length], [296, 0], "one try is left");
+    yield* elapse(0.001);
+    assertEquals([tries.length, tries.at(-1)![1]], [297, day]);
 
-    const isoAt = (ms: number) => new Date(ms).toISOString().replace("Z", "000+00:00");
     const [failed] = cdb.deadLetters();
     assertEquals([failed!.action, failed!.credential], ["iss", credential]);
     assertEquals(failed!.grants, [fixture.grant.grant.said!]);
-    assertEquals(failed!.failures, 11);
-    assertEquals([failed!.firstFailedAt, failed!.deadLetteredAt], [isoAt(startedAt), isoAt(startedAt + 811_000)]);
+    assertEquals(failed!.failures, 297);
+    assertEquals([failed!.firstFailedAt, failed!.deadLetteredAt], [isoAt(startedAt), isoAt(startedAt + day * 1_000)]);
     assertEquals(failed!.lastFailure, { status: 503, reason: "HTTP 503" });
     assertEquals([failed!.payload.action, failed!.payload.actor], ["iss", fixture.issuer.pre]);
     assertEquals(failed!.payload.data.credential, credential);
@@ -744,14 +829,14 @@ Deno.test("a webhook refused at the five-minute wait too is kept as failed and i
     verifier.agent.work.push({ kind: "exn", said: fixture.grant.grant.said! });
     yield* settled();
     const result = yield* restarted(verifier).nextPass();
-    assertEquals([result.grantsQueued, result.webhooksFailed, tries.length], [0, 0, 11]);
+    assertEquals([result.grantsQueued, result.webhooksFailed, tries.length], [0, 0, 297]);
     assertEquals(cdb.deadLetters(), [failed]);
   });
 });
 
 Deno.test("a new Grant for a credential whose webhook was given up is delivered, and the failure stays on record", async () => {
   await run(function*() {
-    const verifier = yield* runningVerifier(), { cdb, tries, answer, elapse, fixture } = verifier;
+    const verifier = yield* runningVerifier(SHORT_WINDOW), { cdb, tries, answer, elapse, fixture } = verifier;
     yield* presented(verifier);
     for (const wait of WAITS_TO_LAST_TRY) yield* elapse(wait);
     const first = cdb.deadLetters();
@@ -774,7 +859,7 @@ Deno.test("a new Grant for a credential whose webhook was given up is delivered,
 
 Deno.test("a revocation webhook that is given up is kept as failed beside a presentation that was given up", async () => {
   await run(function*() {
-    const verifier = yield* runningVerifier(), { cdb, tries, passes, elapse } = verifier;
+    const verifier = yield* runningVerifier(SHORT_WINDOW), { cdb, tries, passes, elapse } = verifier;
     yield* presented(verifier);
     for (const wait of WAITS_TO_LAST_TRY) yield* elapse(wait);
     yield* revoked(verifier);
@@ -791,7 +876,8 @@ Deno.test("a revocation webhook that is given up is kept as failed beside a pres
 
 Deno.test("a webhook given up for an ACDC v2 Grant ends the work on that Grant, and its observer is asked no more", async () => {
   await run(function*() {
-    const verifier = yield* runningVerifier(), { runtime, agent, cdb, clock, tries, elapse, fixture } = verifier;
+    const verifier = yield* runningVerifier(SHORT_WINDOW),
+      { runtime, agent, cdb, clock, tries, elapse, fixture } = verifier;
     const { creder, issuer, verifier: recipient } = fixture;
     const grant = ipexExnBody(issuer.pre, "/ipex/grant", [creder], {
       recipient: recipient.pre,
@@ -809,6 +895,7 @@ Deno.test("a webhook given up for an ACDC v2 Grant ends the work on that Grant, 
     const observing = new VerifierAgent(runtime.hby, agent.reger, cdb, runtime.protocol, runtime.http, clock, {}, {
       hook: "https://hook.test/",
       acdcV2: source,
+      ...SHORT_WINDOW,
     });
     runtime.hby.db.exns.pin([grant.said!], grant);
     yield* spawn(function*() {
@@ -827,6 +914,50 @@ Deno.test("a webhook given up for an ACDC v2 Grant ends the work on that Grant, 
     observing.work.push({ kind: "exn", said: grant.said! });
     yield* settled();
     assertEquals([looks, tries.length], [looksAtEnd, 11]);
+  });
+});
+
+Deno.test("an ACDC v2 Grant whose observer gives no current evidence for an hour ends as failed", async () => {
+  await run(function*() {
+    const verifier = yield* runningVerifier(), { runtime, agent, cdb, clock, tries, elapse, fixture } = verifier;
+    const { creder, issuer, verifier: recipient } = fixture, startedAt = clock.now();
+    const grant = ipexExnBody(issuer.pre, "/ipex/grant", [creder], { recipient: recipient.pre, message: "v2" });
+    let looks = 0;
+    const source = {
+      hab: recipient,
+      *verifyCurrent(): Operation<AcdcV2Verification> {
+        looks++;
+        return { kind: "missing", credential: creder, observations: [] };
+      },
+    } as unknown as AcdcV2Verifier;
+    const observing = new VerifierAgent(runtime.hby, agent.reger, cdb, runtime.protocol, runtime.http, clock, {}, {
+      hook: "https://hook.test/",
+      acdcV2: source,
+      // Longer than the window, whose end is a due time of its own.
+      observeIntervalMs: 2 * 60 * 60 * 1_000,
+    });
+    runtime.hby.db.exns.pin([grant.said!], grant);
+    yield* spawn(function*() {
+      while (true) yield* observing.nextPass();
+    });
+    yield* settled();
+    yield* elapse(3_599);
+    assertEquals([looks, cdb.evidenceFailures().length], [2, 0]);
+    yield* elapse(1);
+    const [failed] = cdb.evidenceFailures();
+    assertEquals(failed!.asDict(), {
+      grant: grant.said!,
+      credential: creder.said!,
+      reason: "missingObservation",
+      failures: 3,
+      firstFailedAt: isoAt(startedAt),
+      endedAt: isoAt(startedAt + 3_600_000),
+    });
+    assertEquals([cdb.iss.cntAll(), cdb.retries.cntAll()], [0, 0]);
+    yield* elapse(24 * 60 * 60);
+    observing.work.push({ kind: "exn", said: grant.said! });
+    yield* settled();
+    assertEquals([looks, tries.length], [3, 0]);
   });
 });
 

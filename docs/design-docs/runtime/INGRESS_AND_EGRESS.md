@@ -840,4 +840,5 @@ headers, retry and dead-letter times, expiry and the 30 second limit of each web
 timestamps in payloads. A ready attempt still sends before applying post-refusal
 expiry, and elapsed time equal to the configured window remains eligible. Persisted
 records keep wall time across reopen; expiration does not add a terminal tombstone
-or change the existing rescan policy.
+or change the existing rescan policy. The ends of the webhook and evidence windows are the exception: each stores a
+terminal failure ([rule](WAITING_WORK_POLICY.md#the-end-of-a-verifier-webhook)).

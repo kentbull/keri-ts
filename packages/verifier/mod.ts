@@ -14,6 +14,9 @@ export {
   type VerifierCueCounts,
   type VerifierDeadLetter,
   VerifierDeadLetterRecord,
+  type VerifierEvidenceFailure,
+  VerifierEvidenceFailureRecord,
+  type VerifierEvidenceReason,
 } from "./src/cue-store.ts";
 export {
   validatorsFromVerifierConfig,

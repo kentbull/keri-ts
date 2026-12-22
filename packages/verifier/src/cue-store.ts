@@ -8,7 +8,7 @@
 import { Dater, Prefixer, SerderACDC } from "cesr-ts";
 import { CesrSuber, Komer, openOwner, SerderSuber, type StoreFamily, StoreOwner } from "keri-ts/db";
 import { lmdbDefaultsFor, LMDBer, type LMDBerOptions } from "keri-ts/db/lmdb";
-import { RawRecord } from "keri-ts/runtime";
+import { RawRecord, type VerifierEscrowReason } from "keri-ts/runtime";
 import { type Operation } from "npm:effection@^3.6.0";
 import type { VerifierWebhookAction, VerifierWebhookBody, VerifierWebhookFailure } from "./webhook.ts";
 
@@ -23,15 +23,18 @@ export type VerifierStep = "evidence" | VerifierWebhookAction;
 /** Stored shape of a {@link VerifierRetryRecord}. */
 export interface VerifierRetry {
   failures: number;
+  /** Why the last try failed. */
+  reason: string;
   /** ISO-8601 time of the first failed try. */
   firstFailedAt: string;
-  /** ISO-8601 time of the next try. */
+  /** ISO-8601 time of the next try, which is never later than the end of the step's window. */
   dueAt: string;
 }
 
 /** The failed tries of one step, and when it is tried again. */
 export class VerifierRetryRecord extends RawRecord<VerifierRetry> implements VerifierRetry {
   declare failures: number;
+  declare reason: string;
   declare firstFailedAt: string;
   declare dueAt: string;
 }
@@ -65,6 +68,38 @@ export class VerifierDeadLetterRecord extends RawRecord<VerifierDeadLetter> impl
   declare lastFailure: VerifierWebhookFailure;
 }
 
+/**
+ * What the evidence of a Grant lacked: what its credential waited for in escrow, a current observation of an ACDC v2
+ * registry, or, for `notVerified`, a credential that was not accepted and waited for nothing by name.
+ */
+export type VerifierEvidenceReason = VerifierEscrowReason | "missingObservation" | "notVerified";
+
+/** One Grant whose evidence did not verify within its window. */
+export interface VerifierEvidenceFailure {
+  /** SAID of the Grant, which is not looked at any more. */
+  grant: string;
+  /** SAID of the credential it presented. */
+  credential: string;
+  reason: VerifierEvidenceReason;
+  failures: number;
+  /** ISO-8601 time of the first failed try. */
+  firstFailedAt: string;
+  /** ISO-8601 time of the last failed try. */
+  endedAt: string;
+}
+
+/** Stored {@link VerifierEvidenceFailure}: history for reports, which nothing retries, rewrites or removes. */
+export class VerifierEvidenceFailureRecord extends RawRecord<VerifierEvidenceFailure>
+  implements VerifierEvidenceFailure
+{
+  declare grant: string;
+  declare credential: string;
+  declare reason: VerifierEvidenceReason;
+  declare failures: number;
+  declare firstFailedAt: string;
+  declare endedAt: string;
+}
+
 /** Counts of queued verifier communication work. */
 export interface VerifierCueCounts {
   senders: number;
@@ -76,6 +111,8 @@ export interface VerifierCueCounts {
   rack: number;
   /** Webhooks that were given up. */
   dead: number;
+  /** Grants whose evidence did not verify within its window. */
+  failedEvidence: number;
 }
 
 /** Durable local workflow records for pending, ready, delivered and failed webhook work. */
@@ -103,6 +140,12 @@ export class VerifierCueBaser extends StoreOwner {
    */
   dead!: Komer<VerifierDeadLetterRecord>;
 
+  /**
+   * Grants whose evidence did not verify within its window, by Grant SAID. They are apart from {@link dead} because
+   * what failed is a Grant and not the delivery of a webhook.
+   */
+  failedEvidence!: Komer<VerifierEvidenceFailureRecord>;
+
   /** Bind this application's typed tables; `StoreOwner.reopen` runs this in one transaction. */
   protected bindTables(): void {
     this.snd = new CesrSuber<Prefixer>(this.store, { subkey: "snd.", ctor: Prefixer });
@@ -120,9 +163,13 @@ export class VerifierCueBaser extends StoreOwner {
       subkey: "dead.",
       recordClass: VerifierDeadLetterRecord,
     });
+    this.failedEvidence = new Komer<VerifierEvidenceFailureRecord>(this.store, {
+      subkey: "fevd.",
+      recordClass: VerifierEvidenceFailureRecord,
+    });
   }
 
-  /** Clear workflow records, including the local delivered markers. Failed webhooks stay, for reports. */
+  /** Clear workflow records, including the local delivered markers. What ended as failed stays, for reports. */
   clearEscrows(): void {
     this.iss.trim();
     this.rev.trim();
@@ -143,6 +190,16 @@ export class VerifierCueBaser extends StoreOwner {
     return records.sort((one, other) => Date.parse(one.deadLetteredAt) - Date.parse(other.deadLetteredAt));
   }
 
+  /**
+   * The Grants whose evidence did not verify within its window, for reports.
+   *
+   * @returns Every one since the store was made, the oldest first.
+   */
+  evidenceFailures(): VerifierEvidenceFailureRecord[] {
+    const records = [...this.failedEvidence.getTopItemIter()].map(([, record]) => record);
+    return records.sort((one, other) => Date.parse(one.endedAt) - Date.parse(other.endedAt));
+  }
+
   /** Snapshot application row counts for command output, never protocol acceptance. */
   getCounts(): VerifierCueCounts {
     return {
@@ -154,6 +211,7 @@ export class VerifierCueBaser extends StoreOwner {
       ack: this.ack.cntAll(),
       rack: this.rack.cntAll(),
       dead: this.dead.cntAll(),
+      failedEvidence: this.failedEvidence.cntAll(),
     };
   }
 }
