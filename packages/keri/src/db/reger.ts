@@ -34,6 +34,7 @@ import {
   resolveAttachmentGvrsn,
 } from "../core/attachment-countering.ts";
 import { DatabaseNotOpenError, DatabaseOperationError, ValidationError } from "../core/errors.ts";
+import { FactPort } from "../core/packets.ts";
 import { RegistryRecord, RegStateRecord, type VerferCigarCouple } from "../core/records.ts";
 import { dgKey, splitOnKey } from "./core/keys.ts";
 import type { LMDBerOptions } from "./core/lmdber.ts";
@@ -99,6 +100,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class Reger extends StoreOwner {
   /** Placement of this store kind. */
   static readonly Family: StoreFamily = { tail: "reg", maxTables: 96 };
+
+  /** Where this store's committed facts are sent; see `core/packets.ts`. */
+  readonly facts = new FactPort();
 
   public readonly registries = new Set<string>();
   public readonly tevers = new Map<string, unknown>();

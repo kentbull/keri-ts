@@ -1785,10 +1785,11 @@ export class Habery {
       const date = conf.dt;
       for (const url of [...iurls, ...durls]) {
         this.db.oobis.pin(url, { date, state: "queued" });
+        this.db.facts.send({ kind: "oobi", url, table: "oobis" });
       }
       for (const url of wurls) {
         this.db.woobi.pin(url, { date, state: "queued" });
-        this.db.facts.append({ kind: "wellKnown", url });
+        this.db.facts.send({ kind: "oobi", url, table: "woobi" });
       }
     }
   }
@@ -1828,7 +1829,7 @@ export class Habery {
     );
     hab.makeSigned(args);
     this.habs.set(hab.pre, hab);
-    this.db.facts.append({ kind: "habitat", pre: hab.pre! });
+    this.db.facts.send({ kind: "habitat", pre: hab.pre! });
     return hab;
   }
 
@@ -1849,7 +1850,7 @@ export class Habery {
     hab.make(args);
     if (!hab.pre) throw new Error("Hab creation failed");
     this.habs.set(hab.pre, hab);
-    this.db.facts.append({ kind: "habitat", pre: hab.pre });
+    this.db.facts.send({ kind: "habitat", pre: hab.pre });
     hab.reconfigure();
     return hab;
   }
@@ -1944,7 +1945,6 @@ export class Habery {
     }
 
     this.habs.set(pre, hab);
-    this.db.facts.append({ kind: "habitat", pre });
     // Membership is local intent, needed to accept before collecting witness receipts.
     this.db.groups.add(pre);
     const decision = this.kevery.processEvent({
@@ -1968,6 +1968,8 @@ export class Habery {
       this.markAcceptedGroupHab(pre);
       this.habs.set(pre, hab);
     }
+    // Only here: the earlier `set` is provisional and a rejected event rolls it back.
+    this.db.facts.send({ kind: "habitat", pre });
 
     return {
       hab,
@@ -2072,7 +2074,7 @@ export class Habery {
       this.markAcceptedGroupHab(pre);
     }
     this.habs.set(pre, hab);
-    this.db.facts.append({ kind: "habitat", pre });
+    this.db.facts.send({ kind: "habitat", pre });
     if (replacing && !this.readonly) {
       // The stored lists must follow accepted state, whatever lists the caller passed.
       this.alignGroupMembers(pre);
@@ -2126,6 +2128,7 @@ export class Habery {
     this.ks.pinSmids(pre, this.groupMemberTuples(smids));
     this.ks.pinRmids(pre, this.groupMemberTuples(rmids));
     this.markAcceptedGroupHab(pre);
+    this.db.facts.send({ kind: "habitat", pre });
   }
 
   /**
@@ -2451,7 +2454,7 @@ export class Habery {
     );
     hab.reconfigure();
     this.habs.set(pre, hab);
-    this.db.facts.append({ kind: "habitat", pre });
+    this.db.facts.send({ kind: "habitat", pre });
     return hab;
   }
 
@@ -2498,7 +2501,7 @@ export class Habery {
 
     this.db.prefixes.delete(pre);
     this.habs.delete(pre);
-    this.db.facts.append({ kind: "habitat", pre });
+    this.db.facts.send({ kind: "habitat", pre });
     const deferred = this.deferredReconfigure.indexOf(pre);
     if (deferred >= 0) this.deferredReconfigure.splice(deferred, 1);
     return { pre, name, domain: record.domain, keys: deleted, released };

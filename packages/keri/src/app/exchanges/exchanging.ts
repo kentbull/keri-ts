@@ -28,6 +28,7 @@ import { resolveAttachmentGvrsn } from "../../core/attachment-countering.ts";
 import type { AgentCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import { PathedMaterialGroup, TransIdxSigGroup, type TransLastIdxSigGroup } from "../../core/dispatch.ts";
+import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import {
   type ExchangeFactors,
@@ -309,7 +310,7 @@ interface EscrowEjection {
 type EscrowStatus =
   | { kind: "accepted" }
   | { kind: "absent" }
-  | { kind: "pending"; family: "epse" | "emse" }
+  | { kind: "pending"; family: "epse" | "emse"; expiresAt: number }
   | { kind: "expired" | "missingTimestamp"; family: "epse" | "emse" };
 
 /** One completed input attempt; an obsolete escrow retry returns no attempt. */
@@ -384,6 +385,8 @@ export class Exchanger {
    * restart, by design: no store keeps ejected exchanges.
    */
   private readonly ejected = new Map<string, string>();
+  /** The queries already queued for each waiting exchange, by SAID, so a retry asks only what is new. */
+  private readonly asked = new Map<string, Set<string>>();
   /** Bind route handlers, cues and the escrow clock to one habitat database. */
   constructor(hby: Habery, { handlers = [], cues, now = Date.now }: {
     handlers?: readonly ExchangeRouteHandler[];
@@ -503,7 +506,10 @@ export class Exchanger {
     // Decide by reads first: an attempt that changes nothing stored (a retry still waiting on the same dependency, a
     // rejection that keeps its escrow) answers without a writer. A decision that does write is reused inside the
     // writer when no commit, from any process, came between, and made again when one did.
-    const verdict = this.decide(context, this.cues);
+    const found = new Deck<AgentCue>(), before = this.cues.length;
+    const verdict = this.decide(context, retry ? found : this.cues);
+    if (retry) this.askNew(said, found.toArray());
+    else this.rememberAsked(said, this.cues.toArray().slice(before));
     // Sender-state queries publish while authenticating, ahead of the route's hooks; a second decision in the
     // writer repeats them into a deck nobody reads.
     const result = verdict.kind === "answer" || verdict.kind === "obsolete"
@@ -512,11 +518,46 @@ export class Exchanger {
         this.persist(this.hby.db.writeVersion === written ? verdict : this.decide(context, new Deck<AgentCue>()))
       );
     // Durable completion joins the actual LMDB flush; a transaction that wrote nothing has nothing to wait for.
-    if (this.hby.db.writeVersion !== written) yield* this.hby.db.flushed();
+    const changed = this.hby.db.writeVersion !== written;
+    if (changed) yield* this.hby.db.flushed();
     if (!result) return undefined;
     for (const cue of result.cues) this.cues.push(cue);
     if (result.handling && handler) yield* call(() => handler.handle(result.handling!));
+    this.sendAdmissionFact(said, result.decision, changed, retry);
     return { decision: result.decision, ejection: result.ejection };
+  }
+
+  /** Queue the queries a retry found that this exchange has not asked yet. */
+  private askNew(said: string, queries: readonly AgentCue[]): void {
+    const asked = this.asked.get(said);
+    for (const query of queries) {
+      if (!asked?.has(JSON.stringify(query))) this.cues.push(query);
+    }
+    this.rememberAsked(said, queries);
+  }
+
+  private rememberAsked(said: string, queries: readonly AgentCue[]): void {
+    if (queries.length === 0) return;
+    const asked = this.asked.get(said) ?? new Set<string>();
+    for (const query of queries) asked.add(JSON.stringify(query));
+    this.asked.set(said, asked);
+  }
+
+  /**
+   * Tell the workers what an attempt left behind.
+   *
+   * - an acceptance that wrote can satisfy a stored row, on arrival or on retry
+   * - an arrival that waits needs a pass over its own escrow, even when its row already existed
+   * - a retry that still waits says nothing, or it would feed itself
+   */
+  private sendAdmissionFact(said: string, decision: ExchangeDecision, changed: boolean, retry: boolean): void {
+    if (decision.kind === "accept") {
+      if (changed) this.hby.db.facts.send({ kind: "exn", said });
+      return;
+    }
+    if (decision.kind !== "escrow" || retry) return;
+    const family = this.hby.db.epse.get([said]) ? "epse" : "emse";
+    this.hby.db.facts.send({ kind: "escrowed", family, id: said });
   }
 
   /**
@@ -830,16 +871,17 @@ export class Exchanger {
   }
 
   /** Retry escrows using ordinary LMDB evidence and retained mailbox provenance. */
-  processEscrows(): Operation<void> {
+  processEscrows(): Operation<number | null> {
     return call(() => this.retryEscrows());
   }
   /** Retry each bounded escrow inside one structured child scope, then each opted-in route handler's own escrow. */
-  private *retryEscrows(): Operation<void> {
+  private *retryEscrows(): Operation<number | null> {
     if (this.hby.db.inWriteTransaction) throw new Error("Exchanger must own escrow transactions");
-    yield* this.retryEscrowType(false);
-    if (this.hby.db.emse) yield* this.retryEscrowType(true);
+    let next = yield* this.retryEscrowType(false);
+    if (this.hby.db.emse) next = earliest(next, yield* this.retryEscrowType(true));
     const versioned = [...this.versionedRoutes.values()].flatMap(versions => [...versions.values()]);
     for (const handler of new Set([...this.routes.values(), ...versioned])) handler.processEscrows?.();
+    return next;
   }
   /**
    * Close each cursor before replay; newly discovered dependencies wait for the next finite pass.
@@ -847,7 +889,7 @@ export class Exchanger {
    *
    * @param schema Select missing-schema escrow instead of partial-signature/proof escrow.
    */
-  private *retryEscrowType(schema: boolean): Operation<void> {
+  private *retryEscrowType(schema: boolean): Operation<number | null> {
     const table = schema ? this.hby.db.emse! : this.hby.db.epse;
     let end: Uint8Array | undefined;
     // Capture a finite key horizon without retaining bodies or holding a cursor across mutations.
@@ -855,8 +897,9 @@ export class Exchanger {
       end = b(`${textDecoder.decode(key)}\0`);
     }
     if (!end) {
-      return;
+      return null;
     }
+    let next: number | null = null;
     let start: Uint8Array | undefined;
     for (;;) {
       let physical: string | undefined;
@@ -898,9 +941,21 @@ export class Exchanger {
           ...attempt.ejection,
         });
       }
+      // Its schema arrived and it now waits for proof: that is a new wait, and pending Grants send no other packet.
+      if (schema && this.hby.db.epse.get([said])) {
+        this.hby.db.facts.send({ kind: "escrowed", family: "epse", id: said });
+      }
+      next = earliest(next, this.pendingExpiry(said));
       // Deliveries and I/O take a slot between escrowed messages; none is skipped.
       yield* runtimeTurn();
     }
+    return next;
+  }
+
+  /** When a still pending exchange expires, or null when it no longer waits. */
+  private pendingExpiry(said: string): number | null {
+    const status = this.escrowStatus(said);
+    return status.kind === "pending" ? status.expiresAt : null;
   }
   /**
    * Reconstruct accepted signed wire from ordinary Baser evidence, preserving
@@ -1781,11 +1836,13 @@ export class Exchanger {
       return { kind: "missingTimestamp", family };
     }
     const now = this.nowMicros();
-    if (
-      now > date || partialExpiry !== null && partialExpiry !== undefined && now > partialExpiry
-      || absolute !== null && absolute !== undefined && now > absolute
-    ) return { kind: "expired", family };
-    return { kind: "pending", family };
+    let first: bigint = date;
+    for (const other of [partialExpiry, absolute]) {
+      if (other !== null && other !== undefined && other < first) first = other;
+    }
+    if (now > first) return { kind: "expired", family };
+    // The deadline itself is still eligible, so the due time is the first whole millisecond after it.
+    return { kind: "pending", family, expiresAt: Number(first / 1000n) + 1 };
   }
 
   /** Describe only the terminal decision that the owning writer actually commits. */
@@ -1824,6 +1881,7 @@ export class Exchanger {
   /** Clear only dependency markers, keeping all accepted evidence and metadata intact. */
   private clearPending(serder: SerderKERI): void {
     const said = serder.said!;
+    this.asked.delete(said);
     this.hby.db.epse.rem([said]);
     this.hby.db.epsd.rem([said]);
     this.hby.db.emse?.trim([said]);

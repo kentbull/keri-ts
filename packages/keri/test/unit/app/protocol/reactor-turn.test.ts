@@ -213,6 +213,7 @@ Deno.test("mailbox authorization is captured before unrelated escrow work", asyn
       ready.open();
       yield* call(() => release.wait);
       yield* processEscrows.call(this);
+      return null;
     };
     try {
       const pending = yield* spawn(() => protocol.dispatch(frame, { escrows: true }));
@@ -456,6 +457,7 @@ Deno.test("two request reservations survive an interleaved background cue drain"
         yield* call(() => release.wait);
         reactor.kvy.cues.push(ordinary);
         reactor.kvy.cues.push(replayA);
+        return null;
       };
       const producing = yield* spawn(() => reactor.protocol.processEscrowsOnce());
       yield* call(() => ready.wait);
@@ -782,6 +784,7 @@ Deno.test("input cancellation during dispatch joins source and handler cleanup w
             });
             started.open();
             yield* suspend();
+            return null;
           };
           const task = yield* spawn(function*() {
             yield* reactor.process(

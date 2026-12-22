@@ -19,6 +19,11 @@ function cueHab(runtime: AgentRuntime, serviceHab?: Hab): Hab | null {
   return first.done || !habitats.next().done ? null : first.value;
 }
 
+/** Whether producing what a witness cue asks for signs something with the witness habitat. */
+function needsSignature(cue: AgentCue): boolean {
+  return cue.kin === "receipt" || cue.kin === "witness" || cue.kin === "reply";
+}
+
 /**
  * Route one initial witness cue batch, leaving saved key-state facts for the
  * application cue worker and its optional command-owned noticer destination.
@@ -52,6 +57,13 @@ export function* drainWitnessCues(
     if (cue.kin === "endRoleSaved") {
       cues.pull();
       promptForEndRole(runtime, cue);
+      continue;
+    }
+    if (needsSignature(cue) && !hab.canSign()) {
+      // It stays on the Deck for the cue router to park; `count` keeps this drain from meeting it again.
+      runtime.parkedCues.remember(cue, hab);
+      cues.pull();
+      cues.append(cue);
       continue;
     }
     if (deliver) {
@@ -130,7 +142,10 @@ export function* processWitnessIngressSource(
         signal.throwIfAborted();
         if (result.done) break;
         const frame = result.value;
-        yield* runtime.protocol.dispatch(frame, { local, escrows: true });
+        yield* runtime.protocol.dispatch(frame, { local });
+        // Before anything can suspend: the cue worker reads the same Deck and would take this input's cues.
+        yield* drainWitnessCues(runtime, serviceHab, runtime.cues, { deliver });
+        yield* runtime.protocol.processEscrowsOnce();
         yield* drainWitnessCues(runtime, serviceHab, runtime.cues, { deliver });
       }
     } finally {

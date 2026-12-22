@@ -1,12 +1,12 @@
 /**
- * An idle runtime wakes on its tock and reads no store: every loop that scans rows scans only on tock 0, after a
- * write, or on its slow idle cadence; the delivery loops look only at their in-memory queues.
+ * An idle runtime reads no store: every worker that scans rows runs once at start and then only on a packet or a due
+ * time; the delivery loops look only at their in-memory queues.
  */
 import { call, run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { createAgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
-import { PROTOCOL_IDLE_TOCKS, PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
+import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Let every pending macrotask run, so a loop that is not waiting on the clock shows itself. */
@@ -41,7 +41,7 @@ function countReads(store: object): { reads: () => number } {
   return { reads: () => reads };
 }
 
-Deno.test("an idle runtime reads no store between its first tock and its idle sweep, and a write is seen on the next tock", async () => {
+Deno.test("an idle runtime reads no store after its first pass, and a queued OOBI is read without waiting for a tock", async () => {
   await run(function*() {
     // A fixed boundary start keeps the tock grid aligned with the manual clock.
     const clock = new ManualRuntimeClock(0);
@@ -52,19 +52,17 @@ Deno.test("an idle runtime reads no store between its first tock and its idle sw
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
       yield* quiesce(counter.reads);
       const first = counter.reads();
-      assert(first > 0, "tock 0 scans each store-driven loop once");
-      for (let tock = 1; tock < PROTOCOL_IDLE_TOCKS - 1; tock++) {
+      assert(first > 0, "each store worker looks once at start");
+      for (let tock = 1; tock < 31; tock++) {
         clock.advance(PROTOCOL_TOCK_MS);
         yield* settle();
       }
       yield* quiesce(counter.reads);
       assertEquals(counter.reads(), first, "idle tocks read no store");
-      // A row written between tocks is scanned on the next tock, with no wake.
-      hby.db.oobis.pin(["http://idle.test/oobi/Eunknown"], { date: new Date(0).toISOString() } as never);
-      const written = counter.reads();
-      clock.advance(PROTOCOL_TOCK_MS);
+      const before = counter.reads();
+      runtime.oobiery.resolve("http://idle.test/oobi/Eunknown");
       yield* settle();
-      assert(counter.reads() > written, "the write is seen on the next tock");
+      assert(counter.reads() > before, "the queued row is read with no clock advance");
     } finally {
       yield* hby.close(true);
     }

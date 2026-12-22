@@ -15,8 +15,11 @@
 import { Diger, type SerderKERI } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
 import type { QueryRequest } from "../../core/cues.ts";
+import { Deck } from "../../core/deck.ts";
+import { nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { DELEGATE_MAILBOX_TOPIC, REPLAY_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
+import type { WorkPacket } from "../../core/packets.ts";
 import { Schemes } from "../../core/schemes.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import { type Poster } from "../delivery/forwarding.ts";
@@ -25,8 +28,10 @@ import type { ExchangeAttachment, Exchanger, ExchangeRouteHandler } from "../exc
 import { isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { waitOnClock } from "../runtime/workflow-contract.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { deliverWitnessMessage, type WitnessDelivery } from "../witness/receipt-client.ts";
 import { eventPayloadMessage, eventReplayMessage, type Hab, type Habery } from "./habbing.ts";
@@ -195,7 +200,11 @@ export function pinAuthorizingSeal(
       "Cannot pin delegated authorizing seal without complete event material.",
     );
   }
-  hby.db.aess.pin(dgKey(pre, said), [sner, new Diger({ qb64: dig })]);
+  const key = dgKey(pre, said);
+  const stored = hby.db.aess.get(key);
+  hby.db.aess.pin(key, [sner, new Diger({ qb64: dig })]);
+  // The KEL publisher holds a delegated event until its seal is stored.
+  if (stored?.[1].qb64 !== dig) hby.db.facts.send({ kind: "anchored", pre, said });
 }
 
 function completionDiger(serder: SerderKERI): Diger {
@@ -440,6 +449,9 @@ export function retryDelegatorWitnessQuery(
   return `Delegator anchor has not been learned locally yet; queried delegator witness ${witness}.`;
 }
 
+/** Packets after which a failed send is worth trying before its retry time. */
+const SEND_WAKING_PACKETS: ReadonlySet<WorkPacket["kind"]> = new Set(["signerHeld", "location", "endRole"] as const);
+
 /**
  * Delegation workflow coordinator for delegated inception and rotation events.
  *
@@ -476,6 +488,9 @@ export function retryDelegatorWitnessQuery(
  *   learned locally and pinned into `aess.`
  */
 export class Anchorer {
+  /** This worker's input. */
+  readonly work = new Deck<WorkPacket>();
+
   /** Borrowed identities and durable delegation escrow stores. */
   readonly hby: Habery;
   /** Queued delivery owner; phase transitions wait for the matching successful outcome. */
@@ -565,6 +580,7 @@ export class Anchorer {
     } else {
       this.communicationHabPins.delete(id);
     }
+    this.work.append({ kind: "begun" });
   }
 
   /** Begin workflow processing from the currently accepted event for an AID. */
@@ -641,6 +657,44 @@ export class Anchorer {
       }
     }
     return false;
+  }
+
+  /**
+   * Advance delegation workflows whenever something they wait on is committed, until halted. Its only timers are a
+   * failed send and an anchor query coming due.
+   *
+   * @param tockMs At most one pass per this many milliseconds.
+   */
+  *delegateDo(tockMs: number): Operation<never> {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(this.clock, [this.work], dueAt);
+      this.takePackets();
+      const startedAt = this.clock.now();
+      yield* this.processAllOnce();
+      dueAt = nextAfter(startedAt, this.dueTimes());
+      yield* waitOnClock(this.clock, tockMs);
+    }
+  }
+
+  /** Empty the input. A signer or a way to reach the delegator lets a failed send be tried at once. */
+  private takePackets(): void {
+    for (let packet = this.work.pull(); packet !== undefined; packet = this.work.pull()) {
+      if (SEND_WAKING_PACKETS.has(packet.kind)) this.sendRetries.clear();
+    }
+  }
+
+  /** When failed sends and anchor queries come due. */
+  private dueTimes(): number[] {
+    const times = [...this.sendRetries.values()].map((retry) => retry.next);
+    for (const queried of this.anchorQueriedAt.values()) times.push(queried + DELEGATION_ANCHOR_QUERY_RETRY_MS);
+    return times;
+  }
+
+  /** Finish one workflow durably and tell group counseling, which waits on it. */
+  private sendDelegated(pre: string, serder: SerderKERI): void {
+    this.hby.db.cdel.appendOn(pre, completionDiger(serder));
+    this.hby.db.facts.send({ kind: "delegated", pre, said: workflowSaid(serder) });
   }
 
   /** Whether a send that failed for this workflow must still wait. */
@@ -882,7 +936,7 @@ export class Anchorer {
 
     if ((hab.kever?.wits.length ?? 0) === 0) {
       this.hby.db.dune.rem(keys);
-      this.hby.db.cdel.appendOn(pre, completionDiger(serder));
+      this.sendDelegated(pre, serder);
       this.clearWorkflowPins(serder);
       return {
         kind: "complete",
@@ -933,7 +987,7 @@ export class Anchorer {
     const [keys, serder, pre, said] = context;
 
     this.hby.db.dpub.rem(keys);
-    this.hby.db.cdel.appendOn(pre, completionDiger(serder));
+    this.sendDelegated(pre, serder);
     this.clearWorkflowPins(serder);
     return {
       kind: "complete",

@@ -38,20 +38,25 @@
 import { Diger, Ilks, NumberPrimitive, NumDex, ParserError, type SerderKERI, Verfer } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
 import type { RotatedCue } from "../../core/cues.ts";
-import type { Deck } from "../../core/deck.ts";
+import { Deck } from "../../core/deck.ts";
+import { nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Kever } from "../../core/kel/kever.ts";
+import type { WorkPacket } from "../../core/packets.ts";
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import {
   type Anchorer,
   type AnchorQueryDeps,
+  DELEGATION_ANCHOR_QUERY_RETRY_MS,
   pinAuthorizingSeal,
   retryDelegatorWitnessQuery,
 } from "../identity/delegating.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { waitOnClock } from "../runtime/workflow-contract.ts";
 import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
 import type { WitnessAuthMap } from "../witness/receipting.ts";
 import { groupSigningMembers, groupWitnesser, isLocalGroupHab, localGroupMember } from "./group-members.ts";
@@ -189,6 +194,9 @@ function receiptProgress(db: Baser, serder: SerderKERI): { have: number; need: n
 
 /** Counsels group events through signature and witness stages. */
 export class Counselor {
+  /** This worker's input. */
+  readonly work = new Deck<WorkPacket>();
+
   private readonly runs = new Map<string, Run>();
   /** Completed events this member, as the elected one, still owes to other members; memory only. */
   private readonly forwards = new Map<string, Forward>();
@@ -240,8 +248,10 @@ export class Counselor {
     const db = this.hby.db;
     if (this.settled(event)) return false; // nothing to counsel, so nothing to retain
     this.retain(event, inputs);
-    if (this.stageOf(event)) return false;
-    return db.gpse.add([pre], [NumberPrimitive.fromNum(BigInt(sn)), new Diger({ qb64: said })]);
+    const added = !this.stageOf(event)
+      && db.gpse.add([pre], [NumberPrimitive.fromNum(BigInt(sn)), new Diger({ qb64: said })]);
+    this.work.append({ kind: "counseled" });
+    return added;
   }
 
   /**
@@ -250,7 +260,45 @@ export class Counselor {
    * Ignored for an event that is already complete or superseded.
    */
   supply(event: GroupEventRef, inputs: CounselInputs): void {
-    if (!this.settled(event)) this.retain(event, inputs);
+    if (this.settled(event)) return;
+    this.retain(event, inputs);
+    this.work.append({ kind: "counseled" });
+  }
+
+  /**
+   * Advance counseled events whenever something they wait on is committed, until halted. Its only timers are a
+   * receipt attempt, a forward, an anchor query or a publishing fallback coming due.
+   *
+   * @param clock The runtime clock the retry times are kept in, with its timers.
+   * @param tockMs At most one pass per this many milliseconds.
+   */
+  *counselDo(clock: RuntimeClock, tockMs: number): Operation<never> {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(clock, [this.work], dueAt);
+      this.work.clear();
+      const startedAt = clock.now();
+      yield* this.processOnce();
+      dueAt = nextAfter(startedAt, this.dueTimes());
+      yield* waitOnClock(clock, tockMs);
+    }
+  }
+
+  /** When waiting events come due for an attempt that no packet announces. */
+  private dueTimes(): number[] {
+    const db = this.hby.db;
+    const times: number[] = [];
+    for (const owed of this.forwards.values()) times.push(owed.nextAt);
+    if (db.gdee.cnt() === 0 && db.gpwe.cnt() === 0) return times;
+    for (const run of this.runs.values()) {
+      times.push(run.nextAt);
+      if (run.since !== null) times.push(run.since + run.fallbackAfterMs);
+    }
+    if (db.gdee.cnt() === 0) return times;
+    for (const queried of this.anchorQuery?.queriedAt.values() ?? []) {
+      times.push(queried + DELEGATION_ANCHOR_QUERY_RETRY_MS);
+    }
+    return times;
   }
 
   /** Pure read of one event's state. */
@@ -384,7 +432,7 @@ export class Counselor {
         continue;
       }
       owed.members = failed.map((outcome) => outcome.recipient);
-      owed.nextAt = now + Math.min(this.receiptRetry.baseMs * 2 ** owed.attempts, this.receiptRetry.maxMs);
+      owed.nextAt = this.clock.now() + Math.min(this.receiptRetry.baseMs * 2 ** owed.attempts, this.receiptRetry.maxMs);
     }
   }
 
@@ -566,7 +614,8 @@ export class Counselor {
         run.delay = this.receiptRetry.baseMs;
       }
     }
-    run.nextAt = now + run.delay;
+    // Timed from the end of the attempt: a slow one must not leave the next already due.
+    run.nextAt = this.clock.now() + run.delay;
     if (!this.hby.db.fullyWitnessed(serder)) this.changes?.push({ kind: "group", id: `${event.pre}:${event.sn}` });
   }
 

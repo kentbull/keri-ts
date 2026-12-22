@@ -163,7 +163,7 @@ export function* acdcV2AuthorCommand(
               if (schemaFile) {
                 const schemer = new Schemer({ raw: Deno.readFileSync(schemaFile) });
                 if (schema && schema !== schemer.said) throw new ValidationError("Schema file differs from --schema.");
-                hby.db.schema.pin(schemer.said, schemer);
+                hby.db.pinSchema(schemer);
                 schema = schemer.said;
               }
               const bodyOptions = {

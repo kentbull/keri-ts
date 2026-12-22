@@ -5,7 +5,7 @@ import type { OobiRecord } from "../../core/records.ts";
 import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { persistResolvedContact } from "../identity/organizing.ts";
-import { type DoerPacing, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
 import { type HttpClient, isRequestableHttpUrl } from "../transport/http-client.ts";
@@ -83,16 +83,15 @@ export class Authenticator {
   }
 
   /**
-   * Continuous authentication worker: a pass at start, when a well-known job is queued, when key state is accepted,
-   * and again while passes move jobs. With nothing to do it arms no timer.
+   * Continuous authentication worker: a pass on a packet (`started` from composition, a queued well-known job,
+   * accepted key state) and again while passes move jobs. With nothing to do it arms no timer.
    */
-  *authDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
-    this.work.append({ kind: "started" });
+  *authDo(clock: RuntimeClock = systemClock, tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
     while (true) {
       yield* this.work.nonEmpty();
       this.work.clear();
       const progressed = yield* this.processOnce();
-      yield* waitOnClock(clock, pacing.tockMs);
+      yield* waitOnClock(clock, tockMs);
       if (progressed) this.work.append({ kind: "progressed" });
     }
   }
@@ -116,6 +115,7 @@ export class Authenticator {
           state: "invalid-well-known",
           cid,
         });
+        this.sendFinished(url);
         return true;
       }
 
@@ -134,6 +134,11 @@ export class Authenticator {
     }
 
     return false;
+  }
+
+  /** Say that one well-known authentication ended: a multi-OOBI job may be waiting for it. */
+  private sendFinished(url: string): void {
+    this.hby.db.facts.send({ kind: "oobi", url, table: "rmfa" });
   }
 
   /** Return the next pending `mfa.` auth record, if any. */
@@ -175,6 +180,7 @@ export class Authenticator {
       state,
       cid,
     });
+    this.sendFinished(url);
 
     if (ok && cid) {
       this.hby.db.wkas.add(cid, { url, dt: date });

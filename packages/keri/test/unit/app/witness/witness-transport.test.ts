@@ -763,6 +763,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
             });
             yield* suspend();
           }
+          return null;
         };
         const task = run(function*() {
           yield* new TCPMessenger(url, options.clock, runtime.protocol).sendSource(source, {

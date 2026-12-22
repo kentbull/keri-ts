@@ -224,7 +224,7 @@ Deno.test("pendingApplies omits an Apply whose KRAM record was pruned", async ()
     assertEquals(listing().map((item) => [item.apply, item.state, item.deadline]), [[apply, "pending", deadline]]);
     s.clock.skew = pastDeadline(s.holder, apply);
     assertEquals(listing(), [], "past its deadline the Apply is not pending");
-    yield* s.holder.runtime.protocol.processEscrowsOnce(); // KRAM prunes the Apply's cache row
+    s.holder.runtime.protocol.kvy.kramer!.prune(); // the KRAM pruning worker's pass drops the Apply's cache row
     const exn = s.holder.hby.db.exns.get([apply])!;
     assertEquals(s.holder.runtime.exc.exchangeDeadline(exn), null, "the KRAM cache row is gone");
     assert(s.holder.runtime.exc.complete(apply), "the accepted Apply itself is kept");

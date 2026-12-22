@@ -5,9 +5,11 @@ import type { RegistryObserver } from "../../acdc/observing.ts";
 import type { AgentCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
+import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Kevery } from "../../core/kel/eventing.ts";
 import { consoleLogger } from "../../core/logger.ts";
+import type { WorkPacket } from "../../core/packets.ts";
 import { BasicReplyRouteHandler, Revery } from "../../core/routing.ts";
 import type { Tevery } from "../../vdr/eventing.ts";
 import type { Verifier } from "../credentials/verifying.ts";
@@ -15,8 +17,9 @@ import { Exchanger } from "../exchanges/exchanging.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { QueryReplies } from "../queries/query-replies.ts";
 import { relayRefreshCue } from "../queries/relay-refresh.ts";
-import { type DoerPacing, doEveryOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { packetOrDue, PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import { waitOnClock } from "../runtime/workflow-contract.ts";
 import {
   type AuxiliaryQueryProcessor,
   dispatchEnvelope,
@@ -104,6 +107,9 @@ function invalidMessage(envelope: KeriDispatchEnvelope, detail: string): Dispatc
  * and registers shared semantic routes once; it owns no lock, input queue or transport.
  */
 export class ProtocolProcessor {
+  /** Input of the escrow worker. */
+  readonly work = new Deck<WorkPacket>();
+
   /**
    * Bind long-lived semantic owners and register their reply routes exactly once.
    *
@@ -228,7 +234,7 @@ export class ProtocolProcessor {
         if (refresh) self.protocolCues.push(refresh);
         // Capture this request's facts before optional escrows can suspend or change key state.
         self.publishCues();
-        if (escrows) yield* self.advanceEscrows();
+        if (escrows) yield* self.advanceEscrows(Date.now());
         return { ...result, mailboxQueryAuthorized };
       } finally {
         self.publishCues();
@@ -243,9 +249,9 @@ export class ProtocolProcessor {
   }
 
   /** Advance configured escrow owners; each scan joins its own I/O and handler cleanup. */
-  *processEscrowsOnce(): Operation<void> {
+  *processEscrowsOnce(nowMs: number = Date.now()): Operation<number | null> {
     try {
-      yield* this.advanceEscrows();
+      return yield* this.advanceEscrows(nowMs);
     } finally {
       this.publishCues();
     }
@@ -258,52 +264,59 @@ export class ProtocolProcessor {
    * advancing unrelated exchange, credential or registry application work.
    * Full host escrow processing retains its existing family/publication order.
    */
-  processKelReplyEscrowsOnce(): void {
+  processKelReplyEscrowsOnce(nowMs: number = Date.now()): number | null {
     try {
-      this.advanceKelReplyEscrows();
+      return this.advanceKelReplyEscrows(nowMs);
     } finally {
       this.publishCues();
     }
   }
 
   /** Shared synchronous KEL/reply retry unit; the invoking composition owns publication. */
-  private advanceKelReplyEscrows(): void {
-    this.kvy.processEscrows();
-    this.rvy.processEscrowReply();
+  private advanceKelReplyEscrows(nowMs: number): number | null {
+    return earliest(this.kvy.processEscrows(nowMs), this.rvy.processEscrowReply(nowMs));
   }
 
   /** Publish synchronous escrow facts before progressing asynchronous EXN recovery. */
-  private *advanceEscrows(): Operation<void> {
-    this.kvy.kramer?.prune();
-    this.advanceKelReplyEscrows();
-    this.tvy?.processEscrows();
-    this.vry?.processEscrows();
+  private *advanceEscrows(nowMs: number): Operation<number | null> {
+    const kelReply = this.advanceKelReplyEscrows(nowMs);
+    const tel = this.tvy?.processEscrows(nowMs) ?? null;
+    const credential = this.vry?.processEscrows(nowMs) ?? null;
     this.registry?.processAllEscrows();
     this.publishCues();
-    yield* this.exc.processEscrows();
+    const exchange = yield* this.exc.processEscrows();
+    return earliest(kelReply, tel, credential, exchange);
   }
 
   /**
-   * Continuous escrow doer for the long-lived runtime host.
+   * Retry every escrow when something it waits on is committed, until halted.
    *
    * KERIpy correspondence:
    * - mirrors the dedicated `escrowDo` loop rather than folding escrow
    *   processing into parser ingress
    *
-   * A pass is a function of the store and of time, so this is a {@link doEveryOnWrite} doer: a pass on tock 0,
-   * after any store write, and every `pacing.idleTocks` tocks for what only time releases (timeouts, KRAM
-   * windows). Data-driven work waits at most one tock.
+   * A pass runs on a packet, or at the earliest expiry or re-ask time the last pass reported; with neither it sleeps.
+   * Composition sends `started` so that rows already stored get a pass. At most one pass runs per `tockMs`.
    */
-  *escrowDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
-    // Escrows live in the KEL store and, for TEL and registry work, in the registry stores; a write to any of them
-    // runs the next tock's pass.
-    const stores = [this.kvy.db, this.tvy?.reger, this.registry?.store.baser].filter((store) => !!store);
-    const written = {
-      get writeActivity() {
-        return stores.reduce((sum, store) => sum + store.writeActivity, 0);
-      },
-    };
-    return yield* doEveryOnWrite(clock, pacing, written, () => this.processEscrowsOnce());
+  *escrowDo(clock: RuntimeClock = systemClock, tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(clock, [this.work], dueAt);
+      this.work.clear();
+      dueAt = yield* this.processEscrowsOnce(clock.now());
+      yield* waitOnClock(clock, tockMs);
+    }
+  }
+
+  /** {@link ProtocolProcessor.escrowDo} for KEL and reply escrows alone, for a finite introduction bootstrap. */
+  *kelReplyEscrowDo(clock: RuntimeClock = systemClock, tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(clock, [this.work], dueAt);
+      this.work.clear();
+      dueAt = this.processKelReplyEscrowsOnce(clock.now());
+      yield* waitOnClock(clock, tockMs);
+    }
   }
 }
 

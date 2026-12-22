@@ -21,6 +21,7 @@ import {
 } from "cesr-ts";
 import type { AgentCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
+import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { consoleLogger } from "../../core/logger.ts";
 import type { VcStateRecordShape } from "../../core/records.ts";
@@ -126,6 +127,26 @@ export class Verifier {
     seqner: NumberPrimitive;
     saider: Diger;
   }): VerifierDecision {
+    const decision = this.settleCredential(args, false);
+    if (decision.kind === "escrow") this.sendEscrowed(decision.reason, decision.said);
+    return decision;
+  }
+
+  /** Say that a credential is waiting in an escrow. */
+  private sendEscrowed(family: VerifierEscrowReason, said: string): void {
+    this.reger.facts.send({ kind: "escrowed", family, id: said });
+  }
+
+  /**
+   * Validate and save or retain one credential, for an arrival and for an escrow retry alike. It does not say that
+   * the credential is waiting: a retry that says so would wake the worker that retried it.
+   */
+  private settleCredential(args: {
+    creder: SerderACDC;
+    prefixer: Prefixer;
+    seqner: NumberPrimitive;
+    saider: Diger;
+  }, retry: boolean): VerifierDecision {
     const creder = args.creder;
     const said = credentialSaid(creder);
     // Parser hydration does not verify bodies; KERIpy's Serder does at parse time.
@@ -151,24 +172,27 @@ export class Verifier {
 
     const tever = teverFrom(this.tevers.get(regk));
     if (!tever) {
-      this.escrowDependency(args, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said, issr: issuer } });
+      this.escrowDependency(args, retry, "missingRegistry", {
+        kin: "telquery",
+        q: { ri: regk, i: said, issr: issuer },
+      });
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     const state = tever.vcState(said) ?? null;
     if (!state) {
-      this.escrowDependency(args, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said } });
+      this.escrowDependency(args, retry, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said } });
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     if (this.isCredentialStateStale(state)) {
-      this.escrowDependency(args, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said } });
+      this.escrowDependency(args, retry, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said } });
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     const schemer = resolveCachedSchema(this.hby, schema);
     if (!schemer) {
-      this.escrowDependency(args, "missingSchema", { kin: "query", q: { r: "schema", said: schema } });
+      this.escrowDependency(args, retry, "missingSchema", { kin: "query", q: { r: "schema", said: schema } });
       return { kind: "escrow", reason: "missingSchema", said };
     }
 
@@ -223,11 +247,11 @@ export class Verifier {
           };
         }
         if (!chainState) {
-          this.escrowDependency(args, "missingChain", { kin: "proof", said: node.n });
+          this.escrowDependency(args, retry, "missingChain", { kin: "proof", said: node.n });
           return { kind: "escrow", reason: "missingChain", said };
         }
         if (this.isCredentialStateStale(chainState)) {
-          this.escrowDependency(args, "missingChain", { kin: "query", q: { r: "tels", pre: node.n } });
+          this.escrowDependency(args, retry, "missingChain", { kin: "query", q: { r: "tels", pre: node.n } });
           return { kind: "escrow", reason: "missingChain", said };
         }
         if (chainState.et === Ilks.rev || chainState.et === Ilks.brv) {
@@ -244,16 +268,21 @@ export class Verifier {
     const cue: VerifierCue = { kin: "saved", creder };
 
     this.saveCredential(args);
+    this.reger.facts.send({ kind: "credential", said });
     this.cues.push(cue);
 
     return { kind: "accept", said };
   }
 
-  /** Persist dependency evidence before publishing its ordinary query cue.
-   * Registry/schema queries follow new membership; chain retries always request their dependency.
+  /**
+   * Persist dependency evidence before publishing its ordinary query cue.
+   *
+   * A query is asked when the credential first starts waiting on that dependency. A missing chain is also asked on
+   * every arrival. A retry that found nothing new asks nothing, or the answer would feed the next retry.
    */
   private escrowDependency(
     args: Parameters<Verifier["processCredential"]>[0],
+    retry: boolean,
     reason: VerifierEscrowReason,
     cue: Exclude<VerifierCue, { kin: "saved" }>,
   ): void {
@@ -262,7 +291,8 @@ export class Verifier {
       : reason === "missingSchema"
       ? this.escrowMSE(args)
       : this.escrowMCE(args);
-    if (inserted || reason === "missingChain") this.cues.push(cue);
+    const arrivedWithoutChain = reason === "missingChain" && !retry;
+    if (inserted || arrivedWithoutChain) this.cues.push(cue);
   }
 
   /** Missing registry escrow. */
@@ -299,10 +329,12 @@ export class Verifier {
   }
 
   /** Replay verifier escrows in KERIpy order: missing chain, schema, registry. */
-  processEscrows(): void {
-    this.processEscrow(this.reger.mce, "missingChain", this.missingIssuerTimeoutMs);
-    this.processEscrow(this.reger.mse, "missingSchema", this.missingIssuerTimeoutMs);
-    this.processEscrow(this.reger.mre, "missingRegistry", this.missingRegistryTimeoutMs);
+  processEscrows(nowMs: number = Date.now()): number | null {
+    return earliest(
+      this.processEscrow(nowMs, this.reger.mce, "missingChain", this.missingIssuerTimeoutMs),
+      this.processEscrow(nowMs, this.reger.mse, "missingSchema", this.missingIssuerTimeoutMs),
+      this.processEscrow(nowMs, this.reger.mre, "missingRegistry", this.missingRegistryTimeoutMs),
+    );
   }
 
   /** Save a fully processed credential and KERIpy-compatible indexes. */
@@ -379,19 +411,22 @@ export class Verifier {
    *
    * @param db Pending credential identities and their original admission timestamps.
    * @param expectedReason Dependency family whose membership this pass owns.
-   * @param timeoutMs Maximum pending age in milliseconds; equality remains eligible.
+   * @param timeoutMs Pending age in milliseconds at which the row expires.
    */
   private processEscrow(
+    nowMs: number,
     db: { getTopItemIter(): Iterable<[string[], Dater]>; rem(keys: string[]): boolean },
     expectedReason: VerifierEscrowReason,
     timeoutMs: number,
-  ): void {
+  ): number | null {
+    let next: number | null = null;
     for (const [keys, dater] of db.getTopItemIter()) {
       const said = keys[0];
       if (!said) {
         continue;
       }
-      if (Date.now() - new Date(dater.dts).getTime() > timeoutMs) {
+      const expiresAt = new Date(dater.dts).getTime() + timeoutMs;
+      if (nowMs >= expiresAt) {
         if (db.rem([said])) {
           consoleLogger.warn("Verifier ejected credential escrow", {
             family: expectedReason,
@@ -404,7 +439,7 @@ export class Verifier {
       }
       const [creder, prefixer, seqner, saider] = this.reger.cloneCred(said);
       // Remote validation outcomes are typed; thrown failures retain their exact identity and escrow owner.
-      const decision = this.processCredential({ creder, prefixer, seqner, saider });
+      const decision = this.settleCredential({ creder, prefixer, seqner, saider }, true);
       if (decision.kind === "accept" || decision.kind === "reject") {
         const removed = db.rem([said]);
         if (removed && decision.kind === "reject") {
@@ -421,9 +456,13 @@ export class Verifier {
         continue;
       }
       if (decision.reason !== expectedReason) {
+        this.sendEscrowed(decision.reason, said);
         db.rem([said]);
+        continue;
       }
+      next = earliest(next, expiresAt);
     }
+    return next;
   }
 
   private isCredentialStateStale(state: VcStateRecordShape): boolean {

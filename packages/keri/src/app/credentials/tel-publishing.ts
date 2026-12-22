@@ -1,10 +1,12 @@
 /** Finite legacy TEL receipt collection and witness publication; no delivery acknowledgement is inferred. */
 import type { Operation } from "effection";
-import { ValidationError } from "../../core/errors.ts";
-import type { TelPublication } from "../../vdr/tel-publication.ts";
+import { earliest } from "../../core/due.ts";
+import type { TelPublication, TelPublicationTarget } from "../../vdr/tel-publication.ts";
 import type { Habery } from "../identity/habbing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { waitOnClock } from "../runtime/workflow-contract.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { deliverWitnessMessage } from "../witness/receipt-client.ts";
 import { type Receiptor } from "../witness/receipting.ts";
@@ -16,7 +18,7 @@ import { type Receiptor } from "../witness/receipting.ts";
  * cohort and commits ctel only after every local transmission finished. A witness
  * that is unreachable, refuses or does not receipt ends only that target: its
  * escrow is retained and tried again when `retries` says it is due, without an
- * outbox. Local faults (missing issuer Hab, storage) still throw.
+ * outbox. A target whose issuer habitat is gone keeps its row. Storage faults still throw.
  *
  * @param retries Targets that failed and when each is due; a caller that keeps none tries every target every call.
  */
@@ -29,8 +31,15 @@ export function* publishPendingTel(
   retries: Map<string, RetryBackoff> = new Map(),
 ): Operation<void> {
   publication.advance();
+  forgetFinished(retries, publication);
   for (const target of publication.pendingReceipts()) {
-    const key = `receipt:${target.pre}:${target.sn}`;
+    const key = receiptKey(target);
+    // Receipts that arrived on their own finish the target at once, whatever its retry time says.
+    if (publication.hasAllReceipts(target)) {
+      publication.receipted(target);
+      retries.delete(key);
+      continue;
+    }
     if (waits(retries, key, clock.now())) continue;
     const outcome = yield* receiptor.attempt(target.issuer, { sn: target.anchorSn, allowTcp: true });
     if (outcome.kind === "receipted") {
@@ -41,10 +50,14 @@ export function* publishPendingTel(
     }
   }
   for (const target of publication.pendingPublications()) {
-    const key = `publish:${target.pre}:${target.sn}`;
-    if (waits(retries, key, clock.now())) continue;
+    const key = publishKey(target);
     const hab = hby.habs.get(target.issuer);
-    if (!hab) throw new ValidationError(`Missing local TEL issuer ${target.issuer}.`);
+    // A retired issuer cannot send; the row stays for a habitat of that prefix to finish.
+    if (!hab) {
+      retries.delete(key);
+      continue;
+    }
+    if (waits(retries, key, clock.now())) continue;
     const diger = publication.reger.tels.getOn(target.pre, target.sn)!;
     const message = publication.reger.cloneTvt(target.pre, diger);
     let delivered = true;
@@ -61,6 +74,52 @@ export function* publishPendingTel(
       retries.delete(key);
     }
   }
+}
+
+/**
+ * Publish pending TEL events whenever something a target waits on is committed, and again when a failed one is due,
+ * until halted.
+ *
+ * @param publication Its `work` Deck is this worker's input; composition sends `started` to it.
+ * @param tockMs At most one pass per this many milliseconds.
+ */
+export function* telPublicationDo(
+  hby: Habery,
+  publication: TelPublication,
+  receiptor: Receiptor,
+  http: HttpClient,
+  clock: RuntimeClock,
+  tockMs: number,
+): Operation<never> {
+  const retries = new Map<string, RetryBackoff>();
+  let dueAt: number | null = null;
+  while (true) {
+    yield* packetOrDue(clock, [publication.work], dueAt);
+    publication.work.clear();
+    yield* publishPendingTel(hby, publication, receiptor, http, clock, retries);
+    dueAt = earliest(...[...retries.values()].map((retry) => retry.next));
+    yield* waitOnClock(clock, tockMs);
+  }
+}
+
+/** Retry key of one target's receipt collection. */
+function receiptKey(target: TelPublicationTarget): string {
+  return `receipt:${target.pre}:${target.sn}`;
+}
+
+/** Retry key of one target's publication. */
+function publishKey(target: TelPublicationTarget): string {
+  return `publish:${target.pre}:${target.sn}`;
+}
+
+/** Drop retry times whose target finished elsewhere: a past time with nothing to do would wake the worker for ever. */
+function forgetFinished(retries: Map<string, RetryBackoff>, publication: TelPublication): void {
+  if (retries.size === 0) return;
+  const pending = new Set([
+    ...publication.pendingReceipts().map(receiptKey),
+    ...publication.pendingPublications().map(publishKey),
+  ]);
+  for (const key of retries.keys()) if (!pending.has(key)) retries.delete(key);
 }
 
 /** Whether a failed target must still wait for its next attempt. */

@@ -31,7 +31,7 @@ function stepClock() {
   };
 }
 
-Deno.test("escrowDo scans on tock 0, after a store write and on its idle cadence, and always waits one tock", async () => {
+Deno.test("escrowDo passes on a packet or a due time, waits one tock after each, and otherwise sleeps", async () => {
   await run(function*() {
     const hby = yield* createHabery({
       name: crypto.randomUUID(),
@@ -42,39 +42,40 @@ Deno.test("escrowDo scans on tock 0, after a store write and on its idle cadence
     yield* ensure(() => hby.close(true));
     const protocol = createProtocolProcessor(hby), steps = stepClock();
     const costs = [0, 400, 0, 90];
-    let passes = 0;
+    let passes = 0, dueAt: number | null = null;
     protocol.processEscrowsOnce = function*() {
       steps.spend(costs[passes++] ?? 0); // a costly pass takes long on the clock the loop waits on
       yield* call(() => Promise.resolve());
+      return dueAt;
     };
     const settle = () => call(() => new Promise<void>(resolve => setTimeout(resolve, 5)));
-    const pacing = { tockMs: ESCROW_TOCK_MS, sweepTocks: 1920, idleTocks: 4 };
-    const loop = yield* spawn(() => protocol.escrowDo(steps.clock, pacing));
+    const loop = yield* spawn(() => protocol.escrowDo(steps.clock, ESCROW_TOCK_MS));
     yield* settle();
-    assertEquals(passes, 1, "tock 0 runs a pass");
-    assertEquals(steps.waiting(), [ESCROW_TOCK_MS], "and waits one tock");
-    for (let write = 1; write < costs.length; write++) {
-      hby.db.oobis.pin([`http://tock.test/oobi/${write}`], { date: new Date(0).toISOString() } as never);
+    assertEquals(passes, 0, "with no packet there is no pass");
+    assertEquals(steps.waiting(), [], "and no timer");
+    for (let packet = 0; packet < costs.length; packet++) {
+      protocol.work.append({ kind: "started" });
+      yield* settle();
+      assertEquals(passes, packet + 1, "a packet runs a pass");
+      assertEquals(steps.waiting(), [ESCROW_TOCK_MS], "and the wait after it is one tock, whatever the pass cost");
       steps.elapse(ESCROW_TOCK_MS);
       yield* settle();
-      assertEquals(passes, write + 1, "a store write since the last pass runs the next tock's pass, whatever it cost");
-      assertEquals(
-        steps.waiting(),
-        [ESCROW_TOCK_MS],
-        "and the wait after it is the fixed tock, whatever the pass cost",
-      );
+      assertEquals([passes, steps.waiting()], [packet + 1, []], "then it sleeps");
     }
-    const elapse = function*() {
-      steps.elapse(ESCROW_TOCK_MS);
-      yield* settle();
-    };
+    dueAt = steps.clock.now() + 60_000;
+    protocol.work.append({ kind: "started" });
+    yield* settle();
+    steps.elapse(ESCROW_TOCK_MS);
+    yield* settle();
     const before = passes;
-    yield* elapse(); // tock 4 is the idle cadence
-    assertEquals(passes, before + 1, "the idle cadence runs a pass for what only time releases");
-    for (let tock = 5; tock < 8; tock++) yield* elapse();
-    assertEquals(passes, before + 1, "tocks with no write in between run no pass");
-    yield* elapse(); // tock 8
-    assertEquals(passes, before + 2, "the next idle cadence is idleTocks later");
+    assertEquals(steps.waiting().length, 1, "a row that expires leaves one timer for its due time");
+    dueAt = null;
+    steps.elapse(60_000);
+    yield* settle();
+    assertEquals(passes, before + 1, "which runs a pass");
+    steps.elapse(ESCROW_TOCK_MS);
+    yield* settle();
+    assertEquals(steps.waiting(), []);
     yield* loop.halt();
   });
 });

@@ -75,10 +75,7 @@ Deno.test("a runtime with nothing counseled makes no receipt, anchor or network 
   await run(function*() {
     const hby = yield* open(crypto.randomUUID());
     const http = new NoNetwork();
-    // An idle cadence of one tock makes every tock a pass, so the test still proves a pass with nothing counseled is free.
-    const runtime = yield* createAgentRuntime(hby, http, systemClock, {
-      protocolPacing: { tockMs: 31.25, sweepTocks: 1920, idleTocks: 1 },
-    });
+    const runtime = yield* createAgentRuntime(hby, http, systemClock);
     hby.makeHab("idle");
     let passes = 0;
     const processOnce = runtime.counselor.processOnce.bind(runtime.counselor);
@@ -86,8 +83,14 @@ Deno.test("a runtime with nothing counseled makes no receipt, anchor or network 
       passes++;
       yield* processOnce();
     };
-    yield* working(runtime, () => sleep(150));
-    assert(passes > 3, `the loop must actually run at its 31.25 ms tock, ran ${passes} passes`);
+    // The worker sleeps without packets, so the test sends them: a pass with nothing counseled must still be free.
+    yield* working(runtime, function*() {
+      for (let packet = 0; packet < 5; packet++) {
+        runtime.counselor.work.append({ kind: "counseled" });
+        yield* sleep(40);
+      }
+    });
+    assert(passes > 3, `each packet must run a pass, ran ${passes} passes`);
     assertEquals(http.calls, 0);
     assertEquals(runtime.postman.hasPending, false);
     assertEquals([runtimePendingState(runtime).groupPending, runtimePendingState(runtime).delegationPending], [
