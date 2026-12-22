@@ -19,6 +19,7 @@ import {
   elapse,
   failureOf,
   flush,
+  keylessReply,
   temporaryHabery,
   tocks,
 } from "../../../support/packet-runtime.ts";
@@ -216,6 +217,30 @@ Deno.test("work stored while the runtime is stopped is done when it starts again
     } finally {
       yield* runtime.close();
       yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a cue parked before a restart is sent when its signer was held while the runtime was stopped", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* composeRuntime();
+    try {
+      const { keyless, signer, cue } = keylessReply(hby);
+      const first = yield* spawn(() => runAgentRuntime(runtime, { hab: keyless, pollMailbox: false }));
+      yield* tocks(clock);
+      runtime.cues.append(cue);
+      yield* tocks(clock);
+      yield* first.halt();
+      assert(runtime.parkedCues.dueAt !== null, "the cue is parked");
+      hby.mgr.hold([signer]);
+      const sent = counted(runtime.respondant, "enqueueCue");
+      yield* spawn(() => runAgentRuntime(runtime, { hab: keyless, pollMailbox: false }));
+      yield* tocks(clock);
+      assert(sent() > 0, "the parked reply was tried again");
+      assertEquals(runtime.parkedCues.dueAt, null);
+    } finally {
+      yield* runtime.close();
       yield* hby.close(true);
     }
   });

@@ -135,6 +135,7 @@ function routeCues(runtime: AgentRuntime, { hab, queryCues }: CueOptions, park: 
  *
  * It sleeps on the cue Deck, whose packets are the cues themselves. A cue whose habitat cannot sign waits in
  * `runtime.parkedCues` until a `routerSignable` packet or {@link PARKED_CUE_LIMIT_MS}, which is its only timer.
+ * It tries the parked cues again when it starts: a signer held while no worker ran sent its packet to nobody.
  *
  * @param runtime Borrowed composed runtime containing the actual cue consumers.
  * @param options Explicit signer and optional command-owned query cue destination.
@@ -145,6 +146,8 @@ export function* cueDo(
   pacing: Readonly<DoerPacing> = PROTOCOL_PACING,
 ): Operation<never> {
   let dueAt: number | null = null;
+  const holdsParkedCues = runtime.parkedCues.dueAt !== null;
+  if (holdsParkedCues) runtime.cues.append({ kin: "routerSignable" });
   while (true) {
     yield* packetOrDue(runtime.clock, [runtime.cues], dueAt);
     routeCues(runtime, options, true);
