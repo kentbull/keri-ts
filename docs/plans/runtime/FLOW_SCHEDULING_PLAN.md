@@ -35,9 +35,6 @@ A packet says what happened; the store stays the source of truth. No worker wait
 Cue routing, Poster delivery, the query sender, KEL/reply/TEL/credential/exchange escrows, OOBI resolution,
 authentication, delegation, group counseling, TEL publication and KRAM pruning run on packets and due times.
 
-No new expiry was added to KEL event escrows, TEL or v2 registry escrows, delegation, multisig or well-known OOBI
-rows; those deadlines are PR 3a.
-
 ## PR 2: mailbox poller, KEL publisher, operation owners
 
 Each fact a sweep used to rediscover becomes a packet, and the sweeps go. The owners stay one worker running its five
@@ -55,10 +52,11 @@ for PR 3b.
 `runtime.cues` is scheduled for removal. Every cue kind becomes a typed fact on its publisher's output Deck, routed by
 the wiring table to the worker that acts on it. The command noticers are the last other readers of cue Decks.
 
-## PR 3a: waiting-work policy
+## PR 3a: waiting-work policy (done)
 
-Network attempt deadlines, KEL escrow expiry, limits counted in passes become time, deadlines for human-paced work,
-and a decision record.
+The [waiting-work policy](../../design-docs/runtime/WAITING_WORK_POLICY.md) lists every wait, its deadline and its end.
+Network attempts, Poster waits, delegation, group events and well-known authentication have limits. A sender of a message
+reads its outcome on its own Deck. The record keeps the expiry of KEL event, TEL and v2 registry escrows as open questions.
 
 ## PR 3b: result waits
 

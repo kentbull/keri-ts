@@ -71,6 +71,8 @@ passes it with the request and is its only reader; the producer appends the whol
 
 - The requester sleeps on that Deck and on a deadline, never on the Deck alone. Where the producer answers before the
   request call returns, there is nothing to wait for and no deadline.
+- Every deadline, and what happens at it, is listed in the
+  [waiting-work policy](../design-docs/runtime/WAITING_WORK_POLICY.md).
 - A claim takes the answer from its ordinary owner. A requester that is refused, fails or is cancelled gives up its
   claim and hands any answer on its Deck back to that owner, so no answer is lost with its Deck.
 - An answer is correlated by request, which does not authorize it. The requester uses it only when its own decision
@@ -137,20 +139,20 @@ ordinary records do not need a synthetic resource protocol.
 The [runtime contract](../design-docs/runtime/INGRESS_AND_EGRESS.md) defines Poster as
 the single queued execution owner. Respondant and other producers construct and
 publish source messages; the host runs Poster.deliverDo independently of query
-delivery. Ingress publishes without driving the postman. Optional outcomes refer
-to a concrete queue admission, not an old success for the same SAID; cancelling
-their observation does not withdraw published work. EXN construction belongs to
+delivery. Ingress publishes without driving the postman. A producer that wants the outcome
+of an admission passes its own Deck with it and reads it there under a time limit; it never
+gets an old success for the same SAID, and ending the wait does not withdraw published work. EXN construction belongs to
 the producer, with standalone callers starting and joining an explicit worker.
 
 Respondant constructs every local replay message and every correlated reply before
 atomic publication. Poster owns ordinary FIFO events and sequential target loops.
 Recognized failures produce outcomes with partial successful deliveries and allow
-later selected targets/events to run. Actual waiters keep concrete-event matching.
-Poster reports unobserved or abandoned failed outcomes at its delivery boundary,
+later selected targets/events to run.
+Poster reports a failure no producer asked about at its delivery boundary,
 with source/destination/topic, partial delivery and the original error. It keeps
 no recovery history or retry/discard API. Reporting adds no logger dependency,
 framework, callback or replacement queue. Unexpected faults publish/report then
-propagate. Optional completion cues do not determine pending work. There is no
+propagate. Outcomes do not determine pending work. There is no
 cursor, automatic retry, exact final-packet cache or cross-batch fairness mechanism.
 Deferred capabilities require the evidence in the
 [reliability roadmap](../plans/runtime/cue-reliability-roadmap.md).

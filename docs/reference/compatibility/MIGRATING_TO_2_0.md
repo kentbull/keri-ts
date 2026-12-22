@@ -96,8 +96,8 @@ stores from a subordinate operation.
 Poster is the queued output owner. Build signed EXNs with `createExchangeMessage`
 and enqueue signed bytes with `postman.send({ src, dest, topic, msg })` or a finite
 `sendStream({ src, dest, topic, msgs })`. Run/join `deliverDo` independently, normally
-through `runAgentRuntime`. To observe one admission, request `{ notify: true }`
-and await `wait(evt)`. Its sent/failed outcome includes actual partial deliveries;
+through `runAgentRuntime`. To observe an admission, pass your own Deck as the second
+argument and await `wait(outcomes, timeoutMs)`. Its sent/failed outcome includes actual partial deliveries;
 it does not mean participant approval, group acceptance or a delivery ack.
 Unobserved failures are diagnosed without retaining a retry backlog.
 

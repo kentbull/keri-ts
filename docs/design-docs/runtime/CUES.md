@@ -115,13 +115,11 @@ delivery wrappers to enforce this ordinary sequencing.
 
 All ordinary Poster callers publish with `send({ src, dest, topic, msg, ... })`;
 admission copies the signed source bytes and returns a new concrete event identity.
-Callers requiring completion opt into `{ notify: true }` and use `wait(evt)` to
-consume that event's `sent` or `failed` outcome from `cues`. Reusing the same signed
-message creates a different admission; an older SAID success cannot satisfy it.
-Only one waiter may observe an admission. Cancelling it releases the observation
-without cancelling queued delivery. Pending work depends on queued/active work,
-not the number of unconsumed outcome cues. Local send completion is not remote
-protocol acceptance.
+A caller that needs the outcome passes its own Deck as the second argument and reads it with
+`wait(outcomes, timeoutMs)`: `sent`, `failed` or `timed-out`. Outcomes arrive in admission order, so one Deck can serve
+several sends. Reusing the same signed message creates a different admission; an older SAID success cannot satisfy it.
+A wait that ends, by time or cancellation, does not withdraw the message. Pending work depends on queued and active work
+only. Local send completion is not remote protocol acceptance.
 
 EXN producers construct and sign with `createExchangeMessage` outside Poster.
 The standalone `sendExchangeMessage` helper accepts `dest`, starts its own worker,
@@ -134,12 +132,11 @@ mailbox SSE retain their actual request-owned lifetimes. Focused tests may expli
 
 Poster processes events FIFO with an ordinary sequential loop over targets.
 An observed refusal does not prevent remaining targets from being attempted.
-A failed event leaves runnable work. An opted-in observer receives its concrete
-outcome with the original error and actual successful deliveries. Unobserved
-failures are reported at Poster with routing context and the original error;
-reported source bytes are not retained in a recovery backlog. Cancelling an
-observation or closing Poster reports unconsumed failed outcomes once. Successful
-unobserved outcomes leave no history. Later events can proceed; there is no retry,
+Each target gets one attempt of at most 30 seconds ([waiting-work policy](WAITING_WORK_POLICY.md)).
+A failed event leaves runnable work. The caller's Deck receives the outcome with the original error and the
+deliveries that succeeded. A failure without a Deck is reported at Poster with routing context and the original error;
+reported source bytes are not retained in a recovery backlog. Closing Poster answers every message still queued as
+`failed`. Poster keeps no outcomes. Later events can proceed; there is no retry,
 discard or automatic retry mechanism. See the authoritative
 [failure contract](INGRESS_AND_EGRESS.md#cue-and-query-ownership).
 

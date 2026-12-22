@@ -360,24 +360,22 @@ active I/O and joined cleanup. Each evts record is a signed message or finite or
 Route snapshots and target preparation are private implementation details; callers
 admit signed messages and observe concrete completion outcomes.
 Observed refusals attempt remaining targets and let later FIFO events proceed.
-Opted-in callers receive concrete failed outcomes with the original error and
-partial successful deliveries. Poster reports unobserved terminal failures through
-ordinary console diagnostics at delivery completion, with src, dest, topic,
-deliveries and the original error; it never logs the signed msg or key material.
-Cancelling an observation reports a published-but-unconsumed failure once; closing
-reports any remaining failed outcomes before releasing them. Successful unobserved
-outcomes need no history. This reporting is local to Poster, with no reporting
-component, callback, replacement queue or logging dependency.
+Each target gets one network attempt of at most 30 seconds.
+A caller that passed its own Deck receives the outcome there, with the original error and
+the deliveries that succeeded, and reads it with `wait(outcomes, timeoutMs)`. A failure
+without a Deck is reported on the console with src, dest, topic, deliveries and the
+original error, never with the signed msg or key material. Closing answers every message
+still queued as failed. A caller that stops reading its Deck owns what arrives there.
 
 There is no failure backlog or retry/discard API. After reporting, Poster releases
-its failed source reference; a caller observing an outcome owns its reference.
-Queued work and observations are process-local and do not survive shutdown.
+its source reference; the outcome on the caller's Deck keeps its own.
+Queued work and outcomes are process-local and do not survive shutdown.
 Unexpected construction, storage, parser and cleanup errors publish/report their
 outcomes before propagating. None of this establishes delivery recovery or remote
 acceptance.
 Concrete native network failures are TransportError values retaining their causes.
 Poster contains those errors only around network execution, attempts remaining
-targets and completes failed waiters. Unexpected construction, source, parser and
+targets and answers with a failed outcome. Unexpected construction, source, parser and
 cleanup failures remain visible.
 
 Poster.send accepts src, dest, topic and signed msg bytes, with optional same-socket
@@ -429,7 +427,7 @@ request use it. The producer chooses the operation; EXN route and topic do not i
 
 Exchange construction and signing live in exchange-messaging.ts. Producers call
 createExchangeMessage before publishing; the standalone sendExchangeMessage helper
-accepts dest and owns the same queue/worker/wait lifecycle. Poster.sendBytes,
+accepts dest and owns the same queue/worker/wait lifecycle, with a wait of `DELIVERY_WAIT_MS`. Poster.sendBytes,
 sendExchange and sendPreparedExchange and their old result types are removed.
 RuntimeDeliveries is deleted;
 WitnessInquisitor owns both deferred requests and signed query packets. Construction
@@ -786,9 +784,9 @@ Standalone command entrypoints choose the minimal protocol composition explicitl
 
 ## Verifier workflow time
 
-VerifierAgent receives a required epoch-millisecond now function alongside its
-HttpClient. Local issuance and both revocation admission paths persist Daters from
-that same source used for webhook headers and expiry. Keep accepted credential/TEL
+VerifierAgent receives a required RuntimeClock alongside its HttpClient. Local issuance
+and both revocation admission paths persist Daters from that clock, which also gives webhook
+headers, expiry and the 30 second limit of each webhook request. Keep accepted credential/TEL
 timestamps in payloads. A ready attempt still sends before applying post-refusal
 expiry, and elapsed time equal to the configured window remains eligible. Persisted
 records keep wall time across reopen; expiration does not add a terminal tombstone
