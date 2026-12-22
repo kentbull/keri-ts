@@ -8,6 +8,7 @@ import { consoleLogger } from "../../core/logger.ts";
 import type { WorkPacket } from "../../core/packets.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
+import type { ReplyPacket } from "../queries/query-replies.ts";
 import { packetOrDue, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
@@ -51,7 +52,7 @@ export function isResponseCue(cue: AgentCue): cue is ResponseCue {
  *
  * Boundary rule:
  * - this class signs and admits to Poster; it never delivers and never writes provider mailboxes
- * - an answer a connected requester claimed never comes here (`QueryReplies`)
+ * - an answer a connected requester claimed comes here only when that requester did not use it (`oweUnused`)
  *
  * It is a worker over one input Deck, {@link Respondant.work}. A response whose habitat cannot sign waits in the
  * worker, off the Deck, until a fact says that may have changed or {@link PARKED_RESPONSE_LIMIT_MS} passes.
@@ -71,6 +72,23 @@ export class Respondant {
   /** Give the worker a response this host owes. */
   owe(cue: ResponseCue): void {
     this.work.append({ kind: "owed", cue });
+  }
+
+  /**
+   * Take over the answers a requester claimed and did not use.
+   *
+   * A claim takes an answer from this worker before anyone knows whether the claimant may have it, or lives to read it.
+   * The requester, the Deck's only reader, calls this once its claim is closed, so no answer is lost with its Deck. When
+   * another requester with the same key used the answer, its peer gets a second copy.
+   *
+   * @param reply The requester's own reply Deck; left empty.
+   */
+  oweUnused(reply: Deck<ReplyPacket>): void {
+    for (let packet = reply.pull(); packet !== undefined; packet = reply.pull()) {
+      for (const cue of packet.cues) {
+        if (isResponseCue(cue)) this.owe(cue);
+      }
+    }
   }
 
   /** Whether a response waits to be signed or sent to Poster. */

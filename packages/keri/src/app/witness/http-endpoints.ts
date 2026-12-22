@@ -78,9 +78,10 @@ export interface WitnessReceiptPostOptions {
  * Handle the synchronous witness receipt POST policy.
  *
  * The response is the event's receipt, computed from accepted state, so the request claims the receipt its event
- * owes and discards it: the responder would send the controller a second copy. Everything else the request releases,
- * such as another event from escrow, is answered by the background workers. A request cancelled after acceptance stores
- * and sends no receipt; the controller posts the event again.
+ * owes and discards it once it has made its own: the responder would send the controller a second copy. A request that
+ * makes none, because it failed, was cancelled or its witness cannot sign now, leaves the claimed receipt to the
+ * responder. Everything else the request releases, such as another event from escrow, is answered by the background
+ * workers.
  */
 export function* witnessReceiptPost(
   runtime: AgentRuntime,
@@ -106,25 +107,28 @@ export function* witnessReceiptPost(
     };
   }
 
+  const claimed = new Deck<ReplyPacket>();
   const claim = serder.pre && serder.said
-    ? runtime.replies.claim(eventKey(serder.pre, serder.said), new Deck<ReplyPacket>())
+    ? runtime.replies.claim(eventKey(serder.pre, serder.said), claimed)
     : null;
+  let receipt: Uint8Array;
   try {
     yield* runtime.reactor.processBytes(bytes, { local, escrows: true });
+    const eligibility = witnessReceiptEligibility(serviceHab, serder);
+    if (eligibility.kind === "reject") {
+      return { kind: "reject", status: 400, message: eligibility.message };
+    }
+    if (eligibility.kind === "escrow") {
+      return { kind: "escrow", status: 202 };
+    }
+    receipt = serviceHab.receipt(eligibility.accepted);
+    claimed.clear();
   } finally {
     claim?.close();
-  }
-  const eligibility = witnessReceiptEligibility(serviceHab, serder);
-  if (eligibility.kind === "reject") {
-    return { kind: "reject", status: 400, message: eligibility.message };
-  }
-  if (eligibility.kind === "escrow") {
-    return { kind: "escrow", status: 202 };
+    runtime.respondant.oweUnused(claimed);
   }
 
-  const inspected = inspectReceiptMessage(
-    serviceHab.receipt(eligibility.accepted),
-  );
+  const inspected = inspectReceiptMessage(receipt);
   const body = buildEndpointDetachedReceiptMessage(inspected.serder, {
     wigers: inspected.wigers,
     cigars: inspected.cigars,

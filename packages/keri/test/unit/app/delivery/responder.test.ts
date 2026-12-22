@@ -1,15 +1,21 @@
 /** What the host owes others, taken from real input and sent by the responder worker: who signs it, and when. */
 import { concatBytes, parseBytes, type SerderKERI } from "cesr-ts";
-import { type Operation, run, spawn } from "effection";
+import { call, type Operation, run, spawn, suspend } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { Vrsn_1_0, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
-import { acceptedEventReplayMessage, type Hab } from "../../../../src/app/identity/habbing.ts";
-import { type AgentRuntime, runAgentRuntime, runtimePendingState } from "../../../../src/app/runtime/agent-runtime.ts";
+import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
+import { runAgentRuntime, runtimePendingState } from "../../../../src/app/runtime/agent-runtime.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
-import { Roles } from "../../../../src/core/roles.ts";
-import { Schemes } from "../../../../src/core/schemes.ts";
 import { UnsupportedTelReplayError } from "../../../../src/db/replay/tel-replay.ts";
-import { composeRuntime, keylessReply, temporaryHabery, tocks } from "../../../support/packet-runtime.ts";
+import {
+  composeRuntime,
+  failureOf,
+  keylessReply,
+  reachable,
+  sentBy,
+  temporaryHabery,
+  tocks,
+} from "../../../support/packet-runtime.ts";
 
 /** A runtime under test beside the store of its peers. */
 function* compose() {
@@ -24,21 +30,6 @@ function* compose() {
       yield* scene.hby.close(true);
     },
   };
-}
-
-/** Collect what the runtime's Poster is asked to send, without sending it. */
-function sentBy(runtime: AgentRuntime): { src: string; dest: string; topic: string; msg: Uint8Array }[] {
-  const sent: { src: string; dest: string; topic: string; msg: Uint8Array }[] = [];
-  runtime.postman.sendAll = (posts) => {
-    for (const { src, dest, topic, msg } of posts) sent.push({ src, dest, topic, msg });
-  };
-  return sent;
-}
-
-/** Give `controller` an end role and an address, so receipts for its events have somewhere to go. */
-function reachable(runtime: AgentRuntime, controller: Hab): void {
-  runtime.hby.db.ends.pin([controller.pre, Roles.controller, controller.pre], { allowed: true });
-  runtime.hby.db.locs.pin([controller.pre, Schemes.http], { url: "http://controller.test/" });
 }
 
 Deno.test("an event is witnessed by the local habitat it lists, not only by the host's own", async () => {
@@ -194,6 +185,95 @@ Deno.test("a receipt request returns its event's receipt once and sends only the
       assert(repeated.kind === "accepted");
       assertEquals(repeated.body, accepted.body, "a repeated request returns the same receipt");
       assertEquals(wigs(), [1, 1]);
+    } finally {
+      yield* close();
+    }
+  });
+});
+
+/** A receipt request that ends after its event was accepted and before its receipt was made. */
+interface UnfinishedReceipt {
+  name: string;
+  /** Make and end the request; `held` tells when its escrow pass has begun. */
+  end(request: () => Operation<unknown>, held: Promise<void>): Operation<void>;
+  /** What the escrow pass does once it has begun. */
+  pass(): Operation<null>;
+}
+
+const UNFINISHED_RECEIPTS: UnfinishedReceipt[] = [
+  {
+    name: "whose escrow pass fails",
+    *end(request) {
+      assertEquals((yield* failureOf(request)).message, "handler failed");
+    },
+    *pass() {
+      throw new Error("handler failed");
+    },
+  },
+  {
+    name: "cancelled in its escrow pass",
+    *end(request, held) {
+      const task = yield* spawn(request);
+      yield* call(() => held);
+      yield* task.halt();
+    },
+    pass: () => suspend() as Operation<never>,
+  },
+];
+
+for (const { name, end, pass } of UNFINISHED_RECEIPTS) {
+  Deno.test(`a receipt request ${name} leaves the receipt to the responder`, async () => {
+    await run(function*() {
+      const { hby, runtime, clock, source, close } = yield* compose();
+      try {
+        const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
+        const controller = source.makeHab("controller", undefined, { toad: 1, wits: [witness.pre] });
+        reachable(runtime, controller);
+        const sent = sentBy(runtime);
+        const held = Promise.withResolvers<void>();
+        const processEscrows = runtime.exc.processEscrows;
+        runtime.exc.processEscrows = function*() {
+          held.resolve();
+          return yield* pass();
+        };
+        const inception = acceptedEventReplayMessage(source, controller.pre, 0).message;
+        yield* end(() => witnessReceiptPost(runtime, witness, inception), held.promise);
+        runtime.exc.processEscrows = processEscrows;
+        const said = controller.kever!.said;
+        assertEquals([hby.db.getKever(controller.pre)?.said, hby.db.wigs.get([controller.pre, said]).length], [
+          said,
+          0,
+        ]);
+        yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
+        yield* tocks(clock);
+        assertEquals(hby.db.wigs.get([controller.pre, said]).length, 1);
+        assertEquals(sent.map(({ dest }) => dest), [controller.pre, controller.pre]);
+      } finally {
+        yield* close();
+      }
+    });
+  });
+}
+
+Deno.test("a receipt a witness cannot sign yet is sent when its signer is held", async () => {
+  await run(function*() {
+    const { hby, runtime, clock, source, close } = yield* compose();
+    try {
+      const { keyless, signer } = keylessReply(hby);
+      const controller = source.makeHab("controller", undefined, { toad: 1, wits: [keyless.pre] });
+      reachable(runtime, controller);
+      const sent = sentBy(runtime);
+      yield* spawn(() => runAgentRuntime(runtime, { hab: keyless, pollMailbox: false }));
+      yield* tocks(clock);
+      const inception = acceptedEventReplayMessage(source, controller.pre, 0).message;
+      yield* failureOf(() => witnessReceiptPost(runtime, keyless, inception));
+      yield* tocks(clock);
+      const said = controller.kever!.said;
+      assertEquals([sent.length, runtimePendingState(runtime).cues], [0, true]);
+      hby.mgr.hold([signer]);
+      yield* tocks(clock);
+      assertEquals(hby.db.wigs.get([controller.pre, said]).length, 1);
+      assertEquals([sent.length, runtimePendingState(runtime).cues], [2, false]);
     } finally {
       yield* close();
     }

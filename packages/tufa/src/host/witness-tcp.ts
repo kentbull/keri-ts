@@ -73,6 +73,7 @@ function isPeerError(error: Error): boolean {
  * - the loop sleeps on the read child's Deck and, while one query waits for missing state, on that query's reply Deck
  * - it ends {@link RETAINED_QUERY_LIMIT_MS} after that query was escrowed, or after {@link IDLE_INPUT_LIMIT_MS}
  *   without input when no query waits; a retained query may outlive receive EOF, within the drain deadline
+ * - an answer this connection claimed and did not use goes to the responder, whatever ended the connection
  * - teardown joins the parser and read children and closes the claim before the outer socket resource finishes closing
  *
  * @param socket Accepted paused, half-open-capable socket owned by this connection scope.
@@ -208,9 +209,14 @@ function* processWitnessSocket(
           let retained = null as RetainedQuery | null;
           let pulling = false, rxEOF = false;
           const [readScope, haltReads] = createScope(yield* useScope());
+          /** Give up a claim; an answer that is still on its Deck becomes the responder's to send. */
+          const release = (claim: ReplyClaim, reply: Deck<ReplyPacket>): void => {
+            claim.close();
+            runtime.respondant.oweUnused(reply);
+          };
           /** Stop the read child and give up any retained query, preserving independent failures. */
           const closeReadOwner = function*(): Operation<void> {
-            retained?.claim.close();
+            if (retained) release(retained.claim, retained.reply);
             const errors: unknown[] = [];
             try {
               yield* haltReads();
@@ -294,7 +300,7 @@ function* processWitnessSocket(
               const answer = reply.pull();
               if (answer) yield* sendAnswer(answer);
             } finally {
-              claim?.close();
+              if (claim) release(claim, reply);
             }
           };
           activeAt = runtime.clock.now();
@@ -302,7 +308,7 @@ function* processWitnessSocket(
             signal.throwIfAborted();
             const answer: ReplyPacket | undefined = retained?.reply.pull();
             if (answer) {
-              retained!.claim.close();
+              release(retained!.claim, retained!.reply);
               retained = null;
               yield* call(() => sendAnswer(answer));
               activeAt = runtime.clock.now();

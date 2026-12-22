@@ -151,6 +151,7 @@ class HostedWatcher {
           }
         } finally {
           claim?.close();
+          runtime.respondant.oweUnused(answer);
         }
       }
       return response ?? new Response(null, { status: 204 });

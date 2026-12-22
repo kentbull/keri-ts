@@ -1,13 +1,21 @@
 /** One TCP connection of a witness host: what it answers on its own socket, what it waits for, and when it gives up. */
-import { type CesrFrame, concatBytes, parseBytes } from "cesr-ts";
+import { type CesrFrame, concatBytes, parseBytes, type SerderKERI, Vrsn_1_0 } from "cesr-ts";
 import { call, type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals, assertExists } from "jsr:@std/assert";
 import { createConnection, type Socket } from "node:net";
 import { startWitnessTcpServer } from "../../../../../tufa/src/host/witness-tcp.ts";
-import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/identity/habbing.ts";
-import { runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
+import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import type { AgentCue } from "../../../../src/core/cues.ts";
-import { composeRuntime, elapse, temporaryHabery, tocks } from "../../../support/packet-runtime.ts";
+import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import {
+  composeRuntime,
+  elapse,
+  reachable,
+  sentBy,
+  temporaryHabery,
+  tocks,
+} from "../../../support/packet-runtime.ts";
 
 const LIMIT_MS = 30_000;
 
@@ -85,6 +93,26 @@ function identity({ body }: CesrFrame): { ilk: string | null; said: string | nul
 /** The wire of the event `pre` accepted at `sn` in `hby`. */
 function eventWire(hby: Habery, pre: string, sn: number): Uint8Array {
   return acceptedEventReplayMessage(hby, pre, sn).message;
+}
+
+/** The inception of `subject` carrying only the signature `signer` makes at `index`. */
+function inceptionSignedBy(subject: Hab, signer: Hab, index: number): Uint8Array {
+  const serder = subject.db.getEvtSerder(subject.pre, subject.db.kels.getLast(subject.pre, 0)!) as SerderKERI;
+  const sigers = signer.sign(serder.raw, true);
+  return messagize(serder, { sigers: [sigers[index]], gvrsn: Vrsn_1_0, pipelined: true });
+}
+
+/** Suspend the first exchange escrow pass, the part that can wait for I/O, until `release` is called. */
+function holdFirstEscrowPass(runtime: AgentRuntime): { entered: () => boolean; release: () => void } {
+  const gate = Promise.withResolvers<void>();
+  const pass = runtime.exc.processEscrows.bind(runtime.exc);
+  let passes = 0;
+  runtime.exc.processEscrows = function*() {
+    passes++;
+    if (passes === 1) yield* call(() => gate.promise);
+    return yield* pass();
+  };
+  return { entered: () => passes > 0, release: () => gate.resolve() };
 }
 
 function kinds(cues: Iterable<AgentCue>): string[] {
@@ -253,6 +281,65 @@ Deno.test("a connection that sends nothing ends after its limit, which any recei
       yield* elapse(clock, 1);
       yield* until("the connection ends", () => peer.closed());
       assertEquals(refusals, ["peer"]);
+    } finally {
+      yield* host.close();
+    }
+  });
+});
+
+Deno.test("an event completed by its second signed copy is receipted, although neither copy was accepted itself", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    const { hby, runtime, clock, source, witness } = host;
+    try {
+      const pair = source.makeHab("pair", undefined, {
+        icount: 2,
+        isith: "2",
+        ncount: 2,
+        nsith: "2",
+        toad: 1,
+        wits: [witness.pre],
+      });
+      reachable(runtime, pair);
+      const sent = sentBy(runtime);
+      yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
+      yield* tocks(clock);
+      const peer = yield* host.connect();
+      peer.socket.write(inceptionSignedBy(pair, pair, 0));
+      yield* until("the first copy waits", () => hby.db.pses.cnt() === 1);
+      peer.socket.write(inceptionSignedBy(pair, pair, 1));
+      yield* until("the event is accepted", () => hby.db.getKever(pair.pre) !== null);
+      yield* tocks(clock);
+      assertEquals(hby.db.wigs.get([pair.pre, pair.kever!.said]).length, 1, "the witness signed");
+      assertEquals(sent.map(({ dest, topic }) => [dest, topic]), [[pair.pre, "/receipt"], [pair.pre, "/receipt"]]);
+      assertEquals([peer.closed(), runtime.replies.size], [false, 0]);
+    } finally {
+      yield* host.close();
+    }
+  });
+});
+
+Deno.test("a badly signed copy of an event cannot take the receipts of the real one", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    const { hby, runtime, clock, source, controller, witness } = host;
+    try {
+      const stranger = source.makeHab("stranger");
+      reachable(runtime, controller);
+      const sent = sentBy(runtime);
+      const pass = holdFirstEscrowPass(runtime);
+      const forger = yield* host.connect();
+      forger.socket.write(inceptionSignedBy(controller, stranger, 0));
+      yield* until("the forged copy is in its escrow pass", pass.entered);
+      yield* runtime.reactor.processBytes(eventWire(source, controller.pre, 0), { local: true, escrows: true });
+      assertExists(hby.db.getKever(controller.pre));
+      pass.release();
+      yield* until("the forged copy is settled", () => runtime.replies.size === 0);
+      yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
+      yield* tocks(clock);
+      assertEquals(forger.received(), []);
+      assertEquals(hby.db.wigs.get([controller.pre, controller.kever!.said]).length, 1);
+      assertEquals(sent.map(({ dest }) => dest), [controller.pre, controller.pre]);
     } finally {
       yield* host.close();
     }

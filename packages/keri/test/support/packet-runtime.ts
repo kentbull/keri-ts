@@ -1,7 +1,7 @@
 /** Scaffolding for tests of workers that sleep on packets: a manual clock that never reaches a deadline by itself. */
 import { type Operation, scoped, sleep } from "effection";
 import { MtrDex, type Siger, Signer, Vrsn_2_0 } from "../../../cesr/mod.ts";
-import type { Habery } from "../../src/app/identity/habbing.ts";
+import type { Hab, Habery } from "../../src/app/identity/habbing.ts";
 import { createHabery } from "../../src/app/identity/lmdb-habery.ts";
 import {
   type AgentRuntime,
@@ -11,6 +11,8 @@ import {
 import { PROTOCOL_TOCK_MS } from "../../src/app/runtime/doing.ts";
 import type { AgentCue } from "../../src/core/cues.ts";
 import { incept, reply } from "../../src/core/protocol-eventing.ts";
+import { Roles } from "../../src/core/roles.ts";
+import { Schemes } from "../../src/core/schemes.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "./runtime-fakes.ts";
 
 /** One runtime under test with the store it borrows and the clock that drives it. */
@@ -18,6 +20,29 @@ export interface PacketRuntime {
   hby: Habery;
   runtime: AgentRuntime;
   clock: ManualRuntimeClock;
+}
+
+/** One message the runtime's Poster was asked to send. */
+export interface SentMessage {
+  src: string;
+  dest: string;
+  topic: string;
+  msg: Uint8Array;
+}
+
+/** Collect what the runtime's Poster is asked to send, without sending it. */
+export function sentBy(runtime: AgentRuntime): SentMessage[] {
+  const sent: SentMessage[] = [];
+  runtime.postman.sendAll = (posts) => {
+    for (const { src, dest, topic, msg } of posts) sent.push({ src, dest, topic, msg });
+  };
+  return sent;
+}
+
+/** Give `controller` an end role and an address, so receipts for its events have somewhere to go. */
+export function reachable(runtime: AgentRuntime, controller: Hab): void {
+  runtime.hby.db.ends.pin([controller.pre, Roles.controller, controller.pre], { allowed: true });
+  runtime.hby.db.locs.pin([controller.pre, Schemes.http], { url: "http://controller.test/" });
 }
 
 /** Let every pending microtask and settled promise run. */

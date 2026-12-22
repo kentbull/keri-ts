@@ -17,7 +17,10 @@ export interface ReplyPacket {
 
 /** A requester's hold on the answer to its request. */
 export interface ReplyClaim {
-  /** Give the claim up; a later answer goes to the background workers. Safe to repeat. */
+  /**
+   * Give the claim up; a later answer goes to the background workers. Safe to repeat. An answer already on the Deck
+   * stays there, for the requester to use or to hand to `Respondant.oweUnused`.
+   */
   close(): void;
 }
 
@@ -55,8 +58,8 @@ function answerKey(cue: AgentCue): string | null {
  * - the table is needed because an escrowed query is answered later, from a stored row that cannot hold a Deck
  * - a claim is correlation, not authorization: a SAID does not cover signatures, so a requester uses its answer only
  *   when its own dispatch decision allows it
- * - the requester closes its claim when it completes or is cancelled. An answer already on the Deck, or appended by a
- *   producer that read the table just before, is then garbage with the Deck: nothing else refers to it
+ * - the requester closes its claim when it completes or is cancelled, and hands every answer it did not use to the
+ *   responder (`Respondant.oweUnused`): taking the cue took it from everybody else
  */
 export class QueryReplies {
   private readonly claims = new Map<string, Set<Deck<ReplyPacket>>>();
