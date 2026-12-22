@@ -64,17 +64,17 @@ Deno.test("escrowDo scans on tock 0, after a store write and on its idle cadence
         "and the wait after it is the fixed tock, whatever the pass cost",
       );
     }
-    const elapse = function*() {
+    const restOfIdlePeriod = 3 * ESCROW_TOCK_MS;
+    const before = passes;
+    for (let period = 1; period <= 2; period++) {
       steps.elapse(ESCROW_TOCK_MS);
       yield* settle();
-    };
-    const before = passes;
-    yield* elapse(); // tock 4 is the idle cadence
-    assertEquals(passes, before + 1, "the idle cadence runs a pass for what only time releases");
-    for (let tock = 5; tock < 8; tock++) yield* elapse();
-    assertEquals(passes, before + 1, "tocks with no write in between run no pass");
-    yield* elapse(); // tock 8
-    assertEquals(passes, before + 2, "the next idle cadence is idleTocks later");
+      assertEquals(passes, before + period - 1, "a tock with no write runs no pass");
+      assertEquals(steps.waiting(), [restOfIdlePeriod], "the loop sleeps out the rest of the idle period");
+      steps.elapse(restOfIdlePeriod);
+      yield* settle();
+      assertEquals(passes, before + period, "the idle period runs a pass for what only time releases");
+    }
     yield* loop.halt();
   });
 });

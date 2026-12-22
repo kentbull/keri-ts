@@ -455,14 +455,13 @@ export class WitnessInquisitor {
    * failure once, then continue remaining requests on a later turn. Unexpected
    * preparation/cleanup faults terminate the worker. Caller cancellation joins
    * the current attempt; it does not close the borrowed state or HTTP service.
+   * It sleeps while no request is queued and waits at least `tockMs` between passes.
    */
   *deliverDo(tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
     while (true) {
-      // Fixed tock: a pass only when a request is queued; a request waits at most `tockMs` to start.
-      if (!this.requests.empty) {
-        const failure = yield* this.deliveryPass();
-        if (failure) consoleLogger.warn("Query delivery failed", failure);
-      }
+      yield* this.requests.nonEmpty();
+      const failure = yield* this.deliveryPass();
+      if (failure) consoleLogger.warn("Query delivery failed", failure);
       yield* waitOnClock(this.clock, tockMs);
     }
   }

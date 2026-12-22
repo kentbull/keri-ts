@@ -4,7 +4,8 @@ import type { Deck } from "../../core/deck.ts";
 import { Roles } from "../../core/roles.ts";
 import type { Hab } from "../identity/habbing.ts";
 import type { AgentRuntime } from "./agent-runtime.ts";
-import { type DoerPacing, doEvery, PROTOCOL_PACING } from "./doing.ts";
+import { type DoerPacing, PROTOCOL_PACING } from "./doing.ts";
+import { waitOnClock } from "./workflow-contract.ts";
 
 /**
  * Use an explicitly selected or sole local habitat; never guess among hosted identities.
@@ -101,5 +102,9 @@ export function* cueDo(
   options: { hab?: Hab; queryCues?: Deck<AgentCue> } = {},
   pacing: Readonly<DoerPacing> = PROTOCOL_PACING,
 ): Operation<never> {
-  return yield* doEvery(runtime.clock, pacing.tockMs, () => processCuesOnce(runtime, options));
+  while (true) {
+    yield* runtime.cues.nonEmpty();
+    yield* processCuesOnce(runtime, options);
+    yield* waitOnClock(runtime.clock, pacing.tockMs);
+  }
 }

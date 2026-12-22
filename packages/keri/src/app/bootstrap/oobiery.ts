@@ -29,7 +29,7 @@ import { servingHost } from "../mailbox/forward-handler.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { type DoerPacing, doEveryOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { type DoerPacing, doOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import { type HttpClient, type HttpStreamResponse, isRequestableHttpUrl } from "../transport/http-client.ts";
@@ -330,7 +330,8 @@ export class Oobiery {
    * doer rather than root-owned queue plumbing.
    */
   *oobiDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
-    return yield* doEveryOnWrite(clock, pacing, this.hby.db, () => this.processOnce());
+    const pass = () => this.processOnce();
+    return yield* doOnWrite(clock, pacing, this.hby.db, pass);
   }
 
   /**

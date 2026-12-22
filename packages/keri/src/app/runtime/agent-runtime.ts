@@ -60,7 +60,7 @@ import { WitnessInquisitor } from "../queries/witness-inquisitor.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor } from "../witness/receipting.ts";
 import { cueDo } from "./cue-runtime.ts";
-import { type DoerPacing, doEvery, doEveryOnWrite, PROTOCOL_PACING } from "./doing.ts";
+import { type DoerPacing, doOnWrite, PROTOCOL_PACING, writesAcross } from "./doing.ts";
 import { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
 import {
   composeOwners,
@@ -941,10 +941,10 @@ export { runtimeTurn } from "./runtime-turn.ts";
  * delegation and ordinary query sending. The finalizer halts children in reverse
  * order; store ownership remains with the composition scope.
  *
- * Each loop is a plain spawned fixed-tock doer. A loop that signs for a local habitat reads `Hab.canSign()` on its
- * tock and skips a habitat that cannot sign yet (a store opened without its signer); a later `Manager.hold` lets
- * that habitat act on the next tock. A `SignerNotHeldError` that still escapes a loop is a fault: the loop ends
- * and the failure ends this operation.
+ * Each loop is a plain spawned worker (`./doing.ts`). A loop that signs for a local habitat reads `Hab.canSign()` in
+ * its pass and skips a habitat that cannot sign yet (a store opened without its signer); a later `Manager.hold`
+ * lets that habitat act on the loop's next pass. A `SignerNotHeldError` that still escapes a loop is a fault: the
+ * loop ends and the failure ends this operation.
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
  * @param options Optional default query/cue signer, remote pollMailbox switch
@@ -968,18 +968,12 @@ export function* runAgentRuntime(
     yield* spawn(() => runtime.postman.deliverDo(pacing.tockMs)),
     ...(runtime.vdr && telReceiptor
       ? [
-        yield* spawn(() =>
-          doEveryOnWrite(
-            runtime.clock,
-            pacing,
-            {
-              get writeActivity() {
-                return runtime.hby.db.writeActivity + runtime.vdr!.publication.reger.writeActivity;
-              },
-            },
-            () => publishPendingTel(runtime.hby, runtime.vdr!.publication, telReceiptor, runtime.http, runtime.clock),
-          )
-        ),
+        yield* spawn(() => {
+          const published = writesAcross([runtime.hby.db, runtime.vdr!.publication.reger]);
+          const pass = () =>
+            publishPendingTel(runtime.hby, runtime.vdr!.publication, telReceiptor, runtime.http, runtime.clock);
+          return doOnWrite(runtime.clock, pacing, published, pass);
+        }),
       ]
       : []),
     yield* spawn(() => cueDo(runtime, options, pacing)),
@@ -998,18 +992,15 @@ export function* runAgentRuntime(
         }),
       ]
       : []),
-    yield* spawn(() =>
-      doEveryOnWrite(runtime.clock, pacing, runtime.hby.db, () => runtime.delegating.processAllOnce())
-    ),
-    yield* spawn(() =>
-      doEveryOnWrite(
-        runtime.clock,
-        pacing,
-        runtime.hby.db,
-        () => runtime.counselor.processOnce(),
-        () => runtime.counselor.holdsForwards,
-      )
-    ),
+    yield* spawn(() => {
+      const pass = () => runtime.delegating.processAllOnce();
+      return doOnWrite(runtime.clock, pacing, runtime.hby.db, pass);
+    }),
+    yield* spawn(() => {
+      const pass = () => runtime.counselor.processOnce();
+      const busy = () => runtime.counselor.holdsForwards;
+      return doOnWrite(runtime.clock, pacing, runtime.hby.db, pass, busy);
+    }),
     yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock, runtime.publisherPacing)),
     ...(runtime.operations && runtime.ipex
       ? [
