@@ -15,8 +15,6 @@
  * - one runtime host receives an explicit mailbox sidecar instead of
  *   discovering mailbox storage through `Habery`
  */
-import type { AgentCue, StreamCue } from "../../core/cues.ts";
-import { Deck } from "../../core/deck.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { MbxTopicCursor } from "../../core/mailbox/mailbox-topics.ts";
 import type { Mailboxer } from "../../db/mailbox/mailboxing.ts";
@@ -37,24 +35,20 @@ interface MailboxStreamOptions {
    */
   retryMs?: number;
   /**
-   * Native timer interval for new local rows/cues; default 50 milliseconds, strictly positive.
+   * Native timer interval for new local rows; default 50 milliseconds, strictly positive.
    */
   pollIntervalMs?: number;
   /**
    * Direct-stream idle expiry in milliseconds; default 2000, null disables expiry.
    */
   idleTimeoutMs?: number | null;
-  /**
-   * Emit the initial retry hint; default true. Nested query readers suppress a duplicate hint.
-   */
-  emitRetryHeader?: boolean;
 }
 
 /**
  * Mailbox topic director for one runtime host.
  *
  * Responsibilities:
- * - retain mailbox stream requests so protocol hosts can answer `mbx` queries
+ * - open the mailbox stream that answers an authorized `mbx` query
  * - expose ordered topic iteration backed by the dedicated `Mailboxer` and
  *   durable remote cursor state in `tops.`
  * - publish only explicitly forwarded mailbox payloads such as authorized
@@ -78,8 +72,6 @@ export class MailboxDirector {
    * Borrowed provider mailbox store, or null when this host cannot serve stored messages.
    */
   readonly mailboxer: Mailboxer | null;
-  /** Exclusive correlation ownership; external producers append but do not take/release query owners. */
-  readonly queryCues: Deck<AgentCue>;
   /**
    * Registered protocol topics, copied from construction input and extended by registerTopic.
    */
@@ -89,33 +81,29 @@ export class MailboxDirector {
    */
   private readonly streamCleanups = new Set<() => Promise<void>>();
   /**
-   * Terminal stream/correlation admission state.
+   * Terminal stream admission state.
    */
   private closed = false;
 
   /**
    * Compose provider publication and request-owned stream tracking.
-   * Absent mailboxer disables storage/serving; correlation and topic registration
-   * remain available. A new query Deck is created only when none is supplied.
+   * Absent mailboxer disables storage/serving; topic registration remains available.
    *
    * @param hby Borrowed local identities and accepted-state stores.
-   * @param options Optional borrowed mailbox store, exclusive query-cue Deck and initial topics; no store is opened.
+   * @param options Optional borrowed mailbox store and initial topics; no store is opened.
    */
   constructor(
     hby: Habery,
     {
       mailboxer,
-      queryCues,
       topics = [],
     }: {
       mailboxer?: Mailboxer;
-      queryCues?: Deck<AgentCue>;
       topics?: readonly string[];
     } = {},
   ) {
     this.hby = hby;
     this.mailboxer = mailboxer ?? null;
-    this.queryCues = queryCues ?? new Deck<AgentCue>();
     this.topics = new Set(topics);
   }
 
@@ -146,11 +134,6 @@ export class MailboxDirector {
       [...this.streamCleanups].map((cleanup) => Promise.resolve().then(cleanup)),
     );
     const failures = outcomes.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
-    try {
-      this.queryCues.clear();
-    } catch (error) {
-      if (!failures.includes(error)) failures.push(error);
-    }
     if (failures.length === 1) throw failures[0];
     if (failures.length) throw new AggregateError(failures, "Mailbox stream cleanup failed");
   }
@@ -161,31 +144,19 @@ export class MailboxDirector {
    * @param pre AID whose mailbox or accepted state is addressed.
    * @param topics Topic-to-next-wanted ordinal map; each value must be a nonnegative safe integer.
    * @returns A copied cursor map owned by this response.
-   * @throws RangeError for malformed prefix/map/ordinals.
+   * @throws ValidationError for malformed prefix/map/ordinals.
    */
   private cursor(pre: string, topics: MbxTopicCursor): MbxTopicCursor {
     if (typeof pre !== "string" || !topics || typeof topics !== "object" || Array.isArray(topics)) {
-      throw new RangeError("Invalid mailbox topic metadata");
+      throw new ValidationError("Invalid mailbox topic metadata");
     }
     for (const topic in topics) {
       if (!Object.hasOwn(topics, topic)) continue;
       if (!Number.isSafeInteger(topics[topic]) || topics[topic] < 0) {
-        throw new RangeError("Invalid mailbox topic cursor");
+        throw new ValidationError("Invalid mailbox topic cursor");
       }
     }
     return { ...topics };
-  }
-
-  /**
-   * Queue a query cue for correlation with its mailbox response.
-   *
-   * @param cue Authorized stream request produced by protocol processing; the director owns later correlation consumption.
-   */
-  retainQueryCue(
-    cue: StreamCue,
-  ): void {
-    if (this.closed) throw new Error("Mailbox query correlation is closed");
-    this.queryCues.push(cue);
   }
 
   /**
@@ -247,7 +218,8 @@ export class MailboxDirector {
 
   /**
    * Return a server-sent-event stream over mailbox topics until the idle window
-   * expires.
+   * expires, or until its reader or the director closes it when no window is set. The answer to an
+   * authorized `mbx` query has none, like KERIpy's `QryRpyMailboxIterable`.
    *
    * SSE policy:
    * - emit one initial `retry:` hint
@@ -256,8 +228,10 @@ export class MailboxDirector {
    *
    * @param pre AID whose mailbox or accepted state is addressed.
    * @param topicCursor Next wanted insertion ordinal for each requested topic; copied before streaming.
-   * @param options SSE retry hint, local polling interval, optional idle expiry and initial hint selection.
-   * @returns Demand-driven response tracked until EOF, cancellation or director close.
+   * @param options SSE retry hint, local polling interval and optional idle expiry.
+   * @returns Demand-driven response in 64 KiB chunks, tracked until EOF, cancellation or director close. Database
+   *   iterators close before awaiting HTTP demand.
+   * @throws ValidationError for a malformed cursor, which a remote query may carry.
    */
   streamMailbox(
     pre: string,
@@ -265,29 +239,8 @@ export class MailboxDirector {
     options: MailboxStreamOptions = {},
   ): ReadableStream<Uint8Array> {
     if (this.closed) throw new Error("Mailbox stream is closed");
-    return this.mailboxStream(pre, this.cursor(pre, topicCursor), options, true);
-  }
-
-  /**
-   * Own one demand-driven mailbox reader; query responses join their nested reader themselves.
-   *
-   * @param pre AID whose mailbox or accepted state is addressed.
-   * @param cursors Response-owned next-wanted ordinals, advanced as rows are framed.
-   * @param options Millisecond retry/poll/idle settings; null idle timeout keeps the response open.
-   * @param tracked Track direct responses here; nested query responses are joined by their outer owner.
-   * @returns SSE bytes in 64 KiB chunks; database iterators close before awaiting HTTP demand.
-   */
-  private mailboxStream(
-    pre: string,
-    cursors: MbxTopicCursor,
-    {
-      retryMs = 5000,
-      pollIntervalMs = 50,
-      idleTimeoutMs = 2000,
-      emitRetryHeader = true,
-    }: MailboxStreamOptions,
-    tracked: boolean,
-  ): ReadableStream<Uint8Array> {
+    const cursors = this.cursor(pre, topicCursor);
+    const { retryMs = 5000, pollIntervalMs = 50, idleTimeoutMs = 2000 } = options;
     for (const value of [retryMs, pollIntervalMs, idleTimeoutMs]) {
       if (value !== null && (!Number.isSafeInteger(value) || value < 0)) {
         throw new RangeError("Invalid mailbox stream timing");
@@ -298,7 +251,7 @@ export class MailboxDirector {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let wake: (() => void) | undefined;
     let stream: ReadableStreamDefaultController<Uint8Array>;
-    let retry = emitRetryHeader;
+    let retry = true;
     let parts: Uint8Array[] = [];
     let offset = 0;
     let idleSince: number | undefined;
@@ -407,145 +360,6 @@ export class MailboxDirector {
       },
       cancel: cleanup,
     }, { highWaterMark: 0 });
-    if (tracked) this.streamCleanups.add(close);
-    return readable;
-  }
-
-  /**
-   * Return a KERIpy-style long-lived SSE response for one posted `qry`.
-   *
-   * Correlation rule:
-   * - emit the initial `retry:` hint immediately
-   * - wait until a matching `stream` cue for the query SAID appears
-   * - once matched, proxy the normal mailbox iterable for that cue
-   *
-   * This mirrors KERIpy `QryRpyMailboxIterable` ownership closely: the HTTP
-   * route does not guess mailbox topics itself; it waits for mailbox query
-   * correlation to tell it what to stream.
-   *
-   * @param said Query SAID used to locate an already-authorized stream cue; correlation alone is not authorization.
-   * @param options Retry hint and query-cue polling interval in milliseconds; defaults 5000 and 50.
-   * @returns Request-owned SSE response that waits for its cue then proxies an unbounded mailbox reader.
-   */
-  streamQueryResponse(
-    said: string,
-    { retryMs = 5000, pollIntervalMs = 50 }: Pick<MailboxStreamOptions, "retryMs" | "pollIntervalMs"> = {},
-  ): ReadableStream<Uint8Array> {
-    if (this.closed) throw new Error("Mailbox query correlation is closed");
-    if (typeof said !== "string") throw new RangeError("Invalid mailbox query SAID");
-    if (!Number.isSafeInteger(retryMs) || retryMs < 0 || !Number.isSafeInteger(pollIntervalMs) || pollIntervalMs < 1) {
-      throw new RangeError("Invalid mailbox query timing");
-    }
-    let closed = false;
-    let retry = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let wake: (() => void) | undefined;
-    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-    let selected: AgentCue | undefined;
-    let pending: Promise<ReadableStreamReadResult<Uint8Array>> | undefined;
-    let closing: Promise<void> | undefined;
-    let stream: ReadableStreamDefaultController<Uint8Array>;
-    /** Stop cue polling and join the single nested read before releasing its reader. */
-    const cleanup = (): Promise<void> => {
-      if (closing) return closing;
-      closed = true;
-      if (timer !== undefined) clearTimeout(timer);
-      wake?.();
-      closing = (async () => {
-        const failures: unknown[] = [];
-        try {
-          await reader?.cancel();
-        } catch (error) {
-          failures.push(error);
-        }
-        try {
-          await pending;
-        } catch (error) {
-          if (!failures.includes(error)) failures.push(error);
-        }
-        try {
-          reader?.releaseLock();
-        } catch (error) {
-          failures.push(error);
-        }
-        selected = undefined;
-        this.streamCleanups.delete(close);
-        if (failures.length === 1) throw failures[0];
-        if (failures.length) throw new AggregateError(failures, "Nested mailbox cleanup failed");
-      })();
-      return closing;
-    };
-    /** Director shutdown closes the outer response and starts joined nested cleanup. */
-    const close = (): Promise<void> => {
-      const open = !closed;
-      const completed = cleanup();
-      if (open) stream.close();
-      return completed;
-    };
-    const readable = new ReadableStream<Uint8Array>({
-      /** Bind this nested response controller before the first pull.
-       * @param controller Web response controller used by pull and shutdown.
-       */
-      start(controller) {
-        stream = controller;
-      },
-      pull: async (controller) => {
-        try {
-          if (retry) {
-            retry = false;
-            controller.enqueue(textEncoder.encode(`retry: ${retryMs}\n\n`));
-            return;
-          }
-          while (!reader && !closed) {
-            selected = this.takeQueryCue(said) ?? undefined;
-            if (selected) {
-              const cue = selected;
-              if (cue.kin !== "stream") throw new Error("Mailbox query owner is not a stream cue");
-              reader = this.mailboxStream(
-                cue.pre,
-                this.cursor(cue.pre, cue.topics),
-                {
-                  retryMs,
-                  pollIntervalMs,
-                  idleTimeoutMs: null,
-                  emitRetryHeader: false,
-                },
-                false,
-              ).getReader();
-              break;
-            }
-            await new Promise<void>((resolve) => {
-              wake = resolve;
-              timer = setTimeout(resolve, pollIntervalMs);
-            });
-            wake = undefined;
-            timer = undefined;
-          }
-          if (closed || !reader) return;
-          pending = reader.read();
-          const next = await pending;
-          pending = undefined;
-          if (closed) return;
-          if (next.done) {
-            await cleanup();
-            controller.close();
-          } else controller.enqueue(next.value);
-        } catch (error) {
-          if (!closed) {
-            let failure = error;
-            try {
-              await cleanup();
-            } catch (cleanupError) {
-              if (cleanupError !== error) {
-                failure = new AggregateError([error, cleanupError], "Mailbox read and cleanup failed");
-              }
-            }
-            controller.error(failure);
-          }
-        }
-      },
-      cancel: cleanup,
-    }, { highWaterMark: 0 });
     this.streamCleanups.add(close);
     return readable;
   }
@@ -579,44 +393,6 @@ export class MailboxDirector {
     idx: number,
   ): void {
     updateMailboxRemoteCursor(this.hby, pre, witness, topic, idx);
-  }
-
-  /**
-   * Check whether the runtime has seen a matching `stream` cue for one query
-   * SAID without discarding other pending query cues.
-   *
-   * This keeps query correlation observable without consuming cues that later
-   * host work still needs.
-   *
-   * @param said Exact query SAID whose stream request is sought.
-   * @returns Whether a matching request exists.
-   */
-  hasQueryCue(said: string): boolean {
-    for (const cue of this.queryCues) {
-      if (cue.kin === "stream" && cue.serder.said === said) return true;
-    }
-    return false;
-  }
-
-  /**
-   * Select the first matching owner without re-admission or changing preceding cue order.
-   *
-   * @param said Exact query SAID whose stream request is sought.
-   * @returns Removed matching cue, or null; other cues retain their order.
-   */
-  private takeQueryCue(said: string): AgentCue | null {
-    let preceding = 0;
-    for (const cue of this.queryCues) {
-      if (cue.kin === "stream" && cue.serder.said === said) {
-        const kept: AgentCue[] = [];
-        for (let i = 0; i < preceding; i++) kept.push(this.queryCues.pull()!);
-        const selected = this.queryCues.pull()!;
-        for (let i = kept.length - 1; i >= 0; i--) this.queryCues.prepend(kept[i]);
-        return selected;
-      }
-      preceding++;
-    }
-    return null;
   }
 
   /**

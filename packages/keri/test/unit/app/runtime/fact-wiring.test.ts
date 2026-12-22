@@ -31,7 +31,6 @@ import {
   createAgentRuntime,
   factWiring,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { cueDo } from "../../../../src/app/runtime/cue-runtime.ts";
 import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo, type FactWiring } from "../../../../src/app/runtime/fact-router.ts";
 import { kramPruneDo } from "../../../../src/app/runtime/kram-pruner.ts";
@@ -62,7 +61,7 @@ type WorkerName =
   | "delegation"
   | "multisig"
   | "tel"
-  | "cues"
+  | "responder"
   | "query"
   | "kram";
 
@@ -723,11 +722,11 @@ const cells: Cell[] = [
   },
   {
     kind: "kel",
-    worker: "cues",
+    worker: "responder",
     *arrange(world) {
       const { keyless, signer, cue, sent } = parkedReply(world);
       const remote = world.source.makeHab("remote");
-      world.runtime.cues.append(cue);
+      world.runtime.respondant.owe(cue);
       return {
         *act() {
           // `signerHeld` is not routed here, so only the key state can bring the parked cue back.
@@ -741,10 +740,10 @@ const cells: Cell[] = [
   },
   {
     kind: "signerHeld",
-    worker: "cues",
+    worker: "responder",
     *arrange(world) {
       const { keyless, signer, cue, sent } = parkedReply(world);
-      world.runtime.cues.append(cue);
+      world.runtime.respondant.owe(cue);
       return { act: () => world.hby.mgr.hold([signer]), done: sent, signer: keyless };
     },
   },
@@ -781,7 +780,8 @@ const cells: Cell[] = [
 
 /** The input of `worker` among the receivers the runtime's own table gives `kind`. */
 function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): PacketPort<Fact> {
-  const inputs: Record<Exclude<WorkerName, "cues">, unknown> = {
+  const inputs: Record<WorkerName, unknown> = {
+    responder: runtime.respondant.work,
     escrows: runtime.protocol.work,
     oobis: runtime.oobiery.work,
     auth: runtime.authenticator.work,
@@ -792,9 +792,7 @@ function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): 
     kram: runtime.kramWork,
   };
   const receivers = factWiring(runtime)[kind] ?? [];
-  const input = receivers.find((receiver) =>
-    worker === "cues" ? receiver.constructor.name === "CueSignablePort" : receiver === inputs[worker]
-  );
+  const input = receivers.find((receiver) => receiver === inputs[worker]);
   assert(input, `factWiring sends ${kind} to ${worker}`);
   return input;
 }
@@ -818,7 +816,7 @@ function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Ope
         clock,
         tock,
       ),
-    cues: () => cueDo(runtime, { hab: waiting.signer }),
+    responder: () => runtime.respondant.respondDo(waiting.signer ?? null, tock),
     query: () => runtime.querying.deliverDo(tock),
     kram: () => kramPruneDo(runtime.protocol.kvy.kramer!, runtime.kramWork, clock, tock),
   };
@@ -840,7 +838,7 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
     connectFacts(ports, facts);
     yield* spawn(() => factRouterDo(facts, wiring));
     const worker = yield* spawn(workerOf(world, cell.worker, waiting));
-    if (cell.worker !== "cues" && cell.worker !== "query") {
+    if (cell.worker !== "responder" && cell.worker !== "query") {
       wiredStart(runtime, cell.worker);
     }
     yield* tocks(clock);

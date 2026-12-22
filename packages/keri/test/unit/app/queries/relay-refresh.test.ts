@@ -19,12 +19,12 @@ import {
   createAgentRuntime,
   settleRuntimeIngress,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { Roles } from "../../../../src/core/roles.ts";
+import { settleCues } from "../../../support/cues.ts";
 import { httpClient } from "../../../support/http-client.ts";
 
 const RELAY_OOBI_ORIGIN = "http://agent-oobi.test";
@@ -168,8 +168,8 @@ function* edgeQueries(scene: RelayScene, subject: string, routes: readonly ("log
   assertEquals(queries(scene.edgeOut).map((serder) => serder.route), [...routes]);
   for (const { bytes } of scene.edgeOut) {
     yield* settleRuntimeIngress(scene.agentRuntime, [bytes]);
-    // As the hosted HTTP ingress does after each request.
-    yield* processCuesOnce(scene.agentRuntime, { hab: scene.agent });
+    // As the agent's cue router and responder do after each request.
+    yield* settleCues(scene.agentRuntime, { hab: scene.agent });
   }
   scene.edgeOut.length = 0;
 }
@@ -230,7 +230,7 @@ Deno.test("an unserved sender's query does not make the agent query anyone", asy
     yield* settleRuntimeIngress(scene.agentRuntime, [...scene.edgeRuntime.hby.db.replay(scene.edge.pre)!]);
     const query = scene.edge.query(scene.remote.pre, scene.agent.pre, { route: "logs", q: {} });
     yield* settleRuntimeIngress(scene.agentRuntime, [query]);
-    yield* processCuesOnce(scene.agentRuntime, { hab: scene.agent });
+    yield* settleCues(scene.agentRuntime, { hab: scene.agent });
 
     assertEquals(scene.agentRuntime.querying.pending.length, 0);
     yield* scene.agentRuntime.querying.deliverOnce();
@@ -299,6 +299,7 @@ Deno.test("the edge's query is answered when the agent's refresh query fails", a
     scene.edgeRuntime.querying.enqueue({ pre: scene.remote.pre, signer: scene.edge.pre, route: "logs", q: {} });
     yield* scene.edgeRuntime.querying.deliverOnce();
     assertEquals(scene.agentOut, [], "the request did not wait on the agent's own query");
+    yield* settleCues(scene.agentRuntime, { hab: scene.agent });
     assertEquals(scene.agentRuntime.querying.pending.length, 1);
 
     // The answer reaches the edge from what the agent holds.

@@ -1,13 +1,13 @@
 /** Shared protocol mutations and publication, independent of byte-input and network lifetimes. */
-import type { CesrFrame } from "cesr-ts";
+import { type CesrFrame, Ilks } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
 import type { RegistryObserver } from "../../acdc/observing.ts";
-import type { AgentCue } from "../../core/cues.ts";
+import type { AgentCue, StreamCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
-import { Kevery } from "../../core/kel/eventing.ts";
+import { Kevery, queryRequester } from "../../core/kel/eventing.ts";
 import { consoleLogger } from "../../core/logger.ts";
 import type { WorkPacket } from "../../core/packets.ts";
 import { BasicReplyRouteHandler, Revery } from "../../core/routing.ts";
@@ -15,7 +15,7 @@ import type { Tevery } from "../../vdr/eventing.ts";
 import type { Verifier } from "../credentials/verifying.ts";
 import { Exchanger } from "../exchanges/exchanging.ts";
 import type { Habery } from "../identity/habbing.ts";
-import { QueryReplies } from "../queries/query-replies.ts";
+import { eventKey, queryKey, QueryReplies } from "../queries/query-replies.ts";
 import { relayRefreshCue } from "../queries/relay-refresh.ts";
 import { packetOrDue, PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
@@ -97,13 +97,20 @@ function invalidMessage(envelope: KeriDispatchEnvelope, detail: string): Dispatc
   return { envelope, decision: { kind: "drop", reason: "invalidMessage", detail } };
 }
 
+const EVENT_ILKS: readonly string[] = [Ilks.icp, Ilks.dip, Ilks.rot, Ilks.drt, Ilks.ixn];
+
+/** Say that a mailbox stream was authorized for a query whose requester cannot take one; only an HTTP response can. */
+function reportUnclaimedStream(cue: StreamCue): void {
+  consoleLogger.warn(`Dropping the mailbox stream for query ${cue.serder.said}: no connected request asked for it.`);
+}
+
 /**
  * Dispatch to synchronous semantic owners and publish their committed output.
  *
  * KERIpy supplies parsers with concrete Kevery/Revery/Exchanger owners. Domain
  * writers decide and commit without suspension; exchange durability and application
  * handlers run in their input's operation. Independent inputs and escrow scans may
- * progress during that I/O. This owner captures query replies before application delivery
+ * progress during that I/O. This owner answers claimed requests before application delivery
  * and registers shared semantic routes once; it owns no lock, input queue or transport.
  */
 export class ProtocolProcessor {
@@ -121,7 +128,7 @@ export class ProtocolProcessor {
    * @param registry Borrowed public v2 registry intake and escrow owner, or null.
    * @param protocolCues Private semantic-output Deck; distinct from application cues.
    * @param cues Application output Deck consumed by the composed cue router.
-   * @param replies Shared live request correlations captured before application publication.
+   * @param replies The requests in flight that take their own answer, served before application publication.
    * @param qvy Optional caller-owned auxiliary query receiver; owns its authorization and lifecycle.
    * @param relaying Whether this domain is a relaying host's (the agent side of relay mode): a served sender's query
    *   about a remote subject then also publishes the host's own refresh query cue (see `relayRefreshCue`).
@@ -146,7 +153,7 @@ export class ProtocolProcessor {
     private readonly protocolCues: Deck<AgentCue>,
     /** Ordinary application cues; the composed cue router is the consumer. */
     readonly cues: Deck<AgentCue>,
-    /** Shared live request correlations; each requesting connection owns its slots. */
+    /** Claims of the requests in flight; each requester reads only the reply Deck it brought. */
     readonly replies: QueryReplies,
     readonly qvy?: AuxiliaryQueryProcessor,
     /** Relaying host: served senders' queries about remote subjects refresh this host's own view of them. */
@@ -232,10 +239,11 @@ export class ProtocolProcessor {
         }
         const mailboxQueryAuthorized = !invalid && result.envelope.serder.route === "mbx"
           && kvy.isMailboxQueryAuthorized(queryEnvelopeFromDispatch(result.envelope));
+        self.recordWaitingQuery(result);
         // Published with this query's own cues; the cue router hands it to this host's querier.
         const refresh = self.relaying && !invalid ? relayRefreshCue(self.exc.hby, result, mailboxAid ?? null) : null;
         if (refresh) self.protocolCues.push(refresh);
-        // Capture this request's facts before optional escrows can suspend or change key state.
+        // Publish this request's answer before optional escrows can suspend or change key state.
         self.publishCues();
         if (escrows) yield* self.advanceEscrows(self.now());
         return { ...result, mailboxQueryAuthorized };
@@ -245,10 +253,51 @@ export class ProtocolProcessor {
     });
   }
 
-  /** Capture direct replies before handing ordinary protocol records to the application consumer. */
+  /**
+   * The key to claim the answer to `frame` with, before it is dispatched: a query's answer, or the receipts of an event.
+   *
+   * @returns Null for a message that has no answer, or whose requester cannot be told.
+   */
+  requestKey(frame: CesrFrame): string | null {
+    const { ilk, said, ked } = frame.body;
+    if (!ilk || !said) return null;
+    if (ilk === Ilks.qry) {
+      const requester = hasUnsupportedNests(frame) ? null : this.requesterOf(envelopeFromFrame(frame));
+      return requester === null ? null : queryKey(said, requester);
+    }
+    const pre = ked?.i;
+    return EVENT_ILKS.includes(ilk) && typeof pre === "string" ? eventKey(pre, said) : null;
+  }
+
+  /**
+   * Who the answer to a query that is not dispatched yet will be addressed to.
+   *
+   * KRAM accepts a query only as its sender's, in whichever attachment group the sender's signatures came, and rewrites
+   * them for dispatch. So for a query KRAM will judge, the sender is the requester and the attachments do not say it yet.
+   */
+  private requesterOf(envelope: KeriDispatchEnvelope): string | null {
+    const { serder } = envelope;
+    const kramer = this.kvy.kramer;
+    const isJudgedByKram = serder.pvrsn.major >= 2 && kramer !== undefined && !kramer.exempts(serder);
+    return isJudgedByKram ? serder.pre : queryRequester(queryEnvelopeFromDispatch(envelope));
+  }
+
+  /** Tell the claims that one more copy of a query waits for state, so its sender is answered whether it claimed or not. */
+  private recordWaitingQuery({ envelope, decision }: DispatchResult): void {
+    const { ilk, said } = envelope.serder;
+    if (ilk !== Ilks.qry || decision?.kind !== "escrow" || !said) return;
+    const isRepeat = "isRepeat" in decision && decision.isRepeat === true;
+    this.replies.recordWaiting(queryKey(said, queryRequester(queryEnvelopeFromDispatch(envelope))), isRepeat);
+  }
+
+  /** Answer claimed requests on their own reply Decks, then hand every other cue to the application consumer. */
   private publishCues(): void {
-    this.replies.capture(this.protocolCues);
-    while (!this.protocolCues.empty) this.cues.push(this.protocolCues.pull()!);
+    const published: AgentCue[] = [];
+    while (!this.protocolCues.empty) published.push(this.protocolCues.pull()!);
+    for (const cue of this.replies.answer(published)) {
+      if (cue.kin === "stream") reportUnclaimedStream(cue);
+      else this.cues.push(cue);
+    }
   }
 
   /** Advance configured escrow owners; each scan joins its own I/O and handler cleanup. */
@@ -334,5 +383,5 @@ export function createProtocolProcessor(hby: Habery): ProtocolProcessor {
   const rvy = new Revery(hby.db, { cues: protocolCues });
   const kvy = new Kevery(hby.db, { cues: protocolCues, rvy });
   const exc = new Exchanger(hby, { cues: protocolCues });
-  return new ProtocolProcessor(kvy, rvy, exc, null, null, null, protocolCues, cues, new QueryReplies(cues));
+  return new ProtocolProcessor(kvy, rvy, exc, null, null, null, protocolCues, cues, new QueryReplies());
 }

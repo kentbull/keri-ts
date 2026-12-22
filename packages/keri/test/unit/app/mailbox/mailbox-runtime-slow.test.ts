@@ -18,7 +18,6 @@ import {
   runAgentRuntime,
   settleRuntimeIngress,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { buildCesrRequest, inspectCesrRequest } from "../../../../src/app/transport/cesr-http.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
@@ -31,6 +30,7 @@ import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { fetchOp, textOp, waitForServer, waitForTaskHalt } from "../../../effection-http.ts";
 import { controllerOobiResponse, reserveTcpPort, startStaticHttpHost } from "../../../http-test-support.ts";
+import { settleCues } from "../../../support/cues.ts";
 import { httpResponse } from "../../../support/http-client.ts";
 import { FakeRuntimeHttpClient, InProcessRuntimeHost } from "../../../support/runtime-fakes.ts";
 import { testCLICommand } from "../../../utils.ts";
@@ -1380,8 +1380,8 @@ Deno.test("mailbox host only stores forwarded payloads after mailbox authorizati
         });
         const query = inspectCesrRequest(validWire)!;
         yield* settleRuntimeIngress(runtime, [validWire]);
-        yield* processCuesOnce(runtime, { hab: hab! });
-        assertEquals(runtime.mailboxDirector.hasQueryCue(query.said!), true);
+        yield* settleCues(runtime, { hab: hab! });
+        assertEquals(runtime.replies.size, 0, "an accepted poll with no open response leaves nothing to take over");
         const forged = buildCesrRequest(senderHby.habByName("sender")!.endorse(query), { destination: providerPre });
         const response = yield* fetchOp(url, {
           method: "POST",

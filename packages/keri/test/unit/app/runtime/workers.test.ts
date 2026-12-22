@@ -8,6 +8,7 @@ import { assert, assertEquals } from "jsr:@std/assert";
 import { MtrDex, Signer } from "../../../../../cesr/mod.ts";
 import { publishPendingTel } from "../../../../src/app/credentials/tel-publishing.ts";
 import { Poster } from "../../../../src/app/delivery/forwarding.ts";
+import { PARKED_RESPONSE_LIMIT_MS } from "../../../../src/app/delivery/respondant.ts";
 import {
   Anchorer,
   DELEGATION_ANCHOR_QUERY_RETRY_MS,
@@ -17,23 +18,18 @@ import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/ide
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { UNSENDABLE_QUERY_LIMIT_MS } from "../../../../src/app/queries/witness-inquisitor.ts";
 import { type AgentRuntime, createAgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
-import { cueDo, PARKED_CUE_LIMIT_MS } from "../../../../src/app/runtime/cue-runtime.ts";
+import { cueDo } from "../../../../src/app/runtime/cue-runtime.ts";
 import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
 import type { RetryBackoff } from "../../../../src/app/runtime/retry-backoff.ts";
-import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
-import {
-  drainWitnessCues,
-  processWitnessIngress,
-  processWitnessIngressSource,
-} from "../../../../src/app/witness/ingress.ts";
-import type { AgentCue, QueryRequest } from "../../../../src/core/cues.ts";
+import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import type { Fact } from "../../../../src/core/packets.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
+import { settleCues } from "../../../support/cues.ts";
 import { keylessReply } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
@@ -161,7 +157,9 @@ Deno.test("each committing owner publishes its fact, and the router delivers it 
       yield* route(runtime);
       for (const fact of kept) hby.mgr.facts.send(fact);
       yield* flush();
-      assertEquals([...runtime.cues].map((cue) => cue.kin), ["routerSignable"]);
+      assertEquals([runtime.cues.empty, [...runtime.respondant.work].map((packet) => packet.kind)], [true, [
+        "signerHeld",
+      ]]);
       assertEquals([...runtime.querying.work].map((packet) => packet.kind), ["signerHeld"]);
       assertEquals([...runtime.authenticator.work], []);
     } finally {
@@ -171,13 +169,14 @@ Deno.test("each committing owner publishes its fact, and the router delivers it 
   });
 });
 
-Deno.test("an unsignable cue is parked with only its expiry pending, and holding the signer sends it", async () => {
+Deno.test("an unsignable response is parked with only its expiry pending, and holding the signer sends it", async () => {
   await run(function*() {
     const { hby, runtime, clock } = yield* compose();
     try {
       const { keyless, signer, cue } = keylessReply(hby);
       yield* route(runtime);
       yield* spawn(() => cueDo(runtime, { hab: keyless }));
+      yield* spawn(() => runtime.respondant.respondDo(keyless));
       runtime.cues.append(cue);
       yield* flush();
       yield* elapse(clock);
@@ -192,18 +191,19 @@ Deno.test("an unsignable cue is parked with only its expiry pending, and holding
   });
 });
 
-Deno.test("a parked cue is dropped at its limit", async () => {
+Deno.test("a parked response is dropped at its limit", async () => {
   await run(function*() {
     const { hby, runtime, clock } = yield* compose();
     try {
       const { keyless, signer, cue } = keylessReply(hby);
       yield* route(runtime);
       yield* spawn(() => cueDo(runtime, { hab: keyless }));
+      yield* spawn(() => runtime.respondant.respondDo(keyless));
       runtime.cues.append(cue);
       yield* flush();
       yield* elapse(clock);
       yield* elapse(clock);
-      yield* elapse(clock, PARKED_CUE_LIMIT_MS);
+      yield* elapse(clock, PARKED_RESPONSE_LIMIT_MS);
       yield* elapse(clock);
       assertEquals(clock.pendingTimers, 0);
       hby.mgr.hold([signer]);
@@ -257,6 +257,7 @@ Deno.test("a parked cue is retried when key state is accepted", async () => {
       keyless.canSign = () => false;
       yield* route(runtime);
       yield* spawn(() => cueDo(runtime, { hab: keyless }));
+      yield* spawn(() => runtime.respondant.respondDo(keyless));
       runtime.cues.append(cue);
       yield* flush();
       for (let tock = 0; tock < 3; tock++) yield* elapse(clock);
@@ -434,34 +435,6 @@ Deno.test("the delegator witness anchor query is repeated by time, not by pass",
   });
 });
 
-Deno.test("witness ingress takes its own cues before an escrow retry can suspend it", async () => {
-  await run(function*() {
-    const { hby, runtime, clock } = yield* compose();
-    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-    try {
-      const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
-      hby.makeHab("other", undefined, { toad: 0, wits: [] }); // so the cue worker has no signer of its own to choose
-      const controller = source.makeHab("controller", undefined, { toad: 1, wits: [witness.pre] });
-      runtime.cues.clear();
-      runtime.exc.processEscrows = function*() {
-        yield* flush();
-        return null;
-      };
-      yield* spawn(() => cueDo(runtime));
-      yield* flush();
-      const { message } = acceptedEventReplayMessage(source, controller.pre, 0);
-      yield* processWitnessIngressSource(runtime, witness, (signal) => chunkBytes(message, { signal }), {
-        local: true,
-      });
-      assert(runtime.postman.evts.length > 0, "the witness answered the event");
-      assertEquals(clock.pendingTimers, 0);
-    } finally {
-      yield* source.close(true);
-      yield* hby.close(true);
-    }
-  });
-});
-
 Deno.test("a receipt request sends the replay its event releases, and not the receipt it returns itself", async () => {
   await run(function*() {
     const { hby, runtime } = yield* compose();
@@ -476,36 +449,25 @@ Deno.test("a receipt request sends the replay its event releases, and not the re
       const query = delegate.query(delegator.pre, witness.pre, { route: "logs", q: { fn: "0", s: "0", a: seal } });
       for (const hab of [delegator, delegate]) {
         const { message } = acceptedEventReplayMessage(source, hab.pre, 0);
-        yield* processWitnessIngress(runtime, witness, message, { local: true });
+        yield* runtime.reactor.processBytes(message, { local: true, escrows: true });
       }
-      yield* processWitnessIngress(runtime, witness, query, { local: true });
+      yield* runtime.reactor.processBytes(query, { local: true, escrows: true });
       assertEquals(hby.db.qnfs.cnt(), 1, "the query waits for the anchor");
+      yield* settleCues(runtime, { hab: witness });
       runtime.postman.evts.clear();
 
       const result = yield* witnessReceiptPost(runtime, witness, delegator.interact({ data: [seal] }));
 
       assertEquals(result.kind, "accepted");
+      // The witness's own receipt completes the approval, so the escrow worker's next pass releases the query.
+      yield* runtime.protocol.processEscrowsOnce();
       assertEquals(hby.db.qnfs.cnt(), 0, "the approval released the query");
+      yield* settleCues(runtime, { hab: witness });
       const sent = runtime.postman.evts.toArray().map(({ dest, topic }) => ({ dest, topic }));
       assert(sent.length > 0, "the replay was sent");
       assert(sent.every(({ dest, topic }) => dest === delegate.pre && topic === "/replay"), JSON.stringify(sent));
     } finally {
       yield* source.close(true);
-      yield* hby.close(true);
-    }
-  });
-});
-
-Deno.test("a witness drain leaves the cue router's packets on the shared Deck", async () => {
-  await run(function*() {
-    const { hby, runtime } = yield* compose();
-    try {
-      const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
-      runtime.cues.clear();
-      runtime.cues.append({ kin: "routerSignable" });
-      yield* drainWitnessCues(runtime, witness, runtime.cues);
-      assertEquals(runtime.cues.toArray(), [{ kin: "routerSignable" }]);
-    } finally {
       yield* hby.close(true);
     }
   });

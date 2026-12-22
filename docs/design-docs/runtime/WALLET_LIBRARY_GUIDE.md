@@ -347,14 +347,14 @@ runtime clock. The other loops are fixed-tock doers (`doEvery`) that run every t
 do not exist. A `DoerPacing` is `{ tockMs, sweepTocks }`: a fixed-tock loop with a full sweep does it on tock 0 and
 every `sweepTocks`, and does lighter work on the tocks between.
 
-| Loop                                                                                | Wakes on                | Sweep                 | Runtime option    |
-| ----------------------------------------------------------------------------------- | ----------------------- | --------------------- | ----------------- |
-| Cue routing, escrows, OOBI, authentication, delegation, counseling, TEL publication | packets and due times   | none                  | `protocolPacing`  |
-| Delivery workers (`Poster.deliverDo`, the query sender) and KRAM pruning            | packets and due times   | none                  | `protocolPacing`  |
-| Operation owners (and the root replicator's rotation check)                         | 50 ms (`OWNER_TOCK_MS`) | 1200 tocks (a minute) | `ownerPacing`     |
-| `KelPublisher`                                                                      | 250 ms                  | 240 tocks (a minute)  | `publisherPacing` |
-| Signal expiry                                                                       | 1 s                     | none                  | `protocolPacing`  |
-| Mailbox poller worker selection                                                     | 31.25 ms                | 1920 tocks            | `pollerPacing`    |
+| Loop                                                                                           | Wakes on                | Sweep                 | Runtime option    |
+| ---------------------------------------------------------------------------------------------- | ----------------------- | --------------------- | ----------------- |
+| Cue routing, responses, escrows, OOBI, authentication, delegation, counseling, TEL publication | packets and due times   | none                  | `protocolPacing`  |
+| Delivery workers (`Poster.deliverDo`, the query sender) and KRAM pruning                       | packets and due times   | none                  | `protocolPacing`  |
+| Operation owners (and the root replicator's rotation check)                                    | 50 ms (`OWNER_TOCK_MS`) | 1200 tocks (a minute) | `ownerPacing`     |
+| `KelPublisher`                                                                                 | 250 ms                  | 240 tocks (a minute)  | `publisherPacing` |
+| Signal expiry                                                                                  | 1 s                     | none                  | `protocolPacing`  |
+| Mailbox poller worker selection                                                                | 31.25 ms                | 1920 tocks            | `pollerPacing`    |
 
 A host that must be gentler (a browser wallet in a background tab, a mobile wallet on battery) passes longer
 `DoerPacing` values; a test passes small ones. `protocolPacing.tockMs` is the rest after each pass of a packet worker.
@@ -364,10 +364,10 @@ store objects (`Baser.facts`, `Manager.facts`, `Reger.facts`, the registry store
 sends `started` to each store worker, which gives it one look at rows already stored. A port takes one reader, so run
 one `runAgentRuntime` per store at a time. After a write that bypasses the protocol processors, the writer sends the
 matching fact (`db.pinSchema` does this for schemas). A second process writing the same keystore is not supported: its
-writes are never noticed. An embedder that runs `cueDo` itself must also route `kel` and `signerHeld` facts to it
-(`CueSignablePort`), or a cue parked for an unheld signer is dropped after an hour.
+writes are never noticed. An embedder that runs `cueDo` itself must also run `runtime.respondant.respondDo` and route
+`kel` and `signerHeld` facts to `runtime.respondant.work`, or nothing `cueDo` hands it is signed or sent.
 
-Time-driven behavior: an unsignable receipt or reply cue waits 1 hour and an unsendable query 5 minutes; a reply or
+Time-driven behavior: an unsignable receipt or reply waits 1 hour and an unsendable query 5 minutes; a reply or
 TEL query that found no signer key state is asked again after 8 s, doubling to 60 s, on a later escrow pass; a relay
 OOBI is retried every second; TEL publication and delegation sends back off from 1 s to 60 s; the delegator anchor
 query repeats every 8 s. Signals expire on a one-second tock.

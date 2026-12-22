@@ -41,15 +41,15 @@ depend on a host and could let background consumers steal request replies.
 
 ```mermaid
 flowchart TD
-  P[Runtime protocol producers] --> R[ProtocolProcessor reply capture]
-  R --> Q[Request correlation records]
+  P[Runtime protocol producers] --> R[ProtocolProcessor publication]
+  R -->|claimed answer| Q[The requester's own reply Deck]
   R --> A[Application cue Deck]
   O[Committed OOBI facts] --> A
   A -->|query| C[WitnessInquisitor]
   C --> H[Hab.query signing]
   H --> D[Concrete query delivery]
-  A -->|stream| M[MailboxDirector correlation and SSE]
-  A -->|reply / replay / receipt / witness| S[Respondant and Hab interpretation]
+  Q -->|stream| M[MailboxDirector SSE]
+  A -->|reply / replay / receipt / witness| S[Respondant worker and Hab interpretation]
   S --> T[Poster queued execution]
   A -->|keyStateSaved| K[Command-owned query Deck]
   K --> N[Single KeyStateNoticer]
@@ -57,15 +57,23 @@ flowchart TD
   B[Mailboxer payload storage] --> M
 ```
 
-`processCuesOnce` / `cueDo` live at composition and implement that routing.
-`cueDo` sleeps on the cue Deck. A cue whose habitat cannot sign waits in `runtime.parkedCues` until a signer is held or
-key state is accepted, and is dropped after an hour. Another caller of `processCuesOnce` leaves such a cue on the Deck.
+`cueDo` implements that routing at composition. It is the one reader of `runtime.cues`; it sleeps on the Deck, hands
+each cue to its owner and holds nothing.
+
+`Respondant` is a worker with its own input Deck (`work`). A response whose habitat cannot sign waits inside the worker
+until `signerHeld` or `kel` arrives, and is dropped after an hour. It signs:
+
+- a query's answer as the queried source (`src`) when that habitat is local, as KERIpy's `Respondant` does
+- a witness receipt as a local habitat the event lists as its witness
+- everything else as the host's habitat, or as the only local one
+
+A response that cannot be built is dropped with a log line and costs no other response.
+
+No ingress reads `runtime.cues`. A request that returns its own answer claims it before it is dispatched
+([request answers](#request-answers)). A `stream` cue nobody claimed has no connection to write to, so it is dropped
+with a log line.
 A query command passes its queryCues Deck explicitly to the worker before I/O;
-one noticer consumes it. A witness drain takes only the cues the witness answers
-(receipts, replies, replays, queries, streams) and leaves every other cue for the
-router. The Deck may hold cues of other inputs, so a drain sends all it takes; the
-one receipt a `/receipts` request returns in its response is signed but not sent.
-The noticer retains unrelated/unusable cues with cooperative pull/match/append
+one noticer consumes it. The noticer retains unrelated/unusable cues with cooperative pull/match/append
 turns. There is no request freshness or broadcast promise. Future use of Channels
 requires a separately justified production need.
 WitnessInquisitor resolves the local signer and remote attester, signs one
@@ -142,9 +150,41 @@ remain in the outcome if a later unexpected error propagates. HTTP requires body
 EOF; transmit-only TCP requires local drain and joined cleanup, while duplex also
 processes receive EOF. Close joins active I/O before releasing process-local work.
 
-QueryReplies reservations are request-SAID correlation, not capacity. They capture
-before ordinary cue delivery; request owners inspect and take plain records after
-publishing their output. Exact current dispatch authorization still controls access.
+### Request answers
+
+`QueryReplies` is the table of requests in flight that take their own answer.
+
+- The requester makes a `Deck<ReplyPacket>`, claims its key before it dispatches the request, and is the Deck's only
+  reader. `ProtocolProcessor.requestKey(frame)` makes the key: a query's SAID and its requester, or an event's
+  controller and SAID (`eventKey`). The requester of a query that KRAM judges is its sender: KRAM reads the sender's
+  signatures from any attachment group. Any other query's requester is the signer that dispatch reads.
+- `ProtocolProcessor` is the one producer. It answers claims as it publishes, before any other reader sees a cue. One
+  publication makes one packet with the whole answer, so a registry reply and its credential reply arrive together.
+- Two requests with the same key each get the answer on their own Deck.
+- A claim is correlation, not authorization: a SAID does not cover signatures, so a requester uses its answer only when
+  its own dispatch decision allows it.
+- The requester closes its claim when it completes or is cancelled, and hands every answer it did not use to
+  `Respondant.oweUnused`. A claim takes the answer from the workers before anyone knows whether the claimant may have it,
+  so a refused, failed or cancelled claimant must give it back. When another claimant used the same answer, its peer gets
+  a second copy. A later answer goes to the background workers.
+- Copies of one query share one escrowed row and one answer. When more copies wait than there are claims, because one
+  came by HTTP, arrived before the claim, or lost its connection, the answer goes to the claimants and to the background
+  workers.
+
+| Request                              | Waits                                                                       |
+| ------------------------------------ | --------------------------------------------------------------------------- |
+| HTTP `mbx` query                     | never: the stream cue is published inside its own dispatch                  |
+| HTTP `POST /receipts`                | never: the response is made from the state, and then the claim is discarded |
+| Hosted watcher `ksn` and `logs`      | never                                                                       |
+| TCP event or query, answered at once | never                                                                       |
+| TCP `logs` or `ksn` query in escrow  | on its reply Deck, for 30 s after the escrow decision                       |
+
+A TCP connection writes the answer to a frame before it runs the escrow pass that follows the frame. It closes the claim
+before it writes. It ends after 30 s without a received byte when no query waits, and after 30 s in which its peer took
+nothing of an answer; each 64 KiB the peer takes starts that time again. A peer that leaves ends only its own connection.
+
+Two things here have no limit on their number. Responses waiting for their signer are dropped only by age, after an hour,
+and a listener takes every connection. The runtime keeps no memory budgets, so a host that needs a cap puts it in front.
 
 Queues are ephemeral. OOBI worklists, protocol escrows, accepted evidence and
 mailbox data/cursors retain their actual durable owners. Lazy replay readers,

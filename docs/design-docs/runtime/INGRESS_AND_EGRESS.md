@@ -227,13 +227,11 @@ New work beyond the horizon waits for another sweep. Exceptions propagate and
 cancellation joins that scan's active cleanup.
 
 Protocol producers write to their own Deck, wired with the legacy TEL/verifier
-processors at composition. Before publishing to `AgentRuntime.cues`, ProtocolProcessor
-captures direct request replies from an owned committed batch before notifying
-observers, so reentrant dispatch cannot consume the outer publication. Synchronous
-escrow output is published before asynchronous EXN recovery. A new reservation also claims matching records
-already published to the application Deck synchronously. Background cue workers cannot consume unfinished
-protocol output or reserved replies. Interpretation, signing, routing and request
-slot consumption belong to Hab, Respondant, WitnessInquisitor and request owners.
+processors at composition. Before publishing to `AgentRuntime.cues`, ProtocolProcessor appends each claimed answer to
+the reply Deck of the request that claimed it ([request answers](CUES.md#request-answers)). Synchronous
+escrow output is published before asynchronous EXN recovery. Background workers cannot consume unfinished
+protocol output or a claimed answer. Interpretation, signing and routing belong to Hab, Respondant,
+WitnessInquisitor and request owners.
 Poster target preparation is an owned operation that uses the shared codec before
 transport. One complete message from a v2 member, or with a v2 body/genus, becomes a
 signed `/fwd` body-digest envelope with an independent nested payload (a v1 child
@@ -329,15 +327,13 @@ before closing owned stores. Scoped checks do not replace composed qualification
 
 Protocol owners write within their transactions and publish cues after commit.
 Cues and query-reply batches are ordinary records in Decks. Hab.processCuesIter
-constructs raw wire; Respondant removes its source after successful publication.
-Preparation failure preserves the source. Each consumer sequences interpretation,
-publication and source removal directly, without construction callbacks.
+constructs raw wire; Respondant builds every message of a response before it admits
+any to Poster, so a failure half way sends nothing.
 Composition routes query, stream and reply cues to their concrete owners.
 A query command supplies its own queryCues Deck to runAgentRuntime before worker
 startup. The application cue worker transfers keyStateSaved records once into
 that Deck; the one KeyStateNoticer consumer pulls/matches/appends unrelated or
-currently unusable cues, yielding between turns. The witness drain leaves these
-facts for that owner. The first usable matching notice selects a fixed catch-up
+currently unusable cues, yielding between turns. The first usable matching notice selects a fixed catch-up
 target; accepted KEL state determines completion. keyStateSaved is emitted only
 for a validated, persisted remote KSN, never ordinary KEL acceptance. Queued
 notices carry no request correlation/freshness promise. Channels require a separately evidenced production
@@ -472,16 +468,12 @@ OOBI completion waits for accepted resolution and ingress/query/escrow dependenc
 it does not require background receipt delivery to a static OOBI server. Active
 transport still aborts and joins during runtime close.
 
-QueryReplies correlates exact requesting SAIDs before background consumption.
-These reservations are correlation records, not capacity leases. A response owner
-peeks the ordered batch, prepares/publishes its concrete output synchronously, then
-takes the correlation records. QueryReply executes no destination callback. TCP
-uses these reservations; HTTP ordinary queries publish through Respondant/Poster
-and return 204. Authorized mailbox queries retain SSE and exact-envelope checks.
+A request that returns its own answer carries a reply Deck ([request answers](CUES.md#request-answers)). TCP claims the
+answer of every query and the receipts of every event; HTTP claims only the stream of an `mbx` query and the receipt a
+`/receipts` request returns. An answer the claimant does not use goes to Respondant. Every other HTTP query is acknowledged with 204 and answered through Respondant/Poster.
 Duplicate TCP requests can iterate the same readonly replay reference.
-Authorization uses the exact frame signatures and current dispatch decision; an
-older matching cue cannot override sender refusal. Final TSN pairs transfer
-atomically before correlation removal. Missing routes permit response-only output.
+Authorization uses the exact frame signatures and current dispatch decision; an earlier matching answer cannot override
+sender refusal. A TSN pair is one packet. Missing routes permit response-only output.
 
 Poster snapshots sender, recipient, resolved endpoints and ordinary/stream intent, then prepares a signed
 introduction/forwarded request or performs the local mailbox transaction. Prepared
@@ -599,10 +591,12 @@ the listener owns accepted sockets and supervision.
 
 Tufa tracks actual accepted handles and connection scopes through close, without
 connection-count quotas, shared allowances or busy/drop callbacks. Stopping rejects
-new handles. Each connection owns one pending parser pull plus deferred-query
-readiness, allowing replies without another inbound message. Intrinsic wire and
+new handles. Each connection owns one pending parser pull plus the reply Deck of one
+deferred query, allowing replies without another inbound message. Intrinsic wire and
 recognized peer failures close/report that connection. Infrastructure, invariant
-and cleanup failures reach the host owner. Shutdown stops acceptance, joins
+and cleanup failures reach the host owner. A write that fails because the peer left, or
+that makes no progress for 30 seconds (`stallTimeoutMs` of `writeCesrTcpSocket`), is a
+peer failure. Shutdown stops acceptance, joins
 reads/dispatch/output and socket/listener close, then releases stores.
 
 TCP sends return normal operation completion without byte/frame counters or result
@@ -739,8 +733,8 @@ deferred. Post-header body failure terminates the body and reports its original 
 
 ### Shared protocol processing and input owners
 
-ProtocolProcessor dispatches to synchronous semantic owners, captures QueryReplies
-before application cue publication, and advances shared durable escrows without
+ProtocolProcessor dispatches to synchronous semantic owners, answers claimed
+requests before application cue publication, and advances shared durable escrows without
 locking independent operations. Reactor owns source parsing and an independent Kevery. Each receiving TCP messenger instance also
 creates its own Kevery over the same Baser cache and configured policy. Shared
 Revery/Exchanger/TEL owners remain long-lived; input construction never replaces

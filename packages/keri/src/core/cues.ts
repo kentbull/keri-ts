@@ -192,6 +192,8 @@ export interface StreamCue extends CueBase {
   pre: string;
   /** Queried attester/provider AID copied from q.src; requester authorization comes from the signed query evidence. */
   src: string;
+  /** AID of the requester that signed the query, when supplied. */
+  dest?: string;
   /** Topic names mapped to inclusive next-wanted mailbox ordinals. */
   topics: MbxTopicCursor;
 }
@@ -375,15 +377,6 @@ export interface MailboxPollCue {
 }
 
 /**
- * A packet for the cue router itself, on the same Deck as its work: it carries nothing to deliver.
- *
- * A signer was held or key state was accepted, so a parked cue may be signable now.
- */
-export interface CueRouterCue {
-  kin: "routerSignable";
-}
-
-/**
  * Gate E runtime cue union.
  *
  * Maintainer rule:
@@ -412,5 +405,4 @@ export type AgentCue =
   | OobiQueuedCue
   | OobiResolvedCue
   | OobiFailedCue
-  | KramRefusedCue
-  | CueRouterCue;
+  | KramRefusedCue;

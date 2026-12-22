@@ -57,7 +57,7 @@ export function protocolFixture(
     registry ? new RegistryObserver(hby.db, registry.store, output) : null,
     output,
     cues,
-    new QueryReplies(cues),
+    new QueryReplies(),
     qvy,
   );
 }

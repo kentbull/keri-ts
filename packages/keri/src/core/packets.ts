@@ -138,12 +138,11 @@ export type Fact =
  * - `begun`: a delegation workflow
  * - `counseled`: a group event, or new inputs for one
  * - `tracked`: a TEL event to publish
- * - `parked`: another caller of the cue pass parked a cue
  * - `configured`: the query sender's default signer
  * - `queried`: a query request
  */
 export interface Requested {
-  kind: "begun" | "counseled" | "tracked" | "parked" | "configured" | "queried";
+  kind: "begun" | "counseled" | "tracked" | "configured" | "queried";
 }
 
 /** A packet a worker puts on its own Deck or composition puts there first: start, or the last pass got somewhere. */

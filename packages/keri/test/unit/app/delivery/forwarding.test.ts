@@ -880,10 +880,8 @@ Deno.test("Queued CESR falls back to a remote witness with introduce plus forwar
             assertEquals(forwarded.ked?.q, delivered.ked?.q);
             assertEquals(forwarded.ked?.e, delivered.ked?.e);
             hby.db.rcts.rem(receiptKey);
-            runtime.respondant.enqueueCue(
-              sender,
-              new Deck([{ kin: "replay", msgs: [message], src: sender.pre, dest: recipient.pre }]),
-            );
+            runtime.respondant.owe({ kin: "replay", msgs: [message], src: sender.pre, dest: recipient.pre });
+            runtime.respondant.respondOnce(sender);
 
             for (let pass = 0; pass < 4 && runtime.postman.hasPending; pass++) yield* runtime.postman.process();
             assertEquals(runtime.postman.hasPending, false);

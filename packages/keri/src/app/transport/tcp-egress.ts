@@ -212,6 +212,19 @@ export interface TcpSocketWriteOptions {
    * Optional caller cancellation; abort destroys this socket but its caller owns joining close.
    */
   signal?: AbortSignal;
+  /**
+   * How long one chunk may wait for the peer to make room for it, in milliseconds; without it, for ever. Each chunk
+   * starts the time again, so it limits a peer that stopped reading and not the length of the output.
+   */
+  stallTimeoutMs?: number;
+}
+
+/** A write given up because the peer read nothing for the whole of `stallTimeoutMs`. */
+export class TcpStallError extends TransportError {
+  constructor(stallTimeoutMs: number) {
+    super(`TCP peer read nothing for ${stallTimeoutMs} ms`);
+    this.name = "TcpStallError";
+  }
 }
 
 /**
@@ -220,22 +233,30 @@ export interface TcpSocketWriteOptions {
  * @param socket Borrowed writable socket; this operation never calls end on successful completion.
  * @param factory Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
  * @param clock Borrowed clock for connection/drain deadlines and scheduler yields; durations are milliseconds.
- * @param options Optional cancellation for this write/source lifetime.
+ * @param options Optional cancellation for this write/source lifetime, and how long the peer may read nothing.
  * @returns Local output completion after source cleanup; caller still owns final socket close.
- * @throws Source and write errors propagate; abort destroys the socket to interrupt pending output.
+ * @throws Source and write errors propagate; abort destroys the socket to interrupt pending output. A peer that stops
+ *   reading is a {@link TcpStallError}, with the socket destroyed.
  */
 export function writeCesrTcpSocket(
   socket: Socket,
   factory: TcpSourceFactory,
   clock: RuntimeClock,
-  { signal }: TcpSocketWriteOptions = {},
+  { signal, stallTimeoutMs }: TcpSocketWriteOptions = {},
 ): Operation<void> {
-  return abortable(async (signal) => {
+  const stallMs = stallTimeoutMs === undefined ? null : positive(stallTimeoutMs, "stallTimeoutMs");
+  return abortable(async (owner) => {
+    const stalled = new AbortController();
+    const signal = AbortSignal.any([owner, stalled.signal]);
     /** Cancellation destroys the handle; the enclosing resource joins native close. */
     const destroy = () => socket.destroy();
     signal.addEventListener("abort", destroy, { once: true });
     try {
-      await writeBorrowedSource(socket, factory, signal, clock, { fail: destroy });
+      const stall: StallLimit | undefined = stallMs === null ? undefined : {
+        timeoutMs: stallMs,
+        writing: stalled,
+      };
+      await writeBorrowedSource(socket, factory, signal, clock, { fail: destroy, stall });
     } finally {
       signal.removeEventListener("abort", destroy);
     }
@@ -349,6 +370,20 @@ async function interrupted<T>(pending: Promise<T>, signal: AbortSignal): Promise
   }
 }
 
+/** How long one chunk may wait to be written. */
+interface StallLimit {
+  timeoutMs: number;
+  /** Aborted with a {@link TcpStallError} when a chunk waits longer. */
+  writing: AbortController;
+}
+
+/** What {@link writeBorrowedSource} tells the owner of its socket. */
+interface SourceWriteHooks {
+  eof?: () => void;
+  fail?: (error: unknown) => void;
+  stall?: StallLimit;
+}
+
 /**
  * Pull and flush one source chunk before requesting the next.
  * Source EOF is distinct from socket.end. The owner receives failure before this
@@ -359,7 +394,7 @@ async function interrupted<T>(pending: Promise<T>, signal: AbortSignal): Promise
  * @param factory Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
  * @param signal Owner cancellation, checked between pulls and native writes.
  * @param clock Borrowed clock for connection/drain deadlines and scheduler yields; durations are milliseconds.
- * @param hooks Optional owner notifications: eof runs on source exhaustion; fail interrupts the connection before cleanup joins.
+ * @param hooks Optional owner notifications: eof runs on source exhaustion; fail interrupts the connection before cleanup joins; stall limits the wait of each chunk.
  * @returns Completion after write callbacks, backpressure drains and source cleanup.
  */
 async function writeBorrowedSource(
@@ -367,12 +402,13 @@ async function writeBorrowedSource(
   factory: TcpSourceFactory,
   signal: AbortSignal,
   clock: RuntimeClock,
-  hooks: { eof?: () => void; fail?: (error: unknown) => void } = {},
+  hooks: SourceWriteHooks = {},
 ): Promise<void> {
   let iterator: AsyncIterator<Uint8Array> | undefined;
   let pendingRead: Promise<IteratorResult<Uint8Array>> | undefined;
   let pendingWrite: Promise<void> | undefined;
   let timer: RuntimeTimer | undefined;
+  let stallTimer: RuntimeTimer | undefined;
   let failure: { error: unknown } | undefined;
   let work = 0;
   /**
@@ -420,6 +456,13 @@ async function writeBorrowedSource(
       let drain!: () => void;
       const drained = new Promise<void>((resolve) => drain = resolve);
       socket.once("drain", drain);
+      const { stall } = hooks;
+      if (stall) {
+        stallTimer = clock.setTimeout(
+          () => stall.writing.abort(new TcpStallError(stall.timeoutMs)),
+          stall.timeoutMs,
+        );
+      }
       try {
         let writable = false;
         pendingWrite = new Promise<void>((resolve, reject) => {
@@ -439,6 +482,8 @@ async function writeBorrowedSource(
         if (!writable) await interrupted(drained, signal);
       } finally {
         socket.removeListener("drain", drain);
+        if (stallTimer !== undefined) clock.clearTimeout(stallTimer);
+        stallTimer = undefined;
       }
     }
   } catch (error) {

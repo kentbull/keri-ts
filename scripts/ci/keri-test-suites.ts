@@ -98,6 +98,7 @@ export const suites: Record<string, TestSuite> = {
       "test/unit/app/identity/configing.test.ts",
       "test/unit/app/runtime/cue-runtime.test.ts",
       "test/unit/app/delivery/poster-queue.test.ts",
+      "test/unit/app/delivery/responder.test.ts",
       "test/unit/app/exchanges/exchanging-proofs.test.ts",
       "test/unit/app/bootstrap/oobi-local-state.test.ts",
       "test/unit/app/multisig/group-election.test.ts",
@@ -243,6 +244,7 @@ export const suites: Record<string, TestSuite> = {
       "test/unit/app/mailbox/mailbox-runtime-slow.test.ts",
       "test/unit/app/bootstrap/oobi-mailbox-runtime.test.ts",
       "test/unit/app/witness/witness-runtime.test.ts",
+      "test/unit/app/witness/witness-tcp.test.ts",
     ],
   },
   "interop-witness-cli": {

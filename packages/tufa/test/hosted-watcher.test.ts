@@ -182,6 +182,27 @@ Deno.test("KF watcher observes real witness state, acquires advances and survive
         assertEquals(stateReply.pvrsn.major, 2);
         assertEquals((stateReply.ked!.a as Record<string, unknown>).s, "2");
 
+        // A `logs` answer is the subject's KEL; one with nothing after the asked ordinal has no body.
+        const logsMessage = (fn: string) =>
+          controller.endorse(
+            query("logs", { i: controller.pre, src: watcher.eid, fn }, {
+              pre: controller.pre,
+              pvrsn: Vrsn_2_0,
+              gvrsn: Vrsn_2_0,
+            }),
+            { gvrsn: Vrsn_2_0 },
+          );
+        const logs = yield* call(() => postWatcher(logsMessage("0")));
+        const replayed = parseBytes(new Uint8Array(yield* call(() => logs.arrayBuffer())));
+        assertEquals([logs.status, logs.headers.get("content-type")], [200, "application/cesr"]);
+        assertEquals(
+          replayed.map(({ body }) => body.said),
+          [0, 1, 2].map((sn) => hby.db.kels.getLast(controller.pre, sn)),
+        );
+        const noLogs = yield* call(() => postWatcher(logsMessage("3")));
+        const noBody = yield* call(() => noLogs.arrayBuffer());
+        assertEquals([noLogs.status, noBody.byteLength], [204, 0]);
+
         // A normal stop/reopen preserves the allocation, controller policy and latest verified observations.
         yield* watcherTask.halt();
         watcherTask = yield* spawn(() => runHostedWatchers(watcherOptions));

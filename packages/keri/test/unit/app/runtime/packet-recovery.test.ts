@@ -10,7 +10,6 @@ import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/ide
 import { type AgentRuntime, createAgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { MAX_TIMER_MS, packetOrDue } from "../../../../src/app/runtime/doing.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
-import { settleWitnessFrame } from "../../../../src/app/witness/ingress.ts";
 import { AskSchedule } from "../../../../src/core/ask-schedule.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
@@ -237,13 +236,12 @@ Deno.test("a cue parked before a restart is sent when its signer was held while 
       runtime.cues.append(cue);
       yield* tocks(clock);
       yield* first.halt();
-      assert(runtime.parkedCues.dueAt !== null, "the cue is parked");
+      assertEquals([runtime.respondant.hasPending, runtime.postman.evts.length], [true, 0], "the reply is parked");
       hby.mgr.hold([signer]);
-      const sent = counted(runtime.respondant, "enqueueCue");
+      const sent = counted(runtime.postman, "sendAll");
       yield* spawn(() => runAgentRuntime(runtime, { hab: keyless, pollMailbox: false }));
       yield* tocks(clock);
-      assert(sent() > 0, "the parked reply was tried again");
-      assertEquals(runtime.parkedCues.dueAt, null);
+      assertEquals([sent(), runtime.respondant.hasPending], [1, false], "the parked reply was sent");
     } finally {
       yield* runtime.close();
       yield* hby.close(true);
@@ -423,13 +421,13 @@ for (const inline of ["processEscrowsOnce", "dispatch"] as const) {
   });
 }
 
-Deno.test("a hosted frame's cues are answered by its habitat before a suspended escrow pass", async () => {
+Deno.test("a witness signs what it accepts when the host names no habitat and an escrow pass suspends", async () => {
   await run(function*() {
     const { hby, runtime, clock } = yield* composeRuntime();
     const source = yield* temporaryHabery();
     try {
       const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
-      hby.makeHab("other", undefined, { toad: 0, wits: [] }); // so the cue worker has no signer of its own to choose
+      hby.makeHab("other", undefined, { toad: 0, wits: [] }); // so there is no sole habitat to fall back on
       const controller = source.makeHab("controller", undefined, { toad: 1, wits: [witness.pre] });
       controller.interact();
       // The exchange pass suspends, as one with stored work does.
@@ -442,9 +440,10 @@ Deno.test("a hosted frame's cues are answered by its habitat before a suspended 
       for (const sn of [1, 0]) {
         const { message } = acceptedEventReplayMessage(source, controller.pre, sn);
         for (const frame of parseBytes(message)) {
-          yield* settleWitnessFrame(runtime, witness, frame, { local: true });
+          yield* runtime.protocol.dispatch(frame, { local: true, escrows: true });
         }
       }
+      yield* tocks(clock);
       const receipts = (sn: number) =>
         hby.db.wigs.get([controller.pre, hby.db.kels.getLast(controller.pre, sn)!]).length;
       assertEquals([receipts(0), receipts(1)], [1, 1], "the event the escrow pass released is receipted too");

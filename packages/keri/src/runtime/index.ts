@@ -9,8 +9,10 @@
  */
 // Host lifecycle, direct ingress and concrete I/O boundaries.
 export {
-  type CueOutcome,
+  type OwedResponse,
   Respondant,
+  type ResponderPacket,
+  type ResponseCue,
 } from "../app/delivery/respondant.ts";
 export {
   type AuxiliaryQueryProcessor,
@@ -31,7 +33,13 @@ export {
 export {
   Reactor,
 } from "../app/protocol/reactor.ts";
-export type { QueryReply } from "../app/queries/query-replies.ts";
+export {
+  type AnswerCue,
+  eventKey,
+  QueryReplies,
+  type ReplyClaim,
+  type ReplyPacket,
+} from "../app/queries/query-replies.ts";
 export {
   abortable,
   rethrowCleanupFailure,
@@ -48,7 +56,6 @@ export {
 } from "../app/runtime/agent-runtime.ts";
 export {
   cueDo,
-  processCuesOnce,
 } from "../app/runtime/cue-runtime.ts";
 export {
   chunkBytes,
@@ -524,14 +531,6 @@ export {
   type WitnessReceiptPostOptions,
   type WitnessReceiptPostResult,
 } from "../app/witness/http-endpoints.ts";
-export {
-  drainWitnessCues,
-  processWitnessIngress,
-  processWitnessIngressSource,
-  settleWitnessFrame,
-  type WitnessDrainOptions,
-  type WitnessIngressOptions,
-} from "../app/witness/ingress.ts";
 export { type WitnessReceiptEndpointResponse } from "../app/witness/receipt-client.ts";
 export {
   Receiptor,
@@ -1114,8 +1113,8 @@ export {
   waitForUnblinding,
 } from "../app/ipex/unblinding-workflow.ts";
 
-// Fixed-tock doers.
-export { type DoerPacing, type DoerPass, doEvery } from "../app/runtime/doing.ts";
+// How background loops wait: on packets and due times, or at a fixed tock.
+export { type DoerPacing, type DoerPass, doEvery, packetOrDue, type PacketSource } from "../app/runtime/doing.ts";
 
 // Operations owners composed by the runtime.
 export {

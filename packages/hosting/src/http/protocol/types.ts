@@ -40,6 +40,7 @@ export type ProtocolRoute =
   | { kind: "witnessQueryGet"; witnessHab: Hab }
   | { kind: "witnessKeyStateGet"; witnessHab: Hab }
   | { kind: "oobi"; request: OobiRouteRequest }
+  | { kind: "writeRefused" }
   | { kind: "genericCesrIngress"; hosted: HostedRouteResolution }
   | { kind: "ambiguousHostedPath"; message: string }
   | { kind: "notFound" };

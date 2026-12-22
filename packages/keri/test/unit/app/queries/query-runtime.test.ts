@@ -15,8 +15,8 @@ import {
 import { readMailboxSseBody } from "../../../../src/app/mailbox/mailbox-sse.ts";
 import { mailboxTopicKey } from "../../../../src/app/mailbox/mailboxing.ts";
 
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
+import { settleCues } from "../../../support/cues.ts";
 
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
@@ -566,7 +566,7 @@ Deno.test("reopened witness `logs` queries replay remote accepted KEL state via 
         const replay = runtime.cues.toArray().find((cue) => cue.kin === "replay");
         assertExists(replay);
         assertEquals([...replay.msgs].length > 0, true);
-        yield* processCuesOnce(runtime, { hab: witness });
+        yield* settleCues(runtime, { hab: witness });
         assertEquals(witnessHby.db.kevers.has(subjectPre), true);
       } finally {
         yield* runtime.close();
