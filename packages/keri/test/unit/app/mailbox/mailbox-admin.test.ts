@@ -14,7 +14,8 @@ import {
 import { createProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
-import type { HttpClient, HttpRequestInit, HttpResponse } from "../../../../src/app/transport/http-client.ts";
+import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
+import { httpClient } from "../../../support/http-client.ts";
 
 const MAILBOX = `E${"MailboxProvider".padEnd(43, "A")}`;
 const PROVIDER_URL = "http://mailbox.test:7723/base/";
@@ -26,28 +27,15 @@ interface Recorded {
   body: Uint8Array;
 }
 
-/** Fetch-only HttpClient: no TCP, no node: modules; answers with scripted statuses. */
+/** An HTTP client without TCP that records each request and answers with scripted statuses. */
 function fakeHttp(statuses: number[], requests: Recorded[]): HttpClient {
-  return {
-    *request(url: string, init: HttpRequestInit = {}): Operation<HttpResponse> {
-      const body = init.body instanceof ArrayBuffer
-        ? new Uint8Array(init.body)
-        : typeof init.body === "string"
-        ? new TextEncoder().encode(init.body)
-        : (init.body ?? new Uint8Array());
-      requests.push({ url, method: init.method, headers: new Headers(init.headers), body });
-      const status = statuses.shift() ?? 200;
-      return {
-        status,
-        ok: status >= 200 && status < 300,
-        headers: new Headers(),
-        body: new TextEncoder().encode(status < 300 ? "" : `refused ${status}`),
-      };
-    },
-    open() {
-      throw new Error("streaming is not used by mailbox administration");
-    },
-  };
+  return httpClient(async (url, init = {}) => {
+    const request = new Request(url, init);
+    const body = new Uint8Array(await request.arrayBuffer());
+    requests.push({ url, method: init.method, headers: new Headers(init.headers), body });
+    const status = statuses.shift() ?? 200;
+    return new Response(status < 300 ? "" : `refused ${status}`, { status });
+  });
 }
 
 function* withDeps(

@@ -137,19 +137,19 @@ export function* deliverWitnessMessage(
   try {
     const parsed = new URL(url);
     if (parsed.protocol === "tcp:") {
-      yield* withinAttempt(clock, () =>
-        requireTcpDialer(http).messenger(url, clock, protocol).send(bytes, {
-          replies: Boolean(protocol),
-          local: true,
-        }));
+      yield* requireTcpDialer(http).messenger(url, clock, protocol).send(bytes, {
+        replies: Boolean(protocol),
+        local: true,
+      });
       return { kind: "delivered" };
     }
 
-    const messenger = new HTTPMessenger(url, http, {
-      destination: witness,
-      headers: auth ? { Authorization: auth } : undefined,
-    });
-    const outcome = yield* withinAttempt(clock, () => messenger.send(bytes));
+    const headers = auth ? { Authorization: auth } : undefined;
+    const outcome = yield* withinAttempt(
+      clock,
+      http,
+      (limited) => new HTTPMessenger(url, limited, { destination: witness, headers }).send(bytes),
+    );
     if (outcome.kind === "refuse") return { kind: "unreachable", witness, error: outcome.error };
     return { kind: "delivered" };
   } catch (error) {
@@ -294,8 +294,8 @@ export function* postWitnessReceiptEndpoint(
       contentType,
       destination: witness,
     });
-    const response = yield* withinAttempt(clock, function*() {
-      const response = yield* http.open(responseUrl.toString(), {
+    const response = yield* withinAttempt(clock, http, function*(limited) {
+      const response = yield* limited.open(responseUrl.toString(), {
         method: "POST",
         headers: { ...request.headers, ...(auth ? { Authorization: auth } : {}) },
         body: request.body,
@@ -370,7 +370,11 @@ export function* getWitnessReceiptEndpoint(
     endpoint.searchParams.set("said", query.said);
   }
 
-  const response = yield* withinAttempt(clock, () => http.request(endpoint.toString(), { method: "GET" }));
+  const response = yield* withinAttempt(
+    clock,
+    http,
+    (limited) => limited.request(endpoint.toString(), { method: "GET" }),
+  );
   if (response.status !== 200) {
     const body = response.body;
     return {

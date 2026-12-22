@@ -141,8 +141,8 @@ function* fetchArtifact<T>(
     let answered = false;
     // Each unsuccessful attempt finishes cleanup before another URL is tried.
     try {
-      return yield* withinAttempt(clock, function*() {
-        const response = yield* http.open(url);
+      return yield* withinAttempt(clock, http, function*(limited) {
+        const response = yield* limited.open(url);
         if (!response.ok) throw new ArtifactRefusal(`Unable to fetch ${url}: HTTP ${response.status}.`);
         answered = true;
         return yield* read(response);

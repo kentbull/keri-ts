@@ -5,7 +5,7 @@
  */
 import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
-import { MtrDex, Signer } from "../../../../../cesr/mod.ts";
+import { concatBytes, MtrDex, Signer } from "../../../../../cesr/mod.ts";
 import { AUTH_KEY_STATE_LIMIT_MS } from "../../../../src/app/bootstrap/authenticating.ts";
 import { publishPendingTel } from "../../../../src/app/credentials/tel-publishing.ts";
 import { Poster } from "../../../../src/app/delivery/forwarding.ts";
@@ -38,7 +38,7 @@ import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
 import { settleCues } from "../../../support/cues.ts";
 import { keylessReply, tocks } from "../../../support/packet-runtime.ts";
 import { waitsAreSent } from "../../../support/poster-substitution.ts";
-import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer, slowBody } from "../../../support/runtime-fakes.ts";
 
 /** Let every pending microtask and settled promise run. */
 function* flush(): Operation<void> {
@@ -165,11 +165,7 @@ Deno.test("an OOBI host that accepts and never answers holds the worker for one 
     try {
       const silent = "http://silent.test/oobi", next = "http://next.test/oobi";
       const http = runtime.http as FakeRuntimeHttpClient;
-      http.registerOrigin(
-        silent,
-        (request) =>
-          new Promise((_, reject) => request.signal.addEventListener("abort", () => reject(request.signal.reason))),
-      );
+      http.registerOrigin(silent, silentPeer);
       http.registerOrigin(next, () => new Response(null, { status: 404 }));
       runtime.oobiery.resolve(silent);
       yield* spawn(() => runtime.oobiery.oobiDo());
@@ -184,6 +180,37 @@ Deno.test("an OOBI host that accepts and never answers holds the worker for one 
       assertEquals(hby.db.eoobi.get(next)?.state, "http-404");
     } finally {
       yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a key event log that arrives slowly but steadily resolves, though it takes minutes", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const controller = source.makeHab("controller");
+      for (let sn = 1; sn <= 40; sn++) controller.interact();
+      const log = concatBytes(...source.db.clonePreIter(controller.pre));
+      const url = `http://slow.test/oobi/${controller.pre}/controller`;
+      const headers = { "Content-Type": "application/cesr", "Keri-Aid": controller.pre };
+      const pieces = 40, chunkSize = Math.ceil(log.length / pieces);
+      (runtime.http as FakeRuntimeHttpClient).registerOrigin(
+        "http://slow.test",
+        () => new Response(slowBody(clock, log, { chunkSize, everyMs: 5_000 }), { headers }),
+      );
+      runtime.oobiery.resolve(url);
+      yield* spawn(() => runtime.oobiery.oobiDo());
+      runtime.oobiery.work.append({ kind: "started" });
+      yield* flush();
+      for (let piece = 0; piece < pieces; piece++) yield* elapse(clock, 5_000);
+      yield* tocks(clock);
+      assertEquals(hby.db.roobi.get(url)?.state, "resolved");
+      assertEquals(hby.db.getKever(controller.pre)?.sn, 40);
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
       yield* hby.close(true);
     }
   });

@@ -19,6 +19,7 @@ import {
   sendCesrTcp,
   sendCesrTcpSocket,
   streamCesrTcp,
+  TcpStallError,
   writeCesrTcpSocket,
 } from "../../../../src/app/transport/tcp-egress.ts";
 import { TCPMessenger } from "../../../../src/app/transport/tcp-messenger.ts";
@@ -719,7 +720,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       },
       { enableMailboxStore: true },
     );
-    let mode = "drain", expectedSn = 0, received = 0, opened = 0;
+    let mode = "drain", expectedSn = 0, received = 0, opened = 0, replies = 0;
     let peerEOF = Promise.withResolvers<void>();
     const peers = new Set<Socket>();
     const server = createServer({ allowHalfOpen: true }, (socket) => {
@@ -729,9 +730,13 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       socket.once("end", () => peerEOF.resolve());
       const proof = acceptedEventReplayMessage(producing, sender.pre, expectedSn).message;
       if (mode === "deadline") {
-        const activity = setInterval(() => socket.write(proof), 5);
-        socket.once("close", () => clearInterval(activity));
+        // Replies for longer than the deadline, then silence without closing.
         socket.write(proof);
+        const activity = setInterval(() => {
+          socket.write(proof);
+          if (++replies === 10) clearInterval(activity);
+        }, 10);
+        socket.once("close", () => clearInterval(activity));
       } else socket.end(proof);
       socket.once("close", () => peers.delete(socket));
     });
@@ -834,11 +839,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
               assertStrictEquals(yield* call(() => assertRejects(() => Promise.resolve(task))), fault);
             } else if (mode === "deadline") {
               yield* call(() => assertRejects(() => Promise.resolve(task), Error, "drain deadline exceeded"));
-              assertEquals(
-                timers.filter((ms) => ms === 40).length,
-                1,
-                "reply activity cannot refresh the half-close deadline",
-              );
+              assertEquals(replies, 10, "a peer that keeps replying is waited for; one that stops is not");
             } else {
               yield* call(() => Promise.resolve(task));
               assertEquals(continued, true);
@@ -877,6 +878,22 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       yield* receiving.close();
     }
   });
+});
+
+Deno.test("TCP output ends when the peer reads nothing, whatever remains to send", async () => {
+  let peer: Socket | undefined;
+  const server = createServer({ pauseOnConnect: true }, (socket) => {
+    socket.on("error", () => {});
+    peer = socket;
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `tcp://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const endless = async function*() {
+    while (true) yield new Uint8Array(65536);
+  };
+  await assertRejects(() => run(() => streamCesrTcp(url, endless, systemClock, { stallTimeoutMs: 50 })), TcpStallError);
+  peer?.destroy();
+  await new Promise((resolve) => server.close(resolve));
 });
 
 Deno.test("TCP streamed output stops pulling under socket pressure and joins source cleanup", async () => {

@@ -466,8 +466,8 @@ export class Oobiery {
     });
     const consume = this.processResponse.bind(this);
     try {
-      const refused = yield* withinAttempt(this.clock, function*() {
-        const response = yield* http.open(url);
+      const refused = yield* withinAttempt(this.clock, http, function*(limited) {
+        const response = yield* limited.open(url);
         if (!response.ok) return response.status;
         yield* consume(kind, url, queuedRecord, meta, response);
         return null;
@@ -706,8 +706,8 @@ export class Oobiery {
     // deno-lint-ignore no-this-alias -- The scoped body borrows this OOBI worker's durable queue.
     const self = this;
     try {
-      return yield* withinAttempt(this.clock, function*(): Operation<RelayFetchResult> {
-        const response = yield* http.open(relayUrl);
+      return yield* withinAttempt(this.clock, http, function*(limited): Operation<RelayFetchResult> {
+        const response = yield* limited.open(relayUrl);
         if (response.status === 404) return "waiting";
         if (!response.ok) return response.status;
         const type = mediaType(response.headers.get("content-type") ?? "");

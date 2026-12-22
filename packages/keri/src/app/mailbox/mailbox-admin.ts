@@ -287,8 +287,8 @@ export function* postMailboxAdminCesr(
   bytes: Uint8Array,
 ): Operation<MailboxAdminResponse> {
   const request = buildCesrStreamRequest(bytes, { destination: mailbox });
-  const response = yield* withinAttempt(clock, () =>
-    http.request(mailboxAdminUrl(url), {
+  const response = yield* withinAttempt(clock, http, (limited) =>
+    limited.request(mailboxAdminUrl(url), {
       method: "POST",
       headers: request.headers,
       body: request.body,
@@ -320,8 +320,8 @@ export function* postMailboxAdminMultipart(
   const prepared = new Response(form);
   prepared.headers.set("CESR-DESTINATION", mailbox);
   const bytes = yield* call(() => prepared.arrayBuffer());
-  const response = yield* withinAttempt(clock, () =>
-    http.request(mailboxAdminUrl(url), {
+  const response = yield* withinAttempt(clock, http, (limited) =>
+    limited.request(mailboxAdminUrl(url), {
       method: "POST",
       headers: prepared.headers,
       body: bytes,

@@ -72,7 +72,8 @@ export function* discoverKfBoot(http: HttpClient, provider: string): Operation<K
   const base = endpoint(provider);
   const response = yield* withinAttempt(
     systemClock,
-    () => http.request(new URL("/bootstrap/config", base).href, { redirect: "error" }),
+    http,
+    (limited) => limited.request(new URL("/bootstrap/config", base).href, { redirect: "error" }),
   );
   if (!response.ok) throw new ValidationError(`KF boot discovery failed with HTTP ${response.status}.`);
   const body = bootObject(JSON.parse(new TextDecoder().decode(response.body)), "discovery");
@@ -130,8 +131,8 @@ export class KfBootClient {
   /** Send one frame and consume its complete HTTP response within one network attempt; protocol acceptance happens separately. */
   private post(frame: CesrFrame): Operation<Uint8Array> {
     const { http, server } = this, url = this.discovery[this.surface];
-    return withinAttempt(systemClock, function*() {
-      const response = yield* requestFrame(url, frame, http, { destination: server });
+    return withinAttempt(systemClock, http, function*(limited) {
+      const response = yield* requestFrame(url, frame, limited, { destination: server });
       const body = yield* call(() => collectBytes(response.body()));
       return concatBytes(body, new TextEncoder().encode(response.headers.get("CESR-ATTACHMENT") ?? ""));
     });

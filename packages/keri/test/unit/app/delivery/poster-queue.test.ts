@@ -26,7 +26,7 @@ import { Roles } from "../../../../src/core/roles.ts";
 import { httpClient } from "../../../support/http-client.ts";
 import { elapse, failureOf, flush } from "../../../support/packet-runtime.ts";
 import { outcomeOf } from "../../../support/poster-outcomes.ts";
-import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer } from "../../../support/runtime-fakes.ts";
 
 Deno.test("Poster completion belongs to a concrete admission and does not determine idle", async () => {
   await run(function*() {
@@ -270,11 +270,6 @@ Deno.test("a failure is reported on the console only when no producer gave a Dec
   }
 });
 
-/** Never answer; settle only when the client gives up, as a real connection does. */
-function unanswered(request: Request): Promise<Response> {
-  return new Promise((_, reject) => request.signal.addEventListener("abort", () => reject(request.signal.reason)));
-}
-
 /** A Poster on a manual clock whose first recipient never answers and whose second does. */
 interface SilentPeer {
   postman: Poster;
@@ -288,7 +283,7 @@ function* withSilentPeer(body: (peer: SilentPeer) => Operation<void>): Operation
   try {
     const sender = hby.makeHab("sender"), silent = hby.makeHab("silent"), answering = hby.makeHab("answering");
     const http = new FakeRuntimeHttpClient(), clock = new ManualRuntimeClock();
-    http.registerOrigin("http://silent.test/", unanswered);
+    http.registerOrigin("http://silent.test/", silentPeer);
     http.registerOrigin("http://answering.test/", () => new Response(null, { status: 204 }));
     for (const hab of [silent, answering]) {
       hby.db.ends.pin([hab.pre, Roles.controller, hab.pre], { allowed: true });
@@ -317,7 +312,7 @@ Deno.test("a recipient that never answers fails at the attempt limit and the nex
       yield* flush();
       yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
       assertEquals(outcomes.empty, true);
-      yield* elapse(clock, 1);
+      yield* elapse(clock, 1_000); // and the short time the message may take to upload
       yield* worker;
       const [first, second] = outcomes.toArray();
       assert(first.kin === "failed");

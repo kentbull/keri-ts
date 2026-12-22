@@ -605,7 +605,11 @@ export class Poster {
           try {
             if (target.kind !== "stored") {
               const remote = target;
-              const refusal = yield* withinAttempt(this.clock, () => this.sendPreparedTarget(remote, evt, signal));
+              const refusal = yield* withinAttempt(
+                this.clock,
+                this.http,
+                (limited) => this.sendPreparedTarget(remote, evt, signal, limited),
+              );
               if (refusal) {
                 failed.push(refusal);
                 continue;
@@ -639,10 +643,11 @@ export class Poster {
     target: RemoteCesrTarget,
     evt: PosterEvent,
     signal: AbortSignal,
+    http: HttpClient,
   ): Operation<CesrHttpRefusal | undefined> {
     if (target.kind === "tcp" && evt.replies) {
       // Explicit duplex work retains its receive owner; send-only factories need none.
-      yield* requireTcpDialer(this.http).messenger(target.url, this.clock, this.protocol).send(target.message, {
+      yield* requireTcpDialer(http).messenger(target.url, this.clock, this.protocol).send(target.message, {
         signal,
         replies: true,
       });
@@ -653,7 +658,7 @@ export class Poster {
         target.destination,
         target.urls,
         target.message,
-        this.http,
+        http,
         this.clock,
       ).send({ signal });
       if (response && !response.ok) {
@@ -669,7 +674,7 @@ export class Poster {
     const outcome = yield* messengerFrom(
       target.destination,
       target.urls,
-      this.http,
+      http,
       this.clock,
     ).send(target.message, { signal });
     if (outcome && outcome.kind === "refuse") return outcome.error;

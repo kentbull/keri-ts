@@ -59,8 +59,8 @@ export function* postWebhook(
 ): Operation<boolean> {
   const raw = JSON.stringify(body);
   try {
-    return yield* withinAttempt(clock, function*() {
-      const response = yield* http.open(hook, {
+    return yield* withinAttempt(clock, http, function*(limited) {
+      const response = yield* limited.open(hook, {
         method: "POST",
         headers: {
           "content-type": "application/json",

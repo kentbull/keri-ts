@@ -125,8 +125,8 @@ function fetchMailboxDebug(
     destination,
   });
   const controller = new AbortController();
-  return withinAttempt(systemClock, function*() {
-    const response = yield* new NodeHttpClient().open(url, {
+  return withinAttempt(systemClock, new NodeHttpClient(), function*(limited) {
+    const response = yield* limited.open(url, {
       method: "POST",
       headers: request.headers,
       body: request.body,

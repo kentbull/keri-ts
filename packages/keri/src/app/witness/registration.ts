@@ -52,8 +52,8 @@ export function* registerWithWitness(
   if (kever.delegated) form.set("delkel", text.decode(concatBytes(...hab.db.cloneDelegation(kever, genus))));
   const encoded = new Response(form);
   const body = new Uint8Array(yield* call(() => encoded.arrayBuffer()));
-  const response = yield* withinAttempt(clock, () =>
-    http.request(new URL("/aids", witness.url).href, {
+  const response = yield* withinAttempt(clock, http, (limited) =>
+    limited.request(new URL("/aids", witness.url).href, {
       method: "POST",
       redirect: "error",
       headers: { "Content-Type": encoded.headers.get("Content-Type")!, [CESR_DESTINATION_HEADER]: witness.eid },

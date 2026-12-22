@@ -235,10 +235,9 @@ export class Authenticator {
    */
   private *authenticate(url: string): Operation<AuthState> {
     if (!isRequestableHttpUrl(url)) return "url-refused";
-    const http = this.http;
     try {
-      return yield* withinAttempt(this.clock, function*(): Operation<AuthState> {
-        const response = yield* http.open(url);
+      return yield* withinAttempt(this.clock, this.http, function*(limited): Operation<AuthState> {
+        const response = yield* limited.open(url);
         return response.ok ? "resolved" : `http-${response.status}`;
       });
     } catch (error) {

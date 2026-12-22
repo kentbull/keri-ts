@@ -225,7 +225,8 @@ function* onboard(
   for (const resource of [...witnesses, ...(watcher ? [watcher] : [])]) {
     const evidence = yield* withinAttempt(
       systemClock,
-      () => client.http.request(resource.oobis[0], { redirect: "error" }),
+      client.http,
+      (limited) => limited.request(resource.oobis[0], { redirect: "error" }),
     );
     if (!evidence.ok) throw new ValidationError("Allocated OOBI is unavailable.");
     yield* ingest(evidence.body);
@@ -256,14 +257,18 @@ function* onboard(
   }
   if (watcher) {
     const post = function*(bytes: Uint8Array): Operation<void> {
-      const result = yield* withinAttempt(systemClock, () =>
-        client.http.request(new URL("/", watcher.url).href, {
-          // Python watcher-hk accepts raw CESR streams only on PUT /; POST is its single-event route.
-          method: "PUT",
-          redirect: "error",
-          headers: { "Content-Type": "application/cesr", "CESR-DESTINATION": watcher.eid },
-          body: bytes,
-        }));
+      const result = yield* withinAttempt(
+        systemClock,
+        client.http,
+        (limited) =>
+          limited.request(new URL("/", watcher.url).href, {
+            // Python watcher-hk accepts raw CESR streams only on PUT /; POST is its single-event route.
+            method: "PUT",
+            redirect: "error",
+            headers: { "Content-Type": "application/cesr", "CESR-DESTINATION": watcher.eid },
+            body: bytes,
+          }),
+      );
       if (!result.ok) throw new ValidationError(`Watcher introduction failed with HTTP ${result.status}.`);
     };
     const endorsed = (route: string, data: Record<string, unknown>) =>

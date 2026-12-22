@@ -9,6 +9,7 @@ import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { localGroupMember } from "../multisig/group-members.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { uploadAllowanceMs } from "../transport/attempt.ts";
 import { buildCesrStreamRequest } from "../transport/cesr-http.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { requestWithHeaderTimeout } from "../transport/httping.ts";
@@ -45,6 +46,7 @@ export function* postKelToMailbox(
 ): Operation<MailboxPublication> {
   const { replay } = collectKelSubmission(hby, pre);
   const request = buildCesrStreamRequest(replay, { destination: endpoint.eid });
+  const limitMs = timeoutMs + uploadAllowanceMs(replay.length);
   try {
     return yield* scoped(function*(): Operation<MailboxPublication> {
       const response = yield* requestWithHeaderTimeout(
@@ -52,9 +54,9 @@ export function* postKelToMailbox(
         clock,
         endpoint.url,
         { method: "POST", headers: request.headers, body: request.body },
-        timeoutMs,
+        limitMs,
       );
-      if (!response) return { mailbox: endpoint.eid, outcome: "failed", reason: `no answer within ${timeoutMs} ms` };
+      if (!response) return { mailbox: endpoint.eid, outcome: "failed", reason: `no answer within ${limitMs} ms` };
       return response.ok
         ? { mailbox: endpoint.eid, outcome: "told" }
         : { mailbox: endpoint.eid, outcome: "failed", reason: `HTTP ${response.status}`, status: response.status };
