@@ -847,15 +847,29 @@ export class Tever {
   ): void {
     const pre = okPre(serder);
     const said = okSaid(serder);
+    this.retainEvidence(dgKey(pre, said), serder, seqner, saider, bigers);
     const key = dgKey(pre, said);
-    if (seqner && saider) {
+    if (!sameMembers(this.reger.baks.get(key), baks)) {
+      this.reger.baks.rem(key);
+      this.reger.baks.put(key, [...baks]);
+    }
+    if (!this.reger.twes.getOn(pre, okSn(serder)).includes(said)) this.reger.twes.put(pre, okSn(serder), said);
+  }
+
+  /** Write the evidence an escrow retains; rows that already hold it are left, so a retry writes nothing. */
+  private retainEvidence(
+    key: Uint8Array,
+    serder: SerderKERI,
+    seqner: NumberPrimitive | null | undefined,
+    saider: Diger | null | undefined,
+    bigers: readonly Siger[],
+  ): void {
+    if (seqner && saider && this.reger.ancs.get(key) === null) {
       this.reger.ancs.put(key, [seqner, new Diger({ qb64: saider.qb64 })]);
     }
-    this.reger.tibs.pin(key, [...bigers]);
-    this.reger.baks.rem(key);
-    this.reger.baks.put(key, [...baks]);
-    this.reger.tvts.put(key, serder.raw);
-    this.reger.twes.put(pre, okSn(serder), said);
+    const held = this.reger.tibs.get(key).map((biger) => biger.qb64);
+    if (!sameMembers(held, bigers.map((biger) => biger.qb64))) this.reger.tibs.pin(key, [...bigers]);
+    if (this.reger.tvts.get(key) === null) this.reger.tvts.put(key, serder.raw);
   }
 
   /**
@@ -907,15 +921,12 @@ export class Tever {
     const pre = okPre(serder);
     const said = okSaid(serder);
     const key = dgKey(pre, said);
-    if (seqner && saider) {
-      this.reger.ancs.put(key, [seqner, new Diger({ qb64: saider.qb64 })]);
-    }
-    this.reger.tibs.pin(key, [...bigers]);
-    if (baks.length > 0) {
+    this.retainEvidence(key, serder, seqner, saider, bigers);
+    if (baks.length > 0 && !sameMembers(this.reger.baks.get(key), baks)) {
       this.reger.baks.rem(key);
       this.reger.baks.put(key, [...baks]);
     }
-    this.reger.tvts.put(key, serder.raw);
+    if (this.reger.taes.getOn(pre, okSn(serder)).includes(said)) return false;
     return this.reger.taes.put(pre, okSn(serder), said);
   }
 
@@ -945,6 +956,13 @@ export class Tever {
     this.reger.tvts.put(key, args.serder.raw);
     this.reger.tels.putOn(args.pre, args.sn, new Diger({ qb64: said }));
   }
+}
+
+/** Whether two insertion-unordered sets of qualified strings hold the same members. */
+function sameMembers(held: readonly string[], wanted: readonly string[]): boolean {
+  const members = new Set(wanted);
+  if (held.length !== members.size) return false;
+  return held.every((member) => members.has(member));
 }
 
 /** Missing dependencies for registry and credential transaction-state notices. */

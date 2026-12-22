@@ -238,8 +238,20 @@ export class Reger extends StoreOwner {
     if (!key) {
       throw new ValidationError("Cannot log credential without SAID.");
     }
-    this.cancs.pin([key], [prefixer, number, diger]);
+    // A waiting escrow logs its credential on every retry; rows that already hold it are not written again.
+    if (!this.holdsAnchor(key, prefixer, number, diger)) this.cancs.pin([key], [prefixer, number, diger]);
+    if (this.creds.get([key]) !== null) return false;
     return this.creds.put([key], creder);
+  }
+
+  /** Whether the stored anchor of credential `said` is already this one. */
+  private holdsAnchor(said: string, prefixer: Prefixer, number: NumberPrimitive, diger: Diger): boolean {
+    const anchor = this.cancs.get([said]);
+    if (anchor === null) return false;
+    const [heldPrefixer, heldNumber, heldDiger] = anchor;
+    if (heldPrefixer.qb64 !== prefixer.qb64) return false;
+    if (heldNumber.qb64 !== number.qb64) return false;
+    return heldDiger.qb64 === diger.qb64;
   }
 
   /** Load one stored credential and the event triple that anchored it. */
