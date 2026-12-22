@@ -30,6 +30,7 @@ import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
 import { withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
+import { type ExpectedResponse, NO_RESPONSE } from "../transport/expected-response.ts";
 import { type HttpClient, isRequestableHttpUrl } from "../transport/http-client.ts";
 import { HTTPMessenger } from "../transport/http-messenger.ts";
 import { messengerUrl } from "../transport/messengering.ts";
@@ -41,6 +42,14 @@ const QUERY_ROLE_PRIORITY = [Roles.controller, Roles.agent, Roles.witness];
 
 /** How long a query that cannot be sent is kept: the five minutes 9,600 one-tock passes used to give. */
 export const UNSENDABLE_QUERY_LIMIT_MS = 300_000;
+
+/**
+ * How long a query over TCP waits for its answer.
+ *
+ * One worker sends every query, one after another, so a query without an answer holds all those behind it for this
+ * long. An attester that has the state answers at once; one that does not keeps the query and says nothing.
+ */
+export const QUERY_ANSWER_LIMIT_MS = 5_000;
 
 /** What can be read of the unsent requests, queued or parked. */
 export type PendingQueries = Pick<Deck<QueryRequest>, "length" | "empty" | "peekHead">;
@@ -192,6 +201,8 @@ interface QueryDelivery {
    * Remote attester AID carried to the messenger.
    */
   destination: string;
+  /** What must come back on the same connection when it is TCP. */
+  expects: ExpectedResponse;
 }
 
 /**
@@ -435,8 +446,7 @@ export class WitnessInquisitor {
   /**
    * Use ordinary POST delivery for HTTP, draining successful bytes without
    * parsing them. The independent mailbox/direct receiver accepts HTTP replies.
-   * TCP answers are processed on the same connection. A query may go unanswered there, so none is waited for beyond
-   * the quiet time of the connection.
+   * A TCP attester answers on the same connection. The attempt fails when it does not in the time the packet states.
    *
    * @param delivery Retained signed packet including introduction and destination.
    * @param controller Sender attempt cancellation; its signal covers response parsing and cleanup.
@@ -452,6 +462,7 @@ export class WitnessInquisitor {
     if (new URL(delivery.url).protocol === "tcp:") {
       yield* requireTcpDialer(http).messenger(delivery.url, clock, this.protocol).send(delivery.body, {
         signal: controller.signal,
+        expects: delivery.expects,
         local: true,
       });
       return;
@@ -563,7 +574,8 @@ export class WitnessInquisitor {
     const { destination, url } = selected;
     const message = hab.query(request.pre, destination, copyQuery(request));
     const intro = introduce(hab, destination);
-    return { url, body: concatBytes(intro, message), destination };
+    const expects: ExpectedResponse = { kind: "query", query: request, withinMs: QUERY_ANSWER_LIMIT_MS };
+    return { url, body: concatBytes(intro, message), destination, expects };
   }
 
   /**
@@ -580,7 +592,13 @@ export class WitnessInquisitor {
     if (relayRefusal(this.hby, relay, hab.pre)) return null;
     const endpoint = relayEndpoint(this.hby, relay)!;
     const message = hab.query(request.pre, relay.aid, copyQuery(request));
-    return { url: endpoint.url, body: concatBytes(introduce(hab, relay.aid), message), destination: relay.aid };
+    return {
+      url: endpoint.url,
+      body: concatBytes(introduce(hab, relay.aid), message),
+      destination: relay.aid,
+      // The relay puts its answer into this edge's mailbox.
+      expects: NO_RESPONSE,
+    };
   }
 
   /**
