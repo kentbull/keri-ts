@@ -3,7 +3,7 @@
  */
 import { createProtocolHandler } from "@keri-ts/hosting";
 import { selectNewcomerCopies } from "@keri-ts/multisync/v2";
-import { Wallet, WalletAuthor } from "@keri-ts/wallet";
+import { Wallet, WalletAuthor, WalletDerivedUpdates } from "@keri-ts/wallet";
 import { createWalletBaser } from "@keri-ts/wallet/lmdb";
 import {
   bytesEqual,
@@ -894,13 +894,14 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     for (const party of parties) {
       yield* party.runtime.close();
       const rgy = new Regery(party.hby, party.store.baser);
+      const db = yield* createWalletBaser({ name: crypto.randomUUID(), temp: true });
+      yield* ensure(() => db.close(true));
       const runtime = yield* createAgentRuntime(party.hby, new FetchHttpClient(), systemClock, {
         acdc: rgy,
         kram: { enabled: true },
+        operationStores: { derived: new WalletDerivedUpdates(db) },
       });
       yield* ensure(() => runtime.close());
-      const db = yield* createWalletBaser({ name: crypto.randomUUID(), temp: true });
-      yield* ensure(() => db.close(true));
       const wallet = new Wallet({ hby: party.hby, registry: rgy.store, exc: runtime.exc, db });
       const receiptor = new Receiptor(party.hby, runtime.protocol, runtime.http, runtime.clock);
       finite.push({ runtime, wallet, hab: party.hab, author: new WalletAuthor(wallet, rgy, receiptor) });
