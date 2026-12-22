@@ -1,8 +1,14 @@
-/** Which received bytes hold the expected receipt whole, whatever the cuts between them. */
+/** Which received bytes hold the awaited response whole, whatever the cuts between them. */
 import { type Cigar, concatBytes } from "cesr-ts";
 import { run } from "effection";
 import { assertEquals } from "jsr:@std/assert";
-import { type ExpectedReceipt, ReceiptWatch } from "../../../../src/app/transport/expected-receipt.ts";
+import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
+import {
+  type AwaitedResponse,
+  type ReceiptResponse,
+  ResponseWatch,
+} from "../../../../src/app/transport/expected-response.ts";
+import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { temporaryHabery } from "../../../support/packet-runtime.ts";
@@ -16,7 +22,8 @@ function* scene() {
   const earlier = controller.kever!.serder;
   controller.interact();
   const event = controller.kever!.serder;
-  const expected: ExpectedReceipt = { said: event.said!, witness: second.pre, index: 1 };
+  const receipt = { said: event.said!, witness: second.pre, index: 1 };
+  const expected: ReceiptResponse = { kind: "receipt", receipt, withinMs: 1 };
   return { hby, first, second, earlier, event, expected };
 }
 
@@ -31,11 +38,11 @@ Deno.test("a receipt is whole only with the last byte of its witness's group, wh
     const wire = openReceipt(first, event), added = openReceipt(second, event);
     const both = concatBytes(wire, added.slice(bodySize(added)));
     for (let cut = 1; cut < both.length; cut++) {
-      const watch = new ReceiptWatch(expected);
+      const watch = new ResponseWatch(expected);
       const answers = [both.slice(0, cut), both.slice(cut)].map((part) => watch.completedBy(part));
       assertEquals([cut, answers], [cut, [false, true]]);
     }
-    const byteByByte = new ReceiptWatch(expected);
+    const byteByByte = new ResponseWatch(expected);
     const completedAt = Array.from(both).findIndex((_, at) => byteByByte.completedBy(both.slice(at, at + 1)));
     assertEquals(completedAt, both.length - 1);
     yield* hby.close(true);
@@ -55,10 +62,10 @@ Deno.test("only a receipt of the event by the witness counts, whatever comes bef
     ];
     const next = openReceipt(first, earlier);
     for (const [name, other] of others) {
-      assertEquals([name, new ReceiptWatch(expected).completedBy(other)], [name, false]);
+      assertEquals([name, new ResponseWatch(expected).completedBy(other)], [name, false]);
       for (const receipt of [openReceipt(second, event), second.receipt(event), second.witness(event)]) {
         const answer = concatBytes(other, receipt, next);
-        assertEquals([name, new ReceiptWatch(expected).completedBy(answer)], [name, true]);
+        assertEquals([name, new ResponseWatch(expected).completedBy(answer)], [name, true]);
       }
     }
     yield* hby.close(true);
@@ -68,7 +75,7 @@ Deno.test("only a receipt of the event by the witness counts, whatever comes bef
 Deno.test("bytes of finished messages are not read again, and unreadable bytes end the watch", async () => {
   await run(function*() {
     const { hby, second, earlier, event, expected } = yield* scene();
-    const watch = new ReceiptWatch(expected), other = openReceipt(second, earlier);
+    const watch = new ResponseWatch(expected), other = openReceipt(second, earlier);
     const held: number[] = [];
     for (let sent = 0; sent < 50; sent++) {
       watch.completedBy(other);
@@ -77,6 +84,45 @@ Deno.test("bytes of finished messages are not read again, and unreadable bytes e
     assertEquals(new Set(held), new Set([other.length]), "only the last message, which may go on");
     assertEquals(watch.completedBy(new TextEncoder().encode("not CESR")), false);
     assertEquals(watch.completedBy(openReceipt(second, event)), false);
+    yield* hby.close(true);
+  });
+});
+
+Deno.test("a query is answered by a message about what it asks for, and by no other", async () => {
+  await run(function*() {
+    const hby = yield* temporaryHabery();
+    const attester = hby.makeHab("attester", undefined, { transferable: false });
+    const [subject, other] = ["subject", "other"].map((name) => hby.makeHab(name));
+    for (const hab of [subject, other]) hab.interact();
+    const events = (hab: typeof subject) => [0, 1].map((sn) => acceptedEventReplayMessage(hby, hab.pre, sn).message);
+    const notice = (route: string, i: string) => attester.reply(`${route}/${attester.pre}`, { i });
+    const [inception, interaction] = events(subject);
+    const { pre } = subject;
+    const none = events(other);
+    const cases: [string, QueryRequest, Uint8Array[], Uint8Array][] = [
+      ["any event of the log", { pre, route: "logs", q: {} }, none, inception],
+      ["from an event on", { pre, route: "logs", q: { fn: "0", s: "1" } }, [...none, inception], interaction],
+      ["key state", { pre, route: "ksn", q: {} }, [inception, notice("/ksn", other.pre)], notice("/ksn", pre)],
+      [
+        "registry state",
+        { pre, route: "tsn", q: { ri: "ERegistry", i: "" } },
+        [notice("/tsn/credential", "ERegistry"), notice("/tsn/registry", "EOther")],
+        notice("/tsn/registry", "ERegistry"),
+      ],
+      [
+        "credential state, which follows the registry's",
+        { pre, route: "tsn", q: { ri: "ERegistry", i: "ECredential" } },
+        [notice("/tsn/registry", "ERegistry")],
+        notice("/tsn/credential", "ECredential"),
+      ],
+    ];
+    for (const [name, query, others, answer] of cases) {
+      const expected: AwaitedResponse = { kind: "query", query, withinMs: 1 };
+      const watch = new ResponseWatch(expected);
+      const isAnswered = others.map((message) => watch.completedBy(message));
+      assertEquals([name, isAnswered], [name, others.map(() => false)]);
+      assertEquals([name, watch.completedBy(answer)], [name, true]);
+    }
     yield* hby.close(true);
   });
 });

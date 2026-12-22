@@ -34,6 +34,7 @@ import { HumanWaits } from "../runtime/human-wait.ts";
 import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { type ChangeSink, waitOnClock } from "../runtime/workflow-contract.ts";
+import { NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { deliverWitnessMessage, type WitnessDelivery, type WitnessDeliveryOptions } from "../witness/receipt-client.ts";
 import { eventPayloadMessage, eventReplayMessage, type Hab, type Habery } from "./habbing.ts";
@@ -1192,7 +1193,13 @@ export class Anchorer {
     // matches the witness-visible material KERIpy sends for delegated approval.
     // A replay that was sent already means that the chain was.
     const approvedEvent = eventReplayMessage(this.hby, kever.serder);
-    const options: WitnessDeliveryOptions = { http: this.http, clock: this.clock, protocol: this.protocol };
+    // These events have their receipts already, so no witness owes one for them.
+    const options: WitnessDeliveryOptions = {
+      http: this.http,
+      clock: this.clock,
+      protocol: this.protocol,
+      expects: NO_RESPONSE,
+    };
     if (!kever.delpre || this.needsSending(serder, "replay")) {
       const chain = concatBytes(...this.hby.db.cloneDelegation(kever));
       for (const witness of kever.wits) {

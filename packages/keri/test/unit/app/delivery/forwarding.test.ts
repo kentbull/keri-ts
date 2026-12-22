@@ -45,6 +45,7 @@ import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 
+import { NO_RESPONSE } from "../../../../src/app/transport/expected-response.ts";
 import { TCPMessenger } from "../../../../src/app/transport/tcp-messenger.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
@@ -883,7 +884,7 @@ Deno.test("Queued CESR falls back to a remote witness with introduce plus forwar
             assertEquals(concatBytes(...tcpBodies[1]).subarray(0, expectedIntro.length), expectedIntro);
 
             hby.db.rcts.rem(receiptKey);
-            yield* new TCPMessenger(url, runtime.clock).send(message);
+            yield* new TCPMessenger(url, runtime.clock).send(message, { expects: NO_RESPONSE });
             assertEquals(hby.db.rcts.get(receiptKey).length, 0, "a messenger without a receiver discards the receipt");
             assertEquals(concatBytes(...tcpBodies[2]), message);
           } finally {

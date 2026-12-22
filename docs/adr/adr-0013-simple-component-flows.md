@@ -163,7 +163,8 @@ Deferred capabilities require the evidence in the
 Transport boundaries distinguish local transmission from processed answers
 and remote acceptance. Ordinary HTTP sends require body EOF; TCP sends always read the
 peer and require an [orderly end](../design-docs/runtime/INGRESS_AND_EGRESS.md#how-a-tcp-send-ends)
-of the connection, within a time limit. Concrete
+of the connection, within a time limit. Each TCP caller states the response it expects and
+how long it waits for it; the transport guesses neither. Concrete
 network failures retain causes; source/parser/storage/cleanup failures propagate.
 These checks do not replace broader release qualification.
 

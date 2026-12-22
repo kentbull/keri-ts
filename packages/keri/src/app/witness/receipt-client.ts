@@ -11,14 +11,18 @@ import { waitOnClock } from "../runtime/workflow-contract.ts";
 import { withinAttempt } from "../transport/attempt.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import { buildCesrRequest, CESR_CONTENT_TYPE, KERIPY_CESR_JSON_CONTENT_TYPE } from "../transport/cesr-http.ts";
-import type { ExpectedReceipt } from "../transport/expected-receipt.ts";
+import type { ExpectedResponse } from "../transport/expected-response.ts";
 import type { HttpClient, HttpStreamResponse } from "../transport/http-client.ts";
 import { HTTPMessenger } from "../transport/http-messenger.ts";
 import { requireTcpDialer } from "../transport/tcp-dialer.ts";
 import { TransportError } from "../transport/transport-error.ts";
 import { inspectReceiptMessage } from "./receipt-messages.ts";
 
-/** How long a witness that answered 202 is asked for its receipt before the request is reported as timed out. */
+/**
+ * How long one witness may take to receipt one event, over TCP or after a 202 answer over HTTP.
+ *
+ * Somebody often waits for the submission, and a failed one is repeated, so a longer wait helps nobody.
+ */
 export const WITNESS_RECEIPT_LIMIT_MS = 30_000;
 /** Milliseconds before the second ask; each later delay doubles up to the last. */
 const FIRST_POLL_DELAY_MS = 100;
@@ -109,8 +113,8 @@ export interface WitnessDeliveryOptions {
   protocol: ProtocolProcessor | null;
   /** HTTP Authorization header value. */
   auth?: string;
-  /** The receipt a TCP witness must answer with, the last one of several; requires `protocol`. HTTP ignores it. */
-  receiptOf?: ExpectedReceipt;
+  /** What a TCP witness must answer on the same socket, and in what time; a response requires `protocol`. HTTP ignores it. */
+  expects: ExpectedResponse;
 }
 
 /**
@@ -122,7 +126,7 @@ export interface WitnessDeliveryOptions {
  * @param hab Local signing habitat; its state/store lifetime remains with the caller.
  * @param witness Target witness AID whose accepted locations choose HTTP-first/TCP fallback.
  * @param bytes Complete signed event/introduction wire.
- * @param options Borrowed services, optional authorization and the expected receipt.
+ * @param options Borrowed services, optional authorization and the expected response.
  * @returns `unreachable` when the witness advertises no endpoint, refuses over HTTP, or the connection fails
  * (`TransportError`); the caller decides whether to retry later. Parser, storage, programmer and cleanup
  * failures still throw.
@@ -131,7 +135,7 @@ export function* deliverWitnessMessage(
   hab: Hab,
   witness: string,
   bytes: Uint8Array,
-  { http, clock, protocol, auth, receiptOf }: WitnessDeliveryOptions,
+  { http, clock, protocol, auth, expects }: WitnessDeliveryOptions,
 ): Operation<WitnessDelivery> {
   if (bytes.length === 0) return { kind: "delivered" };
   const url = preferredWitnessTransportUrl(hab, witness);
@@ -147,7 +151,7 @@ export function* deliverWitnessMessage(
     const parsed = new URL(url);
     if (parsed.protocol === "tcp:") {
       yield* requireTcpDialer(http).messenger(url, clock, protocol).send(bytes, {
-        receiptOf,
+        expects,
         local: true,
       });
       return { kind: "delivered" };

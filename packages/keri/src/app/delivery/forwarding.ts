@@ -31,6 +31,7 @@ import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS, withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
+import { NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { messengerFrom, messengerUrl, type MessengerUrls, streamMessengerFrom } from "../transport/messengering.ts";
 import { requireTcpDialer } from "../transport/tcp-dialer.ts";
@@ -639,8 +640,10 @@ export class Poster {
     signal: AbortSignal,
     http: HttpClient,
   ): Operation<CesrHttpRefusal | undefined> {
+    // A recipient answers with a message of its own, through its own Poster, and never on this connection.
     if (target.kind === "tcp") {
-      yield* requireTcpDialer(http).messenger(target.url, this.clock, this.protocol).send(target.message, { signal });
+      yield* requireTcpDialer(http).messenger(target.url, this.clock, this.protocol)
+        .send(target.message, { signal, expects: NO_RESPONSE });
       return;
     }
     if (evt.kin !== "msg") {
@@ -666,7 +669,7 @@ export class Poster {
       target.urls,
       http,
       this.clock,
-    ).send(target.message, { signal });
+    ).send(target.message, { signal, expects: NO_RESPONSE });
     if (outcome && outcome.kind === "refuse") return outcome.error;
   }
 

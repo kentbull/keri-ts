@@ -1,18 +1,16 @@
-/** A TCP send reads what the peer answers, ends the connection in order, and fails when the peer does not. */
+/** A TCP send waits for what its caller expects and for nothing else, ends the connection in order, and fails when the peer does not. */
 import { concatBytes } from "cesr-ts";
 import { call, type Operation, run, spawn } from "effection";
 import { assert, assertEquals, assertInstanceOf, assertStrictEquals, assertStringIncludes } from "jsr:@std/assert";
 import { Poster } from "../../../../src/app/delivery/forwarding.ts";
 import type { AgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
-import type { ExpectedReceipt } from "../../../../src/app/transport/expected-receipt.ts";
+import { NO_RESPONSE, type ReceiptResponse } from "../../../../src/app/transport/expected-response.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 import {
   openTcpConnection,
-  receivedTcpBytes,
   sendCesrTcpSocket,
   streamCesrTcp,
-  TCP_QUIET_LIMIT_MS,
 } from "../../../../src/app/transport/tcp-egress.ts";
 import { TCPMessenger } from "../../../../src/app/transport/tcp-messenger.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
@@ -24,7 +22,10 @@ import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import { endsAfterSender, listen, observed, openReceipt, type Peer, until } from "../../../support/tcp-peer.ts";
 
 const MESSAGE = new TextEncoder().encode("message");
+/** The transport's own limit for the peer's end after ours. */
 const LIMIT_MS = NETWORK_ATTEMPT_LIMIT_MS;
+/** How long the callers of these tests wait for a response: longer than any limit of the transport. */
+const CALLER_LIMIT_MS = 2 * LIMIT_MS;
 
 /** A runtime with one witness and two events of one controller, and what a send of the later one expects. */
 function* receiptScene() {
@@ -34,42 +35,17 @@ function* receiptScene() {
   const earlier = controller.kever!.serder;
   controller.interact();
   const event = controller.kever!.serder;
-  const receiptOf: ExpectedReceipt = { said: event.said!, witness: witness.pre, index: 0 };
+  const expects: ReceiptResponse = {
+    kind: "receipt",
+    receipt: { said: event.said!, witness: witness.pre, index: 0 },
+    withinMs: CALLER_LIMIT_MS,
+  };
   const stored = ({ pre, said }: typeof event) => hby.db.rcts.get(dgKey(pre!, said!)).length;
   const close = function*(): Operation<void> {
     yield* runtime.close();
     yield* hby.close(true);
   };
-  return { hby, runtime, clock, witness, earlier, event, receiptOf, stored, close };
-}
-
-/** A send whose answers the test counts, so that it can prove that one was read before it moves the clock. */
-class CountedAnswers {
-  read = 0;
-
-  constructor(private readonly peer: Peer, private readonly clock: ManualRuntimeClock) {}
-
-  /** Send `source` with no receipt expected, reading the answers without processing them. */
-  *send(source: () => AsyncGenerator<Uint8Array>): Operation<void> {
-    yield* call(function*(this: CountedAnswers) {
-      const { clock } = this, connection = yield* openTcpConnection(this.peer.url, clock);
-      const reading = yield* spawn(() =>
-        call(async () => {
-          for await (const _ of receivedTcpBytes(connection, clock, connection.signal)) this.read++;
-        })
-      );
-      yield* sendCesrTcpSocket(connection, source, clock);
-      yield* reading;
-    }.bind(this));
-  }
-
-  /** Let the peer answer, and return once the answer was read. */
-  *answer(): Operation<void> {
-    const before = this.read;
-    this.peer.socket!.write("an answer");
-    yield* until(() => this.read > before);
-    yield* flush();
-  }
+  return { hby, runtime, clock, witness, earlier, event, expects, stored, close };
 }
 
 /** A handle on the processing of answers that a test holds back. */
@@ -110,7 +86,7 @@ Deno.test("every byte reaches a peer that answers each chunk and reads slower th
       yield bytes;
       atSourceEnd = peer.receivedBytes;
     };
-    const result = yield* observed(new TCPMessenger(peer.url, clock).sendSource(source));
+    const result = yield* observed(new TCPMessenger(peer.url, clock).sendSource(source, { expects: NO_RESPONSE }));
     for (let turn = 0; turn < 400 && peer.receivedBytes < bytes.length; turn++) {
       if (peer.isClosed) break;
       peer.socket?.resume();
@@ -119,114 +95,55 @@ Deno.test("every byte reaches a peer that answers each chunk and reads slower th
     assert(atSourceEnd < bytes.length, "bytes were still on their way when the last one was written");
     assertEquals(peer.receivedBytes, bytes.length);
     peer.socket!.resume();
-    yield* elapse(clock, TCP_QUIET_LIMIT_MS);
     yield* until(() => result.outcome !== "pending");
     assertEquals(result, { outcome: "sent" });
   });
 });
 
-Deno.test("with no receipt expected, output ends when the peer was quiet for a second", async () => {
-  await run(function*() {
-    const clock = new ManualRuntimeClock(), lastChunk = Promise.withResolvers<void>();
-    const peer = yield* listen(endsAfterSender);
-    const answers = new CountedAnswers(peer, clock);
-    const result = yield* observed(answers.send(async function*() {
-      yield MESSAGE;
-      await lastChunk.promise;
-    }));
-    yield* call(() => peer.reached.promise);
-    yield* elapse(clock, 5 * TCP_QUIET_LIMIT_MS);
-    lastChunk.resolve();
-    yield* flush();
-    yield* elapse(clock, TCP_QUIET_LIMIT_MS - 1);
-    yield* flush();
-    assertEquals(peer.sawEnd, false, "silence while this side still wrote does not count");
-    yield* answers.answer();
-    yield* elapse(clock, TCP_QUIET_LIMIT_MS - 1);
-    yield* flush();
-    assertEquals([peer.sawEnd, result.outcome], [false, "pending"], "an answer starts the quiet time again");
-    yield* elapse(clock, 1);
-    yield* until(() => result.outcome !== "pending");
-    assertEquals([peer.sawEnd, result.outcome], [true, "sent"]);
-  });
-});
-
-Deno.test("with no receipt expected, output ends after thirty seconds although the peer keeps answering", async () => {
-  await run(function*() {
-    const clock = new ManualRuntimeClock(), stepMs = TCP_QUIET_LIMIT_MS / 2;
-    const peer = yield* listen(endsAfterSender);
-    const answers = new CountedAnswers(peer, clock);
-    const result = yield* observed(answers.send(async function*() {
-      yield MESSAGE;
-    }));
-    yield* call(() => peer.reached.promise);
-    yield* flush();
-    for (let passed = stepMs; passed < LIMIT_MS; passed += stepMs) {
-      yield* elapse(clock, stepMs);
-      yield* answers.answer();
-    }
-    assertEquals(peer.sawEnd, false);
-    yield* elapse(clock, stepMs);
-    yield* until(() => result.outcome !== "pending");
-    assertEquals([peer.sawEnd, result.outcome], [true, "sent"]);
-  });
-});
-
-Deno.test("a peer whose answer is still being processed is not quiet", async () => {
-  await run(function*() {
-    const { runtime, clock, witness, event, close } = yield* receiptScene();
-    const dispatch = holdDispatch(runtime);
-    const peer = yield* listen((socket) => {
-      socket.once("data", () => socket.write(witness.receipt(event)));
-      endsAfterSender(socket);
+Deno.test("with no response expected, output ends with the last byte, whether the peer talks or not", async () => {
+  for (const isTalking of [false, true]) {
+    await run(function*() {
+      const clock = new ManualRuntimeClock();
+      const peer = yield* listen((socket) => {
+        if (isTalking) socket.once("data", () => socket.write("an answer"));
+        endsAfterSender(socket);
+      });
+      const result = yield* observed(new TCPMessenger(peer.url, clock).send(MESSAGE, { expects: NO_RESPONSE }));
+      // The clock never moves: nothing is waited out.
+      yield* until(() => result.outcome !== "pending");
+      assertEquals([peer.sawEnd, peer.receivedBytes, result.outcome], [true, MESSAGE.length, "sent"]);
+      assertEquals(clock.pendingTimers, 0);
     });
-    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE));
-    yield* until(dispatch.entered);
-    yield* elapse(clock, 5 * TCP_QUIET_LIMIT_MS);
-    assertEquals(peer.sawEnd, false, "more of the answer may be waiting behind what is processed");
-    dispatch.release();
-    yield* flush();
-    yield* elapse(clock, TCP_QUIET_LIMIT_MS - 1);
-    assertEquals(peer.sawEnd, false, "the quiet time starts when the processing ends");
-    yield* elapse(clock, 1);
-    yield* until(() => result.outcome !== "pending");
-    assertEquals(result, { outcome: "sent" });
-    yield* close();
-  });
+  }
 });
 
-Deno.test("processing an answer for thirty seconds ends output all the same", async () => {
+Deno.test("with no response expected, what the peer sends after our end is still processed", async () => {
   await run(function*() {
-    const { runtime, clock, witness, event, close } = yield* receiptScene();
-    const dispatch = holdDispatch(runtime);
-    const peer = yield* listen((socket) => {
-      socket.once("data", () => socket.write(witness.receipt(event)));
-      endsAfterSender(socket);
-    });
-    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE));
-    yield* until(dispatch.entered);
-    yield* elapse(clock, LIMIT_MS - 1);
-    assertEquals(peer.sawEnd, false);
-    yield* elapse(clock, 1);
+    const { runtime, clock, witness, event, stored, close } = yield* receiptScene();
+    const peer = yield* listen(() => {});
+    const messenger = new TCPMessenger(peer.url, clock, runtime.protocol);
+    const result = yield* observed(messenger.send(MESSAGE, { expects: NO_RESPONSE }));
     yield* until(() => peer.sawEnd);
-    dispatch.release();
+    yield* elapse(clock, LIMIT_MS - 1);
+    assertEquals(result.outcome, "pending", "the peer has its whole time to end");
+    peer.socket!.end(openReceipt(witness, event));
     yield* until(() => result.outcome !== "pending");
-    assertEquals(result, { outcome: "sent" });
+    assertEquals([result.outcome, stored(event)], ["sent", 1]);
     yield* close();
   });
 });
 
-Deno.test("an expected receipt is waited for past the quiet time, and ends output as soon as it is whole", async () => {
+Deno.test("an expected receipt keeps output open until it is whole, and not a moment longer", async () => {
   await run(function*() {
-    const { runtime, clock, witness, earlier, event, receiptOf, stored, close } = yield* receiptScene();
+    const { runtime, clock, witness, earlier, event, expects, stored, close } = yield* receiptScene();
     const peer = yield* listen(endsAfterSender);
-    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { receiptOf }));
+    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects }));
     yield* call(() => peer.reached.promise);
     yield* flush();
-    yield* elapse(clock, 5 * TCP_QUIET_LIMIT_MS);
+    yield* elapse(clock, LIMIT_MS);
     peer.socket!.write(openReceipt(witness, earlier));
     yield* flush();
-    yield* elapse(clock, 5 * TCP_QUIET_LIMIT_MS);
+    yield* elapse(clock, LIMIT_MS - 1);
     assertEquals([peer.sawEnd, result.outcome], [false, "pending"], "the receipt of another event ends nothing");
     const receipt = openReceipt(witness, event);
     peer.socket!.write(receipt.slice(0, -1));
@@ -243,7 +160,7 @@ Deno.test("an expected receipt is waited for past the quiet time, and ends outpu
 
 Deno.test("a receipt of two signature groups is stored whole, wherever it is cut", async () => {
   await run(function*() {
-    const { hby, runtime, clock, witness, event, receiptOf, stored, close } = yield* receiptScene();
+    const { hby, runtime, clock, witness, event, expects, stored, close } = yield* receiptScene();
     const other = hby.makeHab("other", undefined, { transferable: false });
     const first = openReceipt(witness, event), second = openReceipt(other, event);
     const wire = concatBytes(first, second.slice(bodySize(second)));
@@ -265,7 +182,7 @@ Deno.test("a receipt of two signature groups is stored whole, wherever it is cut
     const cuts = Array.from({ length: Math.ceil(wire.length / 10) }, (_, step) => 1 + step * 10);
     for (cut of [...cuts, first.length - 1, first.length, first.length + 1]) {
       hby.db.rcts.rem(key);
-      yield* new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { receiptOf });
+      yield* new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects });
       assertEquals([cut, stored(event)], [cut, 2]);
     }
     yield* close();
@@ -277,23 +194,23 @@ function bodySize(receipt: Uint8Array): number {
   return new TextDecoder().decode(receipt).indexOf("}") + 1;
 }
 
-Deno.test("an expected receipt that does not come in thirty seconds fails the send, whatever else arrives", async () => {
+Deno.test("an expected receipt that does not come in the caller's time fails the send, whatever else arrives", async () => {
   for (const isTalking of [false, true]) {
     await run(function*() {
-      const { runtime, clock, witness, earlier, receiptOf, close } = yield* receiptScene();
+      const { runtime, clock, witness, earlier, expects, close } = yield* receiptScene();
       const peer = yield* listen(() => {});
       const messenger = new TCPMessenger(peer.url, clock, runtime.protocol);
-      const result = yield* observed(messenger.send(MESSAGE, { receiptOf }));
+      const result = yield* observed(messenger.send(MESSAGE, { expects }));
       yield* call(() => peer.reached.promise);
       yield* flush();
-      yield* elapse(clock, LIMIT_MS - 1);
+      yield* elapse(clock, CALLER_LIMIT_MS - 1);
       if (isTalking) peer.socket!.write(witness.receipt(earlier));
       yield* flush();
       assertEquals([peer.sawEnd, result.outcome], [false, "pending"]);
       yield* elapse(clock, 1);
       yield* until(() => result.outcome !== "pending");
       assertInstanceOf(result.error, TransportError);
-      assertStringIncludes(result.error.message, "no receipt");
+      assertStringIncludes(result.error.message, "no response");
       assertEquals(clock.pendingTimers, 0);
       yield* close();
     });
@@ -302,14 +219,14 @@ Deno.test("an expected receipt that does not come in thirty seconds fails the se
 
 Deno.test("a peer that ends its output before the expected receipt fails the send, and what it sent is kept", async () => {
   await run(function*() {
-    const { runtime, clock, witness, earlier, receiptOf, stored, close } = yield* receiptScene();
+    const { runtime, clock, witness, earlier, expects, stored, close } = yield* receiptScene();
     const peer = yield* listen((socket) => {
       socket.once("data", () => socket.end(openReceipt(witness, earlier)));
     });
-    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { receiptOf }));
+    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects }));
     yield* until(() => result.outcome !== "pending");
     assertInstanceOf(result.error, TransportError);
-    assertStringIncludes(result.error.message, "before the expected receipt");
+    assertStringIncludes(result.error.message, "before the expected response");
     assertEquals(stored(earlier), 1, "a KERIpy witness would not send it again");
     yield* close();
   });
@@ -320,10 +237,8 @@ Deno.test("a peer that does not end its output within thirty seconds of ours fai
     await run(function*() {
       const clock = new ManualRuntimeClock();
       const peer = yield* listen(() => {});
-      const result = yield* observed(new TCPMessenger(peer.url, clock).send(MESSAGE));
+      const result = yield* observed(new TCPMessenger(peer.url, clock).send(MESSAGE, { expects: NO_RESPONSE }));
       yield* call(() => peer.reached.promise);
-      yield* flush();
-      yield* elapse(clock, TCP_QUIET_LIMIT_MS);
       yield* until(() => peer.sawEnd);
       yield* elapse(clock, LIMIT_MS - 1);
       if (isTalking) peer.socket!.write("more");
@@ -340,11 +255,11 @@ Deno.test("a peer that does not end its output within thirty seconds of ours fai
 
 Deno.test("a peer that never ends its output fails the send although its receipt was processed", async () => {
   await run(function*() {
-    const { runtime, clock, witness, event, receiptOf, stored, close } = yield* receiptScene();
+    const { runtime, clock, witness, event, expects, stored, close } = yield* receiptScene();
     const peer = yield* listen((socket) => {
       socket.once("data", () => socket.write(witness.receipt(event)));
     });
-    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { receiptOf }));
+    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects }));
     yield* until(() => peer.sawEnd && stored(event) === 1);
     yield* elapse(clock, LIMIT_MS);
     yield* until(() => result.outcome !== "pending");
@@ -368,8 +283,6 @@ Deno.test("a socket that does not close after both sides ended is not waited for
     });
     const result = yield* observed(send);
     yield* call(() => peer.reached.promise);
-    yield* flush();
-    yield* elapse(clock, TCP_QUIET_LIMIT_MS);
     yield* until(() => peer.isClosed);
     yield* elapse(clock, LIMIT_MS - 1);
     assertEquals(result.outcome, "pending");
@@ -387,10 +300,10 @@ Deno.test("a reset fails the send, before and after this side ended its output",
         const peer = yield* listen((socket) => {
           socket.once(resetsAt, () => socket.resetAndDestroy());
         });
-        const result = yield* observed(new TCPMessenger(peer.url, clock, protocol).send(MESSAGE));
+        const result = yield* observed(
+          new TCPMessenger(peer.url, clock, protocol).send(MESSAGE, { expects: NO_RESPONSE }),
+        );
         yield* call(() => peer.reached.promise);
-        yield* flush();
-        if (resetsAt === "end") yield* elapse(clock, TCP_QUIET_LIMIT_MS);
         yield* until(() => result.outcome !== "pending");
         assertInstanceOf(result.error, TransportError);
       }
@@ -401,7 +314,7 @@ Deno.test("a reset fails the send, before and after this side ended its output",
 
 Deno.test("a reset after the expected receipt arrived does not fail the send", async () => {
   await run(function*() {
-    const { runtime, clock, witness, earlier, event, receiptOf, stored, close } = yield* receiptScene();
+    const { runtime, clock, witness, earlier, event, expects, stored, close } = yield* receiptScene();
     // The second message is cut short by the reset; the receipt before it is whole.
     const next = openReceipt(witness, earlier).slice(0, 50);
     for (const answer of [openReceipt(witness, event), concatBytes(openReceipt(witness, event), next)]) {
@@ -410,7 +323,7 @@ Deno.test("a reset after the expected receipt arrived does not fail the send", a
         socket.once("data", () => socket.write(answer));
         socket.once("end", () => socket.resetAndDestroy());
       });
-      const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { receiptOf }));
+      const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects }));
       yield* until(() => result.outcome !== "pending");
       assertEquals([result, stored(event)], [{ outcome: "sent" }, 1]);
     }
@@ -426,10 +339,10 @@ Deno.test("a send completes only when the peer's last answer was processed, and 
       const peer = yield* listen((socket) => {
         socket.once("end", () => socket.end(openReceipt(witness, event)));
       });
-      const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE));
+      const result = yield* observed(
+        new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects: NO_RESPONSE }),
+      );
       yield* call(() => peer.reached.promise);
-      yield* flush();
-      yield* elapse(clock, TCP_QUIET_LIMIT_MS);
       yield* until(() => dispatch.entered() && peer.isClosed);
       yield* flush();
       assertEquals(result.outcome, "pending");
@@ -449,10 +362,10 @@ Deno.test("an answer cut short fails the send although the peer ended its output
     const peer = yield* listen((socket) => {
       socket.once("end", () => socket.end(answer));
     });
-    const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE));
+    const result = yield* observed(
+      new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects: NO_RESPONSE }),
+    );
     yield* call(() => peer.reached.promise);
-    yield* flush();
-    yield* elapse(clock, TCP_QUIET_LIMIT_MS);
     yield* until(() => dispatch.entered() && peer.isClosed);
     yield* flush();
     dispatch.release();
@@ -469,41 +382,37 @@ Deno.test("an answer that is not CESR is the peer's failure", async () => {
     const peer = yield* listen((socket) => {
       socket.once("data", () => socket.end("not CESR"));
     });
-    const failure = yield* failureOf(() => new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE));
+    const failure = yield* failureOf(() =>
+      new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects: NO_RESPONSE })
+    );
     assertInstanceOf(failure, TransportError);
     assertStringIncludes(failure.message, "unreadable");
     yield* close();
   });
 });
 
-Deno.test("a failed read of an answer nobody processes fails the send at once", async () => {
+Deno.test("a reset while the source is still open fails the send at once", async () => {
   await run(function*() {
-    const clock = new ManualRuntimeClock(), now = clock.now.bind(clock);
-    const peer = yield* listen(() => {});
-    const written = Promise.withResolvers<void>();
+    const clock = new ManualRuntimeClock();
+    const peer = yield* listen((socket) => {
+      socket.once("data", () => socket.resetAndDestroy());
+    });
     const source = async function*(signal: AbortSignal) {
       yield MESSAGE;
-      written.resolve();
       await new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     };
     const result = yield* observed(streamCesrTcp(peer.url, source, clock));
-    yield* call(() => Promise.all([written.promise, peer.reached.promise]));
-    // Only the reader asks for the time while the source has not ended.
-    clock.now = () => {
-      clock.now = now;
-      throw new Error("clock infrastructure fault");
-    };
-    peer.socket!.write("an answer");
     yield* until(() => result.outcome !== "pending");
     assertInstanceOf(result.error, TransportError);
   });
 });
 
-Deno.test("a receipt can only be expected by a messenger with a protocol processor", async () => {
+Deno.test("a response can only be expected by a messenger with a protocol processor", async () => {
   await run(function*() {
     const messenger = new TCPMessenger("tcp://127.0.0.1:1", new ManualRuntimeClock());
-    const receiptOf = { said: "ESaid", witness: "BWitness", index: 0 };
-    const failure = yield* failureOf(() => messenger.send(MESSAGE, { receiptOf }));
+    const receipt = { said: "ESaid", witness: "BWitness", index: 0 };
+    const expects: ReceiptResponse = { kind: "receipt", receipt, withinMs: CALLER_LIMIT_MS };
+    const failure = yield* failureOf(() => messenger.send(MESSAGE, { expects }));
     assertStringIncludes(failure.message, "requires a protocol processor");
   });
 });

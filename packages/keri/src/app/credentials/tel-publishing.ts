@@ -7,6 +7,7 @@ import { packetOrDue } from "../runtime/doing.ts";
 import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { deliverWitnessMessage } from "../witness/receipt-client.ts";
 import { type Receiptor } from "../witness/receipting.ts";
@@ -62,7 +63,9 @@ export function* publishPendingTel(
     const message = publication.reger.cloneTvt(target.pre, diger);
     let delivered = true;
     for (const witness of target.witnesses) {
-      const delivery = yield* deliverWitnessMessage(hab, witness, message, { http, clock, protocol: null });
+      // A witness keeps a TEL event and answers nothing.
+      const options = { http, clock, protocol: null, expects: NO_RESPONSE };
+      const delivery = yield* deliverWitnessMessage(hab, witness, message, options);
       if (delivery.kind === "unreachable") {
         delivered = false;
         retryLater(retries, key, clock.now(), delivery.error);

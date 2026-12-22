@@ -6,7 +6,15 @@
  * the dialer-equipped HTTP client and the file reader from here.
  */
 export { Configer, type ConfigerOptions, createConfiger } from "../app/identity/configing.ts";
-export { type ExpectedReceipt } from "../app/transport/expected-receipt.ts";
+export {
+  type AwaitedResponse,
+  type ExpectedReceipt,
+  type ExpectedResponse,
+  NO_RESPONSE,
+  type NoResponse,
+  type QueryResponse,
+  type ReceiptResponse,
+} from "../app/transport/expected-response.ts";
 export { fileBytes } from "../app/transport/file-bytes.ts";
 export { NodeHttpClient, nodeTcpDialer } from "../app/transport/node-http-client.ts";
 export {
@@ -20,10 +28,8 @@ export {
   sendCesrTcpFrame,
   sendCesrTcpSocket,
   streamCesrTcp,
-  TCP_QUIET_LIMIT_MS,
   type TcpConnection,
   TcpConnectionLostError,
-  type TcpReading,
   type TcpReadPacket,
   type TcpSendOptions,
   type TcpSocketSendOptions,
