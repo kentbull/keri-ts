@@ -22,21 +22,34 @@ import type { RuntimeClock } from "./runtime-clock.ts";
 import { waitOnClock } from "./workflow-contract.ts";
 
 /** The part of a worker's input Deck its sleep needs. */
-export type PacketSource = Pick<Deck<unknown>, "nonEmpty">;
+export type PacketSource = Pick<Deck<unknown>, "nonEmpty" | "empty">;
+
+/** The longest delay one timer holds; `setTimeout` fires a longer one at once. */
+export const MAX_TIMER_MS = 2_147_483_647;
 
 /**
  * Sleep until one of `sources` holds a packet, or until the clock reaches `dueAt`; with no `dueAt` no timer is armed.
  *
- * This is the sleep of a worker whose every input is a packet or a time it holds.
+ * This is the sleep of a worker whose every input is a packet or a time it holds. A time further off than
+ * {@link MAX_TIMER_MS} is slept through in pieces.
  */
 export function* packetOrDue(
   clock: RuntimeClock,
   sources: readonly PacketSource[],
   dueAt: number | null,
 ): Operation<void> {
-  const waits = sources.map((source) => source.nonEmpty());
-  if (dueAt !== null) waits.push(waitOnClock(clock, Math.max(0, dueAt - clock.now())));
-  yield* race(waits);
+  if (dueAt === null) {
+    yield* race(sources.map((source) => source.nonEmpty()));
+    return;
+  }
+  while (true) {
+    const remainingMs = Math.max(0, dueAt - clock.now());
+    const packets = sources.map((source) => source.nonEmpty());
+    yield* race([...packets, waitOnClock(clock, Math.min(remainingMs, MAX_TIMER_MS))]);
+    const reachesDue = remainingMs <= MAX_TIMER_MS;
+    const hasPacket = sources.some((source) => !source.empty);
+    if (reachesDue || hasPacket) return;
+  }
 }
 
 /** One pass of a doer; `tock` counts passes from 0, so a doer can do heavier work on tock 0 and every Nth. */

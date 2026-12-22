@@ -2,16 +2,19 @@
  * Waiting work must cost nothing until something it waits on happens, and must survive the runtime stopping. Each test
  * drives the real store action and never advances the clock to a deadline to make work run.
  */
-import { type Operation, run, spawn } from "effection";
+import { type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { Diger, NumberPrimitive, type Siger, TraitDex, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import { MAX_TIMER_MS, packetOrDue } from "../../../../src/app/runtime/doing.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { reply } from "../../../../src/core/protocol-eventing.ts";
 import { incept as inceptRegistry } from "../../../../src/core/protocol-vdr-eventing.ts";
 import { composeRuntime, counted, elapse, temporaryHabery, tocks } from "../../../support/packet-runtime.ts";
-import type { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** A two-of-two identifier of `source` and a location reply carrying only the first of its signatures. */
 function partiallySignedLocation(source: Habery) {
@@ -107,5 +110,34 @@ Deno.test("a transaction-state notice that moved on to wait for its event leaves
       yield* source.close(true);
       yield* hby.close(true);
     }
+  });
+});
+
+Deno.test("a deadline further off than one timer can hold does not fire at once", async () => {
+  await run(function*() {
+    const work = new Deck<string>();
+    let woke = false;
+    // The system clock: a longer setTimeout delay overflows to one millisecond.
+    yield* spawn(function*() {
+      yield* packetOrDue(systemClock, [work], Date.now() + 2 ** 32);
+      woke = true;
+    });
+    yield* sleep(20);
+    assertEquals(woke, false);
+  });
+});
+
+Deno.test("a far deadline is slept through in pieces and still met", async () => {
+  await run(function*() {
+    const clock = new ManualRuntimeClock(0), work = new Deck<string>();
+    let woke = false;
+    yield* spawn(function*() {
+      yield* packetOrDue(clock, [work], MAX_TIMER_MS + 1_000);
+      woke = true;
+    });
+    yield* elapse(clock, MAX_TIMER_MS);
+    assertEquals([woke, clock.pendingTimers], [false, 1], "woken early, it sleeps again");
+    yield* elapse(clock, 1_000);
+    assertEquals(woke, true);
   });
 });
