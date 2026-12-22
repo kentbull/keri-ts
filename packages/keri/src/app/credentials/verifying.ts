@@ -67,6 +67,8 @@ export interface VerifierOptions {
   credentialExpiryMs?: number;
   missingRegistryTimeoutMs?: number;
   missingIssuerTimeoutMs?: number;
+  /** The runtime clock's epoch milliseconds, which stamps escrow rows; the system time when absent. */
+  now?: () => number;
 }
 
 /**
@@ -87,6 +89,7 @@ export class Verifier {
   readonly credentialExpiryMs: number;
   readonly missingRegistryTimeoutMs: number;
   readonly missingIssuerTimeoutMs: number;
+  private readonly now: () => number;
 
   constructor(hby: Habery, options: VerifierOptions) {
     this.hby = hby;
@@ -95,6 +98,7 @@ export class Verifier {
     this.credentialExpiryMs = options.credentialExpiryMs ?? Verifier.DefaultCredentialExpiryMs;
     this.missingRegistryTimeoutMs = options.missingRegistryTimeoutMs ?? Verifier.DefaultMissingRegistryTimeoutMs;
     this.missingIssuerTimeoutMs = options.missingIssuerTimeoutMs ?? Verifier.DefaultMissingIssuerTimeoutMs;
+    this.now = options.now ?? Date.now;
   }
 
   /** KERIpy-style registry state machine map. */
@@ -303,7 +307,7 @@ export class Verifier {
     saider: Diger;
   }): boolean {
     this.reger.logCred(args.creder, args.prefixer, args.seqner, args.saider);
-    return this.reger.mre.put([credentialSaid(args.creder)], nowDater());
+    return this.reger.mre.put([credentialSaid(args.creder)], nowDater(this.now()));
   }
 
   /** Missing chain escrow. */
@@ -314,7 +318,7 @@ export class Verifier {
     saider: Diger;
   }): boolean {
     this.reger.logCred(args.creder, args.prefixer, args.seqner, args.saider);
-    return this.reger.mce.put([credentialSaid(args.creder)], nowDater());
+    return this.reger.mce.put([credentialSaid(args.creder)], nowDater(this.now()));
   }
 
   /** Missing schema escrow. */
@@ -325,11 +329,11 @@ export class Verifier {
     saider: Diger;
   }): boolean {
     this.reger.logCred(args.creder, args.prefixer, args.seqner, args.saider);
-    return this.reger.mse.put([credentialSaid(args.creder)], nowDater());
+    return this.reger.mse.put([credentialSaid(args.creder)], nowDater(this.now()));
   }
 
   /** Replay verifier escrows in KERIpy order: missing chain, schema, registry. */
-  processEscrows(nowMs: number = Date.now()): number | null {
+  processEscrows(nowMs: number = this.now()): number | null {
     return earliest(
       this.processEscrow(nowMs, this.reger.mce, "missingChain", this.missingIssuerTimeoutMs),
       this.processEscrow(nowMs, this.reger.mse, "missingSchema", this.missingIssuerTimeoutMs),
@@ -498,8 +502,8 @@ function normalizedEdges(edge: unknown): Record<string, unknown>[] | null {
   return isRecord(edge) ? [edge] : null;
 }
 
-function nowDater(): Dater {
-  return new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) });
+function nowDater(nowMs: number): Dater {
+  return new Dater({ dts: makeNowIso8601(new Date(nowMs)) });
 }
 
 function parseIso8601Millis(value: string): number | null {

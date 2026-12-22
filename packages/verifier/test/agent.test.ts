@@ -475,13 +475,13 @@ Deno.test("VerifierAgent uses one wall clock for webhook admission, headers and 
       assertExists(attrs.dt);
       assertEquals(requests[0]!.data.issueTimestamp, attrs.dt);
 
-      // Equality stays eligible. A later request samples current time without changing admission.
-      clock.advance(timeoutMs);
+      // One millisecond before its limit the row stays. A later request samples current time without changing admission.
+      clock.advance(timeoutMs - 1);
       yield* agent.processOnce();
       assertReadyTime(cdb.recv, fixture.creder.said!, admittedAt);
       assertEquals(requests[1]!.headers.get("sally-timestamp"), new Date(clock.now()).toISOString());
 
-      // Sending still precedes the existing post-refusal expiry decision.
+      // Sending still precedes the existing post-refusal expiry decision, which falls exactly at the limit.
       clock.advance(1);
       yield* agent.processOnce();
       assertEquals(requests.length, 3);

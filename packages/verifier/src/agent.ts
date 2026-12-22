@@ -485,7 +485,7 @@ export class VerifierAgent {
    * @returns True only when elapsed injected wall time is strictly greater than timeoutMs.
    */
   private expired(dater: Dater): boolean {
-    return this.clock.now() - new Date(dater.dts).getTime() > this.timeoutMs;
+    return this.clock.now() - new Date(dater.dts).getTime() >= this.timeoutMs;
   }
 }
 

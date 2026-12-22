@@ -57,6 +57,8 @@ export interface RegeryOptions {
   tvy?: Tevery;
   vry?: Verifier;
   cues?: Deck<AgentCue>;
+  /** The runtime clock's epoch milliseconds for the credential verifier's escrows; the system time when absent. */
+  now?: () => number;
 }
 
 export interface RegistryOptions {
@@ -305,7 +307,7 @@ export class Regery {
     this.publication = new TelPublication(hby.db, this.reger);
     this.cues = options.cues ?? new Deck<AgentCue>();
     this.tvy = options.tvy ?? new Tevery({ db: hby.db, reger: this.reger, cues: this.cues });
-    this.vry = options.vry ?? new Verifier(hby, { reger: this.reger, cues: this.cues });
+    this.vry = options.vry ?? new Verifier(hby, { reger: this.reger, cues: this.cues, now: options.now });
     this.loadRegistries();
   }
 

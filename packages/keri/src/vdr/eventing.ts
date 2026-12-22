@@ -25,7 +25,7 @@ import {
 } from "cesr-ts";
 import type { AgentCue } from "../core/cues.ts";
 import { Deck } from "../core/deck.ts";
-import { earliest } from "../core/due.ts";
+import { dueMs, earliest } from "../core/due.ts";
 import { DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import type { QueryEnvelope } from "../core/kel/eventing.ts";
 import { acceptEscrow, dropEscrow, keepEscrow } from "../core/kel/kever-decisions.ts";
@@ -50,7 +50,7 @@ import type { Baser } from "../db/basing.ts";
 import { dgKey } from "../db/core/keys.ts";
 import type { BrokerProcessReplyArgs } from "../db/escrowing.ts";
 import type { Reger } from "../db/reger.ts";
-import { encodeDateTimeToDater, makeNowIso8601, timestampFromMicros } from "../time/mod.ts";
+import { encodeDateTimeToDater, makeNowIso8601, timestampFromMicros, timestampMicros } from "../time/mod.ts";
 import { backerThreshold, resolveBackerState } from "./backer-state.ts";
 import { credentialRecord } from "./credential-tsn-record.ts";
 import { qualifiedPrefix, registryRecord } from "./registry-tsn-record.ts";
@@ -1519,10 +1519,10 @@ export class Tevery {
     return next;
   }
 
-  /** The first millisecond a kept notice is stale (its age must exceed the limit); null when its date is gone. */
+  /** The first millisecond a kept notice is stale; null when its date is gone. */
   private noticeExpiry(diger: Diger): number | null {
     const dater = this.reger.txnsb.daterdb.get([diger.qb64]);
-    return dater ? new Date(dater.dts).getTime() + this.reger.txnsb.timeout * 1000 + 1 : null;
+    return dater ? dueMs((timestampMicros(dater.dts) ?? 0n) + BigInt(this.reger.txnsb.timeout) * 1_000_000n) : null;
   }
 
   /** Retry out-of-order TEL events; report terminal removal after its index write succeeds. */

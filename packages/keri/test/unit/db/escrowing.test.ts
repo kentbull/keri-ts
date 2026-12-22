@@ -475,9 +475,9 @@ Deno.test("Broker typed finite retry advances kept rows and preserves failures",
           calls++;
           return keepEscrow("recoverableError");
         }, { now });
+      assertEquals(expiry("2026-10-13T00:00:01.000000+00:00").processed, 1);
       assertEquals(expiry("2026-10-13T00:00:01.000001+00:00").processed, 1);
-      assertEquals(expiry("2026-10-13T00:00:01.000002+00:00").processed, 1);
-      assertEquals(calls, 1, "Inclusive TTL preserves the exact boundary and expires one microsecond later");
+      assertEquals(calls, 1, "The row stays until its limit and ends exactly there");
       assertEquals(broker.escrowdb.cnt(), 0);
       const corrupt = add("E05");
       broker.daterdb.rem([corrupt.qb64]);

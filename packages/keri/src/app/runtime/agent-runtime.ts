@@ -413,7 +413,7 @@ export function* createAgentRuntime(
   const protocolCues = new Deck<AgentCue>();
   const revery = new Revery(hby.db, { cues: protocolCues });
   const tvy = reger ? new Tevery({ db: hby.db, reger, cues: protocolCues, rvy: revery }) : undefined;
-  const vdr = reger ? new VdrRegery(hby, { reger, cues: protocolCues, tvy }) : null;
+  const vdr = reger ? new VdrRegery(hby, { reger, cues: protocolCues, tvy, now: () => clock.now() }) : null;
   // Reverse scope teardown joins borrowed output evidence before its backing stores close.
   const replyStreams = yield* resource<ReplyStreams>(function*(provide) {
     const streams = new ReplyStreams();
@@ -1011,14 +1011,14 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     signerHeld: [escrows, oobis, delegation, multisig, responder, query, poller, owners],
     // multisig: a group event waits for its delegation to finish.
     delegated: [multisig],
+    // multisig: a group event whose delegation ended unapproved ends with it.
+    delegationEnded: [multisig],
     // The pruner: a staged message sets its next expiry.
     staged: [runtime.kramWork],
   };
 }
 
 /** The store objects whose committed facts this runtime routes. */
-    // multisig: a group event whose delegation ended unapproved ends with it.
-    delegationEnded: [multisig],
 function factPorts(runtime: AgentRuntime): FactPort[] {
   const ports = [runtime.hby.db.facts, runtime.hby.mgr.facts];
   if (runtime.vdr) ports.push(runtime.vdr.reger.facts);
