@@ -64,7 +64,8 @@
  *
  * What makes a pending Grant resumable can arrive after the Grant itself: the root, the registry update, the proof, a
  * signer. So a Grant that is not ready stays a candidate until its deadline, and the packets that report such an
- * arrival have it looked at again.
+ * arrival have it looked at again. Each candidate remembers the ids it waits for, so an event about another
+ * identifier, registry or Grant costs it nothing.
  *
  * Collaborators are narrow concrete owners (ADR-0013); no `AgentRuntime`.
  */
@@ -90,6 +91,7 @@ import { KramRefusedError, ValidationError } from "../../core/errors.ts";
 import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
+import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import { timestampMicros } from "../../time/mod.ts";
 import type { Poster } from "../delivery/forwarding.ts";
 import type { ExchangeInput, Exchanger } from "../exchanges/exchanging.ts";
@@ -119,7 +121,9 @@ import {
   type GroupIssuanceDeps,
   GroupParty,
   type GroupRouteBinding,
+  provenGrant,
   registerGroupRoutes,
+  registriesOf,
   stepGroup,
   storedGroupProof,
 } from "./group-issuance.ts";
@@ -355,22 +359,9 @@ interface GrantParty {
 interface Candidate extends GrantParty {
   /** The Grant's deadline (epoch ms); null while a partial group Grant has no accepted lifetime. */
   dueAt: number | null;
+  /** The ids whose packets may make it resumable or followable ({@link awaitedBy}). */
+  awaits: ReadonlySet<string>;
 }
-
-/**
- * The packets after which a candidate may have become resumable or followable.
- *
- * - `root`: the holder's root, or a member's copy, was retained
- * - `registry`: the issuer's update was accepted
- * - `exn`: the custodian's final proof was stored
- * - `kel`, `receipt`: the Grant's sender can be authenticated now
- * - `habitat`: a local identifier or its member list changed
- * - `signerHeld`: the Keeper was unlocked
- */
-const CANDIDATE_INPUTS = ["root", "registry", "exn", "kel", "receipt", "habitat", "signerHeld"] as const;
-
-/** The packets after which a custodian's stored proof is worth trying: it arrived, or what it proves did. */
-const PROOF_INPUTS = ["exn", "registry"] as const;
 
 /** What an operation that ended in this process reports until the process ends. */
 interface EndedIssuance {
@@ -444,10 +435,12 @@ export class IssuanceOperations {
   *processOnce(packets: PacketBatch = PacketBatch.full): Operation<PassResult> {
     const startedAt = this.deps.clock.now();
     yield* this.takeOnCandidates(packets);
-    const mayProve = packets.isFull || PROOF_INPUTS.some((kind) => packets.has(kind));
+    const provable = this.provable(packets);
     let progressed = false;
     for (const op of [...this.live.values()]) {
-      if (mayProve) op.group?.expectProof();
+      const { group } = op;
+      const mayProve = packets.isFull || !(group?.provenBy.isDisjointFrom(provable) ?? true);
+      if (mayProve) group?.expectProof();
       const isLive = this.live.get(partyKey(op.grant, op.role)) === op;
       if (!isLive || !op.turn.take()) continue;
       try {
@@ -561,6 +554,9 @@ export class IssuanceOperations {
    *
    * The pending exchange escrow is read whole only on a full pass; otherwise an `escrowed` packet names the Grant, and
    * a `habitat` packet the identifier whose Grants could not be told apart from a stranger's before.
+   *
+   * Looking at a candidate verifies its Grant again, so only the candidates that wait for something the packets name
+   * are looked at; all of them when the worker starts or keys become usable.
    */
   private *takeOnCandidates(packets: PacketBatch): Operation<void> {
     const { db } = this.deps.hby;
@@ -572,12 +568,43 @@ export class IssuanceOperations {
       }
     }
     for (const grant of arrived) this.addCandidates(grant, null);
-    const mayBeReady = packets.isFull || arrived.length > 0 || CANDIDATE_INPUTS.some((kind) => packets.has(kind));
+    const looksAtAll = packets.isFull || packets.has("signerHeld");
+    const named = this.namedByFacts(packets);
     for (const [key, candidate] of [...this.candidates]) {
       const isOver = candidate.dueAt !== null && this.deps.clock.now() >= candidate.dueAt;
+      const isNamed = !candidate.awaits.isDisjointFrom(named);
       if (isOver || this.isSpokenFor(key)) this.candidates.delete(key);
-      else if (mayBeReady) yield* this.consider(key, candidate);
+      else if (looksAtAll || isNamed) yield* this.consider(key, candidate);
     }
+  }
+
+  /**
+   * The ids a candidate may wait for that the packets name.
+   *
+   * - `escrowed`: the Grant arrived, or arrived again with more signatures
+   * - `exn`: the Grant was accepted
+   * - `exn` of a custodian's final proof, and `registry`: {@link provable}
+   * - `root`: the holder's root, or a member's copy, was retained
+   * - `kel`, `receipt`: a party's or an issuer's key state arrived
+   * - `habitat`: a local identifier or its member list changed
+   */
+  private namedByFacts(packets: PacketBatch): ReadonlySet<string> {
+    return new Set([
+      ...packets.of("escrowed").map(({ id }) => id),
+      ...packets.of("exn").map(({ said }) => said),
+      ...this.provable(packets),
+      ...packets.of("root").map(({ aid }) => aid),
+      ...packets.of("kel").map(({ pre }) => pre),
+      ...packets.of("receipt").map(({ pre }) => pre),
+      ...packets.of("habitat").map(({ pre }) => pre),
+    ]);
+  }
+
+  /** The Grants whose final proof the packets report as stored, and the registries that advanced. */
+  private provable(packets: PacketBatch): ReadonlySet<string> {
+    const { exns } = this.deps.hby.db;
+    const grants = packets.of("exn").map(({ said }) => provenGrant(exns.get([said]))).filter((said) => said !== null);
+    return new Set([...grants, ...packets.of("registry").map(({ regk }) => regk)]);
   }
 
   /** Whether a party's Grant is held by an operation, or was given its answer in this process. */
@@ -591,7 +618,8 @@ export class IssuanceOperations {
     if (!parties) return;
     for (const [hab, role] of [[parties.issuer, "issuer"], [parties.holder, "holder"]] as const) {
       if (!hab || (habs && !habs.has(hab.pre!)) || this.isSpokenFor(partyKey(grant, role))) continue;
-      this.candidates.set(partyKey(grant, role), { hab, grant, role, dueAt: null });
+      const awaits = awaitedBy(this.deps.hby, hab, parties.serder);
+      this.candidates.set(partyKey(grant, role), { hab, grant, role, dueAt: null, awaits });
     }
   }
 
@@ -605,13 +633,15 @@ export class IssuanceOperations {
     }
     const deadline = deps.exc.exchangeDeadline(parties.serder), expires = deadline ? timestampMicros(deadline) : null;
     candidate.dueAt = expires === null ? null : dueMs(expires);
+    // A group's members, or the nested evidence, may have changed since the last look.
+    candidate.awaits = awaitedBy(deps.hby, hab, parties.serder);
     if (resumable(deps, hab, grant, role)) {
       if (!isKeeperOpen(hab)) return;
       this.candidates.delete(key);
       yield* this.takeOn(candidate);
       return;
     }
-    const election = followable(deps, hab, grant, role, parties.serder);
+    const election = followable(deps, candidate, parties.serder);
     if (!election) return;
     this.candidates.delete(key);
     this.follow(candidate, election);
@@ -972,6 +1002,24 @@ function grantParties(hby: Habery, grant: string) {
 }
 
 /**
+ * What a party of pending Grant `serder` waits for before it can be resumed or followed, by the ids packets name.
+ *
+ * - the Grant itself, and its sender, whose key state authenticates it
+ * - the local party, and for a group its members, one of which may be the custodian
+ * - the registries of the disclosed credentials, and their issuers, whose key state anchors the updates
+ */
+function awaitedBy(hby: Habery, hab: Hab, serder: SerderKERI): ReadonlySet<string> {
+  const nests = loadNests(hby.db, serder.said!);
+  const awaits = new Set([serder.said!, serder.pre!, hab.pre!, ...registriesOf(nests)]);
+  for (const { body } of nests) if (body instanceof SerderACDC && body.issuer) awaits.add(body.issuer);
+  if (isLocalGroupHab(hby, hab)) {
+    awaits.add(localGroupMember(hby, hab.pre!).pre!);
+    for (const member of groupSigningMembers(hby, hab.pre!)) awaits.add(member);
+  }
+  return awaits;
+}
+
+/**
  * The election under which the local member of group `hab` follows `grant` to its final proof, or null: the party's
  * side is not complete, the Grant is inside its exchange deadline, and the custodian's proof is stored
  * ({@link storedGroupProof}). Only the proof decides it, never the member's weight: a member that should sign is not
@@ -979,9 +1027,7 @@ function grantParties(hby: Habery, grant: string) {
  */
 function followable(
   deps: IssuanceDeps,
-  hab: Hab,
-  grant: string,
-  role: IssuanceRole,
+  { hab, grant, role }: GrantParty,
   serder: SerderKERI,
 ): GroupElection | null {
   if (!isLocalGroupHab(deps.hby, hab) || partyComplete(deps, grant, role)) return null;

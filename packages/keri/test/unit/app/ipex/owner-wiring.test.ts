@@ -1,14 +1,17 @@
 /**
- * The cells of `factWiring` that need two parties: an `escrowed`, `root` or `exn` fact and the operation owners.
+ * The cells of `factWiring` that need two parties: what a pending Grant or a group message waits for, and the operation owners.
  *
  * As in `fact-wiring.test.ts`, only that one kind is routed, the action is a real store action, the clock is never
  * advanced to a deadline, and the same action with nothing routed leaves the work waiting.
  */
-import { MtrDex, Salter } from "cesr-ts";
+import { MtrDex, Salter, Signer } from "cesr-ts";
 import { type Operation, run, scoped, spawn } from "effection";
 import { assertEquals } from "jsr:@std/assert";
+import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
+import { RegistryCustody } from "../../../../src/acdc/custody.ts";
+import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { approveGroupIpex, groupIpexStatus, proposeGroupIpex } from "../../../../src/app/ipex/group-ipex.ts";
-import { proposeIssuance } from "../../../../src/app/ipex/issuance.ts";
+import { approveIssuanceExchange, proposeIssuance } from "../../../../src/app/ipex/issuance.ts";
 import { type AgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
 import { operationOwnersDo, type RuntimeOperations } from "../../../../src/app/runtime/operation-owners.ts";
 import type { Fact } from "../../../../src/core/packets.ts";
@@ -68,11 +71,23 @@ function* grantAndRoot(clock: ManualRuntimeClock) {
   const root = new Salter({ raw: crypto.getRandomValues(new Uint8Array(16)), code: MtrDex.Salt_128 });
   const operations = { ...runtime.operations!, issuance: s.holderOwner({ work: runtime.ownerWork }) };
   return {
+    holder,
     arrive: () => runtime.reactor.processBytes(granted.msg),
     *retain(): Operation<void> {
       holder.mgr.putRegistryRoot(holder.pre, reg.regid, root);
     },
     waiting: { runtime, operations, done: () => operations.issuance.liveOf(grant, "holder") !== undefined },
+  };
+}
+
+/** Take the keeper's decryption away, as before its passcode is entered; the returned call enters it. */
+function lock({ mgr }: Hab): () => void {
+  // deno-lint-ignore no-explicit-any
+  const keeper = mgr as any, { decrypter } = keeper;
+  keeper.decrypter = null;
+  return () => {
+    keeper.decrypter = decrypter;
+    mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
   };
 }
 
@@ -86,6 +101,49 @@ const cells: Record<string, (clock: ManualRuntimeClock) => Operation<Waiting>> =
     const { arrive, retain, waiting } = yield* grantAndRoot(clock);
     yield* arrive();
     return { ...waiting, act: retain };
+  },
+  *registry(clock) {
+    const s = yield* scenarioOn(clock), beforeRestart = s.owner(), holderOps = s.holderOwner();
+    const reg = yield* s.registry(0), credential = reg.credential(), [issuer] = s.issuer.habs, { runtime } = s.issuer;
+    const { grant } = yield* proposeIssuance(beforeRestart, {
+      credential,
+      options: { recipient: s.holder.habs[0].pre, message: "Issue" },
+    });
+    yield* beforeRestart.processOnce();
+    approveIssuanceExchange(holderOps, grant);
+    yield* holderOps.processOnce();
+    // The issuer holds its root, and ended before its registry update was accepted.
+    runtime.ipex!.release(issuer.pre);
+    const operations = { ...runtime.operations!, issuance: s.owner({ work: runtime.ownerWork }) };
+    return {
+      runtime,
+      operations,
+      *act() {
+        const registry = s.issuer.rgy.regs.get(reg.regid)!;
+        const custody = new RegistryCustody({
+          hby: s.issuer.hby,
+          hab: issuer,
+          registry: s.issuer.rgy.store,
+          store: s.derived,
+        });
+        const author = new RegistryAuthor(s.issuer.rgy, s.issuer.receiptor, custody);
+        const { event } = author.stage(registry, credential, "issued");
+        yield* author.anchor(registry, event);
+      },
+      done: () => runtime.exc.complete(grant),
+    };
+  },
+  *signerHeld(clock) {
+    const { arrive, holder, retain, waiting } = yield* grantAndRoot(clock);
+    yield* retain();
+    const unlock = lock(holder);
+    yield* arrive();
+    return {
+      ...waiting,
+      *act() {
+        unlock();
+      },
+    };
   },
   *exn(clock) {
     const { parties: [one, two], apply } = yield* openGroup(clock), said = apply.said!;

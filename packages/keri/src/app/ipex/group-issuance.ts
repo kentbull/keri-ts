@@ -322,8 +322,13 @@ export function deriveGroupCustody(deps: CustodyDeps, hab: Hab, grant: string): 
 
 /** The registries a retained Grant discloses credentials of. */
 function disclosedRegistries(exc: Exchanger, grant: string): Set<string> {
+  return registriesOf(exc.retainedInput(grant)?.nests ?? []);
+}
+
+/** The registries of the credentials in `nests`. */
+export function registriesOf(nests: readonly CesrFrame[]): Set<string> {
   const registries = new Set<string>();
-  for (const nest of exc.retainedInput(grant)?.nests ?? []) {
+  for (const nest of nests) {
     const rd = nest.body.ked?.rd;
     if (typeof rd === "string") registries.add(rd);
   }
@@ -366,8 +371,15 @@ export function storedGroupProof(deps: CustodyDeps, hab: Hab, grant: string): Gr
 function proofWrappers(hby: Habery, group: string, grant: string, look: WrapperLook): SerderKERI[] {
   return storedWrappers(hby.db, grant, look).filter((wrapper) => {
     const attrs = wrapper.sad?.a as Record<string, unknown> | undefined;
-    return wrapper.route === MULTISIG_IPEX_PROOF_ROUTE && attrs?.gid === group && attrs?.grant === grant;
+    return provenGrant(wrapper) === grant && attrs?.gid === group;
   });
+}
+
+/** The Grant a stored `/multisig/ipex-proof` wrapper completes; null when `wrapper` is not one. */
+export function provenGrant(wrapper: SerderKERI | null): string | null {
+  const attrs = wrapper?.sad?.a as Record<string, unknown> | undefined;
+  const isProof = wrapper?.route === MULTISIG_IPEX_PROOF_ROUTE && typeof attrs?.grant === "string";
+  return isProof ? attrs.grant as string : null;
 }
 
 /**
@@ -717,6 +729,8 @@ export class GroupIssuance {
   readonly resend = new ThresholdQueryResend();
   /** Where the next step looks for the custodian's proof; null when there is no reason to look. */
   proofLook: WrapperLook | null = "stored";
+  /** What {@link takeProof} waits for, by the ids packets name: a proof of the Grant, or an update of its registries. */
+  readonly provenBy: ReadonlySet<string>;
   /** The custodian's registry update, once proposed. */
   registryUpdate?: RegistryEventRef;
   /** Proposal wrapper this member still owes the other members. */
@@ -738,6 +752,7 @@ export class GroupIssuance {
     this.proposal = start.proposal;
     this.anchor = start.anchor;
     this.approved = this.mode === "resumed";
+    this.provenBy = new Set([this.said, ...registriesOf(nodes)]);
   }
 
   /** Look for the custodian's proof in the next step that may take one: it, or what it proves, may have arrived. */
