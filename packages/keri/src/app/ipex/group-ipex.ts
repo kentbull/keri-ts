@@ -29,7 +29,7 @@ import { concatBytes, Counter, type SerderKERI, type Versionage, Vrsn_2_0 } from
 import type { Operation } from "npm:effection@^3.6.0";
 import type { RegistryDisclosure } from "../../acdc/regeventing.ts";
 import type { Regery } from "../../acdc/registraring.ts";
-import { nextAfter } from "../../core/due.ts";
+import { HUMAN_WAIT_MS, nextAfter } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
 import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
@@ -75,7 +75,7 @@ export const GROUP_IPEX_RETRY_BOUND_MS = 600_000;
  * How long an operation waits for the other members or for a registry update before it ends `abandoned`, and how long
  * a message nobody here consented to is looked at again; a group IPEX message has no deadline of its own.
  */
-export const GROUP_IPEX_ABANDON_MS = 7 * 24 * 60 * 60 * 1000;
+export const GROUP_IPEX_ABANDON_MS = HUMAN_WAIT_MS;
 
 const ABANDONED = "The other members did not complete the message in time";
 

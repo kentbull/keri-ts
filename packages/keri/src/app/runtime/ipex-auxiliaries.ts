@@ -89,6 +89,11 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     }
   }
 
+  /** Remove the stored DH queries whose Grant ended without this side's consent. */
+  dropEndedQueries(): void {
+    Dhke.dropEndedQueries(this.exc, this.now());
+  }
+
   /** Register the DH and Unblind reply routes once; owners are looked up on each reply. */
   registerReplyRoutes(rtr: Router): void {
     rtr.addRoute(Dhke.Route, { processReply: (args: ReplyArgs) => this.reply("dhke", args) });

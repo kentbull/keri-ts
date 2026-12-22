@@ -760,6 +760,24 @@ export class Dhke implements AuxiliaryQueryProcessor {
     return recipients;
   }
 
+  /**
+   * Remove the stored queries nobody consented to whose Grant has ended, also those an earlier process kept.
+   *
+   * Nothing of such a Grant may be left but the query: KRAM and the exchange escrow remove their rows by themselves.
+   */
+  static dropEndedQueries(exc: Exchanger, now: number): void {
+    const { db } = exc.hby;
+    const isPending = (grant: SerderKERI | null) => {
+      const deadline = grant && timestampMicros(exc.exchangeDeadline(grant) ?? undefined);
+      return typeof deadline === "bigint" && BigInt(now) * 1000n < deadline;
+    };
+    for (const [[xid], wire] of [...db.heldq.getTopItemIter()]) {
+      const sender = restoreAuxiliaryQuery(wire).serder.pre!;
+      const grants = [...db.tmsc.getTopItemIter([sender, xid])].map(([key]) => db.epse.get([key[2]]));
+      if (!grants.some(isPending)) db.heldq.rem([xid]);
+    }
+  }
+
   /** Release all process-local approvals and retry bytes; zero owned ephemeral scalar arrays. */
   close(): void {
     for (const op of this.operations.values()) this.clearPrivate(op);

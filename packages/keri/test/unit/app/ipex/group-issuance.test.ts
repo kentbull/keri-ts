@@ -44,7 +44,7 @@ import {
   approveIssuanceExchange,
   deliverIssuanceAdmit,
   type IssuanceDeps,
-  type IssuanceOperations,
+  IssuanceOperations,
   type IssuanceStatus,
   issuanceStatus,
   waitForIssuance,
@@ -55,7 +55,9 @@ import { type AgentRuntime, createAgentRuntime, runAgentRuntime } from "../../..
 import { type RuntimeClock, systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
+import { HUMAN_WAIT_MS } from "../../../../src/core/due.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
+import { PacketBatch } from "../../../../src/core/packets.ts";
 import { interact, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
@@ -598,5 +600,35 @@ Deno.test("a Habery that holds two members of one group does not send group issu
       yield* other.close(true);
       yield* hby.close(true);
     }
+  });
+});
+
+Deno.test("a group Grant its members never sign ends after seven days, also as a pending Grant after a restart", async () => {
+  await run(function*() {
+    const clock = new TestClock();
+    const { lead, holder, coordinator, credential } = yield* openGroupIssuers(clock);
+    const draft = { credential, options: { recipient: holder.hab.pre!, message: "Unsigned" } };
+    yield* spawn(() => lead.runtime.postman.deliverDo());
+    const { grant } = yield* proposeGroupIssuance(ops(lead), draft, { coordinator: coordinator.said! });
+    yield* ops(lead).processOnce();
+    const restarted = new IssuanceOperations(ops(lead).deps);
+    const { dueAt } = yield* restarted.processOnce();
+    assertEquals(ops(lead).liveOf(grant)!.expires, null, "an unsigned Grant has no lifetime of its own");
+    assert(dueAt !== null && Math.abs(dueAt - clock.now() - HUMAN_WAIT_MS) < 60_000);
+
+    clock.skew = HUMAN_WAIT_MS - 60_000;
+    yield* ops(lead).processOnce();
+    const kept = yield* restarted.processOnce();
+    assertEquals([issuanceStatus(ops(lead), grant).state, kept.dueAt], ["active", dueAt]);
+
+    clock.skew = HUMAN_WAIT_MS + 60_000;
+    yield* ops(lead).processOnce();
+    const last = yield* restarted.processOnce(new PacketBatch([]));
+    assertEquals(issuanceStatus(ops(lead), grant), {
+      state: "expired",
+      role: "issuer",
+      reason: "The members of the group did not sign the Grant in time",
+    });
+    assertEquals(last.dueAt, null);
   });
 });
