@@ -1,5 +1,11 @@
 import { Registrar } from "@keri-ts/registrar";
-import { AcdcV2Verifier, createVerifierCueBaser, validatorsFromVerifierConfig, VerifierAgent } from "@keri-ts/verifier";
+import {
+  AcdcV2Verifier,
+  createVerifierCueBaser,
+  validatorsFromVerifierConfig,
+  VerifierAgent,
+  type VerifierDeadLetter,
+} from "@keri-ts/verifier";
 import type { Versionage } from "cesr-ts";
 import { parseBooleanOption, parseGvrsn, parseNumberOption, parseStringOption, withRuntimeWorkers } from "keri-ts/cli";
 import { ValidationError } from "keri-ts/runtime";
@@ -19,6 +25,9 @@ interface VerifierRunArgs {
   intervalMs?: number;
   timeoutMs?: number;
 }
+
+/** A webhook that was given up, as the command reports it. */
+type FailedWebhookReport = Omit<VerifierDeadLetter, "payload">;
 
 /**
  * Run the verifier workflow once, or beside the runtime's workers until halted, closing its workflow store before the enclosing runtime/Habery.
@@ -106,7 +115,8 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
 
         if (runArgs.once ?? false) {
           const result = yield* agent.processOnce();
-          return { result, counts: cdb.getCounts() };
+          const failedWebhooks = cdb.deadLetters().map(failedWebhookReport);
+          return { result, counts: cdb.getCounts(), failedWebhooks };
         }
 
         // The command owns this store, so it takes its own mail: Grants arrive here and nowhere else.
@@ -144,6 +154,12 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
   // --once is a final command result; the loop's per-pass output is progress.
   // Required cue-store, runtime and Habery cleanup finishes before this success line.
   if (completed) console.log(JSON.stringify(completed));
+}
+
+/** Report a failed webhook without its payload, which repeats the credential's attributes. */
+function failedWebhookReport(failed: VerifierDeadLetter): FailedWebhookReport {
+  const { action, credential, grants, failures, firstFailedAt, deadLetteredAt, lastFailure } = failed;
+  return { action, credential, grants, failures, firstFailedAt, deadLetteredAt, lastFailure };
 }
 
 function numberArg(value: unknown, fallback: number | undefined, label: string): number | undefined {

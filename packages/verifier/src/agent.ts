@@ -9,8 +9,9 @@
  * A pass runs when a packet says that evidence was accepted, or at a time the agent holds: the next try of a step that
  * failed, the expiry of a queued row, or the next fetch of a v2 credential's registry state from its observer.
  *
- * Nothing is given up while the Grant it belongs to is held: a refused webhook, and evidence that did not suffice yet,
- * are tried again after 1 s, doubling to 5 minutes, at a stored time.
+ * A refused webhook, and evidence that did not suffice yet, are tried again after 1 s, doubling to 5 minutes, at a
+ * stored time. A webhook that is refused after a 5 minute wait too is given up and kept as a dead letter. Evidence is
+ * taken in for as long as its Grant is held, because what it lacks may still arrive.
  *
  * `Notifier` rows are intentionally not consumed here; they remain operator
  * visibility, matching the roadmap contract.
@@ -39,7 +40,13 @@ import { type Operation } from "npm:effection@^3.6.0";
 import type { AcdcV2Verifier } from "./acdc-v2.ts";
 import type { VerifierCueBaser, VerifierStep } from "./cue-store.ts";
 import { validateCredential, type VerifierBusinessValidator } from "./policy.ts";
-import { postWebhook, type VerifierWebhookBody, webhookBody } from "./webhook.ts";
+import {
+  postWebhook,
+  type VerifierWebhookAction,
+  type VerifierWebhookBody,
+  type VerifierWebhookFailure,
+  webhookBody,
+} from "./webhook.ts";
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 /** How long after one fetch of a v2 credential's registry state the next one follows, in milliseconds. */
@@ -48,13 +55,29 @@ const DEFAULT_OBSERVE_INTERVAL_MS = 1_000;
 const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 5 * 60 * 1_000;
 
+/** One webhook that is ready to be sent, and the ready row it is sent from. */
+interface WebhookDelivery {
+  action: VerifierWebhookAction;
+  /** The row's SAID: of the credential, or of the Grant for ACDC v2. */
+  said: string;
+  /** The row's admission time, as a CESR Dater. */
+  admittedAt: string;
+  creder: SerderACDC;
+  /** SAIDs of the Grants this webhook reports. */
+  grants: string[];
+  payload: VerifierWebhookBody;
+}
+
 export interface VerifierAgentProcessResult {
   grantsQueued: number;
   revocationsQueued: number;
   presentationsReady: number;
   revocationsReady: number;
   webhooksSent: number;
+  /** Refused tries, the last try of a webhook that is given up included. */
   webhooksFailed: number;
+  /** Webhooks given up in this pass, each now a dead letter. */
+  webhooksDeadLettered: number;
   /** Business-policy refusals in this pass; accepted protocol evidence remains valid and saved. */
   rejected: number;
 }
@@ -204,8 +227,8 @@ export class VerifierAgent {
     result.presentationsReady += presentations.ready;
     result.rejected += presentations.rejected;
     result.revocationsReady += this.processRevocations();
-    result.webhooksSent += yield* this.processReady(this.cdb.recv, "iss", result);
-    result.webhooksSent += yield* this.processReady(this.cdb.revk, "rev", result);
+    yield* this.processReady("iss", result);
+    yield* this.processReady("rev", result);
   }
 
   /**
@@ -258,7 +281,7 @@ export class VerifierAgent {
     for (const [, grant] of this.hby.db.exns.getTopItemIter()) {
       if (grant.route !== IPEX_GRANT_ROUTE || grant.pvrsn.major !== 2 || !grant.said) continue;
       const said = grant.said;
-      if (this.cdb.rack.get([said])) continue;
+      if (this.cdb.rack.get([said]) || this.hasDeadLetter(said)) continue;
       // A packet may bring the agent here early: an observer is asked at the interval, for a new Grant, or for a
       // webhook to be tried again, which needs a current observation.
       if (!isObservationDue && this.observed.has(said) && !this.isWebhookRetryDue(said)) continue;
@@ -290,7 +313,7 @@ export class VerifierAgent {
         result.rejected++;
         continue;
       }
-      const ready = action === "iss" ? this.cdb.recv : this.cdb.revk;
+      const ready = this.readyWebhooks(action);
       const waiting = [...ready.getTopItemIter([said, ""])][0];
       const dater = this.cdb.iss.get([said])
         ?? (waiting ? new Dater({ qb64: waiting[0][1] }) : nowDater(this.clock.now()));
@@ -305,11 +328,7 @@ export class VerifierAgent {
       payload.data.verifier = this.acdcV2.hab.pre;
       payload.data.observations = verification.observations;
       if (!this.isDue(action, said)) continue;
-      if (yield* this.post(action, said, payload)) {
-        ready.rem([said, dater.qb64]);
-        (action === "iss" ? this.cdb.ack : this.cdb.rack).pin([said], creder);
-        result.webhooksSent++;
-      } else result.webhooksFailed++;
+      yield* this.post({ action, said, admittedAt: dater.qb64, creder, grants: [said], payload }, result);
     }
   }
 
@@ -418,45 +437,35 @@ export class VerifierAgent {
   }
 
   /**
-   * Deliver each ready webhook that is due. A refused one stays ready and is tried again for as long as the Grant that
+   * Deliver each ready webhook that is due. A refused one stays ready until its last try, and only while the Grant that
    * presented its credential is held. A credential revoked before its presentation was delivered is not presented.
    */
-  private *processReady(
-    db: VerifierCueBaser["recv"] | VerifierCueBaser["revk"],
-    action: "iss" | "rev",
-    result: VerifierAgentProcessResult,
-  ): Operation<number> {
-    let sent = 0;
-    for (const [keys, creder] of [...db.getTopItemIter()]) {
-      const [said, daterQb64] = keys;
+  private *processReady(action: VerifierWebhookAction, result: VerifierAgentProcessResult): Operation<void> {
+    const ready = this.readyWebhooks(action);
+    for (const [keys, creder] of [...ready.getTopItemIter()]) {
+      const [said, admittedAt] = keys;
       if (said && this.hby.db.exns.get([said])?.pvrsn.major === 2) continue;
-      if (!said || !daterQb64) {
+      if (!said || !admittedAt) {
         continue;
       }
 
       if (!this.isDue(action, said)) continue;
       const state = credentialState(this.reger, creder);
       const isOutdated = action === "iss" && isRevoked(state);
-      if (isOutdated || !this.hasAcceptedGrantForCredential(said)) {
-        db.rem([said, daterQb64]);
+      const grants = this.grantsPresenting(said);
+      if (isOutdated || grants.length === 0) {
+        ready.rem([said, admittedAt]);
         this.forgetRetry(action, said);
         continue;
       }
-      const accepted = yield* this.post(action, said, webhookBody(creder, action, action === "rev" ? state : null));
-      if (accepted) {
-        db.rem([said, daterQb64]);
-        if (action === "iss") {
-          this.cdb.ack.pin([said], creder);
-        } else {
-          this.cdb.rack.pin([said], creder);
-        }
-        sent += 1;
-        continue;
-      }
-
-      result.webhooksFailed += 1;
+      const payload = webhookBody(creder, action, action === "rev" ? state : null);
+      yield* this.post({ action, said, admittedAt, creder, grants, payload }, result);
     }
-    return sent;
+  }
+
+  /** The store of webhooks that are ready to be sent. */
+  private readyWebhooks(action: VerifierWebhookAction): VerifierCueBaser["recv"] {
+    return action === "iss" ? this.cdb.recv : this.cdb.revk;
   }
 
   /** Whether a step may be tried now: it did not fail yet, or the wait after its last failure is over. */
@@ -474,9 +483,13 @@ export class VerifierAgent {
 
   /** Store when a step that failed is tried again: after 1 s, doubling to 5 minutes. */
   private postpone(step: VerifierStep, said: string): void {
-    const failures = (this.cdb.retries.get([step, said])?.failures ?? 0) + 1;
-    const waitMs = Math.min(RETRY_BASE_MS * 2 ** (failures - 1), RETRY_MAX_MS);
-    this.cdb.retries.pin([step, said], { failures, dueAt: makeNowIso8601(new Date(this.clock.now() + waitMs)) });
+    const now = this.clock.now(), previous = this.cdb.retries.get([step, said]);
+    const failures = (previous?.failures ?? 0) + 1;
+    this.cdb.retries.pin([step, said], {
+      failures,
+      firstFailedAt: previous?.firstFailedAt ?? makeNowIso8601(new Date(now)),
+      dueAt: makeNowIso8601(new Date(now + retryWaitMs(failures))),
+    });
   }
 
   /** Forget the failures of a step that succeeded or is not wanted any more. */
@@ -484,22 +497,78 @@ export class VerifierAgent {
     if (this.cdb.retries.get([step, said]) !== null) this.cdb.retries.rem([step, said]);
   }
 
-  /** Try one webhook, and after a refusal store when it is tried again. */
-  private *post(action: "iss" | "rev", said: string, payload: VerifierWebhookBody): Operation<boolean> {
-    const isAccepted = yield* postWebhook(this.http, this.clock, this.hook, payload);
-    if (isAccepted) this.forgetRetry(action, said);
-    else this.postpone(action, said);
-    return isAccepted;
+  /** Try one webhook and store what came of it: delivered, to be tried again, or given up. */
+  private *post(delivery: WebhookDelivery, result: VerifierAgentProcessResult): Operation<void> {
+    const { action, said, admittedAt, creder, payload } = delivery;
+    const outcome = yield* postWebhook(this.http, this.clock, this.hook, payload);
+    if (outcome.kind === "delivered") {
+      this.forgetRetry(action, said);
+      this.readyWebhooks(action).rem([said, admittedAt]);
+      (action === "iss" ? this.cdb.ack : this.cdb.rack).pin([said], creder);
+      result.webhooksSent += 1;
+      return;
+    }
+    result.webhooksFailed += 1;
+    if (this.wasLastTry(action, said)) {
+      this.giveUp(delivery, { status: outcome.status, reason: outcome.reason });
+      result.webhooksDeadLettered += 1;
+    } else this.postpone(action, said);
   }
 
-  /** Avoid duplicate presentation work already pending, ready or acknowledged. */
+  /** Whether the try that just failed was the one made after the longest wait. */
+  private wasLastTry(action: VerifierWebhookAction, said: string): boolean {
+    const retry = this.cdb.retries.get([action, said]);
+    return retry !== null && retryWaitMs(retry.failures) === RETRY_MAX_MS;
+  }
+
+  /** Turn a ready webhook into a dead letter, in one transaction: it is never neither and never both. */
+  private giveUp(delivery: WebhookDelivery, lastFailure: VerifierWebhookFailure): void {
+    const { action, said, admittedAt, creder, grants, payload } = delivery;
+    const failedAt = makeNowIso8601(new Date(this.clock.now())), retry = this.cdb.retries.get([action, said]);
+    this.cdb.transaction(() => {
+      this.cdb.dead.pin([action, said, admittedAt], {
+        action,
+        credential: requireString(creder.said, "credential SAID"),
+        grants,
+        payload,
+        failures: (retry?.failures ?? 0) + 1,
+        firstFailedAt: retry?.firstFailedAt ?? failedAt,
+        deadLetteredAt: failedAt,
+        lastFailure,
+      });
+      this.readyWebhooks(action).rem([said, admittedAt]);
+      this.forgetRetry(action, said);
+    });
+  }
+
+  /** Whether a webhook of this ACDC v2 Grant was given up, which ends the work on that Grant. */
+  private hasDeadLetter(grantSaid: string): boolean {
+    return this.grantsGivenUp("iss", grantSaid).size > 0 || this.grantsGivenUp("rev", grantSaid).size > 0;
+  }
+
+  /**
+   * Whether the webhook of a credential was given up for every Grant held that presents it. A Grant that came later is
+   * a new presentation, which is reported anew.
+   */
+  private isGivenUp(action: VerifierWebhookAction, credentialSaid: string): boolean {
+    const givenUp = this.grantsGivenUp(action, credentialSaid);
+    return givenUp.size > 0 && this.grantsPresenting(credentialSaid).every((said) => givenUp.has(said));
+  }
+
+  /** The Grants that the dead letters of one ready-row SAID reported. */
+  private grantsGivenUp(action: VerifierWebhookAction, said: string): Set<string> {
+    const deadLetters = [...this.cdb.dead.getTopItemIter([action, said, ""])];
+    return new Set(deadLetters.flatMap(([, { grants }]) => grants));
+  }
+
+  /** Avoid duplicate presentation work already pending, ready, acknowledged or given up. */
   private hasQueuedOrSent(said: string): boolean {
     return this.cdb.iss.get([said]) !== null || this.hasReadyOrSent(said);
   }
 
-  /** Whether the presentation webhook of a credential or v2 Grant is ready or was acknowledged. */
+  /** Whether the presentation webhook of a credential or v2 Grant is ready, was acknowledged or was given up. */
   private hasReadyOrSent(said: string): boolean {
-    return this.cdb.ack.get([said]) !== null || this.hasReady(this.cdb.recv, said);
+    return this.cdb.ack.get([said]) !== null || this.hasReady(this.cdb.recv, said) || this.isGivenUp("iss", said);
   }
 
   /** Forget a presentation that is not to be delivered. */
@@ -509,21 +578,27 @@ export class VerifierAgent {
     this.forgetRetry("iss", said);
   }
 
-  /** Avoid duplicate revocation work already pending, ready or acknowledged. */
+  /** Avoid duplicate revocation work already pending, ready, acknowledged or given up. */
   private hasRevocationQueuedOrSent(said: string): boolean {
     return this.cdb.rev.get([said]) !== null
       || this.cdb.rack.get([said]) !== null
-      || this.hasReady(this.cdb.revk, said);
+      || this.hasReady(this.cdb.revk, said)
+      || this.isGivenUp("rev", said);
   }
 
   /** Require an accepted grant for this credential before recovering its revocation notification. */
   private hasAcceptedGrantForCredential(said: string): boolean {
+    return this.grantsPresenting(said).length > 0;
+  }
+
+  /** SAIDs of the accepted Grants held that present a credential. */
+  private grantsPresenting(credentialSaid: string): string[] {
+    const grants: string[] = [];
     for (const [, grant] of this.hby.db.exns.getTopItemIter()) {
-      if (grant.route === IPEX_GRANT_ROUTE && credentialSaidFromGrant(grant) === said) {
-        return true;
-      }
+      const isPresenting = grant.route === IPEX_GRANT_ROUTE && credentialSaidFromGrant(grant) === credentialSaid;
+      if (isPresenting && grant.said) grants.push(grant.said);
     }
-    return false;
+    return grants;
   }
 
   /** Look up existing ready work by credential without consuming another delivery record. */
@@ -554,6 +629,11 @@ export class VerifierAgent {
   private expiresAt(dater: Dater): number {
     return new Date(dater.dts).getTime() + this.timeoutMs;
   }
+}
+
+/** How long a step waits after its `failures`th failure: 1 s, doubling to 5 minutes. */
+function retryWaitMs(failures: number): number {
+  return Math.min(RETRY_BASE_MS * 2 ** (failures - 1), RETRY_MAX_MS);
 }
 
 /** Read the existing legacy Reger observer state; this application does not interpret ACDC v2 registries. */
@@ -607,6 +687,7 @@ function noResult(): VerifierAgentProcessResult {
     revocationsReady: 0,
     webhooksSent: 0,
     webhooksFailed: 0,
+    webhooksDeadLettered: 0,
     rejected: 0,
   };
 }
