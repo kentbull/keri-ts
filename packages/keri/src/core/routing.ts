@@ -912,6 +912,7 @@ export class BasicReplyRouteHandler {
     this.rvy.db.eans.pin(keys, saider);
     const existing = this.rvy.db.ends.get(keys);
     this.rvy.db.ends.pin(keys, new EndpointRecord({ ...existing?.asDict(), allowed }));
+    this.rvy.db.facts.append({ kind: "endRole", cid: keys[0] });
   }
 
   /**
@@ -925,6 +926,7 @@ export class BasicReplyRouteHandler {
     this.rvy.db.lans.pin(keys, saider);
     const existing = this.rvy.db.locs.get(keys);
     this.rvy.db.locs.pin(keys, new LocationRecord({ ...existing?.asDict(), url }));
+    this.rvy.db.facts.append({ kind: "location", eid: keys[0] });
   }
 
   /**

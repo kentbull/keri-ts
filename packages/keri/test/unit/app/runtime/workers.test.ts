@@ -1,125 +1,428 @@
-/** When a queue worker and a store worker run a pass, and what they sleep on while idle. */
+/**
+ * The workers that sleep on packets: authentication, cue routing and query delivery. With nothing to do they arm no
+ * timer, so a missing packet leaves work unrun; no test here advances the clock past a deadline to make work run.
+ * The retry times of TEL publication and delegation sends are tested here too.
+ */
 import { type Operation, run, sleep, spawn } from "effection";
-import { assertEquals } from "jsr:@std/assert";
-import { Poster, type PosterEvent } from "../../../../src/app/delivery/forwarding.ts";
-import { type DoerPacing, doOnWrite, writesAcross } from "../../../../src/app/runtime/doing.ts";
-import type { Table, WriteSource } from "../../../../src/db/core/dber.ts";
-import { MemStore } from "../../../../src/db/core/memstore.ts";
-import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import { assert, assertEquals } from "jsr:@std/assert";
+import { MtrDex, type Siger, Signer, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
+import { publishPendingTel } from "../../../../src/app/credentials/tel-publishing.ts";
+import { Poster } from "../../../../src/app/delivery/forwarding.ts";
+import {
+  Anchorer,
+  DELEGATION_ANCHOR_QUERY_RETRY_MS,
+  retryDelegatorWitnessQuery,
+} from "../../../../src/app/identity/delegating.ts";
+import { acceptedEventReplayMessage, type Habery } from "../../../../src/app/identity/habbing.ts";
+import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
+import { UNSENDABLE_QUERY_LIMIT_MS } from "../../../../src/app/queries/witness-inquisitor.ts";
+import { type AgentRuntime, createAgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
+import { cueDo, PARKED_CUE_LIMIT_MS } from "../../../../src/app/runtime/cue-runtime.ts";
+import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
+import { factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
+import type { RetryBackoff } from "../../../../src/app/runtime/retry-backoff.ts";
+import type { AgentCue, QueryRequest } from "../../../../src/core/cues.ts";
+import { incept, reply } from "../../../../src/core/protocol-eventing.ts";
+import { Roles } from "../../../../src/core/roles.ts";
+import { Schemes } from "../../../../src/core/schemes.ts";
+import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
+import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
-const TOCK_MS = 10;
-/** Four tocks of idle period: one tock, then thirty milliseconds asleep. */
-const PACING: DoerPacing = { tockMs: TOCK_MS, sweepTocks: 100, idleTocks: 4 };
-
-/** Let every pending microtask run. */
+/** Let every pending microtask and settled promise run. */
 function* flush(): Operation<void> {
-  yield* sleep(0);
+  yield* sleep(5);
 }
 
-/** Advance the manual clock one tock and let what it released run. */
-function* tock(clock: ManualRuntimeClock): Operation<void> {
-  clock.advance(TOCK_MS);
+/** Advance the manual clock and let what it released run. */
+function* elapse(clock: ManualRuntimeClock, ms: number = PROTOCOL_TOCK_MS): Operation<void> {
+  clock.advance(ms);
   yield* flush();
 }
 
-Deno.test("a queue worker arms no timer while idle, and passes over a kept item are one tock apart", async () => {
+/** A runtime over a fresh temporary store and a manual clock. */
+function* compose(): Operation<{ hby: Habery; runtime: AgentRuntime; clock: ManualRuntimeClock }> {
+  const clock = new ManualRuntimeClock(0);
+  const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+  const runtime = yield* createAgentRuntime(hby, new FakeRuntimeHttpClient(), clock);
+  return { hby, runtime, clock };
+}
+
+/** Count calls of `target[method]`, keeping its behavior. */
+function counted(target: object, method: string): () => number {
+  let calls = 0;
+  // deno-lint-ignore no-explicit-any
+  const owner = target as any, original = owner[method].bind(owner);
+  owner[method] = (...args: unknown[]) => {
+    calls++;
+    return original(...args);
+  };
+  return () => calls;
+}
+
+/** Run the router over `runtime`'s wiring, as `runAgentRuntime` does. */
+function* route(runtime: AgentRuntime): Operation<void> {
+  yield* spawn(() => factRouterDo(runtime.hby.db.facts, runtime.hby.mgr.signerHeld, factWiring(runtime)));
+  yield* flush();
+}
+
+Deno.test("the authentication worker runs for its packets, one tock apart, and arms no timer while idle", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    try {
+      yield* route(runtime);
+      runtime.authenticator.work.clear();
+      const passes = counted(runtime.authenticator, "processOnce");
+      yield* spawn(() => runtime.authenticator.authDo(clock));
+      yield* flush();
+      assertEquals([passes(), clock.pendingTimers], [1, 1], "a pass at start, then one tock");
+      runtime.authenticator.work.append({ kind: "started" });
+      yield* flush();
+      assertEquals(passes(), 1, "a packet during the rest waits for it");
+      yield* elapse(clock);
+      assertEquals(passes(), 2, "and runs one tock later");
+      yield* elapse(clock);
+      yield* elapse(clock, 3_600_000);
+      assertEquals([passes(), clock.pendingTimers], [2, 0], "an hour passes with no pass and no timer");
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a well-known job queued before its identifier is known is authenticated when the key state is accepted", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const sender = source.makeHab("sender");
+      yield* route(runtime);
+      yield* spawn(() => runtime.authenticator.authDo(clock));
+      yield* flush();
+      yield* elapse(clock);
+      const url = `http://auth.test/.well-known/keri/oobi/${sender.pre}`;
+      runtime.oobiery.resolve(url);
+      yield* flush();
+      assertEquals([hby.db.woobi.cnt(), hby.db.rmfa.cnt()], [1, 0], "it waits for the key state");
+      yield* elapse(clock);
+      yield* elapse(clock);
+      assertEquals(clock.pendingTimers, 0, "waiting arms no timer");
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, sender.pre, 0).message);
+      yield* flush();
+      for (let pass = 0; pass < 3; pass++) yield* elapse(clock);
+      assertEquals([hby.db.woobi.cnt(), hby.db.mfa.cnt(), hby.db.rmfa.cnt()], [0, 0, 1]);
+      assertEquals(clock.pendingTimers, 0);
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("each committing owner publishes its fact, and the router delivers it where it is wired", async () => {
+  await run(function*() {
+    const { hby, runtime } = yield* compose();
+    try {
+      hby.db.facts.clear();
+      const kinds = () => [...hby.db.facts].map((fact) => fact.kind);
+      const hab = hby.makeHab("local", undefined, { toad: 0, wits: [] });
+      assertEquals(kinds(), ["kel", "habitat"], "a local inception is committed by the Habery's own processor");
+      hby.db.facts.clear();
+      yield* runtime.reactor.processBytes(hab.makeLocScheme("http://loc.test/", hab.pre, Schemes.http));
+      yield* runtime.reactor.processBytes(hab.makeEndRole(hab.pre, Roles.controller, true));
+      assertEquals(kinds(), ["location", "endRole"]);
+      hby.db.facts.clear();
+      runtime.oobiery.resolve(`http://auth.test/.well-known/keri/oobi/${hab.pre}`);
+      assertEquals(kinds(), ["wellKnown"]);
+      hby.db.facts.clear();
+      hby.mgr.signerHeld.clear();
+      hby.mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
+      assertEquals([...hby.mgr.signerHeld].map((packet) => packet.kind), ["signerHeld"]);
+      for (const input of [runtime.authenticator.work, runtime.cueWake, runtime.querying.wake]) input.clear();
+      yield* route(runtime);
+      assertEquals([...runtime.cueWake].map((packet) => packet.kind), ["signerHeld"]);
+      assertEquals([...runtime.querying.wake].map((packet) => packet.kind), ["signerHeld"]);
+      assertEquals([...runtime.authenticator.work], []);
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+/** A keyless habitat, its signer not yet held, and a reply cue only it can sign. */
+function keylessReply(hby: Habery) {
+  const peer = hby.makeHab("peer");
+  const signer = Signer.random({ code: MtrDex.Ed25519_Seed, transferable: false });
+  const serder = incept([signer.verfer.qb64], { version: Vrsn_2_0, code: signer.verfer.code, nsith: "0", toad: 0 });
+  const keyless = hby.makeSignedHab("keyless", undefined, {
+    serder,
+    sigers: [signer.sign(serder.raw, { index: 0 }) as Siger],
+  });
+  const body = reply("/ksn", { i: keyless.pre }, { pre: keyless.pre, pvrsn: Vrsn_2_0 });
+  const cue: AgentCue = { kin: "reply", serder: body, src: keyless.pre, dest: peer.pre };
+  return { keyless, signer, cue };
+}
+
+Deno.test("an unsignable cue is parked with only its expiry pending, and holding the signer sends it", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    try {
+      const { keyless, signer, cue } = keylessReply(hby);
+      yield* route(runtime);
+      yield* spawn(() => cueDo(runtime, { hab: keyless }));
+      runtime.cues.append(cue);
+      yield* flush();
+      yield* elapse(clock);
+      yield* elapse(clock); // past the rest after the parking pass
+      assertEquals([runtime.cues.length, runtime.postman.evts.length, clock.pendingTimers], [0, 0, 1]);
+      hby.mgr.hold([signer]);
+      yield* flush();
+      assertEquals(runtime.postman.evts.length, 1, "sent with no clock advance");
+    } finally {
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a parked cue is dropped at its limit", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    try {
+      const { keyless, signer, cue } = keylessReply(hby);
+      yield* route(runtime);
+      yield* spawn(() => cueDo(runtime, { hab: keyless }));
+      runtime.cues.append(cue);
+      yield* flush();
+      yield* elapse(clock);
+      yield* elapse(clock);
+      yield* elapse(clock, PARKED_CUE_LIMIT_MS);
+      yield* elapse(clock);
+      assertEquals(clock.pendingTimers, 0);
+      hby.mgr.hold([signer]);
+      yield* flush();
+      assertEquals(runtime.postman.evts.length, 0, "nothing was kept to send");
+    } finally {
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("an unsendable query is parked until a wake or its limit", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    try {
+      const signer = hby.makeHab("signer");
+      runtime.querying.configure({ hab: signer });
+      const passes = counted(runtime.querying, "deliveryPass");
+      yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
+      runtime.querying.enqueue({ pre: "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao", route: "logs", q: {} });
+      yield* flush();
+      yield* elapse(clock);
+      yield* elapse(clock);
+      assertEquals([passes(), clock.pendingTimers], [2, 1], "the only timer is the expiry");
+      yield* elapse(clock, 60_000);
+      assertEquals(passes(), 2);
+      runtime.querying.wake.append({ kind: "location", eid: "Eunrelated" });
+      yield* flush();
+      assertEquals(passes(), 3, "a wake tries it again at once");
+      yield* elapse(clock);
+      yield* elapse(clock, UNSENDABLE_QUERY_LIMIT_MS);
+      yield* elapse(clock);
+      assertEquals([runtime.querying.hasPendingWork(), clock.pendingTimers], [false, 0]);
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a parked cue is retried when key state is accepted", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const sender = source.makeHab("sender");
+      const { keyless, signer, cue } = keylessReply(hby);
+      hby.mgr.hold([signer]);
+      // Stands for any way acceptance makes a habitat able to sign, such as a group taking a member's contribution.
+      const canSign = keyless.canSign.bind(keyless);
+      keyless.canSign = () => false;
+      yield* route(runtime);
+      yield* spawn(() => cueDo(runtime, { hab: keyless }));
+      runtime.cues.append(cue);
+      yield* flush();
+      for (let tock = 0; tock < 3; tock++) yield* elapse(clock);
+      assertEquals(runtime.postman.evts.length, 0);
+      keyless.canSign = canSign;
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, sender.pre, 0).message);
+      yield* flush();
+      assertEquals(runtime.postman.evts.length, 1);
+    } finally {
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a parked query goes out when the key state, location and end role it lacks are accepted", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      hby.makeHab("signer");
+      const remote = source.makeHab("remote");
+      const passes = counted(runtime.querying, "deliveryPass");
+      yield* route(runtime);
+      yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
+      runtime.querying.enqueue({ pre: remote.pre, route: "logs", q: {} });
+      yield* flush();
+      yield* elapse(clock);
+      const facts = [
+        acceptedEventReplayMessage(source, remote.pre, 0).message,
+        remote.makeLocScheme("http://remote.test/", remote.pre, Schemes.http),
+        remote.makeEndRole(remote.pre, Roles.controller, true),
+      ];
+      for (const [index, message] of facts.entries()) {
+        const before = passes();
+        yield* runtime.reactor.processBytes(message);
+        yield* flush();
+        yield* elapse(clock);
+        assert(passes() > before, `message ${index} wakes the query sender`);
+      }
+      assertEquals(runtime.querying.hasPendingWork(), false, "sent long before its limit");
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a query with no habitat to sign it goes out when one is created, and one with no signer when it is held", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* compose();
+    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const remote = source.makeHab("remote");
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, remote.pre, 0).message);
+      yield* runtime.reactor.processBytes(remote.makeLocScheme("http://remote.test/", remote.pre, Schemes.http));
+      yield* runtime.reactor.processBytes(remote.makeEndRole(remote.pre, Roles.controller, true));
+      yield* route(runtime);
+      yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
+      runtime.querying.enqueue({ pre: remote.pre, route: "logs", q: {} });
+      yield* flush();
+      yield* elapse(clock);
+      yield* elapse(clock);
+      assertEquals(runtime.querying.hasPendingWork(), true);
+      const signer = hby.makeHab("signer");
+      yield* flush();
+      yield* elapse(clock);
+      assertEquals(runtime.querying.hasPendingWork(), false, "the new habitat signs it");
+
+      const canSign = signer.canSign.bind(signer);
+      signer.canSign = () => false;
+      runtime.querying.enqueue({ pre: remote.pre, route: "logs", q: { s: "0" } });
+      yield* flush();
+      yield* elapse(clock);
+      yield* elapse(clock);
+      assertEquals(runtime.querying.hasPendingWork(), true);
+      signer.canSign = canSign;
+      hby.mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
+      yield* flush();
+      yield* elapse(clock);
+      assertEquals(runtime.querying.hasPendingWork(), false, "any held signer retries what is parked");
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("a witness that does not receipt a TEL event is retried at backoff times", async () => {
+  await run(function*() {
+    const clock = new ManualRuntimeClock(0), retries = new Map<string, RetryBackoff>();
+    let attempts = 0;
+    const publication = {
+      advance: () => false,
+      pendingReceipts: () => [{ pre: "regk", sn: 0, issuer: "issuer", anchorSn: 0 }],
+      pendingPublications: () => [],
+    } as unknown as TelPublication;
+    const receiptor = {
+      *attempt() {
+        attempts++;
+        return { kind: "unreachable" };
+      },
+    };
+    const at: number[] = [];
+    for (const step of [0, 999, 1, 1_999, 1]) {
+      clock.advance(step);
+      // deno-lint-ignore no-explicit-any
+      yield* publishPendingTel(null!, publication, receiptor as any, null!, clock, retries);
+      at.push(attempts);
+    }
+    assertEquals(at, [1, 1, 2, 2, 3]);
+  });
+});
+
+Deno.test("a delegation request that cannot be delivered is sent again at backoff times", async () => {
+  await run(function*() {
+    const { hby, clock } = yield* compose();
+    try {
+      const delegator = hby.makeHab("delegator"), proxy = hby.makeHab("proxy");
+      const delegate = hby.makeHab("delegate", undefined, { delpre: delegator.pre });
+      let sends = 0;
+      const postman = {
+        sendExchange: () => ({}),
+        *wait() {
+          sends++;
+          return { kin: "failed", error: new Error("unreachable") };
+        },
+      } as unknown as Poster;
+      const anchorer = new Anchorer(hby, postman, { enqueue() {} }, null, new FakeRuntimeHttpClient(), clock);
+      anchorer.beginLatest(delegate.pre, 0, { communicationHab: proxy });
+      const at: number[] = [];
+      for (const step of [0, 999, 1, 1_999, 1]) {
+        clock.advance(step);
+        yield* anchorer.processAllOnce();
+        at.push(sends);
+      }
+      assertEquals(at, [1, 1, 2, 2, 3]);
+    } finally {
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("the delegator witness anchor query is repeated by time, not by pass", async () => {
   await run(function*() {
     const clock = new ManualRuntimeClock(0);
-    // Only the queue and the clock are used: the pass is replaced.
-    const postman = new Poster(null!, null, null, null!, clock, null);
-    let passes = 0;
-    postman.process = () => ({
-      *[Symbol.iterator]() {
-        passes++;
-        postman.evts.append(postman.evts.pull()!); // the item stays queued
-      },
-    });
-    yield* spawn(() => postman.deliverDo(TOCK_MS));
-    yield* flush();
-    assertEquals([passes, clock.pendingTimers], [0, 0], "an empty queue runs nothing and arms nothing");
-
-    postman.evts.append({} as PosterEvent);
-    assertEquals(passes, 0, "the worker does not run inside the producer's call");
-    yield* flush();
-    assertEquals(passes, 1, "an added item leads to a pass with no tock");
-
-    for (let elapsed = 1; elapsed <= 5; elapsed++) {
-      yield* flush();
-      assertEquals(passes, elapsed, "no pass before the tock ends");
-      yield* tock(clock);
-      assertEquals(passes, elapsed + 1, "one pass per tock");
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
+      hby.db.locs.pin([witness.pre, Schemes.http], { url: "http://witness.test/" });
+      const delegator = hby.makeHab("delegator", undefined, { wits: [witness.pre], toad: 1 });
+      const delegate = hby.makeHab("delegate", undefined, { delpre: delegator.pre });
+      const serder = hby.db.getEvtSerder(delegate.pre, delegate.pre)!;
+      const queries: QueryRequest[] = [];
+      const deps = {
+        hby,
+        querying: { enqueue: (q: QueryRequest) => void queries.push(q) },
+        queriedAt: new Map(),
+        clock,
+      };
+      const at: number[] = [];
+      for (const step of [0, DELEGATION_ANCHOR_QUERY_RETRY_MS - 1, 1, 0]) {
+        clock.advance(step);
+        retryDelegatorWitnessQuery(deps, serder, delegate);
+        at.push(queries.length);
+      }
+      assertEquals(at, [1, 1, 2, 2]);
+      assert(queries[0].pre === delegator.pre);
+    } finally {
+      yield* hby.close(true);
     }
-
-    postman.evts.clear();
-    yield* tock(clock);
-    assertEquals([passes, clock.pendingTimers], [6, 0], "an emptied queue leaves the worker asleep");
-  });
-});
-
-/** Open a memory store with one table. */
-function* openStore(): Operation<{ store: MemStore; table: Table }> {
-  const store = new MemStore();
-  yield* store.reopen();
-  return { store, table: store.openTable("t.") };
-}
-
-/** A store worker whose every pass writes to `own`, watching `source`. */
-function* startStoreWorker(source: WriteSource, own: { store: MemStore; table: Table }, busy?: () => boolean) {
-  const clock = new ManualRuntimeClock(0), counts = { passes: 0 };
-  function* pass(): Operation<void> {
-    counts.passes++;
-    own.store.setVal(own.table, new Uint8Array([1]), new Uint8Array([counts.passes]));
-  }
-  yield* spawn(() => doOnWrite(clock, PACING, source, pass, busy));
-  yield* flush();
-  return { clock, counts };
-}
-
-Deno.test("a store worker's own writes do not wake it, and the idle period does", async () => {
-  await run(function*() {
-    const own = yield* openStore();
-    const { clock, counts } = yield* startStoreWorker(own.store, own);
-    assertEquals(counts.passes, 1, "a pass at start");
-    for (let elapsed = 1; elapsed < 4; elapsed++) yield* tock(clock);
-    assertEquals(counts.passes, 1, "its own write does not run it again");
-    yield* tock(clock);
-    assertEquals(counts.passes, 2, "the idle period ends after idleTocks tocks");
-  });
-});
-
-Deno.test("another writer wakes a sleeping store worker at once, and one inside the tock after that tock", async () => {
-  await run(function*() {
-    const own = yield* openStore(), other = yield* openStore();
-    const { clock, counts } = yield* startStoreWorker(writesAcross([own.store, other.store]), own);
-    const write = (value: number) => other.store.setVal(other.table, new Uint8Array([2]), new Uint8Array([value]));
-
-    write(1);
-    yield* flush();
-    assertEquals(counts.passes, 1, "no pass before the tock ends");
-    yield* tock(clock);
-    assertEquals(counts.passes, 2, "a write made during the tock is seen when it ends");
-
-    yield* tock(clock);
-    assertEquals(counts.passes, 2);
-    write(2);
-    assertEquals(counts.passes, 2, "the worker does not run inside the writer's call");
-    yield* flush();
-    assertEquals(counts.passes, 3, "a write to an idle store is picked up without waiting a tock");
-  });
-});
-
-Deno.test("a busy store worker runs a pass every tock", async () => {
-  await run(function*() {
-    const own = yield* openStore();
-    let busy = true;
-    const { clock, counts } = yield* startStoreWorker(own.store, own, () => busy);
-    for (let elapsed = 1; elapsed <= 3; elapsed++) {
-      yield* tock(clock);
-      assertEquals(counts.passes, elapsed + 1);
-    }
-    busy = false;
-    yield* tock(clock);
-    yield* tock(clock);
-    assertEquals(counts.passes, 4, "no longer busy, it sleeps");
   });
 });

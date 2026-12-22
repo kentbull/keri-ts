@@ -1,11 +1,23 @@
 import { type Operation } from "npm:effection@^3.6.0";
 import type { AgentCue, EndRoleSavedCue } from "../../core/cues.ts";
 import type { Deck } from "../../core/deck.ts";
+import { consoleLogger } from "../../core/logger.ts";
 import { Roles } from "../../core/roles.ts";
 import type { Hab } from "../identity/habbing.ts";
 import type { AgentRuntime } from "./agent-runtime.ts";
-import { type DoerPacing, PROTOCOL_PACING } from "./doing.ts";
+import { type DoerPacing, packetOrDue, PROTOCOL_PACING } from "./doing.ts";
 import { waitOnClock } from "./workflow-contract.ts";
+
+/** How long a cue waits for its signer: a later receipt or reply is stale, and the peer asks again. */
+export const PARKED_CUE_LIMIT_MS = 3_600_000;
+
+/** What the cue router is given beside the runtime. */
+export interface CueOptions {
+  /** Explicit signing habitat. */
+  hab?: Hab;
+  /** Command-owned destination for saved key-state notices. */
+  queryCues?: Deck<AgentCue>;
+}
 
 /**
  * Use an explicitly selected or sole local habitat; never guess among hosted identities.
@@ -41,8 +53,8 @@ export function promptForEndRole(runtime: AgentRuntime, cue: EndRoleSavedCue): v
  * stream cues to mailbox correlation,
  * accepted mailbox end roles to the KEL publisher and poller, and produced responder
  * messages to Poster. No network delivery runs inline.
- * A responder cue whose signing habitat cannot sign yet moves to the tail and is
- * tried again on a later pass; the cues behind it still go now.
+ * A responder cue whose signing habitat cannot sign yet moves to the tail, where
+ * {@link cueDo} parks it on its next pass; the cues behind it still go now.
  * Saved key-state facts transfer once to the command's optional query Deck;
  * its noticer never competes with this worker over the runtime source Deck.
  * Admission and source removal run synchronously within this finite batch.
@@ -53,7 +65,18 @@ export function promptForEndRole(runtime: AgentRuntime, cue: EndRoleSavedCue): v
  */
 export function* processCuesOnce(
   runtime: AgentRuntime,
-  { hab, queryCues }: { hab?: Hab; queryCues?: Deck<AgentCue> } = {},
+  options: CueOptions = {},
+): Operation<void> {
+  yield* routeCues(runtime, options, null);
+}
+
+/**
+ * {@link processCuesOnce}, moving cues that cannot be signed yet into `parked`; with null they go to the Deck's tail.
+ */
+function* routeCues(
+  runtime: AgentRuntime,
+  { hab, queryCues }: CueOptions,
+  parked: AgentCue[] | null,
 ): Operation<void> {
   const interpreter = resolveCueHab(runtime, hab);
   const count = runtime.cues.length;
@@ -81,8 +104,10 @@ export function* processCuesOnce(
       const outcome = runtime.respondant.enqueueCue(interpreter, runtime.cues, hab);
       if (outcome === "taken") continue;
       if (outcome === "unsignable") {
-        // Kept for a later pass, behind the cues that can go now; `count` bounds this pass.
-        runtime.cues.append(runtime.cues.pull()!);
+        const unsignable = runtime.cues.pull()!;
+        // Without a parking list it is kept behind the cues that can go now; `count` bounds this pass.
+        if (parked) parked.push(unsignable);
+        else runtime.cues.append(unsignable);
         continue;
       }
     }
@@ -94,17 +119,37 @@ export function* processCuesOnce(
 /**
  * Continuous cue worker; network output belongs to the concrete query and reply workers.
  *
+ * A cue whose habitat cannot sign is parked here, off the Deck, until a signer is held or
+ * {@link PARKED_CUE_LIMIT_MS} passes. A packet on `runtime.cueWake` says a signer was held or key state was
+ * accepted, either of which can make a habitat able to sign.
+ *
  * @param runtime Borrowed composed runtime containing the actual cue consumers.
  * @param options Explicit signer and optional command-owned query cue destination.
  */
 export function* cueDo(
   runtime: AgentRuntime,
-  options: { hab?: Hab; queryCues?: Deck<AgentCue> } = {},
+  options: CueOptions = {},
   pacing: Readonly<DoerPacing> = PROTOCOL_PACING,
 ): Operation<never> {
+  const wake = runtime.cueWake;
+  const parked: AgentCue[] = [];
+  const parkedAt = new WeakMap<AgentCue, number>();
+  let dueAt: number | null = null;
   while (true) {
-    yield* runtime.cues.nonEmpty();
-    yield* processCuesOnce(runtime, options);
+    yield* packetOrDue(runtime.clock, [runtime.cues, wake], dueAt);
+    if (!wake.empty) {
+      wake.clear();
+      // Parked cues are older than anything on the Deck, so they go first.
+      while (parked.length) runtime.cues.prepend(parked.pop()!);
+    }
+    yield* routeCues(runtime, options, parked);
+    const now = runtime.clock.now();
+    for (const cue of parked) if (!parkedAt.has(cue)) parkedAt.set(cue, now);
+    // The oldest is first: retried cues go back ahead of newer ones and park again in the same order.
+    while (parked.length && now - parkedAt.get(parked[0])! >= PARKED_CUE_LIMIT_MS) {
+      consoleLogger.warn(`Dropping a ${parked.shift()!.kin} cue: its signer was not held in time.`);
+    }
+    dueAt = parked.length ? parkedAt.get(parked[0])! + PARKED_CUE_LIMIT_MS : null;
     yield* waitOnClock(runtime.clock, pacing.tockMs);
   }
 }

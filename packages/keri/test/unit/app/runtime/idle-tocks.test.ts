@@ -1,6 +1,6 @@
 /**
- * An idle runtime reads no store: every loop that scans rows scans only at start, after a write, or when its idle
- * period ends; the queue workers sleep on their in-memory queues.
+ * An idle runtime wakes on its tock and reads no store: every loop that scans rows scans only on tock 0, after a
+ * write, or on its slow idle cadence; the delivery loops look only at their in-memory queues.
  */
 import { call, run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";

@@ -623,10 +623,7 @@ export class LMDBer extends BaseDBer {
    * inside an open writer borrows it and opens nothing, so only the outermost one counts.
    */
   private writing(env: ReturnType<LMDBer["requireEnv"]>): ReturnType<LMDBer["requireEnv"]> {
-    if (!this.inWriteTransaction) {
-      this.commits++;
-      this.signalWrite();
-    }
+    if (!this.inWriteTransaction) this.commits++;
     return env;
   }
 

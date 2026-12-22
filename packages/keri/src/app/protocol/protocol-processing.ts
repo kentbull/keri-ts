@@ -15,7 +15,7 @@ import { Exchanger } from "../exchanges/exchanging.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { QueryReplies } from "../queries/query-replies.ts";
 import { relayRefreshCue } from "../queries/relay-refresh.ts";
-import { type DoerPacing, doOnWrite, PROTOCOL_PACING, writesAcross } from "../runtime/doing.ts";
+import { type DoerPacing, doEveryOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
 import {
   type AuxiliaryQueryProcessor,
@@ -290,16 +290,20 @@ export class ProtocolProcessor {
    * - mirrors the dedicated `escrowDo` loop rather than folding escrow
    *   processing into parser ingress
    *
-   * A pass is a function of the store and of time, so this is a {@link doOnWrite} worker: a pass at start, after a
-   * store write, and every `pacing.idleTocks` tocks for what only time releases (timeouts, KRAM windows).
+   * A pass is a function of the store and of time, so this is a {@link doEveryOnWrite} doer: a pass on tock 0,
+   * after any store write, and every `pacing.idleTocks` tocks for what only time releases (timeouts, KRAM
+   * windows). Data-driven work waits at most one tock.
    */
   *escrowDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
     // Escrows live in the KEL store and, for TEL and registry work, in the registry stores; a write to any of them
-    // leads to a pass.
+    // runs the next tock's pass.
     const stores = [this.kvy.db, this.tvy?.reger, this.registry?.store.baser].filter((store) => !!store);
-    const writes = writesAcross(stores);
-    const pass = () => this.processEscrowsOnce();
-    return yield* doOnWrite(clock, pacing, writes, pass);
+    const written = {
+      get writeActivity() {
+        return stores.reduce((sum, store) => sum + store.writeActivity, 0);
+      },
+    };
+    return yield* doEveryOnWrite(clock, pacing, written, () => this.processEscrowsOnce());
   }
 }
 

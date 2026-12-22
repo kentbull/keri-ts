@@ -220,7 +220,7 @@ export class Counselor {
     private readonly receiptRetry: Readonly<RetryPolicy> = DEFAULT_RECEIPT_RETRY,
     private readonly forwarding?: GroupForwarding,
   ) {
-    this.anchorQuery = delegation && { hby, querying: delegation.querying, retryPasses: new Map() };
+    this.anchorQuery = delegation && { hby, querying: delegation.querying, queriedAt: new Map(), clock };
   }
 
   private readonly anchorQuery: AnchorQueryDeps | undefined;

@@ -20,7 +20,9 @@ import {
   Verfer,
 } from "cesr-ts";
 import { b, ParserError } from "cesr-ts";
+import { Deck } from "../../core/deck.ts";
 import { ValidationError } from "../../core/errors.ts";
+import type { SignerHeld } from "../../core/packets.ts";
 import { Keeper, type PrePrm, type PrePrmShape, type PreSit, type PreSitShape, PubLot } from "../../db/keeping.ts";
 
 /**
@@ -495,6 +497,8 @@ export class Manager {
    * Never written to the Keeper and never consulted by `Keeper` rows.
    */
   private readonly held = new Map<string, Signer>();
+  /** What was held here that a worker may wait on. The runtime's fact router is its only reader. */
+  readonly signerHeld = new Deck<SignerHeld>();
 
   constructor(args: ManagerArgs) {
     // Before any default pin below can write over lost state.
@@ -684,6 +688,7 @@ export class Manager {
     this.encrypter = encrypter;
     this.decrypter = decrypter;
     this._seed = seed;
+    this.signerHeld.append({ kind: "signerHeld", pubs: [] });
   }
 
   /** Require full canonical keys for a write; local ownership is the calling operation's responsibility. */
@@ -787,6 +792,7 @@ export class Manager {
       batch.set(signer.verfer.qb64, signer);
     }
     for (const [pub, signer] of batch) this.held.set(pub, signer);
+    this.signerHeld.append({ kind: "signerHeld", pubs: [...batch.keys()] });
   }
 
   /**

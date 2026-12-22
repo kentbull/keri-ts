@@ -288,11 +288,11 @@ export class Kevery {
     if (this.db.inWriteTransaction) {
       throw new Error("Kevery must own the KEL transaction; process events outside caller-owned writers");
     }
-    // An escrow that is still waiting on the same dependency needs no writer: decide it by reads first. The
-    // delegation families repair hints while rehydrating, so they keep their writer. A decision that does lead to
-    // a write is reused inside the writer when no commit, from any process, came between.
+    // An escrow that is still waiting on the same dependency needs no writer: decide it by reads first. A delegated
+    // event whose source seal rehydrating would repair keeps its writer. A decision that does lead to a write is
+    // reused inside the writer when no commit, from any process, came between.
     let planned: { envelope: KeverEventEnvelope; decision: KeverDecision; version: number } | undefined;
-    if (escrow && escrow.kind !== "partialDels" && escrow.kind !== "delegables") {
+    if (escrow && !this.awaitsSourceSealRepair(escrow)) {
       const version = this.db.writeVersion;
       const envelope = (input as () => KeverEventEnvelope | null)();
       if (envelope) {
@@ -1007,6 +1007,7 @@ export class Kevery {
       this.db.prefixes.add(transition.pre);
       this.db.groups.add(transition.pre);
     }
+    this.db.facts.append({ kind: "kel", pre: transition.pre });
   }
 
   /** Apply concrete delegation-hint discoveries only under the processing owner's write phase. */
@@ -2679,22 +2680,34 @@ export class Kevery {
    * anchor into the same `.aess` hint carried by live source-seal attachments.
    */
   private repairEscrowDelegationSourceSeal(serder: SerderKERI): void {
+    const seal = this.missingDelegationSourceSeal(serder);
+    if (seal) this.db.aess.pin(dgKey(serder.pre!, serder.said!), seal);
+  }
+
+  /** Whether rehydrating this delegation escrow row will write a repaired source seal. */
+  private awaitsSourceSealRepair(escrow: EventEscrowEntry): boolean {
+    if (escrow.kind !== "partialDels" && escrow.kind !== "delegables") return false;
+    const serder = this.db.getEvtSerder(escrow.pre, escrow.said);
+    return serder !== null && this.missingDelegationSourceSeal(serder) !== null;
+  }
+
+  /** The delegator anchor a delegated event lacks but the delegator's accepted KEL already holds, or null. */
+  private missingDelegationSourceSeal(serder: SerderKERI): [NumberPrimitive, Diger] | null {
     const pre = serder.pre;
     const said = serder.said;
     if (
       !pre || !said || (serder.ilk !== Ilks.dip && serder.ilk !== Ilks.drt)
     ) {
-      return;
+      return null;
     }
-    const dgkey = dgKey(pre, said);
-    if (this.db.aess.get(dgkey)) {
-      return;
+    if (this.db.aess.get(dgKey(pre, said))) {
+      return null;
     }
     const delpre = serder.ilk === Ilks.dip
       ? serder.delpre
       : this.db.getState(pre)?.di || this.db.getKever(pre)?.delpre || null;
     if (!delpre) {
-      return;
+      return null;
     }
     const anchoring = this.db.fetchLastSealingEventByEventSeal(delpre, {
       i: pre,
@@ -2702,12 +2715,9 @@ export class Kevery {
       d: said,
     });
     if (!anchoring?.sner || !anchoring.said) {
-      return;
+      return null;
     }
-    this.db.aess.pin(dgkey, [
-      anchoring.sner,
-      new Diger({ qb64: anchoring.said }),
-    ]);
+    return [anchoring.sner, new Diger({ qb64: anchoring.said })];
   }
 
   /** Construct accepted first-seen/datetime state from fixed prospective log metadata. */

@@ -31,11 +31,13 @@ import {
   attachmentOrdinal,
   resolveAttachmentGvrsn,
 } from "../core/attachment-countering.ts";
+import { Deck } from "../core/deck.ts";
 import type { DispatchOrdinal } from "../core/dispatch.ts";
 import { DatabaseNotOpenError, DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import type { KELEventState } from "../core/kel/kever-decisions.ts";
 import { Kever } from "../core/kel/kever.ts";
 import { consoleLogger, type Logger } from "../core/logger.ts";
+import type { Fact } from "../core/packets.ts";
 import {
   BlindedImageTuple,
   BlindedStateQuadrupleTuple,
@@ -186,6 +188,8 @@ export interface BaserOptions extends LMDBerOptions {
  *   subset is actively driven by `Habery`/CLI in this arc
  */
 export class Baser extends StoreOwner {
+  /** What was committed here that a worker may wait on. The runtime's fact router is its only reader. */
+  readonly facts = new Deck<Fact>();
   /** Placement of this store kind. */
   static readonly Family: StoreFamily = { tail: "db", maxTables: 128 };
 

@@ -29,7 +29,7 @@ import { servingHost } from "../mailbox/forward-handler.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { type DoerPacing, doOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { type DoerPacing, doEveryOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import { type HttpClient, type HttpStreamResponse, isRequestableHttpUrl } from "../transport/http-client.ts";
@@ -330,8 +330,7 @@ export class Oobiery {
    * doer rather than root-owned queue plumbing.
    */
   *oobiDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
-    const pass = () => this.processOnce();
-    return yield* doOnWrite(clock, pacing, this.hby.db, pass);
+    return yield* doEveryOnWrite(clock, pacing, this.hby.db, () => this.processOnce());
   }
 
   /**
@@ -538,8 +537,13 @@ export class Oobiery {
   ): Operation<void> {
     this.pinQueueStore(kind, url, queuedRecord);
     this.hby.db.coobi.pin(url, { ...queuedRecord, state: "streaming" });
-    yield* processMessages((signal) => response.body(signal), this.protocol, this.kvy);
+    yield* this.dispatchOobiResponse(response);
     this.hby.db.coobi.rem(url);
+  }
+
+  /** Dispatch a CESR response through this owner's Kevery, writing no queue rows. */
+  private *dispatchOobiResponse(response: HttpStreamResponse): Operation<void> {
+    yield* processMessages((signal) => response.body(signal), this.protocol, this.kvy);
   }
 
   /**
@@ -661,7 +665,8 @@ export class Oobiery {
           self.remQueueStore(kind, url);
           return "resolved";
         }
-        yield* self.ingestCesrOobiResponse(kind, url, record, response);
+        // A relay job stays in its queue while the relay is asked, so it needs no in-flight row.
+        yield* self.dispatchOobiResponse(response);
         // An answer without the controller's KEL is not the result yet; the relay may still be resolving it.
         if (meta.cid && !self.hby.db.getKever(meta.cid)) return "waiting";
         self.remQueueStore(kind, url);
@@ -858,6 +863,7 @@ export class Oobiery {
   ): void {
     const store = kind === "woobi" ? this.hby.db.woobi : this.hby.db.oobis;
     store.pin(url, record);
+    if (kind === "woobi") this.hby.db.facts.append({ kind: "wellKnown", url });
   }
 
   /** Remove one queued record from the selected durable queue. */

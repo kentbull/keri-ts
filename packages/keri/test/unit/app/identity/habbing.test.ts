@@ -31,10 +31,15 @@ import {
 import { type Poster, type PosterEvent, type PosterMsg } from "../../../../src/app/delivery/forwarding.ts";
 import { introduce } from "../../../../src/app/delivery/introducing.ts";
 import { createConfiger } from "../../../../src/app/identity/configing.ts";
-import { Anchorer, DELEGATE_REQUEST_ROUTE } from "../../../../src/app/identity/delegating.ts";
+import {
+  Anchorer,
+  DELEGATE_REQUEST_ROUTE,
+  DELEGATION_ANCHOR_QUERY_RETRY_MS,
+} from "../../../../src/app/identity/delegating.ts";
 import { eventPayloadMessage, eventReplayMessage, type Habery, SIGNER } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { createAgentRuntime, settleRuntimeIngress } from "../../../../src/app/runtime/agent-runtime.ts";
+import type { RuntimeClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
@@ -353,13 +358,15 @@ Deno.test("Anchorer uses the proxy habitat for delegated inception and retries w
           queuedQueries.push(request);
         },
       };
+      let elapsed = 0;
+      const later: RuntimeClock = { ...systemClock, now: () => elapsed };
       const coordinator = new Anchorer(
         hby,
         postman,
         querying,
         null,
         new NodeHttpClient(),
-        systemClock,
+        later,
       );
 
       const started = coordinator.beginLatest(delegate.pre, 0, {
@@ -422,10 +429,12 @@ Deno.test("Anchorer uses the proxy habitat for delegated inception and retries w
         wits: [delegatorWitness.pre],
       }]);
 
-      for (let i = 0; i < 7; i += 1) {
+      elapsed = DELEGATION_ANCHOR_QUERY_RETRY_MS - 1;
+      for (let i = 0; i < 8; i += 1) {
         yield* coordinator.processAllOnce();
       }
-      assertEquals(queuedQueries.length, 1);
+      assertEquals(queuedQueries.length, 1, "passes alone do not repeat the query");
+      elapsed = DELEGATION_ANCHOR_QUERY_RETRY_MS;
       yield* coordinator.processAllOnce();
       assertEquals(queuedQueries.length, 2);
       assertEquals(hby.db.dune.cnt(), 1);
@@ -610,13 +619,15 @@ Deno.test("a delegator that cannot take the request does not end the delegating 
         },
       } as unknown as Poster;
       exchangesThroughSend(postman);
+      let elapsed = 0;
+      const later: RuntimeClock = { ...systemClock, now: () => elapsed };
       const coordinator = new Anchorer(
         hby,
         postman,
         { enqueue() {} },
         null,
         new NodeHttpClient(),
-        systemClock,
+        later,
       );
       coordinator.beginLatest(delegate.pre, 0, { communicationHab: proxy });
 
@@ -625,6 +636,7 @@ Deno.test("a delegator that cannot take the request does not end the delegating 
         assertEquals(kept.map((r) => r.kind), ["keep"]);
         assertEquals(hby.db.dpwe.cnt(), 1);
         assertEquals(hby.db.dune.cnt(), 0);
+        elapsed += 60_000; // past the send's backoff
       }
       delegatorDown = false;
       const advanced = yield* coordinator.processAllOnce();
@@ -668,7 +680,9 @@ Deno.test("a delegate witness that refuses or is unreachable does not end the de
           },
         } as unknown as Poster;
         exchangesThroughSend(postman);
-        const coordinator = new Anchorer(hby, postman, { enqueue() {} }, null, new NodeHttpClient(), systemClock);
+        let elapsed = 0;
+        const later: RuntimeClock = { ...systemClock, now: () => elapsed };
+        const coordinator = new Anchorer(hby, postman, { enqueue() {} }, null, new NodeHttpClient(), later);
         coordinator.beginLatest(witnessed.pre, 0, { communicationHab: proxy });
         hby.db.dpwe.rem([witnessed.pre, "0"]);
         hby.db.dune.pin([witnessed.pre, "0"], event);
@@ -676,6 +690,7 @@ Deno.test("a delegate witness that refuses or is unreachable does not end the de
         const locate = (port: number) => hby.db.locs.pin([witness.pre, "http"], { url: `http://127.0.0.1:${port}` });
         for (const port of [(server.addr as Deno.NetAddr).port, closedPort]) {
           locate(port);
+          elapsed += 60_000; // past the send's backoff
           const kept = yield* coordinator.processAllOnce();
           assertEquals(kept.map((r) => r.kind), ["keep"]);
           assertEquals(hby.db.dune.cnt(), 1);
@@ -683,10 +698,12 @@ Deno.test("a delegate witness that refuses or is unreachable does not end the de
         }
         // A witness with no endpoint at all is the same retained outcome.
         hby.db.locs.rem([witness.pre, "http"]);
+        elapsed += 60_000;
         assertEquals((yield* coordinator.processAllOnce()).map((r) => r.kind), ["keep"]);
         assertEquals(hby.db.dune.cnt(), 1);
 
         status = 200;
+        elapsed += 60_000;
         locate((server.addr as Deno.NetAddr).port);
         // The same pass moves the published row on through dpub to completion.
         assertEquals((yield* coordinator.processAllOnce()).map((r) => r.kind), ["advance", "complete"]);

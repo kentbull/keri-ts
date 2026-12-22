@@ -9,14 +9,14 @@
  * - `pull()` removes from the head, matching KERIpy cue processing loops
  * - the class intentionally stays small and synchronous because it is used as
  *   the flow-based handoff seam between long-running Effection operations
- * - a queue worker sleeps in `nonEmpty()` while there is nothing to read
+ * - a worker sleeps in `nonEmpty()` while there is nothing to read
  */
-import type { Operation } from "npm:effection@^3.6.0";
-import { Wakeup } from "./wakeup.ts";
+import { type Operation, withResolvers } from "npm:effection@^3.6.0";
 
 export class Deck<T> implements Iterable<T> {
   #items: T[] = [];
-  readonly #added = new Wakeup();
+  /** The reader asleep in `nonEmpty()`, if any. */
+  #filled?: ReturnType<typeof withResolvers<void>>;
   /** Create a queue with optional initial contents. */
   constructor(initial?: Iterable<T>) {
     if (initial) this.extend(initial);
@@ -39,13 +39,20 @@ export class Deck<T> implements Iterable<T> {
    * - nothing is counted: an item left in the queue means the next call returns at once
    */
   *nonEmpty(): Operation<void> {
-    while (this.empty) yield* this.#added.sleep();
+    while (this.empty) yield* (this.#filled ??= withResolvers<void>()).operation;
+  }
+
+  /** Resume the sleeping reader on a later microtask, never inside the producer's call. */
+  #resumeReader(): void {
+    const filled = this.#filled;
+    this.#filled = undefined;
+    if (filled) queueMicrotask(() => filled.resolve());
   }
 
   /** Append one item to the tail. */
   append(item: T): number {
     this.#items.push(item);
-    this.#added.wake();
+    this.#resumeReader();
     return this.#items.length;
   }
 
@@ -57,7 +64,7 @@ export class Deck<T> implements Iterable<T> {
   /** Prepend one item to the head. */
   prepend(item: T): number {
     this.#items.unshift(item);
-    this.#added.wake();
+    this.#resumeReader();
     return this.#items.length;
   }
 
@@ -79,7 +86,7 @@ export class Deck<T> implements Iterable<T> {
     }
     // Collect first so a failing iterator leaves the queue intact.
     for (const item of pending) this.#items.push(item);
-    if (pending.length > 0) this.#added.wake();
+    if (pending.length > 0) this.#resumeReader();
     return this.#items.length;
   }
 

@@ -282,7 +282,6 @@ export class MemStore extends BaseDBer {
         const changes = this.#undo.flatMap((entry) => entry.change ? [entry.change] : []);
         if (changes.length > 0) {
           this.#writeVersion += 1;
-          this.signalWrite();
           this.committed(changes);
         }
         this.#undo.length = 0;

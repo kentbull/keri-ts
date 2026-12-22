@@ -1,10 +1,13 @@
 import { call, type Operation, scoped } from "npm:effection@^3.6.0";
+import { Deck } from "../../core/deck.ts";
+import type { WorkPacket } from "../../core/packets.ts";
 import type { OobiRecord } from "../../core/records.ts";
 import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { persistResolvedContact } from "../identity/organizing.ts";
-import { type DoerPacing, doOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { type DoerPacing, PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import { waitOnClock } from "../runtime/workflow-contract.ts";
 import { type HttpClient, isRequestableHttpUrl } from "../transport/http-client.ts";
 import { isWellKnownOobiUrl, type OobiJobFailure, oobiJobFailure, parseOobiUrl } from "./oobiery.ts";
 
@@ -48,6 +51,9 @@ export class Authenticator {
   /** HTTP implementation selected when this authenticator is composed. */
   readonly http: HttpClient;
 
+  /** This worker's input; composition wires the fact router to it. */
+  readonly work = new Deck<WorkPacket>();
+
   /**
    * Bind the local authentication store and its configured HTTP dependency.
    *
@@ -60,25 +66,35 @@ export class Authenticator {
   }
 
   /** Process one bounded auth step if queued well-known work exists. */
-  *processOnce(): Operation<void> {
+  *processOnce(): Operation<boolean> {
     if (this.promoteQueuedWellKnown()) {
-      return;
+      return true;
     }
 
     const item = this.nextPendingAuth();
     if (!item) {
-      return;
+      return false;
     }
 
     const [url, record] = item;
     // Each authentication owns a finite response scope inside the long-lived worker.
     yield* call(() => this.processPendingAuth(url, record));
+    return true;
   }
 
-  /** Continuous auth doer for long-lived runtime hosts. */
+  /**
+   * Continuous authentication worker: a pass at start, when a well-known job is queued, when key state is accepted,
+   * and again while passes move jobs. With nothing to do it arms no timer.
+   */
   *authDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
-    const pass = () => this.processOnce();
-    return yield* doOnWrite(clock, pacing, this.hby.db, pass);
+    this.work.append({ kind: "started" });
+    while (true) {
+      yield* this.work.nonEmpty();
+      this.work.clear();
+      const progressed = yield* this.processOnce();
+      yield* waitOnClock(clock, pacing.tockMs);
+      if (progressed) this.work.append({ kind: "progressed" });
+    }
   }
 
   /** Promote one eligible `woobi.` record into the fetchable `mfa.` queue. */

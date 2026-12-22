@@ -3,6 +3,7 @@ import { type Operation, scoped, spawn } from "effection";
 import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { createProtocolProcessor } from "../protocol/protocol-processing.ts";
+import { factRouterDo } from "../runtime/fact-router.ts";
 import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Authenticator, hasWellKnownAuth } from "./authenticating.ts";
@@ -63,6 +64,10 @@ export function resolveBootstrap(
     const authenticator = new Authenticator(hby, http);
     yield* spawn(() => oobiery.oobiDo());
     yield* spawn(() => authenticator.authDo());
+    // Authentication waits on the controller's key state, which the OOBI owner's intake commits.
+    yield* spawn(() =>
+      factRouterDo(hby.db.facts, hby.mgr.signerHeld, { kel: [authenticator.work], wellKnown: [authenticator.work] })
+    );
     yield* spawn(function*() {
       while (true) {
         protocol.processKelReplyEscrowsOnce();
