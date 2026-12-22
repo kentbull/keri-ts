@@ -1,0 +1,111 @@
+/**
+ * Waiting work must cost nothing until something it waits on happens, and must survive the runtime stopping. Each test
+ * drives the real store action and never advances the clock to a deadline to make work run.
+ */
+import { type Operation, run, spawn } from "effection";
+import { assert, assertEquals } from "jsr:@std/assert";
+import { Diger, NumberPrimitive, type Siger, TraitDex, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
+import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
+import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
+import { reply } from "../../../../src/core/protocol-eventing.ts";
+import { incept as inceptRegistry } from "../../../../src/core/protocol-vdr-eventing.ts";
+import { composeRuntime, counted, elapse, temporaryHabery, tocks } from "../../../support/packet-runtime.ts";
+import type { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+
+/** A two-of-two identifier of `source` and a location reply carrying only the first of its signatures. */
+function partiallySignedLocation(source: Habery) {
+  const hab = source.makeHab("two", undefined, { icount: 2, isith: "2", ncount: 2, nsith: "2", toad: 0, wits: [] });
+  const kever = hab.kever!;
+  const body = reply("/loc/scheme", { eid: hab.pre, scheme: "http", url: "http://two.test/" }, {
+    pvrsn: Vrsn_2_0,
+    pre: hab.pre,
+  });
+  const sigers = source.mgr.sign(body.raw, { pubs: [kever.verfers[0].qb64], indexed: true }) as Siger[];
+  const tsg = new TransIdxSigGroup(kever.prefixer, kever.sner, new Diger({ qb64: kever.said }), sigers);
+  return { hab, body, tsg };
+}
+
+/**
+ * Count the escrow passes that run while the clock moves past the re-ask time and then stands for two more seconds,
+ * with nothing arriving. A worker at rest runs at most the one pass its old alarm owes it.
+ */
+function* passesPastTheAskTime(runtime: AgentRuntime, clock: ManualRuntimeClock): Operation<number> {
+  const passes = counted(runtime.protocol, "processEscrowsOnce");
+  yield* elapse(clock, 8_000);
+  for (let tock = 0; tock < 64; tock++) yield* elapse(clock);
+  return passes();
+}
+
+Deno.test("a reply whose signer is known but still short of its threshold leaves the escrow worker at rest", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* composeRuntime();
+    const source = yield* temporaryHabery();
+    try {
+      const { hab, body, tsg } = partiallySignedLocation(source);
+      yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      runtime.protocol.rvy.processReply({ serder: body, tsgs: [tsg] });
+      yield* tocks(clock);
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, hab.pre, 0).message);
+      yield* tocks(clock);
+      assertEquals(hby.db.rpes.cnt(), 1, "one signature of two still waits");
+      assert((yield* passesPastTheAskTime(runtime, clock)) <= 1, "nothing is asked, so nothing is due");
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
+/** Anchor one TEL event in its issuer's KEL and return the source seal that names the anchor. */
+function anchored(hab: Hab, tel: { pre: string | null; snh: string | null; said: string | null }) {
+  hab.interact({ data: [{ i: tel.pre!, s: tel.snh!, d: tel.said! }] });
+  return {
+    seqner: new NumberPrimitive({ qb64: hab.kever!.sner.qb64 }),
+    saider: new Diger({ qb64: hab.kever!.said }),
+  };
+}
+
+Deno.test("a transaction-state notice that moved on to wait for its event leaves the escrow worker at rest", async () => {
+  await run(function*() {
+    const { hby, runtime, clock } = yield* composeRuntime();
+    const source = yield* temporaryHabery();
+    try {
+      const issuer = source.makeHab("issuer");
+      const inception = acceptedEventReplayMessage(source, issuer.pre, 0).message;
+      issuer.rotate();
+      const rotation = acceptedEventReplayMessage(source, issuer.pre, 1).message;
+      const vcp = inceptRegistry(issuer.pre, { cnfg: [TraitDex.NoBackers] });
+      yield* runtime.reactor.processBytes(inception);
+      yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
+      yield* tocks(clock);
+      const state = {
+        vn: [1, 0],
+        i: vcp.pre!,
+        s: "0",
+        d: vcp.said!,
+        ii: issuer.pre,
+        dt: new Date(clock.now()).toISOString().replace("Z", "000+00:00"),
+        et: "vcp",
+        bt: "0",
+        b: [],
+        c: [TraitDex.NoBackers],
+      };
+      const notice = reply(`/tsn/registry/${issuer.pre}`, state, { pre: issuer.pre });
+      yield* runtime.reactor.processBytes(issuer.endorse(notice));
+      yield* tocks(clock);
+      const reger = runtime.vdr!.reger;
+      assertEquals(reger.txnsb.escrowdb.cnt(), 1, "the notice waits for its signer's key state");
+      yield* runtime.reactor.processBytes(rotation);
+      yield* tocks(clock);
+      assertEquals(reger.txnsb.escrowdb.cnt(), 1, "and then for the registry event");
+      assert((yield* passesPastTheAskTime(runtime, clock)) <= 1, "nothing is asked, so nothing is due");
+    } finally {
+      yield* runtime.close();
+      yield* source.close(true);
+      yield* hby.close(true);
+    }
+  });
+});

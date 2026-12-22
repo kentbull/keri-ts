@@ -1497,6 +1497,7 @@ export class Tevery {
     const now = timestampFromMicros(BigInt(nowMs) * 1000n);
     let next: number | null = null;
     for (const typ of ["registry-mae", "registry-ooo", "credential-mre", "credential-mae", "credential-ooo"]) {
+      const dropped = new Set<string>();
       let done = false;
       while (!done) {
         const page = this.reger.txnsb.retryStateNotices(typ, (args) => {
@@ -1511,9 +1512,10 @@ export class Tevery {
             return keepEscrow("recoverableError");
           }
           return dropEscrow("processingError", decision.message);
-        }, { now });
+        }, { now, dropped });
         done = page.done;
       }
+      for (const said of dropped) rvy.forgetAsk(said);
     }
     return next;
   }

@@ -1,8 +1,8 @@
 import { Cigar, Dater, Diger, NumberPrimitive, Prefixer, SerderKERI, Siger } from "cesr-ts";
 import { Baser } from "../db/basing.ts";
 import { timestampMicros } from "../time/mod.ts";
-import type { AgentCue } from "./cues.ts";
-import type { QueryCue } from "./cues.ts";
+import { AskSchedule } from "./ask-schedule.ts";
+import type { AgentCue, QueryCue } from "./cues.ts";
 import { Deck } from "./deck.ts";
 import { type DispatchOrdinal, type KeriDispatchEnvelope, TransIdxSigGroup } from "./dispatch.ts";
 import { earliest } from "./due.ts";
@@ -375,17 +375,9 @@ export class Router {
  * - `lax` / `local` flags exist for future parity, but the present bootstrap
  *   slice does not yet implement the full KERIpy own-attachment policy matrix
  */
-/** When the queries for one waiting reply were last scheduled. */
-export interface ReplyAsk {
-  waitMs: number;
-  /** Null until the first escrow pass after the arrival that asked. */
-  nextAt: number | null;
-}
-
 export class Revery {
-  static readonly FirstAskMs = 8_000;
-  static readonly MaxAskMs = 60_000;
-  private readonly asks = new Map<string, ReplyAsk>();
+  /** When the queries for each waiting reply were last scheduled, by reply SAID. */
+  private readonly asks = new AskSchedule();
   private passNow: number | null = null;
 
   static readonly TimeoutRPE = 3600_000;
@@ -832,12 +824,12 @@ export class Revery {
         switch (decision.kind) {
           case "accept":
             this.db.rpes.rem([route], diger);
-            this.asks.delete(diger.qb64);
+            this.asks.forget(diger.qb64);
             break;
           case "drop": {
             const removed = this.db.rpes.rem([route], diger);
             this.removeReply(diger);
-            this.asks.delete(diger.qb64);
+            this.asks.forget(diger.qb64);
             if (removed) logEscrowDecision(`Revery RPE said=${diger.qb64} route=${route}`, decision);
             break;
           }
@@ -870,31 +862,25 @@ export class Revery {
 
   /** When the queries for one waiting reply are due again, or null when none is scheduled. */
   askAt(said: string): number | null {
-    return this.asks.get(said)?.nextAt ?? null;
+    return this.asks.askAt(said, this.passNow);
+  }
+
+  /** Stop scheduling a reply that was accepted, dropped or expired outside {@link Revery.processEscrowReply}. */
+  forgetAsk(said: string): void {
+    this.asks.forget(said);
   }
 
   /**
-   * Queue the queries that look for a waiting reply's signer, unless they were queued recently.
-   *
-   * - an arrival asks at once
-   * - escrow passes follow every accepted event, so they ask again only when the wait is over: 8 s, doubling to 60 s
-   * - the wait starts at the first pass, so only the pass clock is ever compared with it
+   * Queue the queries that look for a waiting reply's signer, unless they were queued recently; see
+   * {@link AskSchedule}. An arrival asks at once, and the wait starts at the first pass, so only the pass clock is
+   * ever compared with it.
    */
   ask(said: string, queries: readonly AgentCue[]): void {
-    if (queries.length === 0) return;
-    const ask = this.asks.get(said);
-    if (!ask || this.passNow === null) {
-      const nextAt = this.passNow === null ? null : this.passNow + Revery.FirstAskMs;
-      this.asks.set(said, { waitMs: Revery.FirstAskMs, nextAt });
-    } else if (ask.nextAt === null) {
-      ask.nextAt = this.passNow + ask.waitMs;
+    if (this.passNow !== null) {
+      this.cues.extend(this.asks.retried(said, queries, this.passNow));
       return;
-    } else if (this.passNow < ask.nextAt) {
-      return;
-    } else {
-      ask.waitMs = Math.min(ask.waitMs * 2, Revery.MaxAskMs);
-      ask.nextAt = this.passNow + ask.waitMs;
     }
+    this.asks.arrived(said, queries, null);
     this.cues.extend(queries);
   }
 

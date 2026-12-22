@@ -63,6 +63,14 @@ export interface BrokerOptions {
  *   removes only its family index, retaining artifacts other families may use
  * - storage/corruption failures propagate without discarding retryable evidence
  */
+/** Bounds and outputs of one {@link Broker.retryStateNotices} page. */
+export interface BrokerRetryOptions {
+  maxRows?: number;
+  now?: string;
+  /** Collects the SAIDs removed as terminal. */
+  dropped?: Set<string>;
+}
+
 export class Broker {
   readonly db: DBer;
   readonly timeout: number;
@@ -125,11 +133,14 @@ export class Broker {
    * Removing an index retains artifacts that another dependency family may own.
    * Terminal drops are reported only after the index removal succeeds; dependency
    * migration must return accept for the relinquished family, rather than drop.
+   *
+   * @param dropped Receives the SAID of each notice this page removed as terminal, stale ones included, which the
+   * retry itself never sees.
    */
   retryStateNotices(
     typ: string,
     processReply: (args: BrokerProcessReplyArgs) => EscrowProcessDecision,
-    { maxRows = 64, now = makeNowIso8601() }: { maxRows?: number; now?: string } = {},
+    { maxRows = 64, now = makeNowIso8601(), dropped }: BrokerRetryOptions = {},
   ): { processed: number; done: boolean } {
     if (!/^[a-z-]+$/.test(typ) || !Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > 1024) {
       throw new Error("Invalid Broker retry family or row ceiling.");
@@ -184,6 +195,7 @@ export class Broker {
         });
         if (decision.kind === "accept" || decision.kind === "drop") {
           const removed = this.escrowdb.rem(parts.slice(0, 3), diger);
+          if (decision.kind === "drop") dropped?.add(diger.qb64);
           if (removed && decision.kind === "drop") {
             consoleLogger.warn("Broker ejected transaction-state notice from escrow", {
               family: typ,
