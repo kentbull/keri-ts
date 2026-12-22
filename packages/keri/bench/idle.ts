@@ -107,6 +107,7 @@ function countCalls(target: object, name: string, count: () => void): void {
 function countPasses(runtime: AgentRuntime, count: () => void): void {
   countCalls(runtime.postman, "process", count);
   countCalls(runtime.querying, "deliveryPass", count);
+  countCalls(runtime.respondant, "respondOnce", count);
   countCalls(runtime.protocol, "processEscrowsOnce", count);
   countCalls(runtime.oobiery, "processNext" in runtime.oobiery ? "processNext" : "processOnce", count);
   countCalls(runtime.authenticator, "processOnce", count);
