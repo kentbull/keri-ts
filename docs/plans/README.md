@@ -9,6 +9,7 @@ future change discipline. Subject files below retain acceptance standards and
 explicit profile limits; they do not resume the completed cleanup sequence.
 
 - [Cue reliability roadmap](runtime/cue-reliability-roadmap.md): deferred capabilities and the evidence needed before design.
+- [Flow scheduling](runtime/FLOW_SCHEDULING_PLAN.md): runtime loops sleep on what they wait for (#1144).
 - [KERIpy compatibility ports](compatibility/KERIPY_COMPATIBILITY_PORTS.md): proposed
   1.x/2.x target assessment and ports tied to the maintained v1/v2 compatibility inventory.
 - [2.0.0 release completion](V2_RELEASE_COMPLETION_PLAN.md): completed implementation,
