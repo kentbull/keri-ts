@@ -4,14 +4,16 @@
  * As in `fact-wiring.test.ts`, only that one kind is routed, the action is a real store action, the clock is never
  * advanced to a deadline, and the same action with nothing routed leaves the work waiting.
  */
-import { MtrDex, Salter, Signer } from "cesr-ts";
+import { makeBlindState, MtrDex, Salter, Signer } from "cesr-ts";
 import { type Operation, run, scoped, spawn } from "effection";
 import { assertEquals } from "jsr:@std/assert";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { RegistryCustody } from "../../../../src/acdc/custody.ts";
+import { blindate } from "../../../../src/acdc/messaging.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { approveGroupIpex, groupIpexStatus, proposeGroupIpex } from "../../../../src/app/ipex/group-ipex.ts";
 import { approveIssuanceExchange, proposeIssuance } from "../../../../src/app/ipex/issuance.ts";
+import { requestUnblind, unblindingStatus } from "../../../../src/app/ipex/unblinding-workflow.ts";
 import { type AgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
 import { operationOwnersDo, type RuntimeOperations } from "../../../../src/app/runtime/operation-owners.ts";
 import type { Fact } from "../../../../src/core/packets.ts";
@@ -19,6 +21,7 @@ import { routeFacts, tocks } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import { carry, openGroup } from "./group-ipex-fixtures.ts";
 import { scenarioOn } from "./issuance-fixtures.ts";
+import { presentationOn, STATES } from "./unblinding-fixtures.ts";
 
 /** A waiting operation: the runtime whose owners hold it, the store action that releases it, and whether it moved. */
 interface Waiting {
@@ -169,3 +172,29 @@ for (const [kind, arrange] of Object.entries(cells)) {
     });
   });
 }
+
+/** A request for the current state of a presented credential, whose registry then accepts one more update. */
+function* requestedState(clock: ManualRuntimeClock): Operation<Waiting> {
+  const { observer, sender, mk, grant, rip } = yield* presentationOn(clock), said = grant.said!;
+  const { runtime, rgy } = observer, unblinding = mk(observer, runtime.ownerWork);
+  requestUnblind(unblinding, said, { states: STATES });
+  return {
+    runtime,
+    operations: { ...runtime.operations!, unblinding },
+    *act() {
+      const head = rgy.store.headEvent(rip.said!)!;
+      const update = blindate(rip.said!, head.said!, makeBlindState({ sn: 5, acdc: "", state: "" }).d.nonce, { sn: 5 });
+      const anchor = sender.interact({ data: [{ i: rip.said!, s: "5", d: update.said! }] });
+      yield* runtime.reactor.processBytes(anchor);
+      yield* runtime.reactor.processBytes(update.raw);
+    },
+    done: () => unblindingStatus(unblinding, said).state === "failed",
+  };
+}
+
+Deno.test("a registry fact alone ends a request for a state the registry has left", async () => {
+  await run(function*() {
+    assertEquals(yield* moved("registry", true, requestedState), true);
+    assertEquals(yield* moved("registry", false, requestedState), false);
+  });
+});

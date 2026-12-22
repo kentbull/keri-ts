@@ -5,19 +5,22 @@
  * Runs over the shared real-object registry-root world. Copies are posted through each side's
  * real Poster to a capturing HTTP client; delivery to the recipient is done from the capture.
  */
-import { Vrsn_2_0 } from "cesr-ts";
+import { type Siger, Vrsn_2_0 } from "cesr-ts";
 import { type Operation, run, spawn } from "effection";
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
 import type { RootCopyResult } from "../../../../src/app/credentials/root-replicating.ts";
 import { replicateRootCopies } from "../../../../src/app/credentials/root-replicating.ts";
 import { RootReplicator, RootSendsPerPass } from "../../../../src/app/credentials/root-replicator.ts";
+import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { rootCopyLine } from "../../../../src/cli/messaging/root-copy-lines.ts";
-import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
+import { PacketBatch, type WorkPacket, WorkPort } from "../../../../src/core/packets.ts";
+import { rotate as rotateEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { tocks } from "../../../support/packet-runtime.ts";
 import {
   held,
   issueRegistry,
@@ -31,6 +34,7 @@ import {
   type World,
   world,
 } from "../../../support/registry-root-world.ts";
+import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 function* posting(posted: Uint8Array[], options: Parameters<typeof world>[0] = {}): Operation<World> {
   return yield* world({
@@ -243,6 +247,27 @@ Deno.test("root replicator: an existing store with an old rotation sends one cop
   });
 });
 
+Deno.test("root replicator: copies beyond one pass's allowance go in the next pass, without another packet", async () => {
+  await run(function*() {
+    const posted: Uint8Array[] = [], w = yield* posting(posted), { runtime, root } = w.alice, owed = 6;
+    assert(owed > RootSendsPerPass);
+    const acdcs = [];
+    for (let index = 0; index < owed; index++) {
+      acdcs.push((yield* issueRegistry(w, `registry-root--${index}`, { group: true })).acdc);
+    }
+    yield* storeGrant(w.alice, acdcs);
+    reachable(w.alice, w.bob);
+    const clock = new ManualRuntimeClock(Date.now()), work = new WorkPort();
+    const rootReplicator = new RootReplicator({ root, postman: runtime.postman, clock, work });
+    yield* spawn(() => runtime.postman.deliverDo());
+    // The one packet is the loop's own `started`.
+    yield* spawn(() => operationOwnersDo({ operations: runtime.operations!, rootReplicator, work, clock }));
+    yield* tocks(clock, 16);
+    assertEquals(posted.length, owed);
+    assertEquals(rootReplicator.status().owed, []);
+  });
+});
+
 Deno.test("root replicator: markers of a departed group or recipient are pruned, and hold only identifiers and a public key", async () => {
   await run(function*() {
     const posted: Uint8Array[] = [];
@@ -374,6 +399,43 @@ Deno.test("root replicator: a member's rotation that arrives after the group eve
       assertEquals((yield* passOn(w.gid)).sends, [], "Bob's new key is not known to be his yet");
       yield* receive(w.alice, kel);
       assertEquals(recipients((yield* passOn(w.bob.hab.pre!)).sends), [[w.bob.hab.pre, "sent"]]);
+    } finally {
+      yield* delivering.halt();
+    }
+  });
+});
+
+Deno.test("root replicator: a member whose key changes in a group that lists its old and its new key is owed a copy", async () => {
+  await run(function*() {
+    const posted: Uint8Array[] = [];
+    const w = yield* posting(posted), { alice, bob } = w, both = [alice, bob];
+    yield* seed(w);
+    alice.rgy.store.retainOpening(w.event, w.opening);
+    reachable(alice, bob);
+    yield* rotate(w, both, both, "1");
+    // Bob moves to his next key and rotates the group alone, keeping his old key in its list beside the new one.
+    const kever = alice.hby.db.getKever(w.gid)!, oldKeys = kever.verfers.map(({ qb64 }) => qb64);
+    const kel = bob.hab.rotate(), newKey = bob.hab.kever!.verfers[0].qb64;
+    const event = rotateEvent(w.gid, [...oldKeys, newKey], kever.said, {
+      sn: kever.sn + 1,
+      isith: "1",
+      nsith: "1",
+      ndigs: both.map(({ hab }) => hab.kever!.ndigers[0].qb64),
+      toad: 0,
+      version: Vrsn_2_0,
+    });
+    const sigers = bob.hab.mgr.sign(event.raw, { pubs: [newKey], indices: [2], ondices: [1] }) as Siger[];
+    yield* receive(alice, messagize(event, { sigers, gvrsn: Vrsn_2_0 }), true);
+    assertEquals(alice.hby.db.getKever(w.gid)!.said, event.said);
+    const replicating = replicator(alice);
+    assertEquals(recipients(yield* pass(alice, replicating)), [[bob.hab.pre, "sent"]], "sealed to his old key");
+    const members = alice.root.members(w.gid);
+    yield* receive(alice, kel);
+    assertEquals(alice.root.members(w.gid), members, "the members stay the same");
+    const delivering = yield* spawn(() => alice.runtime.postman.deliverDo());
+    try {
+      const packets = new PacketBatch([{ kind: "kel", pre: bob.hab.pre!, said: "" }]);
+      assertEquals(recipients((yield* replicating.processOnce({ packets })).sends), [[bob.hab.pre, "sent"]]);
     } finally {
       yield* delivering.halt();
     }
