@@ -453,8 +453,10 @@ what is owed is derived by comparing it with `kever.lastEst.d`, so a packet only
 `Hab.rotate` or a one-shot CLI (`completeEventOrThrow` runs a pass) are found by state. Gate: fully witnessed and,
 for a delegated identifier, `aess` stored. A failed post backs off 1 s doubling to 60 s and is given up after 300 s
 (`timed-out`, not retried alone); a new rotation, a new address or role, a successful poll of that mailbox, a
-`prompt` or the next open re-arms it; a 403 repair forgets the record and starts a fresh budget. A 400/406 (KERIpy takes one message per request) counts as told: KERIpy does
-not authenticate polls. The poller's 403 packet (`repair`) remains the safety net. An interaction event changes no keys,
+`prompt` or the next open re-arms it; a 403 forgets the record and
+starts a fresh budget, until 403s without a served poll between them have lasted 300 s: then the entry is `timed-out`
+and only the other reasons re-arm it. A 400/406 (KERIpy takes one message per request) counts as told: KERIpy does
+not authenticate polls. The poller's 403 packet remains the safety net. An interaction event changes no keys,
 which is all a mailbox checks, so it is not published. Wallets read `mailboxes.publication` /
 `waitForPublication`, and `health()` reports `mailbox-unreachable` for a timed-out entry.
 Remote SSE consumer completion precedes durable cursor advancement and the next

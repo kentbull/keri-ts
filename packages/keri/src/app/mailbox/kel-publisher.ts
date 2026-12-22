@@ -20,7 +20,10 @@
  * writes `failed` to the record and a change to the sink. A timed-out entry is not retried on its own. These re-arm it:
  *
  * - a new establishment event, of the identifier or of a group's local member
- * - a served poll of that mailbox (it is evidently back) or a 403 from it
+ * - a served poll of that mailbox (it is evidently back)
+ * - a 403 from it: it is back and lacks the KEL. A mailbox that goes on answering 403 is given up on
+ *   {@link KEL_PUBLISH_BUDGET_MS} after the first one, however often it took the KEL in between; from then on a 403
+ *   re-arms nothing
  * - a change to the identifier's end roles, or to the mailbox's location
  * - `prompt`
  * - the next runtime open: memory starts empty, so each owed entry gets a fresh budget
@@ -133,8 +136,18 @@ interface Budget {
   expired: boolean;
 }
 
+/** A mailbox that answers an owner's polls with 403, from the first 403 until it serves one, in memory. */
+interface Refusal {
+  /** The establishment events it was refusing the owner on; new ones start a new refusal. */
+  heads: string;
+  firstAt: number;
+  /** Whether publishing to it has ended because it never stopped refusing. */
+  ended: boolean;
+}
+
 const idOf = (pre: string, mailbox: string) => `${pre}/${mailbox}`;
-const headsOf = ({ said, member }: Derived) => `${said}/${member ?? ""}`;
+const headsKey = (said: string, member?: string) => `${said}/${member ?? ""}`;
+const headsOf = ({ said, member }: Derived) => headsKey(said, member);
 
 /** Derives, sends and records the KEL posts a wallet's identifiers owe their mailboxes. */
 export class KelPublisher {
@@ -142,6 +155,8 @@ export class KelPublisher {
   readonly work = new WorkPort();
   readonly #deps: KelPublisherDeps;
   readonly #budgets = new Map<string, Budget>();
+  /** The mailboxes that refuse an owner's polls. A mailbox that takes the KEL and still refuses keeps its place here. */
+  readonly #refusals = new Map<string, Refusal>();
   /** Who is posting each entry, so an overlapping pass skips it. */
   readonly #turns = new Map<string, OperationTurn>();
   /** Identifiers to derive again in the next pass. */
@@ -159,6 +174,7 @@ export class KelPublisher {
   /** Give `pre`'s entries a fresh budget and derive them again in the next pass. */
   prompt(pre: string): void {
     for (const id of [...this.#budgets.keys()]) if (id.startsWith(`${pre}/`)) this.#budgets.delete(id);
+    this.#forgetRefusals((id) => id.startsWith(`${pre}/`));
     this.#look(pre);
   }
 
@@ -227,12 +243,17 @@ export class KelPublisher {
     for (const { pre } of [...packets.of("receipt"), ...packets.of("anchored")]) this.#dirty.add(pre);
     for (const { cid } of packets.of("endRole")) {
       this.#prune(cid);
+      this.#forgetRefusals((id) => id.startsWith(`${cid}/`));
       this.#rearm((entry) => entry.pre === cid);
       this.#dirty.add(cid);
     }
-    for (const { eid } of packets.of("location")) this.#rearm(({ mailbox }) => mailbox === eid);
+    for (const { eid } of packets.of("location")) {
+      this.#forgetRefusals((id) => id.endsWith(`/${eid}`));
+      this.#rearm(({ mailbox }) => mailbox === eid);
+    }
     for (const { pre } of packets.of("habitat")) {
       this.#prune(pre);
+      this.#forgetRefusals((id) => id.startsWith(`${pre}/`));
       this.#dirty.add(pre);
     }
     for (const poll of packets.of("polled")) this.#answerPoll(poll);
@@ -247,25 +268,77 @@ export class KelPublisher {
     }
   }
 
+  /** Let the next 403 of the matching mailboxes be their first. */
+  #forgetRefusals(matches: (id: string) => boolean): void {
+    for (const id of [...this.#refusals.keys()]) if (matches(id)) this.#refusals.delete(id);
+  }
+
   /**
    * Act on what a poll said about a mailbox.
    *
    * - `served`: a publication to it that was given up is tried again; anything else needs no look
    * - `unauthorized`: whatever the record says it holds, it cannot authenticate the owner (it lost its state, or
-   *   accepted a post it then escrowed). Forget what it was given, so the KEL is posted again on a fresh budget. The
-   *   poller reports a 403 at most once per backoff period, which is also the most this posts; a mailbox that never
-   *   recovers is given up on like any other
+   *   accepted a post it then escrowed). Forget what it was given, so the KEL is posted again. The poller reports a
+   *   403 at most once per backoff period, which is also the most this posts. The refusal ends with the publication
+   *   given up when it has lasted the budget of a post, see {@link KelPublisher.#giveUpRefusing}
    */
   #answerPoll({ outcome, pre, mailbox }: PolledPacket): void {
-    const id = idOf(pre, mailbox), { db } = this.#deps.hby;
+    const { clock, hby, retry = DEFAULT_KEL_PUBLISH_RETRY } = this.#deps, id = idOf(pre, mailbox);
     if (outcome === "served") {
+      this.#refusals.delete(id);
       if (this.#budgets.get(id)?.expired) this.#budgets.delete(id);
       return;
     }
-    const record = db.kpub.get([pre, mailbox]);
-    if (record?.d) db.kpub.pin([pre, mailbox], { d: null, dt: record.dt });
-    this.#budgets.delete(id);
+    const isTold = authorizedMailboxes(hby.db, pre).includes(mailbox);
+    const owed = kelHeads(hby, pre);
+    // A witness is polled too, and is never told.
+    if (!isTold || !owed) return;
+    const refusal = this.#refusal(id, headsKey(owed.d, owed.m));
+    if (refusal.ended) return;
+    const record = hby.db.kpub.get([pre, mailbox]);
+    if (record?.d) hby.db.kpub.pin([pre, mailbox], { d: null, dt: record.dt });
     this.#dirty.add(pre);
+    const isOver = clock.now() - refusal.firstAt >= retry.boundMs;
+    if (isOver) this.#giveUpRefusing(refusal, pre, mailbox, owed.d);
+    else this.#budgets.delete(id);
+  }
+
+  /** The refusal a 403 belongs to; new events for the mailbox to hold start a new one. */
+  #refusal(id: string, heads: string): Refusal {
+    const known = this.#refusals.get(id);
+    if (known?.heads === heads) return known;
+    const refusal = { heads, firstAt: this.#deps.clock.now(), ended: false };
+    this.#refusals.set(id, refusal);
+    return refusal;
+  }
+
+  /** End the publication of `said` to a mailbox that takes the KEL, or fails to, and goes on refusing its owner. */
+  #giveUpRefusing(refusal: Refusal, pre: string, mailbox: string, said: string): void {
+    const { changes, hby } = this.#deps, id = idOf(pre, mailbox);
+    refusal.ended = true;
+    const attempts = this.#budgets.get(id)?.attempts ?? 0, lastFailure = "HTTP 403 to the owner's polls";
+    const budget = { firstAt: refusal.firstAt, attempts, lastFailure, retryAt: 0, expired: true };
+    this.#budgets.set(id, { heads: refusal.heads, ...budget });
+    this.#recordGivenUp(pre, mailbox, said, budget);
+    changes?.push({ kind: "event", id: `${pre}:${hby.db.getKever(pre)!.sn}` });
+  }
+
+  /** Write to the record that publishing `said` was given up, keeping what the mailbox holds. */
+  #recordGivenUp(
+    pre: string,
+    mailbox: string,
+    said: string,
+    { attempts, lastFailure }: Pick<Budget, "attempts" | "lastFailure">,
+  ): void {
+    const { clock, hby } = this.#deps,
+      dt = new Date(clock.now()).toISOString(),
+      record = hby.db.kpub.get([pre, mailbox]);
+    hby.db.kpub.pin([pre, mailbox], {
+      d: record?.d ?? null,
+      ...(record?.m ? { m: record.m } : {}),
+      dt: record?.dt ?? dt,
+      failed: { d: said, dt, attempts, reason: lastFailure ?? "" },
+    });
   }
 
   /** Replace what `pre` owes with what the stores say now; a budget outlives only an entry that is still owed. */
@@ -365,18 +438,7 @@ export class KelPublisher {
       budget.retryAt = clock.now() + delay;
       if (budget.retryAt - budget.firstAt >= retry.boundMs) {
         budget.expired = true;
-        const record = hby.db.kpub.get([entry.pre, entry.mailbox]);
-        hby.db.kpub.pin([entry.pre, entry.mailbox], {
-          d: record?.d ?? null,
-          ...(record?.m ? { m: record.m } : {}),
-          dt: record?.dt ?? new Date(clock.now()).toISOString(),
-          failed: {
-            d: entry.said,
-            dt: new Date(clock.now()).toISOString(),
-            attempts: budget.attempts,
-            reason: result.reason,
-          },
-        });
+        this.#recordGivenUp(entry.pre, entry.mailbox, entry.said, budget);
       }
     }
     changes?.push({ kind: "event", id: `${entry.pre}:${entry.sn}` });

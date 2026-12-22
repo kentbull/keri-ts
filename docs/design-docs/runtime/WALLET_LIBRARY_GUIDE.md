@@ -569,8 +569,9 @@ rotation has to reach it. Telling it is the `KelPublisher`'s job (`app/mailbox/k
   would start more than 5 minutes after the first (`KEL_PUBLISH_BUDGET_MS`). Giving up writes `failed` to the record
   and publishes a change. The runtime never fails because a mailbox is unreachable.
 - **What re-arms a given-up entry.** A new rotation of the identifier, a successful poll of that mailbox, a
-  new address or role of the mailbox, a 403 to a poll of it (`KelPublisher.repair`), `prompt`, or the next runtime open (memory starts
-  empty, so each owed entry gets a fresh budget).
+  new address or role of the mailbox, a 403 to a poll of it, `prompt`, or the next runtime open (memory starts
+  empty, so each owed entry gets a fresh budget). A mailbox that goes on answering 403 is given up on 5 minutes after the
+  first one, even if it takes the KEL each time; after that a further 403 re-arms nothing, and the others in this list do.
 - **Observing it.** `kelPublisher.status()` reads every (identifier, mailbox) as `published`, `pending` (being
   sent or waiting out a retry delay), `waiting` (gated: unwitnessed, unanchored or no URL) or `timed-out`, and
   `kelPublisher.waitForPublication(pre, { timeoutMs })` observes until every mailbox of `pre` is `published` or

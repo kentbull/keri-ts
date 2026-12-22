@@ -110,6 +110,89 @@ Deno.test("a group's publication that was given up is tried again when the membe
   });
 });
 
+Deno.test("a mailbox that takes the KEL and goes on answering 403 is given up on after the budget", async () => {
+  await run(function*() {
+    const world = yield* publishing(), { hby, clock, posts, publisher } = world, hab = hby.makeHab("wallet");
+    world.mailbox(hab, "alpha");
+    yield* world.start();
+    /** What the poller reports after a poll of `alpha`. */
+    function* polled(outcome: "served" | "unauthorized"): Operation<void> {
+      publisher.work.append({ kind: "polled", outcome, pre: hab.pre, mailbox: "alpha" });
+      yield* tocks(clock, 9);
+    }
+    /** Answer 403 every 30 s, as the poller's back-off has it, for a little over the budget; how many posts that caused. */
+    function* refused(): Operation<number> {
+      const before = posts.length;
+      for (let elapsed = 0; elapsed <= KEL_PUBLISH_BUDGET_MS; elapsed += 30_000) {
+        yield* polled("unauthorized");
+        clock.advance(30_000);
+      }
+      return posts.length - before;
+    }
+    // At 0 s, 30 s ... 270 s; the loop's own tocks put the eleventh 403 past the 300 s budget.
+    assertEquals(yield* refused(), 10);
+    const [entry] = publisher.statusOf(hab.pre);
+    assertEquals([entry.state, entry.lastFailure], ["timed-out", "HTTP 403 to the owner's polls"]);
+    const failed = hby.db.kpub.get([hab.pre, "alpha"])?.failed;
+    assertEquals(failed?.d, hab.kever!.lastEst.d);
+    clock.advance(30_000);
+    yield* polled("unauthorized");
+    assertEquals(hby.db.kpub.get([hab.pre, "alpha"])?.failed, failed, "it was given up once");
+    assertEquals(clock.pendingTimers, 0);
+    // The mailbox is back, so a later 403 is the first of a new refusal.
+    yield* polled("served");
+    assertEquals(yield* refused(), 10);
+    // So is one about an event it was not refusing before.
+    hab.rotate();
+    yield* settle(clock);
+    assertEquals(yield* refused(), 10);
+    // And one after its role, its address or the identifier was announced again, or the owner asked.
+    const reasons = [
+      () => hby.db.facts.send({ kind: "endRole", cid: hab.pre }),
+      () => hby.db.facts.send({ kind: "location", eid: "alpha" }),
+      () => hby.db.facts.send({ kind: "habitat", pre: hab.pre }),
+      () => publisher.prompt(hab.pre),
+    ];
+    for (const announce of reasons) {
+      announce();
+      yield* settle(clock);
+      assertEquals(yield* refused(), 10, `${announce}`);
+    }
+    yield* hby.close(true);
+  });
+});
+
+Deno.test("a witness that answers polls with 403 gets no posts and no record", async () => {
+  await run(function*() {
+    const world = yield* publishing(), { hby, clock, posts, publisher } = world, hab = hby.makeHab("wallet");
+    yield* world.start();
+    for (let poll = 0; poll < 2; poll++) {
+      publisher.work.append({ kind: "polled", outcome: "unauthorized", pre: hab.pre, mailbox: "witness" });
+      yield* settle(clock);
+      clock.advance(KEL_PUBLISH_BUDGET_MS);
+    }
+    assertEquals([posts, hby.db.kpub.get([hab.pre, "witness"])], [[], null]);
+    yield* hby.close(true);
+  });
+});
+
+Deno.test("a mailbox that was away past the budget and comes back without the KEL is told it on its first 403", async () => {
+  await run(function*() {
+    const world = yield* publishing(), { hby, clock, posts, answers, publisher } = world, hab = hby.makeHab("wallet");
+    answers.alpha = 500;
+    world.mailbox(hab, "alpha");
+    yield* world.start();
+    yield* giveUp(world);
+    const attempts = posts.length;
+    answers.alpha = 204;
+    clock.advance(KEL_PUBLISH_BUDGET_MS);
+    publisher.work.append({ kind: "polled", outcome: "unauthorized", pre: hab.pre, mailbox: "alpha" });
+    yield* settle(clock);
+    assertEquals([posts.length, publisher.statusOf(hab.pre)[0].state], [attempts + 1, "published"]);
+    yield* hby.close(true);
+  });
+});
+
 Deno.test("every post a store owes goes out from one look, a few per pass", async () => {
   await run(function*() {
     const world = yield* publishing(), { hby, clock, posts, passes } = world;
