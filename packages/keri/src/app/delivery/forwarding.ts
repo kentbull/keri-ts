@@ -305,7 +305,7 @@ export class Poster {
   private active?: AbortController;
   /** Resolves after active delivery and its owned cleanup have joined. */
   private joined?: Promise<void>;
-  /** Borrowed same-socket protocol receiver; null explicitly selects send-only capability. */
+  /** Borrowed same-socket protocol receiver; null reads and discards what a TCP peer answers. */
   private readonly protocol: ProtocolProcessor | null;
   /** The agent every message goes through (an edge); null delivers directly (a forwarder). */
   readonly relay: Relay | null;

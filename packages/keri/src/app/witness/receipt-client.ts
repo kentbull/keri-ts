@@ -11,6 +11,7 @@ import { waitOnClock } from "../runtime/workflow-contract.ts";
 import { withinAttempt } from "../transport/attempt.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import { buildCesrRequest, CESR_CONTENT_TYPE, KERIPY_CESR_JSON_CONTENT_TYPE } from "../transport/cesr-http.ts";
+import type { ExpectedReceipt } from "../transport/expected-receipt.ts";
 import type { HttpClient, HttpStreamResponse } from "../transport/http-client.ts";
 import { HTTPMessenger } from "../transport/http-messenger.ts";
 import { requireTcpDialer } from "../transport/tcp-dialer.ts";
@@ -98,8 +99,22 @@ export type WitnessDelivery =
   | { kind: "delivered" }
   | { kind: "unreachable"; witness: string; error: Error };
 
+/** What one witness delivery borrows, and what it expects of the witness. */
+export interface WitnessDeliveryOptions {
+  /** HTTP implementation selected by composition; its dialer opens TCP connections. */
+  http: HttpClient;
+  /** Epoch-millisecond now and millisecond timer delays. */
+  clock: RuntimeClock;
+  /** Processor of what a TCP witness answers on the same socket; null reads and discards it. */
+  protocol: ProtocolProcessor | null;
+  /** HTTP Authorization header value. */
+  auth?: string;
+  /** The receipt a TCP witness must answer with, the last one of several; requires `protocol`. HTTP ignores it. */
+  receiptOf?: ExpectedReceipt;
+}
+
 /**
- * Deliver one message to a witness, reporting remote failure as data.
+ * Deliver one message to a witness, reporting remote failure as data. Nothing to send counts as delivered.
  *
  * Send via HTTP first; the protocol processor receives what a TCP witness answers on the same socket.
  * Actual socket/parser cleanup finishes before this borrowed protocol processor can be released.
@@ -107,11 +122,7 @@ export type WitnessDelivery =
  * @param hab Local signing habitat; its state/store lifetime remains with the caller.
  * @param witness Target witness AID whose accepted locations choose HTTP-first/TCP fallback.
  * @param bytes Complete signed event/introduction wire.
- * @param http Borrowed HTTP implementation selected by composition.
- * @param clock Borrowed clock with epoch-millisecond now and millisecond timer delays.
- * @param protocol Processor of same-socket TCP answers; null reads and discards them.
- * @param auth Optional HTTP Authorization header value.
- * @param receiptOf SAID of a sent event whose receipt a TCP witness is expected to answer with; requires `protocol`.
+ * @param options Borrowed services, optional authorization and the expected receipt.
  * @returns `unreachable` when the witness advertises no endpoint, refuses over HTTP, or the connection fails
  * (`TransportError`); the caller decides whether to retry later. Parser, storage, programmer and cleanup
  * failures still throw.
@@ -120,12 +131,9 @@ export function* deliverWitnessMessage(
   hab: Hab,
   witness: string,
   bytes: Uint8Array,
-  http: HttpClient,
-  clock: RuntimeClock,
-  protocol: ProtocolProcessor | null,
-  auth?: string,
-  receiptOf?: string,
+  { http, clock, protocol, auth, receiptOf }: WitnessDeliveryOptions,
 ): Operation<WitnessDelivery> {
+  if (bytes.length === 0) return { kind: "delivered" };
   const url = preferredWitnessTransportUrl(hab, witness);
   if (!url) {
     return {
@@ -168,12 +176,9 @@ export function* sendWitnessMessage(
   hab: Hab,
   witness: string,
   bytes: Uint8Array,
-  http: HttpClient,
-  clock: RuntimeClock,
-  protocol: ProtocolProcessor | null,
-  auth?: string,
+  options: WitnessDeliveryOptions,
 ): Operation<void> {
-  const delivery = yield* deliverWitnessMessage(hab, witness, bytes, http, clock, protocol, auth);
+  const delivery = yield* deliverWitnessMessage(hab, witness, bytes, options);
   if (delivery.kind === "unreachable") throw delivery.error;
 }
 

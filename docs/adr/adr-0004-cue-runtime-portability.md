@@ -74,8 +74,8 @@ publish failed outcomes or report unobserved failures without retaining recovery
 history. Poster has no retry/discard API or automatic retry.
 HTTP completion requires successful body EOF. A TCP connection is always two-way: the
 sender reads the peer's answers, ends its output only when the peer is quiet or the
-expected receipt came, and completes when the connection ended in order. A reset fails
-the send. An earlier rule completed at local drain without reading; it lost bytes.
+expected receipt came, and completes when the connection ended in order. A reset, or a
+peer that does not end, fails the send. An earlier rule completed at local drain without reading; it lost bytes.
 Concrete network failures preserve causes without disguising construction or cleanup
 faults; unexpected faults publish/report then propagate. Deferred reliability features
 have a separate [roadmap](../plans/runtime/cue-reliability-roadmap.md).

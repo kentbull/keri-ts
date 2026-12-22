@@ -102,7 +102,7 @@ Deno.test("a silent witness is reported unreachable for an HTTP delivery", async
     const message = inceptionOf(world, controller.pre);
     const delivery = yield* outcomeAtLimit(
       world,
-      () => deliverWitnessMessage(controller, witness.pre, message, world.http, world.clock, null),
+      () => deliverWitnessMessage(controller, witness.pre, message, { ...world, protocol: null }),
     );
     assertEquals(delivery.kind, "unreachable");
   });

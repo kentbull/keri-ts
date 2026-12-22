@@ -1,34 +1,66 @@
 /** TCP attempt ownership: source transmission, reply processing and joined cleanup. */
-import { type CesrFrame, Ilks, parse, WireParseError } from "cesr-ts";
-import { call, ensure, type Operation, race, spawn } from "npm:effection@^3.6.0";
+import { parse, WireParseError } from "cesr-ts";
+import { call, ensure, type Operation, race, spawn, suspend } from "npm:effection@^3.6.0";
 import type { Kevery } from "../../core/kel/eventing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { rethrowCleanupFailure, throwOnAbort } from "../runtime/abortable.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { chunkBytes } from "./byte-source.ts";
+import { type ExpectedReceipt, isExpectedReceipt, ReceiptWatch } from "./expected-receipt.ts";
 import {
   openTcpConnection,
   receivedTcpBytes,
   sendCesrTcpSocket,
   streamCesrTcp,
+  type TcpConnection,
+  TcpConnectionLostError,
   type TcpSendOptions,
   type TcpSourceFactory,
 } from "./tcp-egress.ts";
 import { TransportError } from "./transport-error.ts";
 
-/** Whether `frame` is a receipt for the event `said`. */
-function isReceiptOf({ body }: CesrFrame, said: string): boolean {
-  return body.ilk === Ilks.rct && body.ked?.d === said;
+/** What the peer sends until the connection ends. The writer reports a connection that failed; it ends the bytes too. */
+async function* answerBytes(
+  connection: TcpConnection,
+  clock: RuntimeClock,
+  signal: AbortSignal,
+  watch: ReceiptWatch | null,
+): AsyncGenerator<Uint8Array> {
+  try {
+    for await (const chunk of receivedTcpBytes(connection, clock, signal)) {
+      if (watch?.completedBy(chunk)) connection.reads.append({ kind: "receipt" });
+      yield chunk;
+    }
+  } catch (error) {
+    const isConnectionFailure = error instanceof TransportError && error === connection.signal.reason;
+    if (!isConnectionFailure) throw error;
+  }
+}
+
+/** Stop the containing race when the connection is cancelled. One that failed lets its reader finish instead. */
+function* throwOnCancel({ signal }: TcpConnection): Operation<never> {
+  try {
+    yield* throwOnAbort(signal);
+  } catch (reason) {
+    if (!(reason instanceof TransportError)) throw reason;
+  }
+  while (true) yield* suspend();
+}
+
+/** Why the reader of a connection stopped before the end of the answer. */
+interface ReceiveFailure {
+  error: unknown;
 }
 
 /** Per-attempt choices; collaborators are required constructor dependencies. */
 export interface TCPMessengerOptions extends TcpSendOptions {
   /**
-   * SAID of a sent event whose receipt the caller waits for: the peer gets the whole drain time to begin its answer,
-   * and the send fails when it sends nothing. Whether the receipt came is for the caller to read from accepted state.
-   * Requires a protocol processor.
+   * The receipt the caller waits for. Output stays open until it arrived whole, and the send fails when it does not
+   * within the drain time or before the peer ends its output. When a stream holds several events, name the receipt that
+   * comes last: a witness on hio 0.7 drops those it has not sent when output ends. Whether the receipt is good is for
+   * the caller to read from accepted state. Requires a protocol processor.
    */
-  receiptOf?: string;
+  receiptOf?: ExpectedReceipt;
   /** Locally received witness/controller semantics for parsed protocol frames. */
   local?: boolean;
 }
@@ -70,7 +102,7 @@ export class TCPMessenger {
    *
    * @param msg Resident signed CESR bytes; copied into chunks as transmitted.
    * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. receiptOf names an expected receipt; local controls KEL intake policy.
-   * @returns Completion after the connection ended in order and every answer received by then was processed.
+   * @returns Completion after the connection ended, with every answer that arrived whole processed.
    * @throws An expected receipt requires a protocol processor. Source/parser, dispatch, transport and cleanup failures propagate.
    */
   send(msg: Uint8Array, options: TCPMessengerOptions = {}): Operation<void> {
@@ -82,7 +114,7 @@ export class TCPMessenger {
    *
    * @param source Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
    * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. receiptOf names an expected receipt; local controls KEL intake policy.
-   * @returns Completion after the connection ended in order and every answer received by then was processed.
+   * @returns Completion after the connection ended, with every answer that arrived whole processed.
    * @throws An expected receipt requires a protocol processor. Source/parser, dispatch, transport and cleanup failures propagate.
    */
   sendSource(source: TcpSourceFactory, options: TCPMessengerOptions = {}): Operation<void> {
@@ -94,7 +126,10 @@ export class TCPMessenger {
 
   /**
    * Send while processing replies, corresponding to KERIpy TCPMessenger.receiptDo/msgDo.
-   * Cancel and join concurrent RX/TX children before releasing the borrowed socket.
+   * Join concurrent RX/TX children before releasing the borrowed socket.
+   *
+   * What arrived whole is processed however the connection ended, because a KERIpy witness never sends a receipt twice.
+   * A connection lost after the expected receipt was processed does not fail the send.
    *
    * @param source Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
    * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. receiptOf names an expected receipt; local controls KEL intake policy.
@@ -112,70 +147,67 @@ export class TCPMessenger {
     const { clock, url } = this;
     return call(function*() {
       const { receiptOf, local = true, ...send } = options;
+      const watch = receiptOf ? new ReceiptWatch(receiptOf) : null;
       const connection = yield* openTcpConnection(url, clock, send);
+      let isReceiptProcessed = false;
       // Register RX before TX so a peer can reply while the outbound source is still open.
-      const receive = yield* spawn(function*() {
-        yield* race([
-          call(function*() {
-            const controller = new AbortController();
-            const signal = AbortSignal.any([controller.signal, connection.signal]);
-            const frames = parse(receivedTcpBytes(connection, clock, signal));
-            let pending: ReturnType<typeof frames.next> | undefined;
-            // Join the outstanding read before returning the parser/source iterator.
-            yield* ensure(function*() {
+      const receiveDo = function*(): Operation<ReceiveFailure | null> {
+        const controller = new AbortController();
+        const signal = AbortSignal.any([controller.signal, connection.signal]);
+        const frames = parse(answerBytes(connection, clock, signal, watch));
+        let pending: ReturnType<typeof frames.next> | undefined;
+        // Join the outstanding read before returning the parser/source iterator.
+        yield* ensure(function*() {
+          try {
+            if (pending) {
               try {
-                if (pending) {
-                  try {
-                    yield* call(() => pending!);
-                  } catch (error) {
-                    rethrowCleanupFailure(error, signal);
-                  }
-                }
-              } finally {
-                yield* call(() => frames.return());
+                yield* call(() => pending!);
+              } catch (error) {
+                rethrowCleanupFailure(error, signal);
               }
-            });
-            try {
-              while (true) {
-                signal.throwIfAborted();
-                pending = frames.next();
-                let next: Awaited<typeof pending>;
-                try {
-                  next = yield* call(() => pending!);
-                } catch (error) {
-                  pending = undefined;
-                  // Unreadable wire is the peer's doing, not a fault of this host.
-                  if (error instanceof WireParseError) {
-                    throw new TransportError(`TCP ${url} sent an unreadable answer`, { cause: error });
-                  }
-                  throw error;
-                }
-                pending = undefined;
-                signal.throwIfAborted();
-                if (next.done) return;
-                yield* protocol.dispatch(
-                  next.value,
-                  { local, escrows: true },
-                  kvy,
-                );
-                if (receiptOf !== undefined && isReceiptOf(next.value, receiptOf)) {
-                  connection.reads.append({ kind: "receipt" });
-                }
-              }
-            } catch (error) {
-              // Stop TX before parser/source cleanup can suspend on the failed direction.
-              connection.close(error);
-            } finally {
-              controller.abort();
             }
-          }),
-          throwOnAbort(connection.signal),
-        ]);
-      });
-      yield* sendCesrTcpSocket(connection, source, clock, { ...send, expectsReceipt: receiptOf !== undefined });
-      // A peer that ended its output left a finite rest to process; one that never did is left with this scope.
-      if (connection.socket.readableEnded) yield* receive;
-      connection.signal.throwIfAborted();
+          } finally {
+            yield* call(() => frames.return());
+          }
+        });
+        try {
+          while (true) {
+            pending = frames.next();
+            const next: Awaited<typeof pending> = yield* call(() => pending!);
+            pending = undefined;
+            if (next.done) return null;
+            yield* protocol.dispatch(next.value, { local, escrows: true }, kvy);
+            if (receiptOf && isExpectedReceipt(next.value, receiptOf)) isReceiptProcessed = true;
+          }
+        } catch (error) {
+          pending = undefined;
+          const isUnreadable = error instanceof WireParseError;
+          // A connection that failed cuts the last message short; the writer reports why.
+          if (isUnreadable && connection.signal.aborted) return null;
+          // Unreadable wire is the peer's doing, not a fault of this host.
+          const failure = isUnreadable
+            ? new TransportError(`TCP ${url} sent an unreadable answer`, { cause: error })
+            : error;
+          // Stop TX before parser/source cleanup can suspend on the failed direction.
+          connection.close(failure);
+          return { error: failure };
+        } finally {
+          controller.abort();
+        }
+      };
+      const receive = yield* spawn(() => race([call(receiveDo), throwOnCancel(connection)]));
+      let lost: TransportError | null = null;
+      try {
+        yield* sendCesrTcpSocket(connection, source, clock, { ...send, expectsReceipt: watch !== null });
+      } catch (error) {
+        if (!(error instanceof TransportError)) throw error;
+        lost = error;
+        connection.close(error);
+      }
+      const failure = yield* receive;
+      if (failure) throw failure.error;
+      const hasReceiptAnyway = lost instanceof TcpConnectionLostError && isReceiptProcessed;
+      if (lost && !hasReceiptAnyway) throw lost;
     });
   }
 }

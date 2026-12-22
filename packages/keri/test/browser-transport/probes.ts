@@ -269,15 +269,12 @@ const SERVER_PROBES: Record<string, { servers: ServerName[]; run: Probe }> = {
   "witness-authorization-header": {
     servers: ["keripy", "tufa"],
     run: function*(s) {
-      yield* sendWitnessMessage(
-        s.recipient,
-        s.server.pre,
-        inception(s, s.recipient),
+      yield* sendWitnessMessage(s.recipient, s.server.pre, inception(s, s.recipient), {
         http,
-        systemClock,
-        null,
-        "totp-code-placeholder",
-      );
+        clock: systemClock,
+        protocol: null,
+        auth: "totp-code-placeholder",
+      });
       return { ok: true, observed: "delivered" };
     },
   },

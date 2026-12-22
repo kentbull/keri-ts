@@ -585,26 +585,42 @@ are lost. So every send reads: answers go to the protocol processor, and without
 they are discarded. `sendCesrTcpSocket` then ends each connection the same way:
 
 1. Write everything.
-2. Keep output open until the peer has sent nothing for 1 s (`TCP_QUIET_LIMIT_MS`), or
-   has ended its own output. With `receiptOf` the first byte has 30 s to come, and
-   processing that receipt ends the wait at once.
-3. End output, and wait for the peer to end its own, for at most 30 s without a byte.
+2. Keep output open until the peer has sent nothing for 1 s (`TCP_QUIET_LIMIT_MS`) or
+   has ended its own output. With `receiptOf` silence ends nothing: output ends as soon
+   as that receipt has arrived whole.
+3. End output, and wait for the peer to end its own.
 
-| End of the connection                                  | Result of the send        |
-| ------------------------------------------------------ | ------------------------- |
-| The peer ends its output after ours, or before         | complete                  |
-| The peer is silent for 30 s after our end              | complete; ended from here |
-| A reset or another connection error before either      | `TransportError`          |
-| An expected receipt, and no byte from the peer in 30 s | `TransportError`          |
+Steps 2 and 3 each last at most 30 s in total, whatever arrives meanwhile.
 
-Complete means that the bytes were handed over and the connection ended in order. It
-never means that the peer accepted them; callers read accepted state for that.
+| End of the connection                                              | Result of the send          |
+| ------------------------------------------------------------------ | --------------------------- |
+| The peer ends its output after ours, or before                     | complete                    |
+| The peer keeps answering for 30 s, and no receipt is expected      | output ends; step 3 decides |
+| The peer does not end its output within 30 s of ours               | `TransportError`            |
+| The expected receipt has not arrived in 30 s, or at the peer's end | `TransportError`            |
+| A reset or another connection error                                | `TransportError`            |
+| The same, after the expected receipt was processed                 | complete                    |
+
+Complete means that the bytes were handed over and the connection ended. It never means
+that the peer accepted them; callers read accepted state for that. However the
+connection ended, answers that arrived whole are processed: a KERIpy witness never
+sends a receipt twice.
 
 Output does not end right after the last byte because a KERIpy witness on hio 0.7
 discards input it has not parsed, and receipts it has not sent, when it sees our end.
-Step 2 ends on silence also when a receipt is expected, because KERIpy does not count
-the attachments of its receipts: a receipt at the end of an answer is complete only
-once the peer ended its output, which it does after ours.
+Every KERIpy host ends its output after ours, so one that does not has failed.
+
+The signature group of a KERIpy receipt is counted. What the bytes do not say is whether
+another group follows it, so the parser delivers the last receipt of an answer only when
+the peer ends its output, which it does after ours. `ReceiptWatch` therefore reads the
+received bytes as if they ended there, only to learn that the expected witness's
+signature on the expected event has arrived whole. It dispatches and verifies nothing;
+the parser processes the receipt, with any further group, once the peer ended.
+
+When a stream holds several events, the receipt to expect is the one that comes last.
+`Receiptor` sends an added witness the whole KEL and expects the receipt of the last
+event that names it, also when an older event was asked for. Ending at the older one
+would lose the later receipts for good, because KERIpy does not receipt a duplicate.
 `interop-witness-tcp.test.ts` proves this against real witnesses.
 
 Tufa's witnessTcpListener/processWitnessSocket functions provide the listener and

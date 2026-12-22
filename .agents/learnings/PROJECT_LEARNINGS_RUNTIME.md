@@ -346,11 +346,13 @@ applies only without those roles. No delivery-mode selector remains. Signed
 introductions retain their protocol role. Every TCP send reads: an unread answer makes
 the OS reset the connection and lose bytes in flight. Never end output right after the
 last byte: hio 0.7 witnesses drop unparsed input and unsent receipts at our FIN. Wait
-for 1 s of silence (30 s for the first byte of an expected receipt), end output, then
-wait up to 30 s for the peer's end. A reset fails the send; an orderly end proves no
-acceptance. KERIpy receipts have uncounted attachments, so the last one parses only at
-peer EOF, and a KERIpy witness never receipts a duplicate event. Never open a second
-runtime just to receive replies.
+for 1 s of silence, or for the whole expected receipt; end output; wait for the peer's
+end. Each wait has 30 s in total, and a missing receipt or peer end is a TransportError.
+An orderly end proves no acceptance. A KERIpy receipt's signature group is counted but
+whether another group follows is not, so the last one parses only at peer EOF;
+ReceiptWatch sees it earlier without dispatching. For a stream, expect the receipt of its
+last event: KERIpy never receipts a duplicate, so a dropped one is lost. Never open a
+second runtime just to receive replies.
 Native callback/drain precedes the next outbound pull. socketBytes owns exclusive
 reads and one pending pull; 64 KiB is granularity, not a memory guarantee. RX EOF
 leaves TX alive; abort/failure/return destroy and join close. Shutdown stops acceptance and joins both
