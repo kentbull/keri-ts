@@ -344,13 +344,17 @@ controller/agent/mailbox roles, all direct endpoints then one random relay. A lo
 provider shortcut requires the composed store, not a sender match. Witness delivery
 applies only without those roles. No delivery-mode selector remains. Signed
 introductions retain their protocol role. Every TCP send reads: an unread answer makes
-the OS reset the connection and lose bytes in flight. Never end output right after the
-last byte: hio 0.7 witnesses drop unparsed input and unsent receipts at our FIN. Wait
-for 1 s of silence, or for the whole expected receipt; end output; wait for the peer's
-end. Each wait has 30 s in total, and a missing receipt or peer end is a TransportError.
+the OS reset the connection and lose bytes in flight. Every caller states what it
+`expects`: a response with its own time (`withinMs`), or NO_RESPONSE. Expected: output ends
+when it is whole. None: output ends with the last byte. Never wait for silence, and give
+the transport no response time of its own. The peer's end has 30 s in total; a missing
+response or end is a TransportError. hio 0.7.20 witnesses drop unparsed input at our FIN,
+so they can lose NO_RESPONSE sends: mend the receiver, do not wait in the sender.
+KERIpy leaves a query it cannot answer without any reply. Witness fan-out and HTTP receipt
+requests run at the same time; process answers in witness order so `wigs` stays stable.
 An orderly end proves no acceptance. A KERIpy receipt's signature group is counted but
 whether another group follows is not, so the last one parses only at peer EOF;
-ReceiptWatch sees it earlier without dispatching. For a stream, expect the receipt of its
+ResponseWatch sees it earlier without dispatching. For a stream, expect the receipt of its
 last event: KERIpy never receipts a duplicate, so a dropped one is lost. Never open a
 second runtime just to receive replies.
 Native callback/drain precedes the next outbound pull. socketBytes owns exclusive

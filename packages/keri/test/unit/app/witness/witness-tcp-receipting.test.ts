@@ -5,6 +5,7 @@ import { assert, assertEquals } from "jsr:@std/assert";
 import type { Socket } from "node:net";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
+import { NO_RESPONSE } from "../../../../src/app/transport/expected-response.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 import { deliverWitnessMessage } from "../../../../src/app/witness/receipt-client.ts";
 import { Receiptor } from "../../../../src/app/witness/receipting.ts";
@@ -164,7 +165,8 @@ Deno.test("a witness that takes five seconds to receipt one event is waited for"
 Deno.test("nothing to send is delivered without a connection", async () => {
   await run(function*() {
     const { runtime, controller, first, close } = yield* scene();
-    const options = { http: new NodeHttpClient(), clock: runtime.clock, protocol: runtime.protocol };
+    const { clock, protocol } = runtime;
+    const options = { http: new NodeHttpClient(), clock, protocol, expects: NO_RESPONSE };
     const delivery = yield* deliverWitnessMessage(controller, first.hab.pre, new Uint8Array(), options);
     assertEquals([delivery, first.peer.connections], [{ kind: "delivered" }, 0]);
     yield* close();

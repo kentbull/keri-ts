@@ -1,5 +1,5 @@
 import { call, run, sleep, spawn } from "effection";
-import { assertEquals, assertExists, assertRejects, assertStrictEquals } from "jsr:@std/assert";
+import { assertEquals, assertExists, assertInstanceOf, assertRejects, assertStrictEquals } from "jsr:@std/assert";
 import { createServer, type Socket } from "node:net";
 import {
   attachmentPayload,
@@ -24,8 +24,9 @@ import { introduce } from "../../../../src/app/delivery/introducing.ts";
 import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
+import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { settleCues } from "../../../support/cues.ts";
-import { watchingRuntime } from "../../../support/packet-runtime.ts";
+import { failureOf, watchingRuntime } from "../../../support/packet-runtime.ts";
 
 import { SeqNoQuerier } from "../../../../src/app/queries/querying.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
@@ -240,8 +241,9 @@ Deno.test("query transport resolves explicit witness-targeted queries from witne
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
     socket.on("error", () => {});
-    socket.resume();
-    socket.once("end", () => socket.end(reply));
+    // Without a reply the attester only hangs up.
+    socket.once("data", () => reply.length ? socket.write(reply) : socket.end());
+    socket.once("end", () => socket.end());
   });
   await new Promise<void>((resolve) => tcpServer.listen(0, "127.0.0.1", resolve));
   const tcpUrl = `tcp://127.0.0.1:${(tcpServer.address() as { port: number }).port}`;
@@ -371,7 +373,8 @@ Deno.test("query transport resolves explicit witness-targeted queries from witne
           });
 
           assertEquals(tcpConnections, 0, "guarded query preparation performs no network I/O");
-          yield* runtime.querying.deliverOnce();
+          const unanswered = yield* failureOf(() => runtime.querying.deliverOnce());
+          assertInstanceOf(unanswered, TransportError);
           assertEquals(runtime.querying.hasPendingDelivery, false);
           assertEquals(hby.db.getKever(remoteController.pre)?.sn, 0, "TCP drain does not satisfy the query");
           assertEquals(accepted, false);

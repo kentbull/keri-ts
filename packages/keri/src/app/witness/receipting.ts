@@ -6,11 +6,12 @@ import {
   framePayload,
   Ilks,
   parseBytes,
+  type SerderKERI,
   type Siger,
   type Versionage,
   Vrsn_1_0,
 } from "cesr-ts";
-import { call, type Operation } from "npm:effection@^3.6.0";
+import { all, call, type Operation } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
 import type { Kevery } from "../../core/kel/eventing.ts";
 import { receipt as receiptEvent } from "../../core/protocol-eventing.ts";
@@ -20,7 +21,7 @@ import { acceptedEventReplayMessage, type Hab, type Habery } from "../identity/h
 import { type ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { chunkBytes } from "../transport/byte-source.ts";
-import type { ExpectedReceipt } from "../transport/expected-receipt.ts";
+import { type ExpectedReceipt, type ExpectedResponse, NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { processMessages } from "../transport/message-source.ts";
 import { TransportError } from "../transport/transport-error.ts";
@@ -29,13 +30,20 @@ import {
   getWitnessReceiptEndpoint,
   pollWitnessReceipt,
   postWitnessReceiptEndpoint,
+  WITNESS_RECEIPT_LIMIT_MS,
   type WitnessDelivery,
-  type WitnessDeliveryOptions,
   witnessHttpUrl,
   type WitnessReceiptEndpointResponse,
   witnessTcpUrl,
 } from "./receipt-client.ts";
 import { buildDetachedReceiptMessage } from "./receipt-messages.ts";
+
+/**
+ * How long a witness may take to receipt the last event of a whole key history.
+ *
+ * It validates every event before that one first, so it gets longer than for one event.
+ */
+export const HISTORY_RECEIPT_LIMIT_MS = 60_000;
 
 /** Supported witness-auth payloads keyed by witness AID. */
 export type WitnessAuthMap = Record<string, string>;
@@ -46,16 +54,42 @@ export interface WitnessReceiptRunResult {
   readonly statuses: Readonly<Record<string, number>>;
 }
 
+/** A witness that is unreachable, refused, left the receipt escrowed or returned no valid receipt. */
+export interface WitnessFailure {
+  readonly witness: string;
+  readonly error: Error;
+}
+
 /**
- * One receipt attempt's outcome. `incomplete` names the first witness that is unreachable, refused,
- * left the receipt escrowed or returned no valid receipt; the caller decides whether to retry.
+ * One receipt attempt's outcome. `incomplete` names every witness that failed at the step the attempt ended with, in
+ * the order of the event's witnesses; the caller decides whether to retry.
  */
 export type WitnessReceiptOutcome =
   | { kind: "receipted"; result: WitnessReceiptRunResult }
-  | { kind: "incomplete"; witness: string; error: Error };
+  | { kind: "incomplete"; failures: readonly WitnessFailure[] };
 
-function incomplete(witness: string, error: Error): WitnessReceiptOutcome {
-  return { kind: "incomplete", witness, error };
+/** What one witness's receipt endpoint answered, or why it did not. */
+type EndpointAnswer =
+  | { kind: "answered"; response: WitnessReceiptEndpointResponse }
+  | { kind: "failed"; failure: WitnessFailure };
+
+/** One event being receipted. */
+interface ReceiptedEvent {
+  readonly hab: Hab;
+  readonly serder: SerderKERI;
+  readonly said: string;
+  readonly sn: number;
+  /** Complete signed wire of the event. */
+  readonly message: Uint8Array;
+  readonly witnesses: readonly string[];
+}
+
+/** One error for the witnesses that failed: the only one's own, or one that names them all. */
+function failureError(failures: readonly WitnessFailure[]): Error {
+  if (failures.length === 1) return failures[0].error;
+  const reasons = failures.map(({ witness, error }) => `${witness}: ${error.message}`);
+  const errors = failures.map(({ error }) => error);
+  return new AggregateError(errors, `${failures.length} witnesses failed. ${reasons.join("; ")}`);
 }
 
 /** Build one `loc/scheme` replay bundle for witness introductions. */
@@ -83,6 +117,10 @@ function* witnessSchemeReplies(
  * - catch up newly added witnesses before receipting
  * - persist returned receipts locally through the protocol processor
  * - fan witness receipts out to the complementary witnesses
+ *
+ * Receipt endpoints are asked at the same time, and so are the witnesses of the fan-out. One that fails cancels no
+ * other, and a halted attempt halts them all. Receipts are stored in the order of the event's witnesses, whichever
+ * answers first. TCP witnesses are asked one after another, because a TCP receipt is stored as it arrives.
  */
 export class Receiptor {
   /** Borrowed accepted state and local signer collection. */
@@ -131,7 +169,7 @@ export class Receiptor {
     allowTcp?: boolean;
   } = {}): Operation<WitnessReceiptRunResult> {
     const outcome = yield* this.attempt(pre, options);
-    if (outcome.kind === "incomplete") throw outcome.error;
+    if (outcome.kind === "incomplete") throw failureError(outcome.failures);
     return outcome.result;
   }
   /**
@@ -188,128 +226,141 @@ export class Receiptor {
     if (serder.ilk === Ilks.rot || serder.ilk === Ilks.drt) {
       for (const witness of serder.adds) {
         const caughtUp = yield* this.replayHistory(hab, witness);
-        if (caughtUp.kind === "unreachable") return incomplete(witness, caughtUp.error);
+        if (caughtUp.kind === "unreachable") return { kind: "incomplete", failures: [caughtUp] };
       }
     }
 
-    for (const witness of witnesses) {
-      if (kever.delegated) {
-        const delivery = yield* this.deliverStream(hab, witness, this.hby.db.cloneDelegation(kever, this.gvrsn));
-        if (delivery.kind === "unreachable") return incomplete(witness, delivery.error);
-      }
+    const event: ReceiptedEvent = { hab, serder, said, sn: eventSn, message, witnesses };
+    const usesTcp = (witness: string) =>
+      allowTcp && !witnessHttpUrl(hab, witness) && witnessTcpUrl(hab, witness) !== null;
+    const answers = new Map(
+      yield* all(
+        witnesses.filter((witness) => !usesTcp(witness)).map((witness) => this.askEndpoint(event, witness, auths)),
+      ),
+    );
 
-      const index = witnesses.indexOf(witness);
-      if (allowTcp && !witnessHttpUrl(hab, witness) && witnessTcpUrl(hab, witness)) {
-        // A KERIpy witness receipts an event once: when the history sent above held it, no other receipt follows.
-        if (this.wigersOf(pre, said, index).length === 0) {
-          const delivery = yield* deliverWitnessMessage(
-            hab,
-            witness,
-            this.selected(message),
-            this.deliveryOptions({ said, witness, index }),
-          );
-          if (delivery.kind === "unreachable") return incomplete(witness, delivery.error);
-        }
-        statuses[witness] = 200;
-      } else {
-        // A single receipt attempt owns its response until parsing and collection finish.
-        let response: WitnessReceiptEndpointResponse;
-        try {
-          response = yield* call(() =>
-            postWitnessReceiptEndpoint(
-              hab,
-              witness,
-              message,
-              this.http,
-              this.clock,
-              auths[witness],
-              this.gvrsn,
-            )
-          );
-          if (response.kind === "escrow") {
-            response = yield* pollWitnessReceipt(
-              hab,
-              witness,
-              pre,
-              eventSn,
-              said,
-              this.http,
-              this.clock,
-              this.gvrsn,
-            );
-          }
-        } catch (error) {
-          if (!(error instanceof TransportError)) throw error;
-          return incomplete(witness, error);
-        }
-        statuses[witness] = response.status;
-        if (response.kind !== "accepted") {
-          const detail = response.kind === "reject" ? response.message : "receipt remained escrowed";
-          return incomplete(
-            witness,
-            new ValidationError(`Witness ${witness} failed to receipt ${pre}:${eventSn.toString(16)}: ${detail}`),
-          );
-        }
-        yield* processMessages((signal) => chunkBytes(response.body, { signal }), this.protocol, this.kvy, {
-          local: false,
-        });
-        yield* this.protocol.processEscrowsOnce();
+    const failures: WitnessFailure[] = [];
+    for (const [index, witness] of witnesses.entries()) {
+      const answer = answers.get(witness);
+      const failure = answer
+        ? yield* this.takeEndpointAnswer(event, witness, answer)
+        : yield* this.receiptOverTcp(event, witness);
+      if (failure) {
+        failures.push(failure);
+        continue;
       }
       // HTTP status and socket drain are transport facts; only accepted witness proof counts.
       const wigers = this.wigersOf(pre, said, index);
       if (wigers.length === 0) {
-        return incomplete(
-          witness,
-          new ValidationError(`Witness ${witness} did not receipt ${pre}:${eventSn.toString(16)}.`),
-        );
-      }
-      receiptGroups.set(witness, wigers);
-    }
-
-    for (const witness of witnesses) {
-      const otherWigers = [...receiptGroups.entries()]
-        .flatMap(([current, wigers]) => current === witness ? [] : [...wigers]);
-      if (otherWigers.length === 0) {
+        const error = new ValidationError(`Witness ${witness} did not receipt ${pre}:${eventSn.toString(16)}.`);
+        failures.push({ witness, error });
         continue;
       }
-
-      const introWitnesses = witnesses.filter((current) => current !== witness && receiptGroups.has(current));
-      const parts: Uint8Array[] = [];
-      if (
-        serder.ilk === Ilks.icp
-        || serder.ilk === Ilks.dip
-        || ((serder.ilk === Ilks.rot || serder.ilk === Ilks.drt)
-          && serder.adds.includes(witness))
-      ) {
-        const schemes = yield* witnessSchemeReplies(hab, introWitnesses, this.gvrsn);
-        if (schemes.length > 0) {
-          parts.push(schemes);
-        }
-      }
-      parts.push(
-        this.gvrsn.major === 1
-          ? buildDetachedReceiptMessage(
-            receiptEvent(pre, eventSn, said, { pvrsn: serder.pvrsn, gvrsn: serder.pvrsn }),
-            { wigers: otherWigers },
-          )
-          : messagize(receiptEvent(pre, eventSn, said, { pvrsn: serder.pvrsn, gvrsn: serder.pvrsn }), {
-            wigers: otherWigers,
-            gvrsn: this.gvrsn,
-            pipelined: true,
-            genusify: true,
-          }),
-      );
-      const delivery = yield* deliverWitnessMessage(
-        hab,
-        witness,
-        concatBytes(...parts),
-        this.deliveryOptions(),
-      );
-      if (delivery.kind === "unreachable") return incomplete(witness, delivery.error);
+      statuses[witness] = 200;
+      receiptGroups.set(witness, wigers);
     }
+    if (failures.length > 0) return { kind: "incomplete", failures };
 
+    const deliveries = yield* all(witnesses.map((witness) => this.sendOthersReceipts(event, witness, receiptGroups)));
+    const missed = deliveries.filter((delivery) => delivery.kind === "unreachable");
+    if (missed.length > 0) return { kind: "incomplete", failures: missed };
     return { kind: "receipted", result: { witnesses, statuses } };
   }
+
+  /** Send one witness the delegation chain its event depends on. Nothing is owed for the chain's own events. */
+  private sendChain({ hab }: ReceiptedEvent, witness: string): Operation<WitnessDelivery> {
+    const chain = hab.kever!.delegated ? this.hby.db.cloneDelegation(hab.kever!, this.gvrsn) : [];
+    return this.deliverStream(hab, witness, chain, NO_RESPONSE);
+  }
+
+  /** Ask one witness's receipt endpoint for its receipt, storing nothing. A remote failure is data. */
+  private *askEndpoint(
+    event: ReceiptedEvent,
+    witness: string,
+    auths: WitnessAuthMap,
+  ): Operation<[string, EndpointAnswer]> {
+    const { http, clock, gvrsn } = this;
+    const { hab, said, sn, message } = event;
+    const chain = yield* this.sendChain(event, witness);
+    if (chain.kind === "unreachable") return [witness, { kind: "failed", failure: chain }];
+    try {
+      let response = yield* postWitnessReceiptEndpoint(hab, witness, message, http, clock, auths[witness], gvrsn);
+      if (response.kind === "escrow") {
+        response = yield* pollWitnessReceipt(hab, witness, hab.pre!, sn, said, http, clock, gvrsn);
+      }
+      return [witness, { kind: "answered", response }];
+    } catch (error) {
+      if (!(error instanceof TransportError)) throw error;
+      return [witness, { kind: "failed", failure: { witness, error } }];
+    }
+  }
+
+  /** Process the receipt one endpoint answered with. */
+  private *takeEndpointAnswer(
+    { hab, sn }: ReceiptedEvent,
+    witness: string,
+    answer: EndpointAnswer,
+  ): Operation<WitnessFailure | null> {
+    if (answer.kind === "failed") return answer.failure;
+    const { response } = answer;
+    if (response.kind !== "accepted") {
+      const detail = response.kind === "reject" ? response.message : "receipt remained escrowed";
+      const error = new ValidationError(
+        `Witness ${witness} failed to receipt ${hab.pre}:${sn.toString(16)}: ${detail}`,
+      );
+      return { witness, error };
+    }
+    yield* processMessages((signal) => chunkBytes(response.body, { signal }), this.protocol, this.kvy, {
+      local: false,
+    });
+    yield* this.protocol.processEscrowsOnce();
+    return null;
+  }
+
+  /** Send one witness the event over TCP; its receipt is stored as it arrives on the same connection. */
+  private *receiptOverTcp(event: ReceiptedEvent, witness: string): Operation<WitnessFailure | null> {
+    const { hab, said, message, witnesses } = event;
+    const chain = yield* this.sendChain(event, witness);
+    if (chain.kind === "unreachable") return chain;
+    const index = witnesses.indexOf(witness);
+    // A KERIpy witness receipts an event once: when the history sent before held it, no other receipt follows.
+    if (this.wigersOf(hab.pre!, said, index).length > 0) return null;
+    const expects: ExpectedResponse = {
+      kind: "receipt",
+      receipt: { said, witness, index },
+      withinMs: WITNESS_RECEIPT_LIMIT_MS,
+    };
+    const delivery = yield* this.deliverStream(hab, witness, [message], expects);
+    return delivery.kind === "unreachable" ? delivery : null;
+  }
+
+  /** Send one witness the receipts of the others. It answers nothing, so what it sends back is not processed. */
+  private *sendOthersReceipts(
+    { hab, serder, said, sn, witnesses }: ReceiptedEvent,
+    witness: string,
+    receiptGroups: ReadonlyMap<string, readonly Siger[]>,
+  ): Operation<WitnessDelivery> {
+    const others = witnesses.filter((current) => current !== witness && receiptGroups.has(current));
+    const wigers = others.flatMap((other) => [...receiptGroups.get(other)!]);
+    if (wigers.length === 0) return { kind: "delivered" };
+
+    const isInception = serder.ilk === Ilks.icp || serder.ilk === Ilks.dip;
+    const isRotation = serder.ilk === Ilks.rot || serder.ilk === Ilks.drt;
+    const meetsOthers = isInception || (isRotation && serder.adds.includes(witness));
+    const schemes = meetsOthers ? yield* witnessSchemeReplies(hab, others, this.gvrsn) : new Uint8Array();
+    const versions = { pvrsn: serder.pvrsn, gvrsn: serder.pvrsn };
+    const receipt = receiptEvent(hab.pre!, sn, said, versions);
+    const receipts = this.gvrsn.major === 1
+      ? buildDetachedReceiptMessage(receipt, { wigers })
+      : messagize(receipt, { wigers, gvrsn: this.gvrsn, pipelined: true, genusify: true });
+    return yield* deliverWitnessMessage(hab, witness, concatBytes(schemes, receipts), {
+      http: this.http,
+      clock: this.clock,
+      protocol: null,
+      expects: NO_RESPONSE,
+    });
+  }
+
   /**
    * Query a stored witness receipt and apply it to local state when found.
    *
@@ -384,7 +435,11 @@ export class Receiptor {
       if (kever?.delegated) yield* db.cloneDelegation(kever, gvrsn);
       yield* db.clonePreIter(pre, 0, gvrsn);
     })();
-    return yield* this.deliverStream(hab, witness, messages, this.lastReceiptOwed(pre, witness));
+    const receipt = this.lastReceiptOwed(pre, witness);
+    const expects: ExpectedResponse = receipt
+      ? { kind: "receipt", receipt, withinMs: HISTORY_RECEIPT_LIMIT_MS }
+      : NO_RESPONSE;
+    return yield* this.deliverStream(hab, witness, messages, expects);
   }
 
   /** Send `messages` to one witness as one stream: one TCP connection, or one HTTP request for each message. */
@@ -392,15 +447,11 @@ export class Receiptor {
     hab: Hab,
     witness: string,
     messages: Iterable<Uint8Array>,
-    receiptOf?: ExpectedReceipt,
+    expects: ExpectedResponse,
   ): Operation<WitnessDelivery> {
     const stream = concatBytes(...Array.from(messages, (message) => this.selected(message)));
-    return yield* deliverWitnessMessage(hab, witness, stream, this.deliveryOptions(receiptOf));
-  }
-
-  /** This owner's transport services for one witness delivery, with the receipt that must answer it. */
-  private deliveryOptions(receiptOf?: ExpectedReceipt): WitnessDeliveryOptions {
-    return { http: this.http, clock: this.clock, protocol: this.protocol, receiptOf };
+    const { http, clock, protocol } = this;
+    return yield* deliverWitnessMessage(hab, witness, stream, { http, clock, protocol, expects });
   }
 
   /**
