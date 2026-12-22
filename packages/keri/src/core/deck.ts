@@ -9,9 +9,14 @@
  * - `pull()` removes from the head, matching KERIpy cue processing loops
  * - the class intentionally stays small and synchronous because it is used as
  *   the flow-based handoff seam between long-running Effection operations
+ * - a queue worker sleeps in `nonEmpty()` while there is nothing to read
  */
+import type { Operation } from "npm:effection@^3.6.0";
+import { Wakeup } from "./wakeup.ts";
+
 export class Deck<T> implements Iterable<T> {
   #items: T[] = [];
+  readonly #added = new Wakeup();
   /** Create a queue with optional initial contents. */
   constructor(initial?: Iterable<T>) {
     if (initial) this.extend(initial);
@@ -27,9 +32,20 @@ export class Deck<T> implements Iterable<T> {
     return this.#items.length === 0;
   }
 
+  /**
+   * Return once the queue holds an item; at once when it already does.
+   *
+   * - an added item resumes the reader on a later microtask, never inside the producer's call
+   * - nothing is counted: an item left in the queue means the next call returns at once
+   */
+  *nonEmpty(): Operation<void> {
+    while (this.empty) yield* this.#added.sleep();
+  }
+
   /** Append one item to the tail. */
   append(item: T): number {
     this.#items.push(item);
+    this.#added.wake();
     return this.#items.length;
   }
 
@@ -41,6 +57,7 @@ export class Deck<T> implements Iterable<T> {
   /** Prepend one item to the head. */
   prepend(item: T): number {
     this.#items.unshift(item);
+    this.#added.wake();
     return this.#items.length;
   }
 
@@ -62,6 +79,7 @@ export class Deck<T> implements Iterable<T> {
     }
     // Collect first so a failing iterator leaves the queue intact.
     for (const item of pending) this.#items.push(item);
+    if (pending.length > 0) this.#added.wake();
     return this.#items.length;
   }
 

@@ -113,6 +113,11 @@ export abstract class StoreOwner {
     return this.store.writeActivity;
   }
 
+  /** Suspend until a write is made through this handle after `seen` (see `Dber.written`). */
+  written(seen: number): Operation<void> {
+    return this.store.written(seen);
+  }
+
   transaction<T>(fn: () => T): T {
     return this.store.transaction(fn);
   }

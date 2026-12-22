@@ -8,7 +8,7 @@
 
 import { b, t } from "cesr-ts";
 import { assertEquals, assertInstanceOf, assertStrictEquals, assertThrows } from "jsr:@std/assert";
-import { run } from "npm:effection@^3.6.0";
+import { run, sleep, spawn } from "npm:effection@^3.6.0";
 import { DatabaseKeyError, DatabaseNotOpenError } from "../../../src/core/errors.ts";
 import { RawRecord } from "../../../src/core/records.ts";
 import { type DBer, MAX_KEY_BYTES, type ScanOptions, type Table, type TableEntry } from "../../../src/db/core/dber.ts";
@@ -413,6 +413,32 @@ export function storeContract(open: OpenStore, backend: Backend): void {
       assertEquals(store.writeVersion, outer, "nested work publishes only with the outermost commit");
     });
     assertEquals(store.writeVersion > outer, true);
+  });
+
+  test("written returns at once for an old count, and otherwise resumes after the next write", async (store) => {
+    const table = store.openTable("w.");
+    await run(function*() {
+      store.setVal(table, b("k"), b("1"));
+      yield* store.written(store.writeActivity - 1);
+
+      const seen = store.writeActivity;
+      let resumed = 0;
+      function* reader() {
+        yield* store.written(seen);
+        resumed++;
+      }
+      const halted = yield* spawn(reader);
+      const first = yield* spawn(reader);
+      const second = yield* spawn(reader);
+      yield* sleep(0);
+      yield* halted.halt();
+      assertEquals(resumed, 0, "no write, no wake");
+      store.setVal(table, b("k"), b("2"));
+      assertEquals(resumed, 0, "the reader never runs inside the writer's call");
+      yield* first;
+      yield* second;
+      assertEquals(resumed, 2, "every sleeper resumes, and a halted one does not");
+    });
   });
 
   test("a closed store refuses every operation with DatabaseNotOpenError", async (store) => {

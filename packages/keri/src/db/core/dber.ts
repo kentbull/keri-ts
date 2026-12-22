@@ -9,6 +9,7 @@
 import { b, bytesEqual, bytesHex, t } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
 import type { Logger } from "../../core/logger.ts";
+import { Wakeup } from "../../core/wakeup.ts";
 import { onKey, splitOnKey, suffix, unsuffix } from "./keys.ts";
 
 declare const tableBrand: unique symbol;
@@ -126,6 +127,14 @@ function parseIoDupOrdinal(val: Uint8Array): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+/** A store, or several together, that a loop can watch for writes without reading rows. */
+export interface WriteSource {
+  /** Rises on every write; see {@link BaseDBer.writeActivity}. */
+  readonly writeActivity: number;
+  /** Suspend while `writeActivity === seen`; return at once when it already differs. */
+  written(seen: number): Operation<void>;
+}
+
 /**
  * Shared base for every store backend.
  *
@@ -177,6 +186,23 @@ export abstract class BaseDBer {
    * an idle owner opens none; an in-memory backend counts commits that wrote rows.
    */
   abstract get writeActivity(): number;
+
+  readonly #writes = new Wakeup();
+
+  /**
+   * Suspend while `writeActivity === seen`; return at once when it already differs.
+   *
+   * - the sleeper resumes on a later microtask, so after the synchronous transaction that wrote has returned
+   * - only writes through this handle are seen, as for `writeActivity`
+   */
+  *written(seen: number): Operation<void> {
+    while (this.writeActivity === seen) yield* this.#writes.sleep();
+  }
+
+  /** A backend calls this wherever it raises `writeActivity`. */
+  protected signalWrite(): void {
+    this.#writes.wake();
+  }
   /** Complete when every earlier commit is durable, or fail with the recorded persistence failure. */
   abstract flushed(): Operation<void>;
   /** Discard any retained read view so later reads observe the latest commit. */
