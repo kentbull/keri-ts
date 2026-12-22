@@ -2,7 +2,7 @@
 import type { CesrFrame } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
 import type { RegistryObserver } from "../../acdc/observing.ts";
-import type { AgentCue } from "../../core/cues.ts";
+import type { AgentCue, StreamCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { earliest } from "../../core/due.ts";
@@ -97,13 +97,18 @@ function invalidMessage(envelope: KeriDispatchEnvelope, detail: string): Dispatc
   return { envelope, decision: { kind: "drop", reason: "invalidMessage", detail } };
 }
 
+/** Say that a mailbox stream was authorized for a query whose requester cannot take one; only an HTTP response can. */
+function reportUnclaimedStream(cue: StreamCue): void {
+  consoleLogger.warn(`Dropping the mailbox stream for query ${cue.serder.said}: no connected request asked for it.`);
+}
+
 /**
  * Dispatch to synchronous semantic owners and publish their committed output.
  *
  * KERIpy supplies parsers with concrete Kevery/Revery/Exchanger owners. Domain
  * writers decide and commit without suspension; exchange durability and application
  * handlers run in their input's operation. Independent inputs and escrow scans may
- * progress during that I/O. This owner captures query replies before application delivery
+ * progress during that I/O. This owner answers claimed requests before application delivery
  * and registers shared semantic routes once; it owns no lock, input queue or transport.
  */
 export class ProtocolProcessor {
@@ -121,7 +126,7 @@ export class ProtocolProcessor {
    * @param registry Borrowed public v2 registry intake and escrow owner, or null.
    * @param protocolCues Private semantic-output Deck; distinct from application cues.
    * @param cues Application output Deck consumed by the composed cue router.
-   * @param replies Shared live request correlations captured before application publication.
+   * @param replies The requests in flight that take their own answer, served before application publication.
    * @param qvy Optional caller-owned auxiliary query receiver; owns its authorization and lifecycle.
    * @param relaying Whether this domain is a relaying host's (the agent side of relay mode): a served sender's query
    *   about a remote subject then also publishes the host's own refresh query cue (see `relayRefreshCue`).
@@ -146,7 +151,7 @@ export class ProtocolProcessor {
     private readonly protocolCues: Deck<AgentCue>,
     /** Ordinary application cues; the composed cue router is the consumer. */
     readonly cues: Deck<AgentCue>,
-    /** Shared live request correlations; each requesting connection owns its slots. */
+    /** Claims of the requests in flight; each requester reads only the reply Deck it brought. */
     readonly replies: QueryReplies,
     readonly qvy?: AuxiliaryQueryProcessor,
     /** Relaying host: served senders' queries about remote subjects refresh this host's own view of them. */
@@ -235,7 +240,7 @@ export class ProtocolProcessor {
         // Published with this query's own cues; the cue router hands it to this host's querier.
         const refresh = self.relaying && !invalid ? relayRefreshCue(self.exc.hby, result, mailboxAid ?? null) : null;
         if (refresh) self.protocolCues.push(refresh);
-        // Capture this request's facts before optional escrows can suspend or change key state.
+        // Publish this request's answer before optional escrows can suspend or change key state.
         self.publishCues();
         if (escrows) yield* self.advanceEscrows(self.now());
         return { ...result, mailboxQueryAuthorized };
@@ -245,10 +250,14 @@ export class ProtocolProcessor {
     });
   }
 
-  /** Capture direct replies before handing ordinary protocol records to the application consumer. */
+  /** Answer claimed requests on their own reply Decks, then hand every other cue to the application consumer. */
   private publishCues(): void {
-    this.replies.capture(this.protocolCues);
-    while (!this.protocolCues.empty) this.cues.push(this.protocolCues.pull()!);
+    const published: AgentCue[] = [];
+    while (!this.protocolCues.empty) published.push(this.protocolCues.pull()!);
+    for (const cue of this.replies.answer(published)) {
+      if (cue.kin === "stream") reportUnclaimedStream(cue);
+      else this.cues.push(cue);
+    }
   }
 
   /** Advance configured escrow owners; each scan joins its own I/O and handler cleanup. */
@@ -334,5 +343,5 @@ export function createProtocolProcessor(hby: Habery): ProtocolProcessor {
   const rvy = new Revery(hby.db, { cues: protocolCues });
   const kvy = new Kevery(hby.db, { cues: protocolCues, rvy });
   const exc = new Exchanger(hby, { cues: protocolCues });
-  return new ProtocolProcessor(kvy, rvy, exc, null, null, null, protocolCues, cues, new QueryReplies(cues));
+  return new ProtocolProcessor(kvy, rvy, exc, null, null, null, protocolCues, cues, new QueryReplies());
 }

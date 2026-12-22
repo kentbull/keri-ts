@@ -29,7 +29,6 @@ import {
   createAgentRuntime,
   settleRuntimeIngress,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
@@ -39,6 +38,7 @@ import type { TCPStreamMessenger } from "../../../../src/app/transport/tcp-strea
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { EndpointRoles, Roles } from "../../../../src/core/roles.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { settleCues } from "../../../support/cues.ts";
 import { httpClient } from "../../../support/http-client.ts";
 
 const RELAY_OOBI_ORIGIN = "http://agent-oobi.test";
@@ -611,7 +611,7 @@ Deno.test("agent answers logs into the edge mailbox", async () => {
         yield* settleRuntimeIngress(agentRuntime, edgeOut.map(({ bytes }) => bytes));
 
         // The agent answers from its own store through Respondant and Poster into the edge's mailbox it hosts.
-        yield* processCuesOnce(agentRuntime, { hab: agent });
+        yield* settleCues(agentRuntime, { hab: agent });
         for (let pass = 0; pass < 4 && agentRuntime.postman.hasPending; pass++) yield* agentRuntime.postman.process();
         const stored = agentRuntime.mailboxer!.getTopicMsgs(mailboxTopicKey(edge.pre, "/replay"));
         assert(stored.length > 0, "the replay is in the edge's mailbox");

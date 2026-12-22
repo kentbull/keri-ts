@@ -19,6 +19,7 @@ import {
 import { type Hab } from "../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
 import { envelopeFromFrame, queryEnvelopeFromDispatch } from "../../../src/app/protocol/parsering.ts";
+import { queryKey, type ReplyPacket } from "../../../src/app/queries/query-replies.ts";
 import { type AgentRuntime, createAgentRuntime, runAgentRuntimeUntil } from "../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../src/app/runtime/runtime-clock.ts";
 import { inspectCesrStream, readCesrRequestBytes } from "../../../src/app/transport/cesr-http.ts";
@@ -533,7 +534,8 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
       const responses: { messages: Iterable<Uint8Array>; genus: Versionage }[] = [];
       for (const [pvrsn, gvrsn] of [[Vrsn_1_0, Vrsn_1_0], [Vrsn_1_0, Vrsn_2_0], [Vrsn_2_0, Vrsn_2_0]]) {
         const request = query("tels", { ri: vcp.pre!, src: issuer.pre, i: iss.pre! }, { pre: issuer.pre, pvrsn });
-        const reply = runtime.replies.reserve(request.said!);
+        const answer = new Deck<ReplyPacket>();
+        const claim = runtime.replies.claim(queryKey(request.said!), answer);
         try {
           const signed = messagize(request, {
             sigers: issuer.sign(request.raw, true),
@@ -544,7 +546,7 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
           const parsed = queryEnvelopeFromDispatch(envelopeFromFrame(parseBytes(wire)[0]));
           assertEquals(parsed.gvrsn, gvrsn, "Query normalization retains the actual wire genus");
           yield* runtime.reactor.processBytes(wire);
-          const batch = reply.takeAll();
+          const batch = answer.pull();
           assertExists(batch);
           const [cue] = batch.cues;
           assertExists(cue);
@@ -567,7 +569,7 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
           }
           responses.push({ messages: cue.msgs, genus: gvrsn });
         } finally {
-          reply.close();
+          claim.close();
         }
       }
       const rev = revoke(iss.pre!, vcp.pre!, iss.said!);

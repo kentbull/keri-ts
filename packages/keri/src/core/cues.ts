@@ -375,15 +375,6 @@ export interface MailboxPollCue {
 }
 
 /**
- * A packet for the cue router itself, on the same Deck as its work: it carries nothing to deliver.
- *
- * A signer was held or key state was accepted, so a parked cue may be signable now.
- */
-export interface CueRouterCue {
-  kin: "routerSignable";
-}
-
-/**
  * Gate E runtime cue union.
  *
  * Maintainer rule:
@@ -412,5 +403,4 @@ export type AgentCue =
   | OobiQueuedCue
   | OobiResolvedCue
   | OobiFailedCue
-  | KramRefusedCue
-  | CueRouterCue;
+  | KramRefusedCue;

@@ -17,7 +17,6 @@ import {
   requestBytes,
   runAgentRuntime,
   settleRuntimeIngress,
-  settleWitnessFrame,
   systemClock,
   ValidationError,
 } from "keri-ts/runtime";
@@ -218,10 +217,10 @@ class HostedWitness {
       throw new RequestError(400, "KEL part is not the allocated controller's KEL");
     }
     const delegation = delegator === null ? null : await part(delegator);
-    const runtime = this.runtime, hab = this.hab;
+    const runtime = this.runtime;
     await run(function*() {
       if (delegation) yield* settleRuntimeIngress(runtime, [delegation]);
-      for (const frame of frames) yield* settleWitnessFrame(runtime, hab, frame, { local: false });
+      for (const frame of frames) yield* runtime.protocol.dispatch(frame, { local: false, escrows: true });
     });
     const kever = this.hby.db.getKever(this.record.cid, { refresh: true });
     if (!kever) throw new RequestError(400, "KEL part not valid inception event");

@@ -25,6 +25,7 @@ import {
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { buildCesrRequest } from "../../../../src/app/transport/cesr-http.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
+import { counted } from "../../../support/packet-runtime.ts";
 
 import { socketBytes } from "../../../../src/app/transport/socket-source.ts";
 import { Receiptor } from "../../../../src/app/witness/receipting.ts";
@@ -626,8 +627,9 @@ Deno.test("Receiptor catchup falls back to TCP witness transport when only tcp i
         yield* call(() => once(active, "connect"));
         const latest = controller.kever!.serder;
         runtime.cues.push({ kin: "receipt", serder: latest });
+        const dispatches = counted(runtime.protocol, "dispatch");
         active.write(witness.endorse(latest)); // Correct body/SAID, but no controller authorization.
-        for (let attempt = 0; attempt < 200 && runtime.cues.length; attempt++) yield* sleepOp(10);
+        for (let attempt = 0; attempt < 200 && dispatches() === 0; attempt++) yield* sleepOp(10);
         assertEquals(providerHby.db.getKever(controller.pre)?.sn, 0);
         assertEquals(
           sourceHby.db.wigs.get(dgKey(controller.pre, latest.said!)).length,
@@ -704,7 +706,7 @@ Deno.test("Receiptor catchup falls back to TCP witness transport when only tcp i
         assertEquals(
           replayed,
           7,
-          "the escrow driver answers the deferred query and the TCP host sends it on its next tock while RX is idle",
+          "the escrow driver answers the deferred query and the TCP host sends it while RX is idle",
         );
         assertEquals(providerHby.db.qnfs.cnt(), 0);
         assertEquals(drains.length, priorDrains, "activity cannot start or refresh the receive-EOF deadline");

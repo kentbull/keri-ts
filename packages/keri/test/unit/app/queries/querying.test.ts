@@ -11,12 +11,11 @@ import {
   createAgentRuntime,
   runAgentRuntimeUntil,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { runtimeTurn } from "../../../../src/app/runtime/runtime-turn.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { type HttpClient } from "../../../../src/app/transport/http-client.ts";
-import { drainWitnessCues } from "../../../../src/app/witness/ingress.ts";
+import { settleCues } from "../../../support/cues.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 import type { AgentCue, QueryCue, QueryInstruction, QueryRequest, TelQueryCue } from "../../../../src/core/cues.ts";
@@ -201,10 +200,10 @@ Deno.test("unrouted notices create no requests; ambiguous identities and missing
     try {
       runtime.cues.push({ kin: "query", q: { r: "schema", said: subject.pre } });
       runtime.cues.push({ kin: "query", q: { r: "tels", pre: subject.pre } });
-      yield* processCuesOnce(runtime);
+      yield* settleCues(runtime);
       assertEquals([runtime.cues.length, runtime.querying.pending.length, messages.length], [0, 0, 0]);
       runtime.cues.push({ kin: "query", pre: subject.pre, route: "logs", q: {} });
-      yield* processCuesOnce(runtime);
+      yield* settleCues(runtime);
       assertEquals([runtime.querying.pending.length, messages.length], [1, 0]);
       const pending = runtime.querying.pending.peekHead();
       runtime.querying.configure({ hab: sender });
@@ -241,13 +240,13 @@ Deno.test("KeyStateNoticer upgrades to logs on ahead state and completes only af
         new KeyStateNoticer(hby.db, runtime.querying, subject.pre, queryCues, { signer: sender.pre })
           .queryDo()
       );
-      yield* processCuesOnce(runtime, { hab: sender, queryCues });
+      yield* settleCues(runtime, { hab: sender, queryCues });
 
       yield* runtime.querying.deliverOnce();
       assertEquals(queryBody(messages[0]).route, "ksn");
       const notice = replyEvent(`/ksn/${subject.pre}`, subject.kever!.state().asDict());
       yield* runtime.reactor.processBytes(subject.endorse(notice, { pipelined: false }));
-      yield* processCuesOnce(runtime, { hab: sender, queryCues });
+      yield* settleCues(runtime, { hab: sender, queryCues });
 
       yield* runtime.querying.deliverOnce();
       yield* current;
@@ -259,13 +258,13 @@ Deno.test("KeyStateNoticer upgrades to logs on ahead state and completes only af
         }).queryDo();
         caughtUp = true;
       });
-      yield* processCuesOnce(runtime, { hab: sender, queryCues });
+      yield* settleCues(runtime, { hab: sender, queryCues });
 
       yield* runtime.querying.deliverOnce();
       const interaction = subject.interact();
       const aheadNotice = replyEvent(`/ksn/${subject.pre}`, subject.kever!.state().asDict());
       yield* runtime.reactor.processBytes(subject.endorse(aheadNotice, { pipelined: false }));
-      yield* processCuesOnce(runtime, { hab: sender, queryCues });
+      yield* settleCues(runtime, { hab: sender, queryCues });
       yield* runtimeTurn(); // The noticer consumes its Deck on a cooperative turn.
 
       yield* runtime.querying.deliverOnce();
@@ -273,7 +272,7 @@ Deno.test("KeyStateNoticer upgrades to logs on ahead state and completes only af
       assertEquals(caughtUp, false, "HTTP completion does not satisfy accepted-state catch-up");
       assertEquals(hby.db.getKever(subject.pre)?.sn, 0);
       yield* runtime.reactor.processBytes(interaction);
-      yield* processCuesOnce(runtime, { hab: sender, queryCues });
+      yield* settleCues(runtime, { hab: sender, queryCues });
 
       yield* runtime.querying.deliverOnce();
       yield* ahead;
@@ -302,7 +301,7 @@ Deno.test("a noticer requires a validated remote KSN even when its KEL is alread
     });
     try {
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, subject.pre, 0).message);
-      yield* processCuesOnce(runtime, { hab: signer, queryCues });
+      yield* settleCues(runtime, { hab: signer, queryCues });
       yield* runtimeTurn();
       assertEquals(hby.db.getKever(subject.pre)?.said, subject.kever!.said);
       assertEquals(completed, false, "accepted KEL evidence does not establish a received remote notice");
@@ -310,14 +309,14 @@ Deno.test("a noticer requires a validated remote KSN even when its KEL is alread
       const notice = replyEvent(`/ksn/${subject.pre}`, subject.kever!.state().asDict());
       // The body claims the subject as its attester, but this endorsement is by another AID.
       yield* runtime.reactor.processBytes(signer.endorse(notice, { pipelined: false }));
-      yield* processCuesOnce(runtime, { hab: signer, queryCues });
+      yield* settleCues(runtime, { hab: signer, queryCues });
       yield* runtimeTurn();
       assertEquals(completed, false, "an invalid attester endorsement cannot complete the query");
       assertEquals(hby.db.ksns.get([subject.kever!.said]), null);
 
       yield* runtime.reactor.processBytes(subject.endorse(notice, { pipelined: false }));
       assertEquals(hby.db.ksns.get([subject.kever!.said]), subject.kever!.state());
-      yield* processCuesOnce(runtime, { hab: signer, queryCues });
+      yield* settleCues(runtime, { hab: signer, queryCues });
       yield* task;
       assertEquals(completed, true, "the persisted valid notice supplies a target already met by accepted state");
     } finally {
@@ -554,7 +553,7 @@ Deno.test("selected roles keep missing locations visible instead of promoting an
   });
 });
 
-Deno.test("query cues transfer once through the application owner after witness routing", async () => {
+Deno.test("one cue pass hands receipts, queries and saved notices to their owners once", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const witness = hby.makeHab("witness", undefined, { transferable: false, ncount: 0 });
@@ -569,18 +568,12 @@ Deno.test("query cues transfer once through the application owner after witness 
     try {
       runtime.cues.clear();
       runtime.cues.extend([notice, { kin: "receipt", serder: subject.kever!.serder }, recovery]);
-      yield* drainWitnessCues(runtime, witness, runtime.cues);
-      assertEquals(runtime.postman.evts.length, 1, "witness receipts still reach their output owner");
-      assertEquals(runtime.querying.pending.length, 1, "recovery queries still reach their sender");
-      assertEquals(
-        runtime.cues.toArray(),
-        [notice],
-        "the witness drain leaves saved facts for the application cue owner",
-      );
-      yield* processCuesOnce(runtime, { hab: witness, queryCues });
+      yield* settleCues(runtime, { hab: witness, queryCues });
+      assertEquals(runtime.postman.evts.length, 1, "receipts reach their output owner");
+      assertEquals(runtime.querying.pending.length, 1, "recovery queries reach their sender");
       assertEquals(runtime.cues.empty, true);
       assertStrictEquals(queryCues.peekHead(), notice, "transfer the original record, without copying it");
-      yield* processCuesOnce(runtime, { hab: witness, queryCues });
+      yield* settleCues(runtime, { hab: witness, queryCues });
       assertEquals(queryCues.toArray(), [notice]);
     } finally {
       yield* runtime.close();

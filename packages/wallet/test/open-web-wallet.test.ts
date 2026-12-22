@@ -20,7 +20,6 @@ import {
   openHabery,
   PersistenceLatchedError,
   PersistenceReadError,
-  processCuesOnce,
   type Relay,
   type RuntimeChange,
   Schemer,
@@ -34,6 +33,7 @@ import { messagize } from "../../keri/src/core/protocol-serialization.ts";
 import { dgKey } from "../../keri/src/db/core/keys.ts";
 import { MemStoreOpener } from "../../keri/src/db/core/memstore.ts";
 import { makeNowIso8601 } from "../../keri/src/time/mod.ts";
+import { settleCues } from "../../keri/test/support/cues.ts";
 import {
   KeeperSaltMismatchError,
   openWebWallet,
@@ -715,7 +715,7 @@ Deno.test("a host change sink receives kramRefused for a late peer message", asy
     const signed = messagize(body, { sigers: peer.hby.habByName("sender")!.sign(body.raw, true), gvrsn: Vrsn_2_0 });
     await run(function*() {
       yield* wallet.runtime.reactor.processBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), signed));
-      yield* processCuesOnce(wallet.runtime);
+      yield* settleCues(wallet.runtime);
     });
     assertEquals(changes.length, 1);
     const [change] = changes;

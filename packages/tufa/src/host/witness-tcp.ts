@@ -3,15 +3,48 @@ import { action, call, createScope, ensure, type Operation, race, resource, useS
 import {
   type AgentRuntime,
   chunkBytes,
+  Deck,
+  eventKey,
   type Hab,
-  processCuesOnce,
-  type QueryReply,
+  packetOrDue,
+  queryKey,
+  type ReplyClaim,
+  type ReplyPacket,
   rethrowCleanupFailure,
-  settleWitnessFrame,
   UnsupportedTelReplayError,
 } from "keri-ts/runtime";
 import { socketBytes, writeCesrTcpSocket } from "keri-ts/runtime/node";
 import { createServer, type Socket } from "node:net";
+
+/** How long a connection waits for the state one retained query needs. A later answer goes by the Poster. */
+const RETAINED_QUERY_LIMIT_MS = 30_000;
+/** How long a connection with no retained query may send nothing at all; any received bytes renew it. */
+const IDLE_INPUT_LIMIT_MS = 30_000;
+
+/** What the read child of one connection reports. */
+type ReadPacket =
+  | { kind: "frame"; frame: CesrFrame }
+  | { kind: "readFailed"; error: unknown }
+  | { kind: "eof" };
+
+/** The one query of a connection whose answer waits for state this host does not have yet. */
+interface RetainedQuery {
+  claim: ReplyClaim;
+  reply: Deck<ReplyPacket>;
+  /** Epoch milliseconds, on the runtime clock, when the connection gives up. */
+  dueAt: number;
+}
+
+const EVENT_ILKS: readonly string[] = [Ilks.icp, Ilks.dip, Ilks.rot, Ilks.drt, Ilks.ixn];
+
+/** The key of the answer this frame gets on its own connection: a query's, or an event's receipts; null for neither. */
+function answerKeyOf({ body }: CesrFrame): string | null {
+  const { ilk, said, ked } = body;
+  if (!ilk || !said) return null;
+  if (ilk === Ilks.qry) return queryKey(said);
+  const pre = ked?.i;
+  return EVENT_ILKS.includes(ilk) && typeof pre === "string" ? eventKey(pre, said) : null;
+}
 
 /** Concrete listener supervision and joined connection lifetimes. */
 export interface WitnessTcpOptions {
@@ -34,14 +67,16 @@ function isPeerError(error: Error): boolean {
 }
 /**
  * Own one accepted connection from buffered input through response drain and close.
- * Exact event/query correlations reserve request-owned output before dispatch.
- * Only authorized results are sent on this socket; unrelated cues use ordinary
- * routing. One unresolved query may survive receive EOF until ready or the fixed
- * drain deadline. Teardown joins parser/read children and releases correlation
- * slots before the outer socket resource finishes closing.
+ *
+ * - each query or event claims its answer on a reply Deck of its own before dispatch, and only an answer its own
+ *   decision authorizes is written on this socket; everything else is the background workers'
+ * - the loop sleeps on the read child's Deck and, while one query waits for missing state, on that query's reply Deck
+ * - it ends {@link RETAINED_QUERY_LIMIT_MS} after that query was escrowed, or after {@link IDLE_INPUT_LIMIT_MS}
+ *   without input when no query waits; a retained query may outlive receive EOF, within the drain deadline
+ * - teardown joins the parser and read children and closes the claim before the outer socket resource finishes closing
  *
  * @param socket Accepted paused, half-open-capable socket owned by this connection scope.
- * @param runtime Borrowed composed host; supplies protocol processing, reply correlations and clock.
+ * @param runtime Borrowed composed host; supplies protocol processing, reply claims, signing and clock.
  * @param serviceHab Hosted signer used to construct authorized responses on this socket.
  * @param closed Native close promise registered before processing starts.
  * @param onRefusal Observer called for recognized wire/peer refusal; other failures propagate.
@@ -73,6 +108,8 @@ function* processWitnessSocket(
   const peers = new Set<unknown>();
   let receiveSignal: AbortSignal | undefined;
   let returning = false;
+  /** When this connection last received bytes or finished work, on the runtime clock. */
+  let activeAt = runtime.clock.now();
   /**
    * Report socket failure unless it belongs to already-started local teardown.
    * @param error Native error; recognized peer codes are tracked for connection-local refusal reporting.
@@ -135,7 +172,11 @@ function* processWitnessSocket(
           [Symbol.asyncIterator]() {
             return this;
           },
-          next: () => input.next(),
+          async next() {
+            const chunk = await input.next();
+            activeAt = runtime.clock.now();
+            return chunk;
+          },
           /**
            * Mark early parser return so connection watchers distinguish teardown from peer failure.
            *
@@ -163,29 +204,25 @@ function* processWitnessSocket(
           }
         });
         try {
-          let pending: QueryReply | undefined;
-          let next: IteratorResult<CesrFrame, void> | undefined,
-            readFailure: { error: unknown; reported?: boolean } | undefined;
-          let pulling = false, rxEOF = false, wake: (() => void) | undefined;
-          const [reads, haltReads] = createScope(yield* useScope());
-          /** Stop the read child and close any retained query, preserving independent failures. */
+          const reads = new Deck<ReadPacket>();
+          let retained = null as RetainedQuery | null;
+          let pulling = false, rxEOF = false;
+          const [readScope, haltReads] = createScope(yield* useScope());
+          /** Stop the read child and give up any retained query, preserving independent failures. */
           const closeReadOwner = function*(): Operation<void> {
+            retained?.claim.close();
             const errors: unknown[] = [];
             try {
               yield* haltReads();
             } catch (error) {
               errors.push(error);
             }
-            if (readFailure && !readFailure.reported && !errors.includes(readFailure.error)) {
-              errors.push(readFailure.error);
-            }
-            try {
-              pending?.close();
-            } catch (error) {
-              errors.push(error);
+            // A failure still on the Deck was never thrown by the loop below.
+            for (const read of reads) {
+              if (read.kind === "readFailed" && !errors.includes(read.error)) errors.push(read.error);
             }
             if (errors.length === 1) throw errors[0];
-            if (errors.length) throw new AggregateError(errors, "TCP read/reply cleanup failed");
+            if (errors.length) throw new AggregateError(errors, "TCP read cleanup failed");
           };
           yield* resource<void>(function*(provide) {
             try {
@@ -194,11 +231,36 @@ function* processWitnessSocket(
               yield* closeReadOwner();
             }
           });
+          /** Pull one frame in a child; the loop starts the next pull only after it took this one's packet. */
+          const startRead = () => {
+            pulling = true;
+            readScope.run(function*() {
+              try {
+                signal.throwIfAborted();
+                pullingFrame = frames.next();
+                const result = yield* call(() => pullingFrame!);
+                pullingFrame = undefined;
+                signal.throwIfAborted();
+                reads.append(result.done ? { kind: "eof" } : { kind: "frame", frame: result.value });
+              } catch (error) {
+                pullingFrame = undefined;
+                reads.append({ kind: "readFailed", error });
+              }
+            });
+          };
+          /** End this connection as the peer's doing. */
+          const refuse = (message: string): never => {
+            const error = new Error(message);
+            peers.add(error);
+            throw error;
+          };
           /**
-           * Write fully prepared captured replies through their existing request socket.
-           * @param msgs Ordered complete signed responses; each write/drain finishes before the next message.
+           * Write one whole answer on this socket; every message is built before the first byte is written.
+           * @param answer The claimed answer, already authorized by the request's own dispatch decision.
            */
-          const sendMsgs = function*(msgs: Uint8Array[]): Operation<void> {
+          const sendAnswer = function*({ cues }: ReplyPacket): Operation<void> {
+            const msgs = runtime.respondant.answer(cues, serviceHab);
+            if (!msgs.length) return;
             yield* writeCesrTcpSocket(socket, async function*(signal) {
               for (const msg of msgs) {
                 yield* chunkBytes(msg, { signal, maxChunkBytes: 65536 });
@@ -206,116 +268,63 @@ function* processWitnessSocket(
             }, runtime.clock);
           };
           /**
-           * Settle input and retain at most one authorized missing-state query on this connection.
-           * @param frame Complete inbound frame; capture correlation before dispatch, then authorize from its exact decision.
+           * Settle one frame and write its answer, or retain the one query that waits for missing state.
+           * @param frame Complete inbound frame, claimed before dispatch and answered from its exact decision.
            */
           const processFrame = function*(frame: CesrFrame): Operation<void> {
-            const body = frame.body;
-            if (body.ilk === Ilks.qry && pending) {
-              const error = new Error("TCP connection already has an unresolved query");
-              peers.add(error);
-              throw error;
-            }
-            const pre = typeof body.ked?.i === "string" ? body.ked.i : undefined;
-            let slot = body.ilk === Ilks.qry && body.said
-              ? runtime.replies.reserve(body.said)
-              : ([Ilks.icp, Ilks.dip, Ilks.rot, Ilks.drt, Ilks.ixn] as readonly string[]).includes(body.ilk!) && pre
-                  && body.said
-              ? runtime.replies.reserveEvent(pre, body.said)
-              : undefined;
-            let msgs: Uint8Array[] | undefined;
-            yield* resource<void>(function*(provide) {
-              try {
-                yield* provide();
-              } finally {
-                slot?.close();
+            const isQuery = frame.body.ilk === Ilks.qry;
+            if (isQuery && retained) refuse("TCP connection already has an unresolved query");
+            const key = answerKeyOf(frame);
+            const reply = new Deck<ReplyPacket>();
+            let claim = key === null ? null : runtime.replies.claim(key, reply);
+            try {
+              const { decision } = yield* runtime.protocol.dispatch(frame, { local: true, escrows: true });
+              // SAIDs do not include signatures: this exact dispatch must authorize its output.
+              const kind = decision?.kind;
+              const isAuthorized = isQuery
+                ? kind !== "drop" && kind !== "pending" && kind !== "missing"
+                : kind === "accept" || kind === "duplicate";
+              if (!claim || !isAuthorized) return;
+              const awaitsState = isQuery && kind === "escrow" && ["logs", "ksn"].includes(String(frame.body.ked?.r));
+              if (awaitsState) {
+                retained = { claim, reply, dueAt: runtime.clock.now() + RETAINED_QUERY_LIMIT_MS };
+                claim = null;
+                return;
               }
-            });
-            const { decision } = yield* settleWitnessFrame(runtime, serviceHab, frame, { local: true });
-            // SAIDs do not include signatures: this exact dispatch must authorize its output.
-            if (
-              body.ilk === Ilks.qry
-                ? decision?.kind !== "drop" && decision?.kind !== "pending" && decision?.kind !== "missing"
-                : decision?.kind === "accept" || decision?.kind === "duplicate"
-            ) {
-              if (
-                body.ilk === Ilks.qry && decision?.kind === "escrow"
-                && ["logs", "ksn"].includes(String(body.ked?.r))
-              ) {
-                pending = slot;
-                slot = undefined;
-              } else {
-                const captured = slot?.peekAll();
-                if (captured) {
-                  msgs = [...serviceHab.processCuesIter(captured.cues)];
-                  slot!.takeAll();
-                }
-              }
+              const answer = reply.pull();
+              if (answer) yield* sendAnswer(answer);
+            } finally {
+              claim?.close();
             }
-            yield* processCuesOnce(runtime, { hab: serviceHab });
-            if (msgs) yield* sendMsgs(msgs);
           };
-          while (!rxEOF || pending) {
+          activeAt = runtime.clock.now();
+          while (!rxEOF || retained) {
             signal.throwIfAborted();
-            if (pending?.ready) {
-              yield* call(function*() {
-                const captured = pending!.peekAll();
-                if (captured) {
-                  const msgs = [...serviceHab.processCuesIter(captured.cues)];
-                  pending!.takeAll();
-                  yield* sendMsgs(msgs);
-                }
-              });
-              pending.close();
-              pending = undefined;
+            const answer: ReplyPacket | undefined = retained?.reply.pull();
+            if (answer) {
+              retained!.claim.close();
+              retained = null;
+              yield* call(() => sendAnswer(answer));
+              activeAt = runtime.clock.now();
               continue;
             }
-            if (readFailure) {
-              readFailure.reported = true;
-              throw readFailure.error;
-            }
-            if (next) {
-              const result = next;
-              if (result.done) {
-                next = undefined;
-                rxEOF = true;
-              } else {
-                // Register ownership before the pending pull transfers its one complete frame.
-                yield* call(function*() {
-                  next = undefined;
-                  yield* processFrame(result.value);
-                });
-              }
+            const read = reads.pull();
+            if (read) {
+              if (read.kind === "readFailed") throw read.error;
+              // The pull stays owned until its frame is settled: input order is one frame at a time.
+              if (read.kind === "frame") yield* call(() => processFrame(read.frame));
+              else rxEOF = true;
               pulling = false;
+              activeAt = runtime.clock.now();
               continue;
             }
-            if (!rxEOF && !pulling) {
-              pulling = true;
-              reads.run(function*() {
-                try {
-                  signal.throwIfAborted();
-                  pullingFrame = frames.next();
-                  next = yield* call(() => pullingFrame!);
-                  pullingFrame = undefined;
-                  signal.throwIfAborted();
-                } catch (error) {
-                  pullingFrame = undefined;
-                  readFailure = { error };
-                }
-                wake?.();
-              });
+            if (!rxEOF && !pulling) startRead();
+            const waiting = retained;
+            const dueAt = waiting ? waiting.dueAt : activeAt + IDLE_INPUT_LIMIT_MS;
+            if (runtime.clock.now() >= dueAt) {
+              refuse(waiting ? "TCP query was not answered in time" : "TCP peer sent nothing in time");
             }
-            // One cancellable wait on the joined parser pull. A retained query's reply is not observed: the loop
-            // looks again at `pending.ready` after one runtime tock.
-            yield* action<void>((resolve) => {
-              wake = resolve;
-              const tock = pending ? runtime.clock.setTimeout(resolve, runtime.protocolPacing.tockMs) : undefined;
-              if (next || readFailure) resolve();
-              return () => {
-                wake = undefined;
-                if (tock !== undefined) runtime.clock.clearTimeout(tock);
-              };
-            });
+            yield* packetOrDue(runtime.clock, waiting ? [reads, waiting.reply] : [reads], dueAt);
           }
           // Genuine RX EOF leaves TX available until every scoped reply has drained.
           yield* call(() =>

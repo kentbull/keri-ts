@@ -22,9 +22,9 @@ import { httpClient } from "../../../support/http-client.ts";
 
 import { introduce } from "../../../../src/app/delivery/introducing.ts";
 import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
+import { settleCues } from "../../../support/cues.ts";
 
 import { SeqNoQuerier } from "../../../../src/app/queries/querying.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
@@ -185,7 +185,7 @@ Deno.test("query transport prepends KERIpy-style introduction before outbound qr
             sender.query = () => {
               throw foreign;
             };
-            yield* processCuesOnce(runtime, { hab: sender });
+            yield* settleCues(runtime, { hab: sender });
             assertEquals(runtime.cues.empty, true);
             assertStrictEquals(
               yield* call(() => assertRejects(() => run(() => runtime.querying.deliverOnce()))),

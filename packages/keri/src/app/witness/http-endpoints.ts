@@ -1,12 +1,13 @@
 /** Witness HTTP semantic policies for receipts, log queries and endorsed key state; adapters format decisions. */
 import { Ilks, type SerderKERI } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
+import { Deck } from "../../core/deck.ts";
 import { receipt as receiptEvent, reply as replyEvent } from "../../core/protocol-eventing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import { type Hab } from "../identity/habbing.ts";
+import { eventKey, type ReplyPacket } from "../queries/query-replies.ts";
 import type { AgentRuntime } from "../runtime/agent-runtime.ts";
 import { inspectCesrRequest } from "../transport/cesr-http.ts";
-import { processWitnessIngress } from "./ingress.ts";
 import {
   buildEndpointDetachedReceiptMessage,
   buildWitnessReceiptMessage,
@@ -73,7 +74,14 @@ export interface WitnessReceiptPostOptions {
   local?: boolean;
 }
 
-/** Handle the synchronous witness receipt POST policy. */
+/**
+ * Handle the synchronous witness receipt POST policy.
+ *
+ * The response is the event's receipt, computed from accepted state, so the request claims the receipt its event
+ * owes and discards it: the responder would send the controller a second copy. Everything else the request releases,
+ * such as another event from escrow, is answered by the background workers. A request cancelled after acceptance stores
+ * and sends no receipt; the controller posts the event again.
+ */
 export function* witnessReceiptPost(
   runtime: AgentRuntime,
   serviceHab: Hab,
@@ -98,10 +106,14 @@ export function* witnessReceiptPost(
     };
   }
 
-  yield* processWitnessIngress(runtime, serviceHab, bytes, {
-    local,
-    deliver: false,
-  });
+  const claim = serder.pre && serder.said
+    ? runtime.replies.claim(eventKey(serder.pre, serder.said), new Deck<ReplyPacket>())
+    : null;
+  try {
+    yield* runtime.reactor.processBytes(bytes, { local, escrows: true });
+  } finally {
+    claim?.close();
+  }
   const eligibility = witnessReceiptEligibility(serviceHab, serder);
   if (eligibility.kind === "reject") {
     return { kind: "reject", status: 400, message: eligibility.message };

@@ -8,7 +8,6 @@ import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
-import { processWitnessIngress } from "../../../../src/app/witness/ingress.ts";
 import { DatabaseOperationError } from "../../../../src/core/errors.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
 
@@ -58,7 +57,7 @@ Deno.test("witness ingress processes messages after an unknown reply route", asy
     const runtime = yield* createAgentRuntime(hby, new NodeHttpClient(), systemClock);
     try {
       const hab = hby.makeHab("sender");
-      yield* processWitnessIngress(runtime, hab, sandwich(hab));
+      yield* runtime.reactor.processBytes(sandwich(hab), { local: true, escrows: true });
       assertBothLocations(hby, hab);
     } finally {
       yield* hby.close(true);

@@ -8,17 +8,19 @@ import {
   CESR_DESTINATION_HEADER,
   consoleLogger,
   createAgentRuntime,
+  Deck,
   EndpointRoles,
   envelopeFromFrame,
   type Hab,
   type Habery,
   queryEnvelopeFromDispatch,
+  queryKey,
   readRequiredCesrRequestBytes,
   reply,
+  type ReplyPacket,
   runAgentRuntime,
   SeqNoQuerier,
   settleRuntimeIngress,
-  settleWitnessFrame,
   systemClock,
   ValidationError,
 } from "keri-ts/runtime";
@@ -120,15 +122,16 @@ class HostedWatcher {
     const task = run(function*() {
       let response: Response | undefined;
       for (const frame of frames) {
-        const slot = frame.body.ilk === "qry" ? runtime.protocol.replies.reserve(frame.body.said!) : undefined;
+        const answer = new Deck<ReplyPacket>();
+        const claim = frame.body.ilk === "qry" ? runtime.replies.claim(queryKey(frame.body.said!), answer) : null;
         try {
-          const result = yield* settleWitnessFrame(runtime, hab, frame, { local: false });
+          const result = yield* runtime.protocol.dispatch(frame, { local: false, escrows: true });
           if (frame.body.ilk === "qry") {
             if (result.decision?.kind !== "accept") {
               throw new RequestError(403, "Query did not authenticate or resolve");
             }
-            const cues = slot!.takeAll()?.cues ?? [];
-            for (const cue of cues) {
+            // An accepted query published its answer before dispatch returned; with nothing to replay it has none.
+            for (const cue of answer.pull()?.cues ?? []) {
               if (cue.kin === "replay") {
                 response = new Response(runtime.replyStreams.open(cue.msgs), {
                   headers: { "Content-Type": "application/cesr" },
@@ -147,7 +150,7 @@ class HostedWatcher {
             }
           }
         } finally {
-          slot?.close();
+          claim?.close();
         }
       }
       return response ?? new Response(null, { status: 204 });
@@ -217,7 +220,7 @@ class HostedWatcher {
       }
       const state = event.sad!.a as Record<string, unknown>;
       if (state.i !== aid) throw new RequestError(400, "Witness replied about another identifier");
-      const result = yield* settleWitnessFrame(this.runtime, this.hab, frame, { local: false });
+      const result = yield* this.runtime.protocol.dispatch(frame, { local: false, escrows: true });
       const accepted = this.hby.db.knas.get([aid, witness]);
       if (result.decision?.kind !== "accept" || !accepted || accepted.qb64 !== state.d) {
         throw new RequestError(403, "Witness key state did not verify");

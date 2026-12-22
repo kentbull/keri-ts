@@ -60,7 +60,7 @@ import { QueryReplies } from "../queries/query-replies.ts";
 import { WitnessInquisitor } from "../queries/witness-inquisitor.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor } from "../witness/receipting.ts";
-import { cueDo, CueSignablePort, ParkedCues } from "./cue-runtime.ts";
+import { cueDo } from "./cue-runtime.ts";
 import { type DoerPacing, doEvery, PROTOCOL_PACING } from "./doing.ts";
 import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "./fact-router.ts";
 import { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
@@ -114,15 +114,13 @@ export interface AgentRuntime {
   readonly kramWork: Deck<WorkPacket>;
   /** Ordinary protocol facts, consumed by the composed cue workers. */
   cues: Deck<AgentCue>;
-  /** Cues whose habitat cannot sign yet; the cue router holds them until a signer is held. */
-  readonly parkedCues: ParkedCues;
   /** Where the cue worker publishes `kramRefused` cues: the injected operation sink, else the Signaler's; null with neither. */
   readonly changes: ChangeSink | null;
   /** Demand-driven input lifetime; protocol decisions stay with ProtocolProcessor. */
   reactor: Reactor;
   /** Shared protocol mutations, publication and background escrow processing. */
   protocol: ProtocolProcessor;
-  /** Request-owned correlation slots shared with protocol cue publication. */
+  /** The requests in flight that take their own answer on a reply Deck. */
   replies: QueryReplies;
   /** Configured application exchange processor; workflows observe its durable completion. */
   exc: Exchanger;
@@ -145,9 +143,9 @@ export interface AgentRuntime {
   oobiery: Oobiery;
   /** Well-known authentication jobs over the shared HTTP service. */
   authenticator: Authenticator;
-  /** Provider stream and mailbox correlation owner. */
+  /** Provider mailbox publication and stream owner. */
   mailboxDirector: MailboxDirector;
-  /** Cue-to-signed-message producer; it publishes to postman. */
+  /** Signs what this host owes others and publishes it to postman; `runAgentRuntime` runs its worker. */
   respondant: Respondant;
   /** Outbound mailbox SSE polling with independently owned response lifetimes. */
   mailboxPoller: MailboxPoller;
@@ -296,7 +294,7 @@ export interface AgentRuntimeOptions {
 /** Summary of pending runtime-backed durable work for bounded command hosts. */
 export interface RuntimePendingState {
   /**
-   * Whether ordinary application cues await routing.
+   * Whether ordinary application cues await routing, or a response awaits its signer.
    */
   cues: boolean;
   /**
@@ -438,7 +436,7 @@ export function* createAgentRuntime(
       }
     })
     : null;
-  const replies = new QueryReplies(cues);
+  const replies = new QueryReplies();
   const protocol = new ProtocolProcessor(
     kvy,
     revery,
@@ -487,7 +485,7 @@ export function* createAgentRuntime(
       yield* postman.close();
     }
   });
-  const respondant = new Respondant(hby, postman);
+  const respondant = new Respondant(hby, postman, clock);
   if (mailboxer) {
     exc.addHandler(new ForwardHandler(mailboxDirector, reactor, options.relaying ? postman : null));
   }
@@ -589,7 +587,6 @@ export function* createAgentRuntime(
     notifier,
     signaler,
     cues,
-    parkedCues: new ParkedCues(),
     kramWork: new Deck<WorkPacket>(),
     changes: changes ?? null,
     reactor,
@@ -849,7 +846,7 @@ export function runtimePendingState(
   runtime: AgentRuntime,
 ): RuntimePendingState {
   return {
-    cues: !runtime.cues.empty,
+    cues: !runtime.cues.empty || runtime.respondant.hasPending,
     replyEscrow: runtime.hby.db.rpes.cnt() > 0,
     oobiQueued: runtime.hby.db.oobis.cnt() > 0,
     oobiInFlight: runtime.hby.db.coobi.cnt() > 0,
@@ -953,14 +950,14 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
   const escrows = runtime.protocol.work, oobis = runtime.oobiery.work, auth = runtime.authenticator.work;
   const delegation = runtime.delegating.work, multisig = runtime.counselor.work, query = runtime.querying.work;
   const tel = runtime.vdr ? [runtime.vdr.publication.work] : [];
-  const cues = new CueSignablePort(runtime.cues);
+  const responder = runtime.respondant.work;
   return {
     // escrows: events, replies, queries, receipts and anchors waiting on key state. oobis: a relay job answers once
     // the key state is known, and its asker may become able to sign. auth: a well-known job waits for the key state.
     // delegation: the delegator's approving event and late witness receipts. multisig: group and member key state.
-    // tel: a publication waits for its anchor. cues: a parked cue's habitat may be able to sign. query: the attester
-    // and its witnesses come from key state.
-    kel: [escrows, oobis, auth, delegation, multisig, ...tel, cues, query],
+    // tel: a publication waits for its anchor. responder: a parked response's habitat may be able to sign. query: the
+    // attester and its witnesses come from key state.
+    kel: [escrows, oobis, auth, delegation, multisig, ...tel, responder, query],
     // escrows: full witnessing releases anchors, query replies and exchanges. delegation, multisig, tel: each waits
     // for its event to be fully witnessed.
     receipt: [escrows, delegation, multisig, ...tel],
@@ -984,7 +981,7 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     // delegate's habitat. multisig: the group's members. tel: the issuer's habitat.
     habitat: [escrows, oobis, delegation, multisig, ...tel, query],
     // Each has work parked until it can sign.
-    signerHeld: [escrows, oobis, delegation, multisig, cues, query],
+    signerHeld: [escrows, oobis, delegation, multisig, responder, query],
     // multisig: a group event waits for its delegation to finish.
     delegated: [multisig],
     // The pruner: a staged message sets its next expiry.
@@ -1017,7 +1014,7 @@ function startedInputs(runtime: AgentRuntime): Deck<WorkPacket>[] {
 
 /**
  * Start the independently progressing runtime workers and suspend until halted.
- * Compose query delivery, Poster delivery, cue routing,
+ * Compose query delivery, Poster delivery, cue routing, the responder,
  * ProtocolProcessor escrows, OOBI/authentication, optional notice/mailbox workers,
  * delegation and ordinary query sending. The finalizer halts children in reverse
  * order; store ownership remains with the composition scope.
@@ -1072,6 +1069,7 @@ export function* runAgentRuntime(
       ]
       : []),
     yield* spawn(() => cueDo(runtime, options, runtime.protocolPacing)),
+    yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null, tockMs)),
     yield* spawn(() => runtime.protocol.escrowDo(runtime.clock, tockMs)),
     yield* spawn(() => runtime.oobiery.oobiDo(runtime.clock, tockMs)),
     yield* spawn(() => runtime.authenticator.authDo(runtime.clock, tockMs)),

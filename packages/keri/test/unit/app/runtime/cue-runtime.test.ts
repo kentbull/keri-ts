@@ -1,10 +1,10 @@
 import { call, run, spawn } from "effection";
 import { assertEquals, assertInstanceOf, assertRejects, assertStrictEquals, assertThrows } from "jsr:@std/assert";
 import { MtrDex, SerderKERI, type Siger, Signer, Vrsn_1_0, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
+import type { ResponseCue } from "../../../../src/app/delivery/respondant.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Signaler } from "../../../../src/app/notifications/signaling.ts";
 import { createAgentRuntime, settleRuntimeIngress } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import {
   type ChangeSink,
@@ -14,14 +14,14 @@ import {
 import { CesrHttpRefusal } from "../../../../src/app/transport/cesr-egress.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import type { AgentCue, KramRefusedCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { incept, reply } from "../../../../src/core/protocol-eventing.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { UnsupportedTelReplayError } from "../../../../src/db/replay/tel-replay.ts";
+import { settleCues } from "../../../support/cues.ts";
 import { httpClient } from "../../../support/http-client.ts";
 import { FakeRuntimeHttpClient } from "../../../support/runtime-fakes.ts";
 
-Deno.test("Respondant finishes local replay construction before publishing or removing its source", async () => {
+Deno.test("the responder builds a whole replay before it admits any message", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const hab = hby.makeHab("sender");
@@ -46,20 +46,22 @@ Deno.test("Respondant finishes local replay construction before publishing or re
         }
       },
     };
-    const cue: AgentCue = { kin: "replay", msgs, src: hab.pre, dest: hab.pre };
-    const cues = new Deck([cue]);
+    const cue: ResponseCue = { kin: "replay", msgs, src: hab.pre, dest: hab.pre };
+    const respondant = runtime.respondant;
     try {
-      assertStrictEquals(assertThrows(() => runtime.respondant.enqueueCue(hab, cues)), failure);
-      assertStrictEquals(cues.peekHead(), cue);
+      respondant.owe(cue);
+      assertEquals(respondant.respondOnce(hab), null);
       assertEquals([runtime.postman.evts.length, closed], [0, 1], "a partial replay cannot escape");
+      assertEquals(respondant.hasPending, false, "a replay that cannot be built is dropped");
       fail = false;
       failCopy = true;
-      assertStrictEquals(assertThrows(() => runtime.respondant.enqueueCue(hab, cues)), cloning);
-      assertStrictEquals(cues.peekHead(), cue);
+      respondant.owe(cue);
+      assertStrictEquals(assertThrows(() => respondant.respondOnce(hab)), cloning);
       assertEquals([runtime.postman.evts.length, closed], [0, 2], "batch copying also completes before publication");
       failCopy = false;
-      assertEquals(runtime.respondant.enqueueCue(hab, cues), "taken");
-      assertEquals([cues.empty, runtime.postman.evts.length, closed], [true, 2, 3]);
+      respondant.owe(cue);
+      respondant.respondOnce(hab);
+      assertEquals([respondant.hasPending, runtime.postman.evts.length, closed], [false, 2, 3]);
       assertEquals([...runtime.postman.evts].map((evt) => evt.msg), [first, second]);
       assertEquals([...runtime.postman.evts].map(({ src, dest, topic }) => ({ src, dest, topic })), [
         { src: hab.pre, dest: hab.pre, topic: "/replay" },
@@ -67,10 +69,9 @@ Deno.test("Respondant finishes local replay construction before publishing or re
       ]);
       yield* runtime.postman.close();
       assertEquals(closed, 3, "delivery owns bytes, not a live replay iterator");
-      cues.push(cue);
-      assertThrows(() => runtime.respondant.enqueueCue(hab, cues), Error, "closed");
-      assertStrictEquals(cues.peekHead(), cue);
-      assertEquals(closed, 3, "a closed owner must not reopen source production");
+      respondant.owe(cue);
+      assertThrows(() => respondant.respondOnce(hab), Error, "closed");
+      assertEquals([respondant.hasPending, closed], [true, 3], "a closed owner must not reopen source production");
     } finally {
       yield* runtime.close();
       yield* hby.close(true);
@@ -109,7 +110,7 @@ Deno.test("Poster copies complete source messages and reports exceptions without
     console.error = (...args: unknown[]) => reports.push(args);
     try {
       runtime.cues.push({ kin: "replay", msgs, src: hab.pre, dest: hab.pre });
-      yield* processCuesOnce(runtime, { hab });
+      yield* settleCues(runtime, { hab });
       const evt = runtime.postman.evts.peekHead()!;
       source.fill(0);
       assertEquals([closed, evt.msg], [1, wire], "admission owns a copy after eager production finishes");
@@ -167,7 +168,7 @@ Deno.test("complete replay batches precede receipt delivery while refusals prese
     try {
       runtime.cues.push({ kin: "replay", msgs, src: sender.pre, dest: second.pre });
       runtime.cues.push({ kin: "receipt", serder: second.kever!.serder });
-      yield* processCuesOnce(runtime, { hab: sender });
+      yield* settleCues(runtime, { hab: sender });
       const evts = [...runtime.postman.evts];
       const produced = evts.map(({ msg }) => new SerderKERI({ raw: msg }));
       assertEquals(produced.map((msg) => msg.ilk), ["qry", "qry", "rct"]);
@@ -257,7 +258,7 @@ Deno.test("cue delivery allows application progress while retaining actual HTTP 
     });
     hby.db.ends.pin([hab.pre, Roles.controller, hab.pre], { allowed: true });
     hby.db.locs.pin([hab.pre, "https"], { url: "https://peer.test/" });
-    runtime.respondant.enqueueCue(hab, runtime.cues);
+    yield* settleCues(runtime, { hab });
     const delivery = yield* spawn(function*() {
       try {
         yield* runtime.postman.process();
@@ -301,7 +302,7 @@ function refusal(said: string): KramRefusedCue {
   };
 }
 
-Deno.test("processCuesOnce publishes kramRefused to the runtime change sink and removes it", async () => {
+Deno.test("the cue router publishes kramRefused to the runtime change sink and removes it", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const changes = new MemoryChangeSink();
@@ -312,7 +313,7 @@ Deno.test("processCuesOnce publishes kramRefused to the runtime change sink and 
       assertStrictEquals(runtime.changes, changes, "the injected operation sink is the runtime's sink");
       const cue = refusal("ESaid");
       runtime.cues.push(cue);
-      yield* processCuesOnce(runtime);
+      yield* settleCues(runtime);
       assertEquals(changes.changes, [{ kind: "kramRefused", id: "ESaid", refusal: cue }]);
       assertEquals(runtime.cues.length, 0);
 
@@ -327,7 +328,7 @@ Deno.test("processCuesOnce publishes kramRefused to the runtime change sink and 
       runtime.cues.push(refusal("EOther"));
       let caught: unknown;
       try {
-        yield* processCuesOnce(faulty);
+        yield* settleCues(faulty);
       } catch (error) {
         caught = error;
       }
@@ -340,14 +341,14 @@ Deno.test("processCuesOnce publishes kramRefused to the runtime change sink and 
   });
 });
 
-Deno.test("processCuesOnce drops kramRefused when the runtime has no sink", async () => {
+Deno.test("the cue router drops kramRefused when the runtime has no sink", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock);
     try {
       const bare = { ...runtime, changes: null };
       runtime.cues.push(refusal("ESaid"));
-      yield* processCuesOnce(bare);
+      yield* settleCues(bare);
       assertEquals(runtime.cues.length, 0);
     } finally {
       yield* runtime.close();
@@ -399,13 +400,14 @@ Deno.test("cue pass keeps an unsignable reply cue and routes the cues behind it"
     try {
       runtime.cues.append(signed);
       runtime.cues.append(replay);
-      yield* processCuesOnce(runtime, { hab: keyless });
-      assertEquals([...runtime.cues], [signed], "the reply that needs a signature waits");
+      yield* settleCues(runtime, { hab: keyless });
+      assertEquals([runtime.cues.empty, runtime.respondant.hasPending], [true, true], "the reply waits for its signer");
       assertEquals([...runtime.postman.evts].map((evt) => evt.topic), ["/replay"], "the replay behind it went");
 
       hby.mgr.hold([signer]);
-      yield* processCuesOnce(runtime, { hab: keyless });
-      assertEquals(runtime.cues.empty, true);
+      runtime.respondant.work.append({ kind: "signerHeld", pubs: [signer.verfer.qb64] });
+      yield* settleCues(runtime, { hab: keyless });
+      assertEquals(runtime.respondant.hasPending, false);
       assertEquals([...runtime.postman.evts].map((evt) => evt.topic), ["/replay", "/reply"]);
     } finally {
       yield* runtime.close();
@@ -437,7 +439,7 @@ Deno.test("an accepted end-role reply reaches its consumer as a cue", async () =
         { kin: "endRoleSaved", cid: hab.pre, role: Roles.mailbox, eid: mailbox, allowed: true },
       ]);
       assertEquals(yield* runtime.kelPublisher.processDue(), [], "the publisher has not been told yet");
-      yield* processCuesOnce(runtime);
+      yield* settleCues(runtime);
       assertEquals(runtime.cues.empty, true);
       // The cue pass prompted the publisher: its next tock posts the KEL to the new mailbox without a sweep.
       const posted = yield* runtime.kelPublisher.processDue();

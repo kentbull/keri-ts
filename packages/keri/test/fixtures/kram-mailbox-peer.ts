@@ -59,7 +59,7 @@ await run(function*() {
               proofs: hby.db.pmks.get([command.pre, said]).map((signature) => signature.index),
             };
           }),
-          streams: [...runtime.mailboxDirector.queryCues].map((cue) => "serder" in cue ? cue.serder?.said! : ""),
+          streams: [...runtime.cues].flatMap((cue) => cue.kin === "stream" ? [cue.serder.said!] : []),
         });
       }
       throw new Error("Unknown fixture command");

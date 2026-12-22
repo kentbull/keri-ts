@@ -20,16 +20,17 @@ import { acceptedEventReplayMessage, type Hab } from "../../../../src/app/identi
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { envelopeFromFrame, queryEnvelopeFromDispatch } from "../../../../src/app/protocol/parsering.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
+import { queryKey, type ReplyPacket } from "../../../../src/app/queries/query-replies.ts";
 import { abortable } from "../../../../src/app/runtime/abortable.ts";
 import {
   type AgentRuntime,
   createAgentRuntime,
   runAgentRuntimeUntil,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
+import { settleCues } from "../../../support/cues.ts";
 
 import type { AgentCue, ReplayCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
@@ -139,7 +140,8 @@ Deno.test("KEL and query recovery progress while an accepted EXN handler awaits 
     });
     yield* input.processBytes(acceptedEventReplayMessage(source, sender.pre, 0).message);
     const query = parseBytes(requester.query(queried.pre, requester.pre, { route: "logs", q: {} }))[0];
-    const reply = protocol.replies.reserve(query.body.said!);
+    const answer = new Deck<ReplyPacket>();
+    const claim = protocol.replies.claim(queryKey(query.body.said!), answer);
     const serder = exchange("/flow", {}, {
       sender: sender.pre,
       diger: new Diger({ raw: Diger.digest(b("payload"), "E"), code: "E" }),
@@ -173,8 +175,7 @@ Deno.test("KEL and query recovery progress while an accepted EXN handler awaits 
             }
             yield* protocol.processEscrowsOnce();
             assertEquals(target.db.getKever(queried.pre)?.sn, 1);
-            assertEquals(reply.ready, true);
-            assertEquals(reply.peekAll()?.cues[0].kin, "replay");
+            assertEquals(answer.pull()?.cues[0].kin, "replay");
             assertEquals(finished, false);
           }),
           call(function*() {
@@ -190,7 +191,7 @@ Deno.test("KEL and query recovery progress while an accepted EXN handler awaits 
         yield* pending.halt();
       }
     } finally {
-      reply.close();
+      claim.close();
       yield* target.close(true);
       yield* source.close(true);
     }
@@ -440,12 +441,16 @@ Deno.test("a non-transferable group member reads its group's mailbox by the sign
   });
 });
 
-Deno.test("two request reservations survive an interleaved background cue drain", async () => {
+Deno.test("two claimed requests keep their answers through an interleaved background cue pass", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock),
       reactor = runtime.reactor;
-    const first = reactor.protocol.replies.reserve("query-a"), second = reactor.protocol.replies.reserve("query-b");
+    const first = new Deck<ReplyPacket>(), second = new Deck<ReplyPacket>();
+    const claims = [
+      runtime.replies.claim(queryKey("query-a"), first),
+      runtime.replies.claim(queryKey("query-b"), second),
+    ];
     const ready = gate(), release = gate();
     const replayA: ReplayCue = { kin: "replay", querySaid: "query-a", msgs: [Uint8Array.of(1)] };
     const replayB: ReplayCue = { kin: "replay", querySaid: "query-b", msgs: [Uint8Array.of(2)] };
@@ -461,18 +466,17 @@ Deno.test("two request reservations survive an interleaved background cue drain"
       };
       const producing = yield* spawn(() => reactor.protocol.processEscrowsOnce());
       yield* call(() => ready.wait);
-      yield* processCuesOnce(runtime);
+      yield* settleCues(runtime);
       assertEquals(runtime.cues.toArray(), [], "unfinished protocol output is not exposed to application consumers");
       release.open();
       yield* producing;
       assertEquals(runtime.cues.toArray(), [ordinary]);
-      yield* processCuesOnce(runtime);
+      yield* settleCues(runtime);
       assertEquals(runtime.cues.empty, true);
-      assertStrictEquals(first.takeAll()?.cues[0], replayA);
-      assertStrictEquals(second.takeAll()?.cues[0], replayB);
+      assertStrictEquals(first.pull()?.cues[0], replayA);
+      assertStrictEquals(second.pull()?.cues[0], replayB);
     } finally {
-      first.close();
-      second.close();
+      for (const claim of claims) claim.close();
       yield* runtime.close();
       yield* hby.close(true);
     }
@@ -519,7 +523,7 @@ Deno.test("cue routing keeps its initial extent when query admission appends mor
           enqueue(cue, signer);
           runtime.cues.push({ kin: "query", pre: "next", route: "logs", q: {} });
         };
-        yield* processCuesOnce(runtime, { hab });
+        yield* settleCues(runtime, { hab });
         assertEquals([observed, runtime.cues.length], [1, 1]);
         runtime.cues.clear();
         runtime.querying.enqueueCue = enqueue;
