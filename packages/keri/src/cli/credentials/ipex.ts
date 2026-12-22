@@ -1,5 +1,5 @@
 import { concatBytes, Counter, parse, SerderKERI, type Versionage } from "cesr-ts";
-import { action, type Operation, spawn } from "npm:effection@^3.6.0";
+import { type Operation, spawn } from "npm:effection@^3.6.0";
 import { deliverExchange } from "../../app/delivery/forwarding.ts";
 import type { Hab, Habery } from "../../app/identity/habbing.ts";
 import { Organizer } from "../../app/identity/organizing.ts";
@@ -26,6 +26,7 @@ import {
 import {
   approveMultisigIpex,
   approveStoredMultisigIpexWrappers,
+  collectGroupIpexApproval,
   findPendingMultisigIpex,
   groupIpexPartial,
   publishInitialGroupIpex,
@@ -43,18 +44,14 @@ import {
   IPEX_SPURN_ROUTE,
   validateIpexReply,
 } from "../../app/ipex/ipexing.ts";
-import {
-  ipexBaseline,
-  MailboxIntakeTally,
-  settleStoredGrants,
-  waitForIpexArrival,
-} from "../../app/mailbox/ipex-arrival.ts";
+import { ipexBaseline, receiveIpex } from "../../app/mailbox/ipex-arrival.ts";
 import { isLocalGroupHab, localGroupMember } from "../../app/multisig/group-members.ts";
 import { MULTISIG_EXN_ROUTE } from "../../app/multisig/grouping.ts";
 import type { GroupSendResult } from "../../app/multisig/multisig-messaging.ts";
 import type { ProtocolProcessor } from "../../app/protocol/protocol-processing.ts";
 import { abortable } from "../../app/runtime/abortable.ts";
-import { type AgentRuntime, runAgentRuntime, settleMailboxPollBatch } from "../../app/runtime/agent-runtime.ts";
+import { type AgentRuntime, runAgentRuntime } from "../../app/runtime/agent-runtime.ts";
+import type { ResultWatcher } from "../../app/runtime/result-watcher.ts";
 import { chunkBytes, collectBytes } from "../../app/transport/byte-source.ts";
 import { fileBytes } from "../../app/transport/file-bytes.ts";
 import { parseGvrsn } from "../../core/attachment-countering.ts";
@@ -325,12 +322,11 @@ export function* ipexGrantCommand(args: Record<string, unknown>): Operation<Ipex
       yield* runtime.reactor.processBytes(concatBytes(Counter.makeGVC(genus), wire), { local: true });
       yield* runtime.protocol.processEscrowsOnce();
       const publication = yield* publishInitialGroupIpex(hby, runtime.protocol, runtime.postman, hab, wire, genus);
-      const complete = yield* waitForGroupIpexApproval(
-        hby,
-        runtime.protocol,
+      const complete = yield* collectGroupIpexApproval(
+        runtime.results,
+        { hby, protocol: runtime.protocol, reger },
         grant.grant.said!,
-        ipexArgs.approvalTimeoutSeconds,
-        reger,
+        ipexArgs.approvalTimeoutSeconds * 1000,
       );
       const deliveries = [...publication.deliveries];
       if (!complete) {
@@ -397,6 +393,7 @@ export function* ipexAdmitCommand(args: Record<string, unknown>): Operation<Ipex
       if (
         !ipexArgs.noWait
         && !(yield* settleAndWaitForCredential(
+          runtime.results,
           hby,
           runtime.protocol,
           reger,
@@ -435,12 +432,11 @@ export function* ipexAdmitCommand(args: Record<string, unknown>): Operation<Ipex
       const deliveries: string[] = [];
       const publication = yield* publishInitialGroupIpex(hby, runtime.protocol, runtime.postman, hab, wire, genus);
       deliveries.push(...publication.deliveries);
-      const complete = yield* waitForGroupIpexApproval(
-        hby,
-        runtime.protocol,
+      const complete = yield* collectGroupIpexApproval(
+        runtime.results,
+        { hby, protocol: runtime.protocol, reger },
         prepared.admit.said!,
-        ipexArgs.approvalTimeoutSeconds,
-        reger,
+        ipexArgs.approvalTimeoutSeconds * 1000,
       );
       const lead = complete ? runtime.exc.lead(hab, prepared.admit.said!) : null;
       if (complete) {
@@ -489,31 +485,15 @@ export function* ipexPollCommand(args: Record<string, unknown>): Operation<IpexP
   const timeoutMs = nonNegativeNumber(args.timeout, 40, "poll timeout seconds") * 1000;
   return yield* withIpexRuntime(ipexArgs, function*({ hby, runtime, reger }) {
     const hab = ipexArgs.alias ? requireHab(hby, ipexArgs.alias) : undefined;
-    const arrivals = { hby, reger };
-    const baseline = ipexBaseline(arrivals);
-    const tally = new MailboxIntakeTally();
-
+    const { protocol, results, intake: tally } = runtime;
+    const baseline = ipexBaseline({ hby, reger });
     const signer = hab && isLocalGroupHab(hby, hab) ? localGroupMember(hby, hab.pre) : hab;
-    // The CLI has no running runtime: it runs the workers and a mailbox poller around the library wait.
-    const result = yield* withRuntimeWorkers(runtime, { hab: signer, pollMailbox: false }, function*() {
-      const mailbox = yield* spawn(function*() {
-        yield* runtime.mailboxPoller.pollDo((batch) =>
-          tally.track(batch, () => settleMailboxPollBatch(runtime, batch))
-        );
-      });
-      try {
-        return yield* waitForIpexArrival(
-          {
-            ...arrivals,
-            settle: () => settleStoredGrants({ ...arrivals, hby, protocol: runtime.protocol }, ipexArgs.gvrsn),
-          },
-          baseline,
-          { timeoutMs, tally },
-        );
-      } finally {
-        yield* mailbox.halt();
-      }
-    });
+    // The CLI has no running runtime: it runs the workers and the mailbox poller around the library's wait.
+    const result = yield* withRuntimeWorkers(
+      runtime,
+      { hab: signer, pollMailbox: true },
+      () => receiveIpex(results, { hby, reger, protocol }, baseline, { timeoutMs, tally, gvrsn: ipexArgs.gvrsn }),
+    );
 
     return {
       batches: tally.batches,
@@ -547,10 +527,12 @@ export function* joinIpexProposal(
   ipexArgs: IpexJoinOptions,
 ): Operation<IpexJoinResult> {
   const pollHab = ipexArgs.alias ? requireHab(hby, ipexArgs.alias) : undefined;
-  const exn = ipexArgs.said ? hby.db.exns.get([ipexArgs.said]) : yield* nextPendingMultisigIpex(hby, runtime, {
-    hab: pollHab,
-    timeoutMs: ipexArgs.approvalTimeoutSeconds * 1000,
-  });
+  const exn = ipexArgs.said ? hby.db.exns.get([ipexArgs.said]) : yield* nextPendingMultisigIpex(
+    hby,
+    runtime,
+    pollHab,
+    ipexArgs.approvalTimeoutSeconds * 1000,
+  );
   if (!exn) {
     throw new ValidationError(
       ipexArgs.said
@@ -592,7 +574,7 @@ export function* joinIpexProposal(
     yield* withRuntimeWorkers(
       runtime,
       { hab: localGroupMember(hby, group), pollMailbox: true },
-      () => waitForGroupIpex(ops, said, { timeoutMs: ipexArgs.approvalTimeoutSeconds * 1000 }),
+      () => waitForGroupIpex(runtime.results, ops, said, { timeoutMs: ipexArgs.approvalTimeoutSeconds * 1000 }),
     );
     const outcome = ops.outcomes.get(said);
     return {
@@ -617,6 +599,7 @@ export function* joinIpexProposal(
       const prior = embedded.ked?.p;
       const grant = typeof prior === "string" && prior.length > 0 ? hby.db.exns.get([prior]) : null;
       credentialSaved = !!grant && (yield* settleAndWaitForCredential(
+        runtime.results,
         hby,
         runtime.protocol,
         reger,
@@ -741,7 +724,12 @@ function* sendGroupConversation(
     yield* runtime.reactor.processBytes(concatBytes(Counter.makeGVC(genus), wire), { local: true });
     yield* runtime.protocol.processEscrowsOnce();
     const publication = yield* publishInitialGroupIpex(hby, runtime.protocol, runtime.postman, hab, wire, genus);
-    const complete = yield* waitForGroupIpexApproval(hby, runtime.protocol, exn.said!, timeout, null);
+    const complete = yield* collectGroupIpexApproval(
+      runtime.results,
+      { hby, protocol: runtime.protocol, reger: null },
+      exn.said!,
+      timeout * 1000,
+    );
     const lead = complete ? runtime.exc.lead(hab, exn.said!) : null;
     const deliveries = [...publication.deliveries];
     if (lead) deliveries.push(...yield* sendCompletedGroupIpex(hby, runtime.postman, null, hab, exn, genus));
@@ -880,6 +868,7 @@ function grantSender(grant: SerderKERI): string {
  * admit signature is produced here. Missing evidence remains pending on expiry.
  */
 function* settleAndWaitForCredential(
+  results: ResultWatcher,
   hby: Habery,
   protocol: ProtocolProcessor,
   reger: Reger,
@@ -889,61 +878,27 @@ function* settleAndWaitForCredential(
   timeout: number,
 ): Operation<boolean> {
   yield* settleGrantCredential({ hby, reger, protocol }, recipient, grant.said!, { gvrsn: genus });
-  const waited = yield* waitForIpexExchange({ hby, reger }, grant.said!, {
+  const waited = yield* waitForIpexExchange(results, { hby, reger }, grant.said!, {
     timeoutMs: timeout * 1000,
     until: "credential-saved",
   });
   return waited.outcome === "settled";
 }
 
-/**
- * Observe one child's approvals under an elapsed deadline. The command's existing
- * host owns delivery, mailbox input and escrow work throughout this wait; this
- * observer neither starts workers nor changes the original event identity.
- */
-function* waitForGroupIpexApproval(
-  hby: Habery,
-  protocol: ProtocolProcessor,
-  embeddedSaid: string,
-  timeout: number,
-  reger: Reger | null,
-): Operation<boolean> {
-  const deadline = Date.now() + timeout * 1000;
-  while (!protocol.exc.complete(embeddedSaid)) {
-    yield* approveStoredMultisigIpexWrappers(hby, protocol, embeddedSaid, reger);
-    if (protocol.exc.complete(embeddedSaid)) return true;
-    if (Date.now() >= deadline) return false;
-    yield* sleep(Math.min(250, deadline - Date.now()));
-  }
-  return true;
-}
-
-/** Observe stored proposals while the host progresses input, then join before approval. */
+/** The stored proposal to join, waiting for one while the command's host brings mail in. */
 function* nextPendingMultisigIpex(
   hby: Habery,
   runtime: AgentRuntime,
-  { hab, timeoutMs }: { hab?: Hab; timeoutMs: number },
+  hab: Hab | undefined,
+  timeoutMs: number,
 ): Operation<SerderKERI | null> {
   const found = findPendingMultisigIpex(hby.db);
   if (found || timeoutMs === 0) return found;
   const signer = hab && isLocalGroupHab(hby, hab) ? localGroupMember(hby, hab.pre) : hab;
-  const deadline = Date.now() + timeoutMs;
-  const host = yield* spawn(() => runAgentRuntime(runtime, { hab: signer }));
-  try {
-    while (true) {
-      const pending = findPendingMultisigIpex(hby.db);
-      if (pending) return pending;
-      if (Date.now() >= deadline) return null;
-      yield* sleep(Math.min(250, deadline - Date.now()));
-    }
-  } finally {
-    yield* host.halt();
-  }
-}
-
-function* sleep(ms: number): Operation<void> {
-  yield* action<void>((resolve) => {
-    const timeout = setTimeout(resolve, ms);
-    return () => clearTimeout(timeout);
-  });
+  const waited = yield* withRuntimeWorkers(
+    runtime,
+    { hab: signer, pollMailbox: true },
+    () => runtime.results.wait({ kind: "multisigIpexProposal", db: hby.db }, timeoutMs),
+  );
+  return waited.status;
 }

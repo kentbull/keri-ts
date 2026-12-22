@@ -7,7 +7,7 @@ import { streamCesrTcp, type TcpSendOptions } from "./tcp-egress.ts";
 /**
  * KERIpy-style TCPStreamMessenger over one already prepared opaque payload.
  * Borrow bytes until send finishes, with no CESR parsing or private queue; what the
- * peer answers is read and discarded. Reuse the ordinary socket owner for connection,
+ * peer answers is read and discarded, so it is only for a caller that expects no response. Reuse the ordinary socket owner for connection,
  * orderly end and joined cancellation; producers retain preparation and any delivery policy.
  */
 export class TCPStreamMessenger {

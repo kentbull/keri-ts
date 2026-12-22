@@ -97,7 +97,7 @@ export function* queryCommand(args: Record<string, unknown>): Operation<void> {
       requireQueryRequester(hby, hab);
       console.log(anchor ? `Checking for anchor ${JSON.stringify(anchor)}...` : "Checking for updates...");
       const queryCues = new Deck<AgentCue>();
-      const deps = { hby, querying: runtime.querying };
+      const deps = { hby, querying: runtime.querying, results: runtime.results };
       const outcome = yield* withRuntimeWorkers(
         runtime,
         { hab, queryCues: anchor ? undefined : queryCues },

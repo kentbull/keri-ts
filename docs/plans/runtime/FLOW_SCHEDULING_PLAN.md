@@ -62,10 +62,11 @@ The [waiting-work policy](../../design-docs/runtime/WAITING_WORK_POLICY.md) list
 Network attempts, Poster waits, delegation, group events and well-known authentication have limits. A sender of a message
 reads its outcome on its own Deck. The record keeps the expiry of KEL event, TEL and v2 registry escrows as open questions.
 
-## PR 3b: result waits
+## PR 3b: result waits (done)
 
-Waits on a result take a required deadline. A wait on stored state nobody requested sends a typed need to one result
-watcher wired from the fact router.
+Every wait on a result has a time limit. A wait on stored state hands a typed watch to one result watcher wired from the
+fact router ([ADR-0013](../../adr/adr-0013-simple-component-flows.md#a-wait-on-stored-state-goes-to-the-result-watcher)).
+CLI commands, the verifier, the boot service and the hosted watcher sleep on Decks and due times too.
 
 ## PR 4: remove the tock API
 

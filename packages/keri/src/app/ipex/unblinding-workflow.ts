@@ -30,7 +30,7 @@ import { bytesEqual, type CesrFrame, collectPayload, framePayload, parseBytes, S
 import { call, type Operation, race } from "npm:effection@^3.6.0";
 import { QUERY_RESEND_MS, ThresholdQueryResend } from "../../acdc/query-resend.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
-import { dueMs, nextAfter } from "../../core/due.ts";
+import { dueMs, nextAfter, timestampDueMs } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { multiKeyQueryWindow, singleKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
@@ -48,9 +48,11 @@ import type { DeliveryMessage } from "../runtime/delivery-outbox.ts";
 import { type PassResult, waitUntil } from "../runtime/doing.ts";
 import type { IpexAuxiliaries } from "../runtime/ipex-auxiliaries.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import type { IssuanceDelivery } from "./issuance.ts";
 
 /**
@@ -240,6 +242,12 @@ export class UnblindingOperations {
     this.deps.work?.append({ kind: "begun" });
   }
 
+  /** Say that the operation on `grant` changed: to what waits in this runtime, then to the host's sink. */
+  changed(grant: string): void {
+    this.deps.hby.db.facts.send({ kind: "unblinding", grant });
+    this.deps.changes?.push({ kind: "unblinding", id: grant });
+  }
+
   /** Remember how a party's operation on `grant` finished or ended without a live operation to end. */
   remember(grant: string, settled: SettledUnblinding): void {
     this.settled.set(unblindingKey(grant, settled.role), settled);
@@ -364,7 +372,7 @@ export class UnblindingOperations {
           finished: false,
           turn: new OperationTurn(deps.work),
         });
-        deps.changes?.push({ kind: "unblinding", id: grant });
+        this.changed(grant);
       }
     }
   }
@@ -373,7 +381,7 @@ export class UnblindingOperations {
   private refuse(owner: Unblind, xid: string, grant: string, settled: SettledUnblinding): void {
     owner.abandon(xid);
     this.remember(grant, settled);
-    this.deps.changes?.push({ kind: "unblinding", id: grant });
+    this.changed(grant);
   }
 
   /** The reason an operation reached its deadline; a query still waiting for the issuer's anchoring event says so. */
@@ -386,7 +394,7 @@ export class UnblindingOperations {
   end(op: LiveUnblinding, state: UnblindingEndState, reason: string): void {
     this.release(op);
     this.settled.set(unblindingKey(op.grant, op.role), { role: op.role, state, reason });
-    this.deps.changes?.push({ kind: "unblinding", id: op.grant });
+    this.changed(op.grant);
   }
 
   /**
@@ -417,7 +425,7 @@ export class UnblindingOperations {
   private finished(op: LiveUnblinding): void {
     this.release(op);
     this.settled.set(unblindingKey(op.grant, op.role), { role: op.role, state: "done" });
-    this.deps.changes?.push({ kind: "unblinding", id: op.grant });
+    this.changed(op.grant);
   }
 
   /** Return once the Grant's deadline is reached, so a step that does not return is cut off there. */
@@ -429,7 +437,7 @@ export class UnblindingOperations {
   private setPhase(op: LiveUnblinding, phase: UnblindingPhase): void {
     if (op.phase === phase) return;
     op.phase = phase;
-    this.deps.changes?.push({ kind: "unblinding", id: op.grant });
+    this.changed(op.grant);
   }
 
   /**
@@ -610,9 +618,14 @@ export class UnblindingOperations {
   /** One pass: send what is queued, step only once the queue is empty, send what the step queued. */
   private *advance(op: LiveUnblinding): Operation<"stepped"> {
     const drain = () => op.outbox.drain(this.transport, this.deps.clock);
+    const owedBefore = op.outbox.length > 0;
     if (!(yield* drain())) return "stepped";
     if (!op.finished) yield* this.step(op);
-    if ((yield* drain()) && op.finished) this.finished(op);
+    const owedByStep = op.outbox.length > 0;
+    const isSent = yield* drain();
+    if (isSent && op.finished) this.finished(op);
+    // An end counts as reached only once nothing is owed, so an emptied outbox is a change of its own.
+    else if (isSent && (owedBefore || owedByStep)) this.changed(op.grant);
     return "stepped";
   }
 }
@@ -662,7 +675,7 @@ function consent(
     const closed = selected.input.serder;
     const xid = closed.ilk === "xip" ? closed.said! : String(closed.sad!.x);
     ops.remember(grant, { role: "responder", state: "unneeded", reason: UNNEEDED });
-    deps.changes?.push({ kind: "unblinding", id: grant });
+    ops.changed(grant);
     return { op: null, begun: { grant, xid, role } };
   }
   const owner = deps.unblinds.unblind(hab), xid = owner.approve(grant, { states: options.states });
@@ -673,7 +686,7 @@ function consent(
     if (current === true || typeof current === "object" && current.kind === "accept") {
       owner.abandon(xid);
       ops.remember(grant, { role: "requester", state: "done" });
-      deps.changes?.push({ kind: "unblinding", id: grant });
+      ops.changed(grant);
       return { op: null, begun };
     }
   }
@@ -720,7 +733,7 @@ export function requestUnblind(
       if (op.group.member.pre === options.proposer) op.owner.start(grant);
     } else op.query = op.owner.start(grant);
     ops.begin(op);
-    ops.deps.changes?.push({ kind: "unblinding", id: grant });
+    ops.changed(grant);
   }
   return begun;
 }
@@ -744,7 +757,7 @@ export function answerUnblind(
   if (!op) return begun;
   registerUnblindRoutes(ops);
   ops.begin(op);
-  deps.changes?.push({ kind: "unblinding", id: grant });
+  ops.changed(grant);
   return begun;
 }
 
@@ -885,24 +898,67 @@ function chooseParty(deps: UnblindingDeps, grant: string, choice: UnblindingPart
 export interface UnblindingWaitOptions extends UnblindingParty {
   /** Wall-clock budget. */
   timeoutMs: number;
-  clock?: RuntimeClock;
 }
+
+/** Wait until an Unblind is done or ended, with every message of it sent. */
+export interface UnblindingWatch extends UnblindingParty {
+  readonly kind: "unblinding";
+  readonly ops: UnblindingOperations;
+  readonly grant: string;
+}
+
+/** Wait until this process has taken an Unblind on, as a discloser does when an authenticated query arrives. */
+export interface UnblindingBegunWatch {
+  readonly kind: "unblindingBegun";
+  readonly ops: UnblindingOperations;
+  readonly grant: string;
+}
+
+export const UNBLINDING_WATCH: WatchRule<UnblindingWatch, UnblindingStatus> = {
+  wakes: {
+    // Without a live operation the status is not active, so nothing is waited for: only the owner's own steps count.
+    unblinding: (fact, watch) => fact.grant === watch.grant,
+  },
+  key: ({ grant }) => grant,
+  read({ ops, grant, role }) {
+    const status = unblindingStatus(ops, grant, { role });
+    const isReached = status.state !== "active" && !ops.owes(grant, role);
+    return { status, isReached, changesAt: status.state === "active" ? timestampDueMs(status.deadline) : null };
+  },
+};
+
+export const UNBLINDING_BEGUN_WATCH: WatchRule<UnblindingBegunWatch, boolean> = {
+  wakes: {
+    unblinding: (fact, watch) => fact.grant === watch.grant,
+  },
+  key: ({ grant }) => grant,
+  read({ ops, grant }) {
+    const isBegun = ops.liveOf(grant) !== undefined || ops.settledOf(grant) !== undefined;
+    return { status: isBegun, isReached: isBegun };
+  },
+};
 
 /**
  * Observe until the Unblind is done or ended, or the budget expires. Starts no worker and drives nothing:
  * someone else must call `processOnce`.
  */
 export function* waitForUnblinding(
+  results: ResultWatcher,
   ops: UnblindingOperations,
   grant: string,
-  { timeoutMs, clock = ops.deps.clock, role }: UnblindingWaitOptions,
+  { timeoutMs, role }: UnblindingWaitOptions,
 ): Operation<WaitResult<UnblindingStatus>> {
-  const settled = yield* observeUntil(
-    () => unblindingStatus(ops, grant, { role }).state !== "active" && !ops.owes(grant, role),
-    { timeoutMs, clock },
-  );
-  const status = unblindingStatus(ops, grant, { role });
-  return settled ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+  return yield* results.wait({ kind: "unblinding", ops, grant, role }, timeoutMs);
+}
+
+/** Observe until an Unblind on `grant` was taken on here, by consent or by the peer's query. Starts no worker. */
+export function* waitForUnblindingBegun(
+  results: ResultWatcher,
+  ops: UnblindingOperations,
+  grant: string,
+  { timeoutMs }: UnblindingWaitOptions,
+): Operation<WaitResult<boolean>> {
+  return yield* results.wait({ kind: "unblindingBegun", ops, grant }, timeoutMs);
 }
 
 /**
@@ -924,6 +980,6 @@ export function abandonUnblinding(
   if (live) ops.end(live, "abandoned", reason);
   else {
     ops.remember(grant, { role: status.role, state: "abandoned", reason });
-    ops.deps.changes?.push({ kind: "unblinding", id: grant });
+    ops.changed(grant);
   }
 }

@@ -449,10 +449,10 @@ Deno.test("runtime stores - mailbox cleanup joins before stores and failure stil
         enableMailboxStore: true,
       });
       const original = runtime.mailboxDirector.close.bind(runtime.mailboxDirector);
-      runtime.mailboxDirector.close = async () => {
-        await original();
+      runtime.mailboxDirector.close = function*() {
+        yield* original();
         entered.resolve();
-        await release.promise;
+        yield* call(() => release.promise);
         throw failure;
       };
       try {

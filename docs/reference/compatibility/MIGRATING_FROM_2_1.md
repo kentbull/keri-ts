@@ -68,7 +68,8 @@ Changed:
   cache type for message" on the first non-exempt v2 message. Explicit `caches` are unchanged.
 - Library waits return `{ outcome: "timed-out", ... }` values instead of throwing (`waitForOobi`,
   `resolveOobi`, `queryKeyState`, `queryAnchor`, `waitForDelegation`), and take small declared
-  collaborators instead of an `AgentRuntime`.
+  collaborators instead of an `AgentRuntime`. Every `waitFor...` takes `runtime.results` first and
+  `timeoutMs`; there is no `pollMs`, `deadline` or predicate to pass.
 - `IssuanceDelivery.deliver` returns the destinations reached; `posterDelivery` hands the Poster
   the whole wire as a stream, so multi-frame wires reach a mailbox relay.
 - A delivery failure no longer ends a DH issuance at the first error: it retries with a doubling

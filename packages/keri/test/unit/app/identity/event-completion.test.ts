@@ -1,5 +1,5 @@
 import type { SerderKERI } from "cesr-ts";
-import { type Operation, run, sleep, spawn } from "effection";
+import { type Operation, run, spawn } from "effection";
 import { assertEquals, assertRejects } from "jsr:@std/assert";
 import type { DelegationWorkflowStatus } from "../../../../src/app/identity/delegating.ts";
 import {
@@ -18,19 +18,23 @@ import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Signaler } from "../../../../src/app/notifications/signaling.ts";
 import { createProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink, signalerChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { flush } from "../../../support/packet-runtime.ts";
 
 /** Stand-in delegating workflow: durable state is a phase map the fake runtime advances. */
-function fakeDelegation(options: { anchorAfterMs?: number } = {}) {
+function fakeDelegation() {
   const phases = new Map<string, DelegationWorkflowStatus["phase"]>();
   const completed = new Set<string>();
   const calls: string[] = [];
   const key = (pre: string, sn: number | string) => `${pre}:${typeof sn === "number" ? sn.toString(16) : sn}`;
+  const results = new ResultWatcher(systemClock);
   const collaborator: DelegationCollaborator = {
+    results,
     anchorer: {
       beginLatest(pre, sn, opts) {
         calls.push(`begin ${pre} ${sn} proxy=${opts?.communicationHab?.pre ?? "-"}`);
@@ -42,6 +46,7 @@ function fakeDelegation(options: { anchorAfterMs?: number } = {}) {
           phase: phases.get(key(pre, snh)) ?? null,
           proxyDependent: false,
           complete: completed.has(key(pre, snh)),
+          ended: false,
         };
       },
       complete: (pre, sn) => completed.has(key(pre, sn)),
@@ -49,9 +54,12 @@ function fakeDelegation(options: { anchorAfterMs?: number } = {}) {
   };
   // The host's own runtime: advances the workflow while a library wait only observes.
   function* hostAdvances(pre: string) {
-    yield* sleep(options.anchorAfterMs ?? 0);
+    const watcher = yield* spawn(() => results.watchDo());
+    yield* flush();
     completed.add(key(pre, 0));
     phases.delete(key(pre, 0));
+    results.work.append({ kind: "delegated", pre, said: pre });
+    yield* watcher;
   }
   return { collaborator, calls, hostAdvances };
 }
@@ -68,20 +76,21 @@ Deno.test("beginDelegation returns at once and the status is read from the workf
     phase: "waitingDelegatorAnchor",
     proxyDependent: false,
     complete: false,
+    ended: false,
   });
 });
 
 Deno.test("waitForDelegation only observes: it completes when the host advances the workflow", async () => {
-  const { collaborator, hostAdvances } = fakeDelegation({ anchorAfterMs: 5 });
+  const { collaborator, hostAdvances } = fakeDelegation();
   // Any collaborator member beyond the declared interface (such as a worker runner) fails the test.
   const strict = new Proxy(collaborator, {
     get(target, prop, receiver) {
-      if (prop !== "anchorer" && prop !== "changes") throw new Error(`unexpected collaborator access: ${String(prop)}`);
+      if (prop !== "anchorer" && prop !== "results") throw new Error(`unexpected collaborator access: ${String(prop)}`);
       return Reflect.get(target, prop, receiver);
     },
   });
   const sink = new MemoryChangeSink();
-  const observed = { ...strict, changes: sink } as DelegationCollaborator;
+  const observed = { anchorer: strict.anchorer, results: strict.results, changes: sink };
   beginDelegation(observed, delegatedHab.pre, 0);
   const result = await run(function*() {
     yield* spawn(() => hostAdvances(delegatedHab.pre));
@@ -89,12 +98,9 @@ Deno.test("waitForDelegation only observes: it completes when the host advances 
   });
   assertEquals(result, {
     outcome: "settled",
-    status: { phase: null, proxyDependent: false, complete: true },
+    status: { phase: null, proxyDependent: false, complete: true, ended: false },
   });
-  assertEquals(sink.changes, [
-    { kind: "delegation", id: "EDelegate:0" },
-    { kind: "delegation", id: "EDelegate:0" },
-  ]);
+  assertEquals(sink.changes, [{ kind: "delegation", id: "EDelegate:0" }], "beginning is a change; waiting is not");
 });
 
 Deno.test("waitForDelegation returns a timed-out value instead of throwing", async () => {
@@ -103,7 +109,7 @@ Deno.test("waitForDelegation returns a timed-out value instead of throwing", asy
   const result = await run(() => waitForDelegation(collaborator, delegatedHab, 0, { timeoutMs: 30 }));
   assertEquals(result, {
     outcome: "timed-out",
-    status: { phase: "waitingDelegatorAnchor", proxyDependent: false, complete: false },
+    status: { phase: "waitingDelegatorAnchor", proxyDependent: false, complete: false, ended: false },
     timeoutMs: 30,
   });
 });
@@ -111,7 +117,7 @@ Deno.test("waitForDelegation returns a timed-out value instead of throwing", asy
 const unknownEvent = { state: "unknown", reason: "no-accepted-event" } as const;
 
 Deno.test("completeEvent opens the delegation scope only for delegated events, after resolving the proxy", async () => {
-  const { collaborator, calls, hostAdvances } = fakeDelegation({ anchorAfterMs: 5 });
+  const { collaborator, calls, hostAdvances } = fakeDelegation();
   let scopes = 0;
   const deps = {
     hby: { habs: new Map(), db: { kels: { getLast: () => undefined } } },
@@ -270,7 +276,12 @@ Deno.test("eventStatus judges receipts against the witness set of that event, no
       assertEquals(eventStatus(source, controller.pre, 3), { state: "complete" });
 
       const workflow = {
-        workflowStatus: () => ({ phase: "waitingDelegatorAnchor" as const, proxyDependent: false, complete: false }),
+        workflowStatus: () => ({
+          phase: "waitingDelegatorAnchor" as const,
+          proxyDependent: false,
+          complete: false,
+          ended: false,
+        }),
         complete: () => false,
       };
       assertEquals(eventStatus({ db: source.db, anchorer: workflow }, controller.pre, 1), {

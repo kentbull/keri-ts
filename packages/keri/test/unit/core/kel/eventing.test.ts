@@ -2613,6 +2613,9 @@ function* heldDelegation() {
   const send = () => acceptEvent(kvy, template, dip);
   send();
   assertEquals(hby.db.delegables.get([dip.pre!]), [dip.said]);
+  send();
+  assertEquals([...kvy.cues], [{ kin: "delegationRequested", serder: hby.db.getEvtSerder(dip.pre!, dip.said!)! }]);
+  kvy.cues.clear();
   const key = dgKey(dip.pre!, dip.said!);
   const dueAt = () => Date.parse(hby.db.dtss.get(key)!.dts) + Kevery.TimeoutDelegables;
   return { hby, delegator, dip, kvy, key, send, dueAt };

@@ -253,10 +253,9 @@ input flag in runtime convergence.
 ## Host workers and finite commands
 
 runAgentRuntime composes the existing component workers and suspends under their
-supervision. runAgentRuntimeUntil uses those same workers until its committed-state
-predicate succeeds or a caller-owned elapsed deadline expires, then joins them
-before returning or throwing. This finite host deadline currently uses Date.now;
-it does not use the injected RuntimeClock used by transport and verifier owners.
+supervision. A finite command runs the same workers around one `waitFor...` call and
+joins them when it returns. The wait sleeps in `runtime.results` until a fact satisfies
+it or its deadline on the runtime clock passes.
 Commands choose their actual deadline and whether
 mailbox polling is needed; no max-turn count estimates elapsed work. A blocked
 HTTP/mailbox worker does not serialize unrelated ingress or escrow progress.
@@ -332,8 +331,8 @@ any to Poster, so a failure half way sends nothing.
 Composition routes query, stream and reply cues to their concrete owners.
 A query command supplies its own queryCues Deck to runAgentRuntime before worker
 startup. The application cue worker transfers keyStateSaved records once into
-that Deck; the one KeyStateNoticer consumer pulls/matches/appends unrelated or
-currently unusable cues, yielding between turns. The first usable matching notice selects a fixed catch-up
+that Deck; the one KeyStateNoticer consumer sleeps on it and drops cues about
+other identifiers. The first usable matching notice selects a fixed catch-up
 target; accepted KEL state determines completion. keyStateSaved is emitted only
 for a validated, persisted remote KSN, never ordinary KEL acceptance. Queued
 notices carry no request correlation/freshness promise. Channels require a separately evidenced production
@@ -447,7 +446,11 @@ stores or background workers. Receipt intake still runs verification and escrows
 HTTP and TCP success require the selected witness's persisted signature for the
 requested event. GET returns false without matching accepted proof, including a
 sequence/digest mismatch. Complementary fanout uses only verified indexed witness
-signatures read from wigs; raw response proof and unrelated signer receipts do not
+signatures read from wigs. It goes to all witnesses at the same time, and receipt
+endpoints are asked at the same time: a witness that fails cancels no other, and the
+outcome names each that failed. Receipts over HTTP are processed in witness order, not
+in the order of the answers. Over TCP a receipt is stored as it arrives, so TCP
+witnesses are asked one after another to keep that order; raw response proof and unrelated signer receipts do not
 establish completion or enter fanout.
 Use the requested accepted event's witness list for retrieval, proof indexes and
 cached completion; later witness replacements cannot reinterpret older proof.
@@ -585,34 +588,51 @@ are lost. So every send reads: answers go to the protocol processor, and without
 they are discarded. `sendCesrTcpSocket` then ends each connection the same way:
 
 1. Write everything.
-2. Keep output open until the peer has sent nothing for 1 s (`TCP_QUIET_LIMIT_MS`) or
-   has ended its own output. With `receiptOf` silence ends nothing: output ends as soon
-   as that receipt has arrived whole.
-3. End output, and wait for the peer to end its own.
+2. When the caller expects a response, keep output open until it has arrived whole.
+   When it expects none, go on at once.
+3. End output, and wait at most 30 s in total for the peer to end its own.
 
-Steps 2 and 3 each last at most 30 s in total, whatever arrives meanwhile.
+Every caller states what it `expects`, because only the caller knows
+(`expected-response.ts`):
 
-| End of the connection                                              | Result of the send          |
-| ------------------------------------------------------------------ | --------------------------- |
-| The peer ends its output after ours, or before                     | complete                    |
-| The peer keeps answering for 30 s, and no receipt is expected      | output ends; step 3 decides |
-| The peer does not end its output within 30 s of ours               | `TransportError`            |
-| The expected receipt has not arrived in 30 s, or at the peer's end | `TransportError`            |
-| A reset or another connection error                                | `TransportError`            |
-| The same, after the expected receipt was processed                 | complete                    |
+| `ExpectedResponse` | Output ends                     | Used by                                                                                             |
+| ------------------ | ------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `NO_RESPONSE`      | with the last byte              | Poster, delegation chains, TEL events, receipts passed on, a delegator's events, a query to a relay |
+| `ReceiptResponse`  | when that receipt arrived whole | an event sent for its receipt, and the history sent to an added witness                             |
+| `QueryResponse`    | when the first answer came      | a query to an attester                                                                              |
+
+An expected response carries `withinMs`, the time its caller waits. The transport has no
+default for it. The values are in the [waiting work policy](WAITING_WORK_POLICY.md).
+
+| End of the connection                                                            | Result of the send |
+| -------------------------------------------------------------------------------- | ------------------ |
+| The peer ends its output after ours, or before                                   | complete           |
+| The peer does not end its output within 30 s of ours                             | `TransportError`   |
+| The expected response has not arrived in the caller's time, or at the peer's end | `TransportError`   |
+| A reset or another connection error                                              | `TransportError`   |
+| The same, after the expected receipt was processed                               | complete           |
 
 Complete means that the bytes were handed over and the connection ended. It never means
 that the peer accepted them; callers read accepted state for that. However the
 connection ended, answers that arrived whole are processed: a KERIpy witness never
 sends a receipt twice.
 
-Output does not end right after the last byte because a KERIpy witness on hio 0.7
-discards input it has not parsed, and receipts it has not sent, when it sees our end.
-Every KERIpy host ends its output after ours, so one that does not has failed.
+A KERIpy witness on hio 0.7.20 or older discards input it has not parsed, and answers it
+has not sent, when it sees our end. Such a witness can lose a send that expects no
+response, and this side cannot tell. That is a defect of the receiver, and it is mended
+there: a witness that drains its input before it ends keeps everything. No sender waits
+to cover it. A send that expects a response is safe with both, because output stays open
+until the response is here. Every KERIpy host ends its output after ours, so one that
+does not has failed.
+
+A query is answered on its own connection by an attester that has the state asked for. One
+that lacks it says nothing, so the wait ends at `QUERY_ANSWER_LIMIT_MS`. The first message
+that answers ends output; the rest of a replay is read until the peer's end. A relay
+answers into the mailbox, so a query to it expects nothing on the connection.
 
 The signature group of a KERIpy receipt is counted. What the bytes do not say is whether
 another group follows it, so the parser delivers the last receipt of an answer only when
-the peer ends its output, which it does after ours. `ReceiptWatch` therefore reads the
+the peer ends its output, which it does after ours. `ResponseWatch` therefore reads the
 received bytes as if they ended there, only to learn that the expected witness's
 signature on the expected event has arrived whole. It dispatches and verifies nothing;
 the parser processes the receipt, with any further group, once the peer ended.
@@ -729,8 +749,11 @@ neither deletes provider rows nor changes forwarding/query authorization.
 
 Provider SSE reads only on demand and closes each LMDB iterator before suspension.
 One demanded row is framed in 64 KiB output chunks without rejecting larger rows.
-Query responses own nested readers; direct responses are tracked by the director.
-Close wakes pending polls and rejects new direct/query responses before stores
+Query responses own nested readers; the director serves direct responses in the
+runtime's scope. An open stream sleeps on its own Deck, which carries its reader's
+demand and which the director feeds with each `mailStored` fact of its topics, and
+closes after 60 seconds without mail.
+Close ends open streams and rejects new direct/query responses before stores
 close. Keep exact nonnegative safe cursor ordinals and unmatched correlation order.
 
 Oobiery owns fetched CESR parsing and its own Kevery over the shared protocol domain.
@@ -827,7 +850,7 @@ Standalone command entrypoints choose the minimal protocol composition explicitl
 
 VerifierAgent receives a required RuntimeClock alongside its HttpClient. Local issuance
 and both revocation admission paths persist Daters from that clock, which also gives webhook
-headers, expiry and the 30 second limit of each webhook request. Keep accepted credential/TEL
+headers, retry and dead-letter times, expiry and the 30 second limit of each webhook request. Keep accepted credential/TEL
 timestamps in payloads. A ready attempt still sends before applying post-refusal
 expiry, and elapsed time equal to the configured window remains eligible. Persisted
 records keep wall time across reopen; expiration does not add a terminal tombstone

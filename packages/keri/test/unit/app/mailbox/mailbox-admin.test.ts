@@ -1,5 +1,5 @@
 import { concatBytes } from "cesr-ts";
-import { call, type Operation, run } from "effection";
+import { call, type Operation, run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import type { Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
@@ -16,6 +16,7 @@ import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { flush, watching } from "../../../support/packet-runtime.ts";
 
 const MAILBOX = `E${"MailboxProvider".padEnd(43, "A")}`;
 const PROVIDER_URL = "http://mailbox.test:7723/base/";
@@ -148,21 +149,24 @@ Deno.test("a mailbox without an accepted location is refused before any request"
   });
 });
 
-Deno.test("waitForMailboxState returns a timed-out value without throwing and settles when state arrives", async () => {
-  const absent = { mailbox: MAILBOX, state: "absent" } as const;
-  const timedOut = await run(() =>
-    waitForMailboxState(() => absent, { want: "authorized", deadline: Date.now() + 20, pollMs: 5 })
-  );
-  assertEquals(timedOut, { outcome: "timed-out", status: absent });
+Deno.test("waitForMailboxState returns a timed-out value without throwing and settles when the role is accepted", async () => {
+  await run(function*() {
+    yield* withDeps([200], function*(deps, hby) {
+      const hab = hby.makeHab("controller", undefined, {}), results = yield* watching([hby.db.facts]);
+      const absent = { mailbox: MAILBOX, state: "absent" } as const;
+      assertEquals(yield* waitForMailboxState(results, deps, hab.pre, MAILBOX, { want: "authorized", timeoutMs: 20 }), {
+        outcome: "timed-out",
+        status: absent,
+        timeoutMs: 20,
+      });
 
-  let reads = 0;
-  const settled = await run(() =>
-    waitForMailboxState(
-      () => ++reads < 3 ? absent : { mailbox: MAILBOX, state: "authorized" },
-      { want: "authorized", deadline: Date.now() + 5_000, pollMs: 1 },
-    )
-  );
-  assertEquals(settled, { outcome: "settled", status: { mailbox: MAILBOX, state: "authorized" } });
+      const wanted = { want: "authorized", timeoutMs: 60_000 } as const;
+      const wait = yield* spawn(() => waitForMailboxState(results, deps, hab.pre, MAILBOX, wanted));
+      yield* flush();
+      yield* addMailbox(deps, hab, MAILBOX);
+      assertEquals(yield* wait, { outcome: "settled", status: { mailbox: MAILBOX, state: "authorized" } });
+    });
+  });
 });
 
 /** Run an operation expected to throw a message containing `text`. */

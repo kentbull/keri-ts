@@ -22,11 +22,7 @@ import { envelopeFromFrame, queryEnvelopeFromDispatch } from "../../../../src/ap
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { queryKey, type ReplyPacket } from "../../../../src/app/queries/query-replies.ts";
 import { abortable } from "../../../../src/app/runtime/abortable.ts";
-import {
-  type AgentRuntime,
-  createAgentRuntime,
-  runAgentRuntimeUntil,
-} from "../../../../src/app/runtime/agent-runtime.ts";
+import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
@@ -40,6 +36,7 @@ import { incept, query, rotate } from "../../../../src/core/protocol-eventing.ts
 import { messageAttachmentGroups, messagize } from "../../../../src/core/protocol-serialization.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 import { httpClient } from "../../../support/http-client.ts";
 
 /** Explicit test gates make turn ordering observable without timing sleeps. */

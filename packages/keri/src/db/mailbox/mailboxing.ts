@@ -15,6 +15,7 @@
  */
 import { Diger, MtrDex } from "cesr-ts";
 import { DatabaseNotOpenError } from "../../core/errors.ts";
+import { FactPort } from "../../core/packets.ts";
 import { MAX_KEY_BYTES } from "../core/dber.ts";
 import { onKey } from "../core/keys.ts";
 import type { LMDBerOptions } from "../core/lmdber.ts";
@@ -46,6 +47,13 @@ export interface MailboxerOptions extends LMDBerOptions {
   compat?: boolean;
 }
 
+/** One topic key as text, its parts joined as the store joins them. */
+function topicName(topic: MailboxKeys): string {
+  if (typeof topic === "string") return topic;
+  if (topic instanceof Uint8Array) return new TextDecoder().decode(topic);
+  return [...topic].map((part) => typeof part === "string" ? part : new TextDecoder().decode(part)).join(".");
+}
+
 /** Raw-byte value family used for stored mailbox message bodies. */
 class BytesSuber extends Suber<Uint8Array> {
   protected override _ser(val: Uint8Array): Uint8Array {
@@ -73,6 +81,8 @@ class BytesSuber extends Suber<Uint8Array> {
 export class Mailboxer extends StoreOwner {
   /** Placement of this store kind. */
   static readonly Family: StoreFamily = { tail: "mbx", maxTables: 8 };
+  /** Where stored mail is announced; the fact router reads it. */
+  readonly facts: FactPort = new FactPort();
 
   public tpcs!: CesrOnSuber<Diger>;
   public msgs!: BytesSuber;
@@ -136,12 +146,14 @@ export class Mailboxer extends StoreOwner {
       raw: Diger.digest(raw, MtrDex.Blake3_256),
       code: MtrDex.Blake3_256,
     });
-    return this.transaction(() => {
+    const isStored = this.transaction(() => {
       const on = this.appendToTopic(topic, dig);
       if (!Number.isSafeInteger(on) || on < 0) throw new Error("Mailbox topic publication failed");
       if (!this.msgs.pin(dig.qb64, raw)) throw new Error("Mailbox body publication failed");
       return true;
     });
+    this.facts.send({ kind: "mailStored", topic: topicName(topic) });
+    return isStored;
   }
 
   /**

@@ -6,7 +6,7 @@ import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { rethrowCleanupFailure, throwOnAbort } from "../runtime/abortable.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { chunkBytes } from "./byte-source.ts";
-import { type ExpectedReceipt, isExpectedReceipt, ReceiptWatch } from "./expected-receipt.ts";
+import { type ExpectedResponse, isAwaitedResponse, ResponseWatch } from "./expected-response.ts";
 import {
   openTcpConnection,
   receivedTcpBytes,
@@ -22,13 +22,12 @@ import { TransportError } from "./transport-error.ts";
 /** What the peer sends until the connection ends. The writer reports a connection that failed; it ends the bytes too. */
 async function* answerBytes(
   connection: TcpConnection,
-  clock: RuntimeClock,
   signal: AbortSignal,
-  watch: ReceiptWatch | null,
+  watch: ResponseWatch | null,
 ): AsyncGenerator<Uint8Array> {
   try {
-    for await (const chunk of receivedTcpBytes(connection, clock, signal)) {
-      if (watch?.completedBy(chunk)) connection.reads.append({ kind: "receipt" });
+    for await (const chunk of receivedTcpBytes(connection, signal)) {
+      if (watch?.completedBy(chunk)) connection.reads.append({ kind: "response" });
       yield chunk;
     }
   } catch (error) {
@@ -52,15 +51,18 @@ interface ReceiveFailure {
   error: unknown;
 }
 
-/** Per-attempt choices; collaborators are required constructor dependencies. */
+/** What one attempt expects, and its choices; collaborators are required constructor dependencies. */
 export interface TCPMessengerOptions extends TcpSendOptions {
   /**
-   * The receipt the caller waits for. Output stays open until it arrived whole, and the send fails when it does not
-   * within the drain time or before the peer ends its output. When a stream holds several events, name the receipt that
-   * comes last: a witness on hio 0.7 drops those it has not sent when output ends. Whether the receipt is good is for
-   * the caller to read from accepted state. Requires a protocol processor.
+   * What the caller expects back on this connection, and how long it waits for it.
+   *
+   * - nothing: output ends with the last byte
+   * - a receipt or a query's answer: output stays open until it arrived whole, and the send fails when that does not
+   *   happen in the caller's time or before the peer ends its output. Requires a protocol processor
+   *
+   * Whether a response is good is for the caller to read from accepted state.
    */
-  receiptOf?: ExpectedReceipt;
+  expects: ExpectedResponse;
   /** Locally received witness/controller semantics for parsed protocol frames. */
   local?: boolean;
 }
@@ -101,11 +103,11 @@ export class TCPMessenger {
    * Adapt resident signed wire to the same pull-source lifetime as streamed output.
    *
    * @param msg Resident signed CESR bytes; copied into chunks as transmitted.
-   * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. receiptOf names an expected receipt; local controls KEL intake policy.
+   * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. expects names the response the caller waits for; local controls KEL intake policy.
    * @returns Completion after the connection ended, with every answer that arrived whole processed.
-   * @throws An expected receipt requires a protocol processor. Source/parser, dispatch, transport and cleanup failures propagate.
+   * @throws An expected response requires a protocol processor. Source/parser, dispatch, transport and cleanup failures propagate.
    */
-  send(msg: Uint8Array, options: TCPMessengerOptions = {}): Operation<void> {
+  send(msg: Uint8Array, options: TCPMessengerOptions): Operation<void> {
     return this.sendSource((signal) => chunkBytes(msg, { signal, maxChunkBytes: options.maxChunkBytes }), options);
   }
 
@@ -113,14 +115,14 @@ export class TCPMessenger {
    * Send one source, processing answers when this messenger has a protocol processor.
    *
    * @param source Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
-   * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. receiptOf names an expected receipt; local controls KEL intake policy.
+   * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. expects names the response the caller waits for; local controls KEL intake policy.
    * @returns Completion after the connection ended, with every answer that arrived whole processed.
-   * @throws An expected receipt requires a protocol processor. Source/parser, dispatch, transport and cleanup failures propagate.
+   * @throws An expected response requires a protocol processor. Source/parser, dispatch, transport and cleanup failures propagate.
    */
-  sendSource(source: TcpSourceFactory, options: TCPMessengerOptions = {}): Operation<void> {
+  sendSource(source: TcpSourceFactory, options: TCPMessengerOptions): Operation<void> {
     const { protocol, kvy } = this;
     if (protocol && kvy) return this.receiptDo(source, options, protocol, kvy);
-    if (options.receiptOf !== undefined) throw new Error("An expected TCP receipt requires a protocol processor");
+    if (options.expects.kind !== "none") throw new Error("An expected TCP response requires a protocol processor");
     return streamCesrTcp(this.url, source, this.clock, options);
   }
 
@@ -129,10 +131,11 @@ export class TCPMessenger {
    * Join concurrent RX/TX children before releasing the borrowed socket.
    *
    * What arrived whole is processed however the connection ended, because a KERIpy witness never sends a receipt twice.
-   * A connection lost after the expected receipt was processed does not fail the send.
+   * A connection lost after the expected receipt was processed does not fail the send. One lost after the first event of a
+   * replayed log does, because more of the log may be missing.
    *
    * @param source Creates a finite binary source with the owner's cancellation signal; must interrupt reads and finish cleanup when aborted.
-   * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. receiptOf names an expected receipt; local controls KEL intake policy.
+   * @param options Chunk size, connection/drain deadlines and optional cancellation; defaults are 64 KiB and 30-second deadlines. expects names the response the caller waits for; local controls KEL intake policy.
    * @param protocol Borrowed receiver of the answers.
    * @param kvy This messenger's own Kevery.
    * @returns Completion after output, processed answers and joined connection cleanup.
@@ -146,15 +149,16 @@ export class TCPMessenger {
   ): Operation<void> {
     const { clock, url } = this;
     return call(function*() {
-      const { receiptOf, local = true, ...send } = options;
-      const watch = receiptOf ? new ReceiptWatch(receiptOf) : null;
+      const { expects, local = true, ...send } = options;
+      const awaited = expects.kind === "none" ? null : expects;
+      const watch = awaited && new ResponseWatch(awaited);
       const connection = yield* openTcpConnection(url, clock, send);
       let isReceiptProcessed = false;
       // Register RX before TX so a peer can reply while the outbound source is still open.
       const receiveDo = function*(): Operation<ReceiveFailure | null> {
         const controller = new AbortController();
         const signal = AbortSignal.any([controller.signal, connection.signal]);
-        const frames = parse(answerBytes(connection, clock, signal, watch));
+        const frames = parse(answerBytes(connection, signal, watch));
         let pending: ReturnType<typeof frames.next> | undefined;
         // Join the outstanding read before returning the parser/source iterator.
         yield* ensure(function*() {
@@ -177,7 +181,7 @@ export class TCPMessenger {
             pending = undefined;
             if (next.done) return null;
             yield* protocol.dispatch(next.value, { local, escrows: true }, kvy);
-            if (receiptOf && isExpectedReceipt(next.value, receiptOf)) isReceiptProcessed = true;
+            if (awaited?.kind === "receipt" && isAwaitedResponse(next.value, awaited)) isReceiptProcessed = true;
           }
         } catch (error) {
           pending = undefined;
@@ -198,7 +202,7 @@ export class TCPMessenger {
       const receive = yield* spawn(() => race([call(receiveDo), throwOnCancel(connection)]));
       let lost: TransportError | null = null;
       try {
-        yield* sendCesrTcpSocket(connection, source, clock, { ...send, expectsReceipt: watch !== null });
+        yield* sendCesrTcpSocket(connection, source, clock, { ...send, responseWithinMs: awaited?.withinMs });
       } catch (error) {
         if (!(error instanceof TransportError)) throw error;
         lost = error;

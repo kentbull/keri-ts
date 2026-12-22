@@ -6,13 +6,63 @@
  * This is Sally-inspired workflow state, not a claim of exact Sally storage parity.
  */
 import { Dater, Prefixer, SerderACDC } from "cesr-ts";
-import { CesrSuber, openOwner, SerderSuber, type StoreFamily, StoreOwner } from "keri-ts/db";
+import { CesrSuber, Komer, openOwner, SerderSuber, type StoreFamily, StoreOwner } from "keri-ts/db";
 import { lmdbDefaultsFor, LMDBer, type LMDBerOptions } from "keri-ts/db/lmdb";
+import { RawRecord } from "keri-ts/runtime";
 import { type Operation } from "npm:effection@^3.6.0";
+import type { VerifierWebhookAction, VerifierWebhookBody, VerifierWebhookFailure } from "./webhook.ts";
 
 /** Options for opening the verifier cue sidecar. */
 export interface VerifierCueBaserOptions extends LMDBerOptions {
   compat?: boolean;
+}
+
+/** What the agent tries again when it failed: taking in a Grant's evidence, or one of the two webhooks. */
+export type VerifierStep = "evidence" | VerifierWebhookAction;
+
+/** Stored shape of a {@link VerifierRetryRecord}. */
+export interface VerifierRetry {
+  failures: number;
+  /** ISO-8601 time of the first failed try. */
+  firstFailedAt: string;
+  /** ISO-8601 time of the next try. */
+  dueAt: string;
+}
+
+/** The failed tries of one step, and when it is tried again. */
+export class VerifierRetryRecord extends RawRecord<VerifierRetry> implements VerifierRetry {
+  declare failures: number;
+  declare firstFailedAt: string;
+  declare dueAt: string;
+}
+
+/** One webhook that was given up: what it said, and why it did not arrive. */
+export interface VerifierDeadLetter {
+  action: VerifierWebhookAction;
+  /** SAID of the credential the webhook reports. */
+  credential: string;
+  /** SAIDs of the Grants it reported. A Grant that is not among them gets a delivery of its own. */
+  grants: string[];
+  /** The body exactly as it was last sent. */
+  payload: VerifierWebhookBody;
+  failures: number;
+  /** ISO-8601 time of the first failed try. */
+  firstFailedAt: string;
+  /** ISO-8601 time of the last failed try. */
+  deadLetteredAt: string;
+  lastFailure: VerifierWebhookFailure;
+}
+
+/** Stored {@link VerifierDeadLetter}: history for reports, which nothing retries, rewrites or removes. */
+export class VerifierDeadLetterRecord extends RawRecord<VerifierDeadLetter> implements VerifierDeadLetter {
+  declare action: VerifierWebhookAction;
+  declare credential: string;
+  declare grants: string[];
+  declare payload: VerifierWebhookBody;
+  declare failures: number;
+  declare firstFailedAt: string;
+  declare deadLetteredAt: string;
+  declare lastFailure: VerifierWebhookFailure;
 }
 
 /** Counts of queued verifier communication work. */
@@ -24,9 +74,11 @@ export interface VerifierCueCounts {
   revk: number;
   ack: number;
   rack: number;
+  /** Webhooks that were given up. */
+  dead: number;
 }
 
-/** Durable local workflow records for pending, ready and delivered webhook work. */
+/** Durable local workflow records for pending, ready, delivered and failed webhook work. */
 export class VerifierCueBaser extends StoreOwner {
   /** Placement of this store kind. */
   static readonly Family: StoreFamily = { tail: "verifier" };
@@ -39,6 +91,18 @@ export class VerifierCueBaser extends StoreOwner {
   ack!: SerderSuber<SerderACDC>;
   rack!: SerderSuber<SerderACDC>;
 
+  /**
+   * Steps that failed, by {@link VerifierStep} and the SAID it works on. Stored, so a restart neither forgets a try
+   * nor makes one early.
+   */
+  retries!: Komer<VerifierRetryRecord>;
+
+  /**
+   * Webhooks that were given up, by {@link VerifierWebhookAction}, the SAID of the ready row they came from and that
+   * row's admission time, so each delivery of one credential keeps its own row.
+   */
+  dead!: Komer<VerifierDeadLetterRecord>;
+
   /** Bind this application's typed tables; `StoreOwner.reopen` runs this in one transaction. */
   protected bindTables(): void {
     this.snd = new CesrSuber<Prefixer>(this.store, { subkey: "snd.", ctor: Prefixer });
@@ -48,9 +112,17 @@ export class VerifierCueBaser extends StoreOwner {
     this.revk = new SerderSuber<SerderACDC>(this.store, { subkey: "revk", ctor: SerderACDC });
     this.ack = new SerderSuber<SerderACDC>(this.store, { subkey: "ack", ctor: SerderACDC });
     this.rack = new SerderSuber<SerderACDC>(this.store, { subkey: "rack", ctor: SerderACDC });
+    this.retries = new Komer<VerifierRetryRecord>(this.store, {
+      subkey: "retries.",
+      recordClass: VerifierRetryRecord,
+    });
+    this.dead = new Komer<VerifierDeadLetterRecord>(this.store, {
+      subkey: "dead.",
+      recordClass: VerifierDeadLetterRecord,
+    });
   }
 
-  /** Clear workflow records, including the existing local delivered markers. */
+  /** Clear workflow records, including the local delivered markers. Failed webhooks stay, for reports. */
   clearEscrows(): void {
     this.iss.trim();
     this.rev.trim();
@@ -58,6 +130,17 @@ export class VerifierCueBaser extends StoreOwner {
     this.revk.trim();
     this.ack.trim();
     this.rack.trim();
+    this.retries.trim();
+  }
+
+  /**
+   * The webhooks that were given up, for reports.
+   *
+   * @returns Every one since the store was made, the oldest first.
+   */
+  deadLetters(): VerifierDeadLetterRecord[] {
+    const records = [...this.dead.getTopItemIter()].map(([, record]) => record);
+    return records.sort((one, other) => Date.parse(one.deadLetteredAt) - Date.parse(other.deadLetteredAt));
   }
 
   /** Snapshot application row counts for command output, never protocol acceptance. */
@@ -70,6 +153,7 @@ export class VerifierCueBaser extends StoreOwner {
       revk: this.revk.cntAll(),
       ack: this.ack.cntAll(),
       rack: this.rack.cntAll(),
+      dead: this.dead.cntAll(),
     };
   }
 }

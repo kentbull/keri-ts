@@ -188,7 +188,10 @@ Deno.test("abandon is local and final", async () => {
     requestUnblind(requester, g, { states: STATES });
     abandonUnblinding(requester, g, "changed my mind");
     assertEquals(unblindingStatus(requester, g), { state: "abandoned", role: "requester", reason: "changed my mind" });
-    assertEquals((yield* waitForUnblinding(requester, g, { timeoutMs: 100 })).outcome, "settled");
+    assertEquals(
+      (yield* waitForUnblinding(f.observer.runtime.results, requester, g, { timeoutMs: 100 })).outcome,
+      "settled",
+    );
     yield* requester.processOnce();
     assertEquals(f.sent.length, 0);
     assertThrows(() => unblindingStatus(requester, "Eunknown"), ValidationError, "No Unblind was begun");

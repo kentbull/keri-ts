@@ -69,10 +69,14 @@ responsibilities into one vague "VC" layer.
 - Verifier webhooks are not notifier state. `Notifier` gives operator
   visibility; durable verifier work is driven from accepted grants, TEL state,
   saved credential indexes, and verifier cue sidecars.
-- VerifierAgent scans only the initial Deck extent, preserves unrelated cue order,
-  and requeues records when durable verifier publication fails. Webhook waits
+- VerifierAgent sleeps on its own Deck, which the host connects to
+  `runtime.applicationWork`: an accepted exchange, a registry event or a saved
+  credential makes it look at accepted state. It also wakes when a webhook is due
+  again or an ACDC v2 observer may be asked again. It reads no cues. Webhook waits
   occur in its concrete I/O operation. Verifier sidecars do not borrow Reactor's
   protocol serialization. Duplicate revocations produce no second webhook.
+- A webhook that also fails after a five-minute wait is given up and kept as a dead letter
+  ([rule](../runtime/WAITING_WORK_POLICY.md#the-end-of-a-verifier-webhook)).
 
 ## Legacy TEL backing boundary
 
@@ -277,7 +281,7 @@ presentation because the TEL source seal and KEL anchor are separate evidence.
 
 ## Credential input ownership and finite completion
 
-`importCredentialStream(protocol, reger, bytes, clock, timeoutMs = 5000)` borrows
+`importCredentialStream(results, protocol, reger, bytes, timeoutMs = 5000)` borrows
 one configured `ProtocolProcessor` and its credential/TEL store. The finite input
 operation owns its parser and input-specific Kevery. It dispatches each complete
 frame once before pulling the next; a malformed later frame does not roll back earlier
@@ -310,14 +314,20 @@ A refused duplicate does not override already accepted state or hide an earlier
 successful save. Grant acceptance remains separate from credential admission;
 importing a grant does not process its embedded children.
 
-After EOF, import checks acceptance before sweeping unrelated escrows. While
-observed records remain unaccepted, it runs an ordinary shared escrow sweep and
-checks again. Between sweeps it yields through a one-millisecond clock timer so
-cancellation and the settlement deadline can run. Accepted input returns promptly;
-missing dependencies may consume the whole configured settlement window. Escrow
-owners expose no progress status, and import does not infer quiescence from counts
-or snapshots. It retains no frames for redispatch and never waits for every global
-escrow to empty. New external evidence may enable later recovery.
+After EOF, import checks acceptance before sweeping unrelated escrows. What happens
+while observed records remain unaccepted depends on who else works in the process:
+
+- **A host whose workers run** (`results.isRunning`): import waits. The facts its own
+  dispatch committed wake the host's escrow worker, and evidence may still arrive
+  from a mailbox or a peer, so the wait lasts until everything is accepted or the
+  settlement deadline passes.
+- **A process that runs no workers**, such as `tufa vc import`: import connects the
+  stores' fact ports itself and repeats the shared escrow sweep for as long as a sweep
+  commits something. A sweep that commits nothing ends it at once with
+  `complete: false`, because nothing else in that process can bring evidence.
+
+It retains no frames for redispatch and never waits for every global escrow to
+empty. New external evidence may enable later recovery.
 
 The local settlement deadline starts after EOF. `tufa vc import --settlement-timeout-ms <ms>` passes the explicit library timeout, defaulting to
 5000 ms. Both boundaries reject nonfinite, zero and negative values before intake;
@@ -335,6 +345,6 @@ remain in stderr diagnostics; accepted partial state remains available.
 
 `processCredentialPresentationArtifacts(protocol, artifacts)` separately consumes
 `anc`, `iss`, then `acdc`, honoring each artifact's genus selector. It advances
-escrows once after intake; recurring IPEX/VerifierAgent callers own subsequent
+escrows once after intake; the runtime's escrow worker owns subsequent
 scheduling and never enter the finite-import settlement loop. VerifierAgent borrows
 the shared processor directly. Neither operation uses Reactor.

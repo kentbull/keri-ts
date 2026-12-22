@@ -36,6 +36,8 @@ import {
   waitForPresentation,
 } from "../../../../src/app/ipex/presenting.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import type { KramConfig } from "../../../../src/core/mailbox/kraming.ts";
 import { interact } from "../../../../src/core/protocol-eventing.ts";
@@ -332,12 +334,15 @@ Deno.test("abandon is local and final; the wait observes and reports a timeout",
     s.fail.on = true;
     const { said } = yield* offer(ops);
     yield* ops.processOnce();
-    const waited = yield* waitForPresentation(ops, said, { timeoutMs: 100 });
+    const waited = yield* waitForPresentation(new ResultWatcher(systemClock), ops, said, { timeoutMs: 100 });
     assertEquals(waited.outcome, "timed-out");
     assertEquals(waited.outcome === "timed-out" && waited.timeoutMs, 100);
     abandonPresentation(ops, said, "changed my mind");
     assertEquals(presentationStatus(ops, said), { state: "abandoned", verb: "offer", reason: "changed my mind" });
-    assertEquals((yield* waitForPresentation(ops, said, { timeoutMs: 100 })).outcome, "settled");
+    assertEquals(
+      (yield* waitForPresentation(new ResultWatcher(systemClock), ops, said, { timeoutMs: 100 })).outcome,
+      "settled",
+    );
     s.fail.on = false;
     s.clock.skew += 1100;
     yield* ops.processOnce();

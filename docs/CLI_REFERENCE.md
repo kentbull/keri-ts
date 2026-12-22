@@ -136,7 +136,7 @@ The listener does not change mailbox query authorization or group signature thre
 | `tufa ipex list`                  | List stored IPEX EXNs.                                                                        |
 | `tufa ipex poll`                  | Poll configured credential mailboxes once.                                                    |
 | `tufa ipex join`                  | Review or explicitly approve IPEX; accepted v2 group Admit approval records wallet admission. |
-| `tufa verifier run`               | Process verifier grants, revocations, and webhook delivery.                                   |
+| `tufa verifier run`               | Deliver webhooks for grants and revocations; `--once` also lists the failed ones.             |
 | `tufa hook demo`                  | Launch a sample verifier webhook target.                                                      |
 | `tufa dws bind`                   | Bind a local AID to replacement designated-alias ACDC(s).                                     |
 | `tufa dws generate`               | Generate static `did:webs` artifacts (`did.json` + `keri.cesr`).                              |

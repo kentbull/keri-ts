@@ -12,7 +12,6 @@ import {
   createAgentRuntime,
   enqueueOobi,
   runAgentRuntime,
-  runAgentRuntimeUntil,
   runtimeOobiConverged,
   runtimePendingState,
   settleRuntimeIngress,
@@ -37,6 +36,7 @@ import { EndpointRoles } from "../../../../src/core/roles.ts";
 
 import { waitForServer, waitForTaskHalt } from "../../../effection-http.ts";
 import { reserveTcpPort } from "../../../http-test-support.ts";
+import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 import { testCLICommand } from "../../../utils.ts";
 
 const textDecoder = new TextDecoder();

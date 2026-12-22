@@ -30,10 +30,11 @@ import { isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts"
 import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { packetOrDue } from "../runtime/doing.ts";
-import { HumanWaits } from "../runtime/human-wait.ts";
+import { humanWaitEnded, HumanWaits } from "../runtime/human-wait.ts";
 import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { type ChangeSink, waitOnClock } from "../runtime/workflow-contract.ts";
+import { NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { deliverWitnessMessage, type WitnessDelivery, type WitnessDeliveryOptions } from "../witness/receipt-client.ts";
 import { eventPayloadMessage, eventReplayMessage, type Hab, type Habery } from "./habbing.ts";
@@ -96,6 +97,8 @@ export interface DelegationWorkflowStatus {
   phase: DelegationPhase | null;
   proxyDependent: boolean;
   complete: boolean;
+  /** The delegator did not approve in time and nobody is asked any more; `begin` asks again. */
+  ended: boolean;
 }
 
 /** Internal escrow tuple with the durable key and required event fields split out. */
@@ -651,7 +654,9 @@ export class Anchorer {
       ?? null;
     const completed = this.complete(pre, snh);
     if (!serder) {
-      return { phase: null, proxyDependent: false, complete: completed };
+      const said = completed ? null : this.hby.db.kels.getLast(pre, parseInt(snh, 16));
+      const ended = said !== null && humanWaitEnded(this.hby.db, pre, said);
+      return { phase: null, proxyDependent: false, complete: completed, ended };
     }
 
     const phase = this.hby.db.dpwe.get(key)
@@ -666,6 +671,7 @@ export class Anchorer {
       phase,
       proxyDependent: typeof pinned === "string" && pinned.length > 0,
       complete: completed,
+      ended: false,
     };
   }
 
@@ -733,6 +739,7 @@ export class Anchorer {
     this.hby.db.facts.send({ kind: "delegated", pre, said: workflowSaid(serder) });
     this.clearWorkflowPins(serder);
     this.waits.finish(pre, workflowSaid(serder));
+    this.changes?.push({ kind: "delegation", id: `${pre}:${serder.sn}` });
   }
 
   /** Whether a send that failed for this workflow must still wait. */
@@ -1192,7 +1199,13 @@ export class Anchorer {
     // matches the witness-visible material KERIpy sends for delegated approval.
     // A replay that was sent already means that the chain was.
     const approvedEvent = eventReplayMessage(this.hby, kever.serder);
-    const options: WitnessDeliveryOptions = { http: this.http, clock: this.clock, protocol: this.protocol };
+    // These events have their receipts already, so no witness owes one for them.
+    const options: WitnessDeliveryOptions = {
+      http: this.http,
+      clock: this.clock,
+      protocol: this.protocol,
+      expects: NO_RESPONSE,
+    };
     if (!kever.delpre || this.needsSending(serder, "replay")) {
       const chain = concatBytes(...this.hby.db.cloneDelegation(kever));
       for (const witness of kever.wits) {

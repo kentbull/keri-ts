@@ -335,20 +335,19 @@ Why this is not generic `Revery` ownership:
 
 Concrete operations mirror KERIpy's query doers. Their invoking scopes own
 progress and cleanup; the sender does not register, tick or count workflows.
-The query command owns one cue Deck before sending. Its noticer pulls one head,
-matches kind/subject and appends unrelated or currently unusable notices at the
-tail, yielding cooperatively between turns. Witness drains preserve saved facts
-for this application handoff. There is no broadcast or request freshness promise.
-Sequence and anchor operations read accepted database state.
+The query command owns one cue Deck before sending. Its noticer is the only reader
+of that Deck, sleeps on it, and drops notices about other identifiers. There is no
+broadcast or request freshness promise. Sequence and anchor operations wait through
+`runtime.results` until accepted state satisfies them, woken by `kel` and `receipt` facts.
 
 `KeyStateNoticer`
 
 - starts by requesting `ksn`
-- selects the first usable matching queued notice, retaining it while local
-  prerequisite state is unavailable
+- selects the first usable matching notice, and holds it until the subject has
+  local key state to compare with
 - completes if local accepted state matches or exceeds that notice's sequence
 - directly awaits `LogQuerier` if the notice reports a higher sequence; later
-  notices stay queued rather than replacing a running catch-up task
+  notices do not replace a running catch-up task
 
 `LogQuerier`
 

@@ -417,9 +417,14 @@ Deno.test("v2 KERI/ACDC bilateral group DH keeps custody with approved elected m
       "the loop and the command share one replicator: exactly one copy per member, none twice",
     );
     // The custodian delivered the same proof by mailbox; the peer's host received it.
-    const proofWait = yield* waitForIssuance(issuerPeer.runtime.operations!.issuance, grant.said!, {
-      timeoutMs: 90000,
-    });
+    const proofWait = yield* waitForIssuance(
+      issuerPeer.runtime.results,
+      issuerPeer.runtime.operations!.issuance,
+      grant.said!,
+      {
+        timeoutMs: 90000,
+      },
+    );
     assertEquals(proofWait.status, { state: "done", role: "issuer", phase: "issued" });
     const delivered = [...issuerPeer.hby.db.exns.getTopItemIter()].map(([, body]) => body)
       .filter(body => body.route === "/multisig/ipex-proof");

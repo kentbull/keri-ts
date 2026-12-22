@@ -15,6 +15,7 @@ import { postMailboxAdminCesr, postMailboxAdminMultipart } from "../../src/app/m
 import { MailboxDirector } from "../../src/app/mailbox/mailbox-director.ts";
 import { MailboxPoller } from "../../src/app/mailbox/mailbox-poller.ts";
 import { systemClock } from "../../src/app/runtime/runtime-clock.ts";
+import { NO_RESPONSE } from "../../src/app/transport/expected-response.ts";
 import { FetchHttpClient } from "../../src/app/transport/http-client.ts";
 import { HTTPMessenger } from "../../src/app/transport/http-messenger.ts";
 import { HTTPStreamMessenger } from "../../src/app/transport/http-stream-messenger.ts";
@@ -274,6 +275,7 @@ const SERVER_PROBES: Record<string, { servers: ServerName[]; run: Probe }> = {
         clock: systemClock,
         protocol: null,
         auth: "totp-code-placeholder",
+        expects: NO_RESPONSE,
       });
       return { ok: true, observed: "delivered" };
     },

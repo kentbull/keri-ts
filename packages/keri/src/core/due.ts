@@ -1,5 +1,7 @@
 /** Times at which a worker has to look again because nothing will tell it to: expiries and retry times. */
 
+import { timestampMicros } from "../time/mod.ts";
+
 /**
  * Seven days: how long work that waits for a person waits. People act by hand and in different time zones. KERIpy has
  * no limit that applies to such work.
@@ -31,4 +33,10 @@ export function nextAfter(now: number, times: Iterable<number>): number | null {
 /** The first whole epoch millisecond at which a time in epoch microseconds has been reached. */
 export function dueMs(micros: bigint): number {
   return Number((micros + 999n) / 1000n);
+}
+
+/** The epoch millisecond at which a stored ISO-8601 deadline has been reached; null for none. */
+export function timestampDueMs(deadline: string | null | undefined): number | null {
+  const micros = timestampMicros(deadline);
+  return micros === null ? null : dueMs(micros);
 }

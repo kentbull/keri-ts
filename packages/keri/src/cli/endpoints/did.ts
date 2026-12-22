@@ -196,7 +196,7 @@ export function* dkrResolveCommand(args: Record<string, unknown>): Operation<voi
         // Each wait observes its own URL's record; the jobs progress together under one set of workers.
         yield* withRuntimeWorkers(runtime, { pollMailbox: false }, function*() {
           for (const url of commandArgs.oobis) {
-            const result = yield* waitForOobi({ db: hby.db }, url, { timeoutMs: 30_000 });
+            const result = yield* waitForOobi(runtime.results, { db: hby.db }, url, { timeoutMs: 30_000 });
             if (result.outcome === "timed-out") {
               throw new Error(`OOBI ${url} did not resolve within ${result.timeoutMs}ms.`);
             }

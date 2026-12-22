@@ -7,10 +7,7 @@ import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { envelopeFromFrame, queryEnvelopeFromDispatch } from "../../../../src/app/protocol/parsering.ts";
 import { AnchorQuerier, KeyStateNoticer, SeqNoQuerier } from "../../../../src/app/queries/querying.ts";
 import { UNSENDABLE_QUERY_LIMIT_MS, WitnessInquisitor } from "../../../../src/app/queries/witness-inquisitor.ts";
-import {
-  createAgentRuntime,
-  runAgentRuntimeUntil,
-} from "../../../../src/app/runtime/agent-runtime.ts";
+import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { runtimeTurn } from "../../../../src/app/runtime/runtime-turn.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
@@ -24,7 +21,9 @@ import { ValidationError } from "../../../../src/core/errors.ts";
 import { incept, reply as replyEvent } from "../../../../src/core/protocol-eventing.ts";
 import { EndpointRoles, Roles } from "../../../../src/core/roles.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { flush, watching, watchingRuntime } from "../../../support/packet-runtime.ts";
 
 // @ts-expect-error Routed work must identify its target.
 void ({ kin: "query", route: "logs", q: {} } satisfies QueryCue);
@@ -231,13 +230,14 @@ Deno.test("KeyStateNoticer upgrades to logs on ahead state and completes only af
     const runtime = yield* createAgentRuntime(hby, queryHttp(messages), systemClock);
     const queryCues = new Deck<AgentCue>();
     let current: Task<void> | undefined, ahead: Task<void> | undefined;
+    yield* watchingRuntime(runtime);
     try {
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, subject.pre, 0).message);
       runtime.cues.clear();
       seedControllerEndpoint(hby, subject.pre);
       runtime.querying.configure({ hab: sender });
       current = yield* spawn(() =>
-        new KeyStateNoticer(hby.db, runtime.querying, subject.pre, queryCues, { signer: sender.pre })
+        new KeyStateNoticer(hby.db, runtime.querying, runtime.results, subject.pre, queryCues, { signer: sender.pre })
           .queryDo()
       );
       yield* settleCues(runtime, { hab: sender, queryCues });
@@ -253,7 +253,7 @@ Deno.test("KeyStateNoticer upgrades to logs on ahead state and completes only af
       assertEquals(messages.length, 1);
       let caughtUp = false;
       ahead = yield* spawn(function*() {
-        yield* new KeyStateNoticer(hby.db, runtime.querying, subject.pre, queryCues, {
+        yield* new KeyStateNoticer(hby.db, runtime.querying, runtime.results, subject.pre, queryCues, {
           signer: sender.pre,
         }).queryDo();
         caughtUp = true;
@@ -265,7 +265,7 @@ Deno.test("KeyStateNoticer upgrades to logs on ahead state and completes only af
       const aheadNotice = replyEvent(`/ksn/${subject.pre}`, subject.kever!.state().asDict());
       yield* runtime.reactor.processBytes(subject.endorse(aheadNotice, { pipelined: false }));
       yield* settleCues(runtime, { hab: sender, queryCues });
-      yield* runtimeTurn(); // The noticer consumes its Deck on a cooperative turn.
+      yield* flush();
 
       yield* runtime.querying.deliverOnce();
       assertEquals(messages.map((wire) => queryBody(wire).route), ["ksn", "ksn", "logs"]);
@@ -296,7 +296,9 @@ Deno.test("a noticer requires a validated remote KSN even when its KEL is alread
     const queryCues = new Deck<AgentCue>();
     let completed = false;
     const task = yield* spawn(function*() {
-      yield* new KeyStateNoticer(hby.db, runtime.querying, subject.pre, queryCues, { signer: signer.pre }).queryDo();
+      yield* new KeyStateNoticer(hby.db, runtime.querying, runtime.results, subject.pre, queryCues, {
+        signer: signer.pre,
+      }).queryDo();
       completed = true;
     });
     try {
@@ -335,6 +337,7 @@ Deno.test("sequence and anchor workflows preserve the seal snapshot and complete
     const sender = hby.makeHab("sender"), subject = remote.makeHab("subject");
     const messages: Uint8Array[] = [];
     const runtime = yield* createAgentRuntime(hby, queryHttp(messages), systemClock);
+    yield* watchingRuntime(runtime);
     try {
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, subject.pre, 0).message);
       runtime.cues.clear();
@@ -343,11 +346,14 @@ Deno.test("sequence and anchor workflows preserve the seal snapshot and complete
       const expected = { i: subject.pre, s: "0", d: subject.kever!.said };
       let sequenceDone = false, anchorDone = false;
       const sequence = yield* spawn(function*() {
-        yield* new SeqNoQuerier(hby.db, runtime.querying, subject.pre, 1, { signer: sender.pre }).queryDo();
+        yield* new SeqNoQuerier(hby.db, runtime.querying, runtime.results, subject.pre, 1, { signer: sender.pre })
+          .queryDo();
         sequenceDone = true;
       });
       const anchor = yield* spawn(function*() {
-        yield* new AnchorQuerier(hby.db, runtime.querying, subject.pre, original, { signer: sender.pre }).queryDo();
+        yield* new AnchorQuerier(hby.db, runtime.querying, runtime.results, subject.pre, original, {
+          signer: sender.pre,
+        }).queryDo();
         anchorDone = true;
       });
       original.d = sender.pre;
@@ -418,9 +424,9 @@ Deno.test("anchor queries ask all eligible attesters once and stop on accepted s
     for (const attester of [first, second]) seedControllerEndpoint(hby, attester.pre);
     const messages: Uint8Array[] = [];
     const inquisitor = new WitnessInquisitor(hby, protocolFixture(hby), queryHttp(messages), systemClock, null, hab);
-    const seal = { i: hab.pre, s: "0", d: hab.pre };
+    const seal = { i: hab.pre, s: "0", d: hab.pre }, results = yield* watching([hby.db.facts]);
     const anchor = yield* spawn(() =>
-      new AnchorQuerier(hby.db, inquisitor, hab.pre, seal, { wits: [first.pre, second.pre] }).queryDo()
+      new AnchorQuerier(hby.db, inquisitor, results, hab.pre, seal, { wits: [first.pre, second.pre] }).queryDo()
     );
     try {
       yield* inquisitor.deliverOnce();
@@ -582,7 +588,7 @@ Deno.test("one cue pass hands receipts, queries and saved notices to their owner
   });
 });
 
-Deno.test("one noticer requeues unrelated and unavailable-state cues without blocking its caller", async () => {
+Deno.test("a noticer passes over unrelated cues and holds its notice until the subject has key state", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
@@ -593,22 +599,20 @@ Deno.test("one noticer requeues unrelated and unavailable-state cues without blo
     const notice: AgentCue = { kin: "keyStateSaved", ksn: subject.kever!.state() };
     const queryCues = new Deck<AgentCue>([unrelated, otherSubject, notice]);
     let completed = false;
+    yield* watchingRuntime(runtime);
     const task = yield* spawn(function*() {
-      yield* new KeyStateNoticer(hby.db, runtime.querying, subject.pre, queryCues, { signer: sender.pre }).queryDo();
+      yield* new KeyStateNoticer(hby.db, runtime.querying, runtime.results, subject.pre, queryCues, {
+        signer: sender.pre,
+      }).queryDo();
       completed = true;
     });
     try {
-      // spawn starts its child through the first suspension: one head moved to the tail.
-      assertEquals(queryCues.toArray(), [otherSubject, notice, unrelated]);
-      yield* runtimeTurn();
-      assertEquals(queryCues.toArray(), [notice, unrelated, otherSubject]);
-      yield* runtimeTurn();
-      assertEquals(queryCues.toArray(), [unrelated, otherSubject, notice]);
-      assertEquals(completed, false, "matching notice remains usable when prerequisite KEL evidence arrives later");
+      yield* flush();
+      assertEquals(queryCues.toArray(), [], "it is the only reader of its Deck");
+      assertEquals(completed, false, "the notice is held until the KEL it is compared with arrives");
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, subject.pre, 0).message);
       yield* task;
       assertEquals(completed, true);
-      assertEquals(queryCues.toArray(), [unrelated, otherSubject]);
     } finally {
       yield* task.halt();
       yield* runtime.close();

@@ -11,6 +11,7 @@ import { abortable } from "../../../../src/app/runtime/abortable.ts";
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
+import { NO_RESPONSE } from "../../../../src/app/transport/expected-response.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 
 import { socketBytes } from "../../../../src/app/transport/socket-source.ts";
@@ -96,6 +97,7 @@ Deno.test("witness delivery preserves authorization and retries the media type f
           http,
           clock,
           protocol: null,
+          expects: NO_RESPONSE,
           auth: "Bearer fixture",
         });
         assertEquals(requests.length, 4);
@@ -150,7 +152,7 @@ Deno.test("TCP witness sender owns its socket through cancellation and permits a
         const runtime = yield* createAgentRuntime(hby, http, clock);
         const wire = concatBytes(...hby.db.clonePreIter(controller.pre));
         const task = run(function*() {
-          yield* sendWitnessMessage(controller, witness.pre, wire, runtime);
+          yield* sendWitnessMessage(controller, witness.pre, wire, { ...runtime, expects: NO_RESPONSE });
           continued = true;
         });
         try {
@@ -160,7 +162,7 @@ Deno.test("TCP witness sender owns its socket through cancellation and permits a
         }
         assertEquals(continued, false);
         finish = true;
-        yield* sendWitnessMessage(controller, witness.pre, wire, runtime);
+        yield* sendWitnessMessage(controller, witness.pre, wire, { ...runtime, expects: NO_RESPONSE });
         assertEquals(connections, 2);
       } finally {
         yield* hby.close(true);
@@ -210,15 +212,15 @@ Deno.test("TCP-only witness submission requires a verified persisted receipt, no
         assertEquals(connections, 0, "explicit endpoint receipting retains its HTTP-only contract");
         const { serder, message } = acceptedEventReplayMessage(hby, controller.pre, 0);
         const key = [controller.pre, serder.said!] as const;
-        yield* sendWitnessMessage(controller, witness.pre, message, runtime);
+        yield* sendWitnessMessage(controller, witness.pre, message, { ...runtime, expects: NO_RESPONSE });
         assertEquals(hby.db.wigs.get(key).length, 0, "generic drain makes no receipt success claim");
         yield* call(() =>
-          assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "before the expected receipt")
+          assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "before the expected response")
         );
         const outsider = hby.makeHab("outsider", undefined, { transferable: false });
         reply = outsider.receipt(serder);
         yield* call(() =>
-          assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "before the expected receipt")
+          assertRejects(() => run(() => submitter.submit(controller.pre)), Error, "before the expected response")
         );
         assertEquals(hby.db.wigs.get(key).length, 0, "an unrelated valid signer is not an authorized witness");
         const forged = new Cigar({ qb64: outsider.sign(serder.raw, false)[0]!.qb64 }, witness.kever!.verfers[0]);
@@ -378,7 +380,7 @@ Deno.test("HTTP three-witness fanout contains only verified complementary witnes
           systemClock,
         ).receipt(controller.pre);
         assertEquals(source.db.wigs.get([controller.pre, serder.said!]).map((siger) => siger.index).sort(), [0, 1, 2]);
-        assertEquals(fanout.map(({ witness }) => witness), [0, 1, 2]);
+        assertEquals(fanout.map(({ witness }) => witness).sort(), [0, 1, 2]);
         for (const { witness, bytes } of fanout) {
           const frames = parseBytes(bytes), envelope = envelopeFromFrame(frames.at(-1)!);
           assertEquals(envelope.serder.ilk, "rct");
@@ -732,7 +734,7 @@ Deno.test("TCP messenger owns concurrent signed replies, directional failure and
       yield* call(() => new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve)));
       const url = `tcp://127.0.0.1:${(server.address() as { port: number }).port}`;
       // The connection owns its intake and borrows only the protocol processor from the host.
-      const options = { clock: runtime.clock, connectTimeoutMs: 1000, drainTimeoutMs: 40 };
+      const options = { clock: runtime.clock, connectTimeoutMs: 1000, drainTimeoutMs: 40, expects: NO_RESPONSE };
       const preAborted = new AbortController();
       const cancellation = new Error("cancel before socket acquisition");
       preAborted.abort(cancellation);
@@ -1165,7 +1167,7 @@ Deno.test("TCP application composes raw duplex siblings over a real borrowed con
       const read = yield* spawn(() =>
         abortable(async (signal) => {
           try {
-            for await (const bytes of receivedTcpBytes(connection, clock, signal)) {
+            for await (const bytes of receivedTcpBytes(connection, signal)) {
               incoming.push(...bytes);
             }
           } finally {

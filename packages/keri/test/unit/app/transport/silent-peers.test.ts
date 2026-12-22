@@ -4,6 +4,7 @@ import { assertEquals, assertInstanceOf } from "jsr:@std/assert";
 import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
 import { postMailboxAdminCesr, postMailboxAdminMultipart } from "../../../../src/app/mailbox/mailbox-admin.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
+import { NO_RESPONSE } from "../../../../src/app/transport/expected-response.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import {
   deliverWitnessMessage,
@@ -102,7 +103,7 @@ Deno.test("a silent witness is reported unreachable for an HTTP delivery", async
     const message = inceptionOf(world, controller.pre);
     const delivery = yield* outcomeAtLimit(
       world,
-      () => deliverWitnessMessage(controller, witness.pre, message, { ...world, protocol: null }),
+      () => deliverWitnessMessage(controller, witness.pre, message, { ...world, protocol: null, expects: NO_RESPONSE }),
     );
     assertEquals(delivery.kind, "unreachable");
   });

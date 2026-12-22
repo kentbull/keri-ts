@@ -34,6 +34,7 @@ import {
   requestUnblind,
   unblindingStatus,
   waitForUnblinding,
+  waitForUnblindingBegun,
 } from "../../../src/app/ipex/unblinding-workflow.ts";
 import { isLocalGroupHab, localGroupMember } from "../../../src/app/multisig/group-members.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
@@ -79,16 +80,15 @@ function* libraryUnblind(
     })
   );
   try {
-    const begun = requester ? requestUnblind(ops, grant, options) : group ? answerUnblind(ops, grant, options) : null;
+    if (requester) requestUnblind(ops, grant, options);
+    else if (group) answerUnblind(ops, grant, options);
     const host = yield* spawn(() => runAgentRuntime(runtime, { hab: member, pollMailbox: true }));
     let counted = false;
     try {
       const stop = Date.now() + timeoutMs;
-      while (!begun && !ops.liveOf(grant) && !ops.settledOf(grant)) {
-        if (Date.now() > stop) throw new Error("no Unblind began");
-        yield* sleep(20);
-      }
-      const { status } = yield* waitForUnblinding(ops, grant, { timeoutMs: Math.max(1, stop - Date.now()) });
+      const { results } = runtime, taken = yield* waitForUnblindingBegun(results, ops, grant, { timeoutMs });
+      if (taken.outcome === "timed-out") throw new Error("no Unblind began");
+      const { status } = yield* waitForUnblinding(results, ops, grant, { timeoutMs: Math.max(1, stop - Date.now()) });
       if (status.state !== "done") throw new ValidationError(`Unblind did not complete: ${JSON.stringify(status)}`);
       if (parties) {
         parties.unsettled--;

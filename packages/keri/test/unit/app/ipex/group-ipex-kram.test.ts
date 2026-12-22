@@ -23,6 +23,8 @@ import {
 import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { KramRefusedError } from "../../../../src/core/errors.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
@@ -81,7 +83,7 @@ Deno.test("waitForGroupIpex settles expired instead of timing out", async () => 
   await run(function*() {
     const { ops, said } = yield* beginThenAge();
     yield* ops.processOnce();
-    const waited = yield* waitForGroupIpex(ops, said, { timeoutMs: 5_000 });
+    const waited = yield* waitForGroupIpex(new ResultWatcher(systemClock), ops, said, { timeoutMs: 5_000 });
     assertEquals(waited.outcome, "settled");
     assertEquals(waited.status.state, "expired");
   });

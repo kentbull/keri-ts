@@ -131,7 +131,10 @@ Deno.test("KERIpy test_group_persistence: a counseled group event resumes in a f
     const resumed = yield* createAgentRuntime(first, new NoNetwork(), systemClock);
     assertEquals(resumed.counselor.pending(), [{ ...event, stage: "signatures" }]);
     accept(first, theirs); // the other member's signature arrives after the restart
-    const outcome = yield* working(resumed, () => waitForGroupEvent(resumed.counselor, event, { timeoutMs: 5_000 }));
+    const outcome = yield* working(
+      resumed,
+      () => waitForGroupEvent(resumed.results, resumed.counselor, event, { timeoutMs: 5_000 }),
+    );
     assertEquals(outcome, { outcome: "settled", status: { state: "complete" } });
     assertEquals(runtimePendingState(resumed).groupPending, false);
     yield* resumed.close();
@@ -179,7 +182,10 @@ Deno.test("KERIpy test_group_persistence (delegated): a delegated event resumes 
     assertEquals(runtime.counselor.pending(), [{ ...event, stage: "delegation" }]);
     delegator.interact({ data: [{ i: event.pre, s: "0", d: event.said }] }); // the delegator approves
     share(delegatorHby, delegator.pre!, mine);
-    const outcome = yield* working(runtime, () => waitForGroupEvent(runtime.counselor, event, { timeoutMs: 5_000 }));
+    const outcome = yield* working(
+      runtime,
+      () => waitForGroupEvent(runtime.results, runtime.counselor, event, { timeoutMs: 5_000 }),
+    );
     assertEquals(outcome, { outcome: "settled", status: { state: "complete" } });
     assertExists(mine.db.aess.get(dgKey(event.pre, event.said)));
     yield* runtime.close();
@@ -276,8 +282,8 @@ Deno.test("two member runtimes counsel one witnessed group event: only the elect
       const [first, second] = yield* working(ra, () =>
         working(rb, function*() {
           return [
-            yield* waitForGroupEvent(ra.counselor, event, { timeoutMs: 20_000 }),
-            yield* waitForGroupEvent(rb.counselor, event, { timeoutMs: 20_000 }),
+            yield* waitForGroupEvent(ra.results, ra.counselor, event, { timeoutMs: 20_000 }),
+            yield* waitForGroupEvent(rb.results, rb.counselor, event, { timeoutMs: 20_000 }),
           ];
         }));
       assertEquals([first.outcome, second.outcome], ["settled", "settled"]);
@@ -323,7 +329,10 @@ Deno.test("a witnessed group event started before a restart is receipted by the 
       assert(a.habs.get(event.pre)!.accepted);
       const http = new Recording();
       const after = yield* createAgentRuntime(a, http, systemClock);
-      const outcome = yield* working(after, () => waitForGroupEvent(after.counselor, event, { timeoutMs: 20_000 }));
+      const outcome = yield* working(
+        after,
+        () => waitForGroupEvent(after.results, after.counselor, event, { timeoutMs: 20_000 }),
+      );
       assertEquals(outcome, { outcome: "settled", status: { state: "complete" } });
       assert(http.requests.some(r => r.startsWith("POST")), "the elected member submitted to the witness");
       assertEquals(a.db.wigs.get(dgKey(event.pre, event.said)).length, 1);

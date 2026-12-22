@@ -82,6 +82,31 @@ passes it with the request and is its only reader; the producer appends the whol
 - An answer is correlated by request, which does not authorize it. The requester uses it only when its own decision
   allows.
 
+### A wait on stored state goes to the result watcher
+
+A wait for something to become true in the store has no single producer, so it has no request to carry a reply Deck. It
+goes to one worker, `runtime.results` (`ResultWatcher`).
+
+- The requester hands it a typed watch, which names a condition and carries the store or owner to read, and a time limit.
+  It gets the result on its own reply Deck: `settled`, or `timed-out`, with the status read at that moment.
+- The watcher sleeps on its one input Deck, and on the earliest time at which a status it watches changes by itself. For
+  each fact it looks again only at the watches that fact can satisfy.
+- Each kind of watch has one rule, beside the status it reads: the facts that can satisfy it, and how to read it.
+  `result-watches.ts` is the one literal list of rules. A caller never passes a predicate.
+- A new kind of wait is a new rule. When no fact announces its condition yet, the owner of that state sends one after its
+  commit, and `factWiring` gets the cell. A rule that names a fact not wired to the watcher fails a test, and so does a
+  wired fact no rule names.
+- `watch-rules.test.ts` has a scene for every fact of every rule: the owner commits the change while the clock stands
+  still, and that fact alone ends the wait.
+- A wait only observes. It starts no worker, and what it waits for goes on after a timeout. The requester alone keeps the
+  deadline, so a host that runs no workers still gets `timed-out`.
+- At the deadline the requester reads once more. A condition that is true then settles the wait, but it means that a fact
+  was not sent: the watcher logs an error with the kind and key of the watch and counts it in `missedPackets`.
+- A watch lives in memory and goes with its requester. A watcher that starts late looks at every watch once.
+
+A host adds at most one component of its own, through `runtime.applicationWork`, which gets the facts wired to it. The
+verifier is the example.
+
 ## Decisions, contracts and commits
 
 State machines decide with plain domain data. Processing owners apply decisions,
@@ -163,12 +188,13 @@ Deferred capabilities require the evidence in the
 Transport boundaries distinguish local transmission from processed answers
 and remote acceptance. Ordinary HTTP sends require body EOF; TCP sends always read the
 peer and require an [orderly end](../design-docs/runtime/INGRESS_AND_EGRESS.md#how-a-tcp-send-ends)
-of the connection, within a time limit. Concrete
+of the connection, within a time limit. Each TCP caller states the response it expects and
+how long it waits for it; the transport guesses neither. Concrete
 network failures retain causes; source/parser/storage/cleanup failures propagate.
 These checks do not replace broader release qualification.
 
-CLI and long-lived hosts start the same workers. Finite commands use accepted-state
-predicates and elapsed deadlines, then join workers before returning or closing
+CLI and long-lived hosts start the same workers. Finite commands wait for accepted
+state through the result watcher, then join workers before returning or closing
 stores. Phase-specific tests invoke the operation under test. No serial whole-runtime
 pump, turn-count completion formula or second scheduler replaces this model.
 

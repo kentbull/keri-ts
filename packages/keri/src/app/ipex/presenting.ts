@@ -63,9 +63,11 @@ import type { Reactor } from "../protocol/reactor.ts";
 import { type DeliveryFailure, DeliveryOutbox } from "../runtime/delivery-outbox.ts";
 import { type PassResult, waitUntil } from "../runtime/doing.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import type { Receiptor, WitnessAuthMap } from "../witness/receipting.ts";
 import {
   type GroupIpexBegun,
@@ -82,6 +84,7 @@ import {
   type PreparedDisclosure,
   storedExchangeWire,
 } from "./ipex-discloser.ts";
+import { concernsExchange } from "./ipexing.ts";
 import type { IssuanceDelivery } from "./issuance.ts";
 
 /** How long delivery failures may last on an exchange with no deadline (an Apply, an Agree) before it reads `failed`. */
@@ -277,11 +280,17 @@ export class PresentationOperations {
     }
   }
 
+  /** Say that the presentation `said` changed: to what waits in this runtime, then to the host's sink. */
+  changed(said: string): void {
+    this.deps.hby.db.facts.send({ kind: "presentation", said });
+    this.deps.changes?.push({ kind: "presentation", id: said });
+  }
+
   /** End a live delivery: drop it, remember why until the process ends, tell the sink. */
   end(op: LivePresentation, state: PresentationEndState, reason: string): void {
     this.live.delete(op.said);
     this.settled.set(op.said, { verb: op.verb, state, reason });
-    this.deps.changes?.push({ kind: "presentation", id: op.said });
+    this.changed(op.said);
   }
 
   /** Return once the exchange's deadline is reached, so a delivery that does not return is cut off there. */
@@ -304,7 +313,7 @@ export class PresentationOperations {
       );
       if (!done) {
         const wasAttempted = op.outbox.retryAt !== retryAt;
-        if (wasAttempted) deps.changes?.push({ kind: "presentation", id: op.said });
+        if (wasAttempted) this.changed(op.said);
         return;
       }
     } catch (error) {
@@ -313,7 +322,7 @@ export class PresentationOperations {
     }
     this.live.delete(op.said);
     this.settled.set(op.said, { verb: op.verb, state: "done", deliveries: op.outbox.delivered });
-    deps.changes?.push({ kind: "presentation", id: op.said });
+    this.changed(op.said);
   }
 }
 
@@ -529,7 +538,7 @@ export function deliverPreparedGrant(
   const recipient = String(serder.sad!.ri), deadline = deps.exc.exchangeDeadline(serder) ?? undefined;
   const src = isLocalGroupHab(deps.hby, hab) ? localGroupMember(deps.hby, hab.pre!).pre! : hab.pre!;
   queue(ops, { said, verb: "grant", hab, src, recipient, wire: delivery, deadline });
-  deps.changes?.push({ kind: "presentation", id: said });
+  ops.changed(said);
   return { said, recipient, wire: delivery };
 }
 
@@ -545,7 +554,7 @@ export function* present(
   const { exn, wire, recipient } = yield* preparePresentation(deps, input);
   const said = exn.said!, deadline = deps.exc.exchangeDeadline(exn) ?? undefined;
   queue(ops, { said, verb: input.verb, hab: input.hab, recipient, wire, deadline });
-  deps.changes?.push({ kind: "presentation", id: said });
+  ops.changed(said);
   return { said, recipient, wire };
 }
 
@@ -605,30 +614,62 @@ export function presentationStatus(
   return { state: "interrupted", verb, reason: RESEND };
 }
 
+/**
+ * What a wait on a presentation wants; one that failed, expired or was abandoned satisfies both.
+ * - `delivered`: the peer's mailbox or endpoint took it
+ * - `answered`: the peer's response is stored
+ */
+export type PresentationWant = "delivered" | "answered";
+
 /** Options for {@link waitForPresentation}. */
 export interface PresentationWaitOptions {
-  /** Wall-clock budget. */
-  timeoutMs: number;
-  clock?: RuntimeClock;
-  /** Settle on this instead of any non-active state. */
-  until?: (status: PresentationStatus) => boolean;
+  /** Wall-clock budget; null waits for the delivery's own end, which its deadline or retry limit brings. */
+  timeoutMs: number | null;
+  /** Defaults to `delivered`. */
+  want?: PresentationWant;
+}
+
+/** Wait until a presentation reaches what `want` names, or ends. */
+export interface PresentationWatch {
+  readonly kind: "presentation";
+  readonly ops: PresentationOperations;
+  readonly said: string;
+  readonly want: PresentationWant;
+}
+
+export const PRESENTATION_WATCH: WatchRule<PresentationWatch, PresentationStatus> = {
+  wakes: {
+    presentation: (fact, watch) => fact.said === watch.said,
+    // The peer's answer is an exchange of its own.
+    exn: (fact, watch) => concernsExchange(watch.ops.deps.hby.db, fact.said, watch.said),
+  },
+  key: ({ said }) => said,
+  read({ ops, said, want }) {
+    const status = presentationStatus(ops, said);
+    const isReached = isPresentationAt(status, want) && !ops.owes(said);
+    // The deadline alone reaches nothing: the owner still owes the delivery until its own pass ends it and says so.
+    return { status, isReached };
+  },
+};
+
+/** Whether `status` is what `want` names. */
+function isPresentationAt(status: PresentationStatus, want: PresentationWant): boolean {
+  if (status.state === "active") return false;
+  if (status.state !== "done") return true;
+  return want === "delivered" || status.response !== undefined;
 }
 
 /**
- * Observe until the presentation is delivered or ended, or the budget expires. Starts no worker and drives
+ * Observe until the presentation is where `want` says or ended, or the budget expires. Starts no worker and drives
  * nothing: someone else must call `processOnce`.
  */
 export function* waitForPresentation(
+  results: ResultWatcher,
   ops: PresentationOperations,
   said: string,
-  { timeoutMs, clock = ops.deps.clock, until = (status) => status.state !== "active" }: PresentationWaitOptions,
+  { timeoutMs, want = "delivered" }: PresentationWaitOptions,
 ): Operation<WaitResult<PresentationStatus>> {
-  const settled = yield* observeUntil(() => until(presentationStatus(ops, said)) && !ops.owes(said), {
-    timeoutMs,
-    clock,
-  });
-  const status = presentationStatus(ops, said);
-  return settled ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+  return yield* results.wait({ kind: "presentation", ops, said, want }, timeoutMs);
 }
 
 /**
@@ -649,7 +690,7 @@ export function abandonPresentation(
   if (live) ops.end(live, "abandoned", reason);
   else {
     ops.settled.set(said, { verb: status.verb, state: "abandoned", reason });
-    ops.deps.changes?.push({ kind: "presentation", id: said });
+    ops.changed(said);
   }
 }
 
@@ -686,6 +727,6 @@ export function* resendPresentation(
   const wire = concatBytes(discloser.kel(hab), support, yield* storedExchangeWire(retained));
   const recipient = String(serder.sad!.ri);
   queue(ops, { said, verb, hab, recipient, wire, deadline });
-  deps.changes?.push({ kind: "presentation", id: said });
+  ops.changed(said);
   return { said, recipient, wire };
 }

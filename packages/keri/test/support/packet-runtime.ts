@@ -11,6 +11,8 @@ import {
 } from "../../src/app/runtime/agent-runtime.ts";
 import { PROTOCOL_TOCK_MS } from "../../src/app/runtime/doing.ts";
 import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "../../src/app/runtime/fact-router.ts";
+import { ResultWatcher } from "../../src/app/runtime/result-watcher.ts";
+import { type RuntimeClock, systemClock } from "../../src/app/runtime/runtime-clock.ts";
 import type { AgentCue } from "../../src/core/cues.ts";
 import { Deck } from "../../src/core/deck.ts";
 import type { Fact, FactPort } from "../../src/core/packets.ts";
@@ -66,15 +68,15 @@ export function* tocks(clock: ManualRuntimeClock, count: number = 8): Operation<
   for (let tock = 0; tock < count; tock++) yield* elapse(clock);
 }
 
-/** A temporary Habery that signs without stored configuration. */
-export function* temporaryHabery(): Operation<Habery> {
-  return yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+/** A temporary Habery that signs without stored configuration; a passcode encrypts its keeper. */
+export function* temporaryHabery(bran?: string): Operation<Habery> {
+  return yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true, bran });
 }
 
 /** A runtime over a fresh temporary store and a manual clock that starts at the present. */
-export function* composeRuntime(options?: AgentRuntimeOptions): Operation<PacketRuntime> {
+export function* composeRuntime(options?: AgentRuntimeOptions, bran?: string): Operation<PacketRuntime> {
   const clock = new ManualRuntimeClock(Date.now());
-  const hby = yield* temporaryHabery();
+  const hby = yield* temporaryHabery(bran);
   const runtime = yield* createAgentRuntime(hby, new FakeRuntimeHttpClient(), clock, options);
   return { hby, runtime, clock };
 }
@@ -84,6 +86,7 @@ export function factPortsOf(runtime: AgentRuntime): FactPort[] {
   const ports = [runtime.hby.db.facts, runtime.hby.mgr.facts];
   if (runtime.vdr) ports.push(runtime.vdr.reger.facts);
   if (runtime.acdc) ports.push(runtime.acdc.store.baser.facts);
+  if (runtime.mailboxer) ports.push(runtime.mailboxer.facts);
   return ports;
 }
 
@@ -98,6 +101,26 @@ export function* routeStores(ports: readonly FactPort[], wiring: FactWiring): Op
 /** Carry the runtime's committed facts to its workers until the scope ends; `wiring` replaces the runtime's table. */
 export function* routeFacts(runtime: AgentRuntime, wiring: FactWiring = factWiring(runtime)): Operation<void> {
   yield* routeStores(factPortsOf(runtime), wiring);
+}
+
+/** Run a result watcher over the facts of `ports` until the scope ends, for a test that has stores and no runtime. */
+export function* watching(ports: readonly FactPort[], clock: RuntimeClock = systemClock): Operation<ResultWatcher> {
+  const results = new ResultWatcher(clock);
+  yield* watchResults(results, ports);
+  return results;
+}
+
+/** Run the result watcher of `runtime`, and none of its other workers, until the scope ends. */
+export function* watchingRuntime(runtime: AgentRuntime): Operation<ResultWatcher> {
+  yield* watchResults(runtime.results, factPortsOf(runtime));
+  return runtime.results;
+}
+
+/** Feed `results` every fact of `ports` and run its loop until the scope ends. */
+function* watchResults(results: ResultWatcher, ports: readonly FactPort[]): Operation<void> {
+  for (const port of ports) port.connect(results.work);
+  yield* ensure(() => disconnectFacts(ports));
+  yield* spawn(() => results.watchDo());
 }
 
 /** Count calls of `target[method]`, keeping its behavior. */
