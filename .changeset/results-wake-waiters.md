@@ -23,7 +23,7 @@ A wait on stored state sleeps until the fact it depends on is committed, or unti
 - `KeyStateNoticer` drops notices about other identifiers, because its Deck has no other reader.
 - `VerifierAgent` no longer takes a cue Deck and finds revocations in the store. A refused webhook is tried again after
   1 second, doubling to 5 minutes; the time of the next try is stored. The evidence of a Grant that did not verify yet is
-  taken in again in the same way, for as long as the verifier holds the Grant. `tufa verifier run` runs the runtime's workers and polls its mailbox;
+  taken in again in the same way. `tufa verifier run` runs the runtime's workers and polls its mailbox;
   `--interval-ms` is the time between two looks at an ACDC v2 observer.
 - The boot service sleeps until its next stored due time. A teardown that failed is tried again after 5 seconds,
   doubling to 300 seconds. `--cleanup-interval` and `KF_BOOT_CLEANUP_INTERVAL_SECONDS` are removed, and the service does
