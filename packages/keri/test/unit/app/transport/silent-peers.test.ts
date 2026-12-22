@@ -8,7 +8,9 @@ import { TransportError } from "../../../../src/app/transport/transport-error.ts
 import {
   deliverWitnessMessage,
   getWitnessReceiptEndpoint,
+  pollWitnessReceipt,
   postWitnessReceiptEndpoint,
+  WITNESS_RECEIPT_LIMIT_MS,
 } from "../../../../src/app/witness/receipt-client.ts";
 import { registerWithWitness } from "../../../../src/app/witness/registration.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
@@ -161,5 +163,35 @@ Deno.test("a silent well-known host fails its authentication", async () => {
       while (yield* runtime.authenticator.processOnce());
     });
     assertEquals(hby.db.rmfa.get(url)?.state, "transport-failed");
+  });
+});
+
+Deno.test("a witness that falls silent while it is asked for a receipt is asked for thirty seconds in all", async () => {
+  await run(function*() {
+    const world = yield* silentWorld(), { hby, clock, http } = world;
+    const { witness, controller } = silentWitness(world);
+    let asks = 0;
+    http.registerOrigin(
+      PEER,
+      (request) => ++asks < 3 ? new Response("no receipt yet", { status: 404 }) : silentPeer(request),
+    );
+    const outcomes: unknown[] = [];
+    yield* spawn(function*() {
+      const { pre, kever } = controller;
+      const { kind, status } =
+        (yield* pollWitnessReceipt(controller, witness.pre, pre, 0, kever!.said, http, clock)) as {
+          kind: string;
+          status: number;
+        };
+      outcomes.push({ kind, status });
+    });
+    yield* flush();
+    let waitedMs = 0;
+    for (; waitedMs < WITNESS_RECEIPT_LIMIT_MS - 50; waitedMs += 50) yield* elapse(clock, 50);
+    assertEquals([asks, outcomes], [3, []]);
+    yield* elapse(clock, 50);
+    assertEquals(outcomes, [{ kind: "reject", status: 408 }]);
+    yield* world.runtime.close();
+    yield* hby.close(true);
   });
 });

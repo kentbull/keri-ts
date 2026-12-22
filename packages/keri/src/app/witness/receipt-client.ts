@@ -1,6 +1,6 @@
 /** Controller-side witness transport: HTTP receipts, explicit media fallback and optional duplex TCP intake. */
 import { Cigar, concatBytes, Counter, type Siger, type Versionage, Vrsn_1_0 } from "cesr-ts";
-import { call, type Operation } from "npm:effection@^3.6.0";
+import { type Operation, race } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
 import { Schemes } from "../../core/schemes.ts";
 import { type Hab } from "../identity/habbing.ts";
@@ -188,7 +188,7 @@ function isKeripyContentTypeRejection(
 
 /**
  * Poll one witness `GET /receipts` endpoint until the receipt becomes available, or {@link WITNESS_RECEIPT_LIMIT_MS}
- * has passed. KERIpy asks without a limit.
+ * has passed, also in the middle of an ask. KERIpy asks without a limit.
  *
  * @param hab Local signing habitat; its state/store lifetime remains with the caller.
  * @param witness Witness AID whose HTTP receipt endpoint is selected.
@@ -221,30 +221,15 @@ export function* pollWitnessReceipt(
 
   const dueAt = clock.now() + WITNESS_RECEIPT_LIMIT_MS;
   let delayMs = FIRST_POLL_DELAY_MS;
-  while (true) {
-    const response = yield* call(() =>
-      getWitnessReceiptEndpoint(
-        hab,
-        witness,
-        {
-          pre,
-          sn,
-          said,
-        },
-        http,
-        clock,
-        gvrsn,
-      )
-    );
-    if (response.kind === "accepted") {
-      return response;
-    }
-    if (response.kind === "reject" && response.status !== 404) {
-      return response;
-    }
-    const remainingMs = dueAt - clock.now();
-    if (remainingMs <= 0) break;
-    yield* waitOnClock(clock, Math.min(delayMs, remainingMs));
+  for (let leftMs = WITNESS_RECEIPT_LIMIT_MS; leftMs > 0; leftMs = dueAt - clock.now()) {
+    const response = yield* race([
+      waitOnClock(clock, leftMs),
+      getWitnessReceiptEndpoint(hab, witness, { pre, sn, said }, http, clock, gvrsn),
+    ]);
+    if (!response) break;
+    const hasNoReceiptYet = response.kind === "escrow" || (response.kind === "reject" && response.status === 404);
+    if (!hasNoReceiptYet) return response;
+    yield* waitOnClock(clock, Math.max(0, Math.min(delayMs, dueAt - clock.now())));
     delayMs = Math.min(delayMs * 2, LAST_POLL_DELAY_MS);
   }
 
