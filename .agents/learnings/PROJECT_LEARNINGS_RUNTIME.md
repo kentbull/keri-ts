@@ -168,8 +168,7 @@ was contacted. Public send identities are `GroupMessageRef`/`GroupSendResult`;
 signed inputs and individual delivery helpers remain internal.
 
 Prepare/sign/publish before source removal; preparation failure retains the record.
-TCP output returns operation completion, without byte/frame telemetry. Reply-mode
-TCPMessenger.receiptDo additionally joins receive EOF; accepted state and verified
+TCP output returns operation completion, without byte/frame telemetry; accepted state and verified
 receipts remain the protocol-success evidence.
 Poster.send accepts one complete CESR message; sendStream admits a finite ordered
 stream with first-role endpoint selection. Initial IPEX grant/admit/spurn use stream
@@ -261,7 +260,7 @@ resolution likewise lives in `app/bootstrap/oobi-resolving.ts`: begin queues, st
 reads the Oobiery records, resolve is begin plus an observing wait. HTTP queries acknowledge intake and send-only
 HTTPMessenger binds an endpoint and HTTP
 client without protocol state or a clock. TCPMessenger binds its endpoint and clock;
-only duplex replies need a protocol receiver. Ordinary sendSource means per-message
+a protocol receiver takes the peer's answers, which are discarded without one. Ordinary sendSource means per-message
 HTTP iteration or raw source output for TCP, not a whole-stream HTTP PUT. Each HTTP
 frame's body picks its shape, as KERIpy HTTPMessenger does since PR 1751: a
 JSON/CBOR/MGPK frame is a detached-attachment POST; a native CESR frame (kind CESR,
@@ -344,14 +343,17 @@ HTTPS, HTTP, then TCP; no refusal-driven scheme fallback. Ordinary Poster traver
 controller/agent/mailbox roles, all direct endpoints then one random relay. A local
 provider shortcut requires the composed store, not a sender match. Witness delivery
 applies only without those roles. No delivery-mode selector remains. Signed
-introductions retain their protocol role. Explicit replies enable duplex; standalone
-send is transmit-only. It completes local end then joins close without requiring
-peer EOF; a later receive reset does not downgrade completed output. Duplex still
-requires processed receive EOF. Never open a second runtime just to receive replies.
+introductions retain their protocol role. Every TCP send reads: an unread answer makes
+the OS reset the connection and lose bytes in flight. Never end output right after the
+last byte: hio 0.7 witnesses drop unparsed input and unsent receipts at our FIN. Wait
+for 1 s of silence (30 s for the first byte of an expected receipt), end output, then
+wait up to 30 s for the peer's end. A reset fails the send; an orderly end proves no
+acceptance. KERIpy receipts have uncounted attachments, so the last one parses only at
+peer EOF, and a KERIpy witness never receipts a duplicate event. Never open a second
+runtime just to receive replies.
 Native callback/drain precedes the next outbound pull. socketBytes owns exclusive
 reads and one pending pull; 64 KiB is granularity, not a memory guarantee. RX EOF
-leaves TX alive; abort/failure/return destroy and join close. Drain deadlines are
-absolute, not extended by activity. Shutdown stops acceptance and joins both
+leaves TX alive; abort/failure/return destroy and join close. Shutdown stops acceptance and joins both
 directions/listeners before stores. Recognized wire/peer failures stay connection-
 local; infrastructure/cleanup failures reach the host.
 
