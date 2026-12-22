@@ -61,6 +61,8 @@ import {
   type KeverDecision,
   type KeverTransition,
   logEscrowDecision,
+  type QueryAccept,
+  type QueryDrop,
   type QueryProcessDecision,
   type ReceiptDrop,
   type ReceiptEscrow,
@@ -350,9 +352,13 @@ export class Kevery {
    */
   processQuery(envelope: QueryEnvelope): QueryProcessDecision {
     const decision = this.decideQuery(envelope);
-    this.applyLiveQueryDecision(envelope, decision);
-    if (decision.kind === "escrow") this.sendEscrowed("qnfs", envelope.serder.said!);
-    return decision;
+    if (decision.kind !== "escrow") {
+      this.applyLiveQueryDecision(envelope, decision);
+      return decision;
+    }
+    const isNew = this.escrowQueryNotFoundEvent(envelope);
+    this.sendEscrowed("qnfs", envelope.serder.said!);
+    return isNew ? decision : { ...decision, isRepeat: true };
   }
 
   /** Recheck one exact mailbox request independently of any previously queued stream cue. */
@@ -481,6 +487,7 @@ export class Kevery {
           serder: envelope.serder,
           pre,
           src,
+          dest,
           // `mbx` runtime flow always carries the KERIpy-style topic->cursor
           // map even when a boundary caller supplied configured topic names.
           topics: normalizeMbxTopicCursor(query.topics),
@@ -492,11 +499,10 @@ export class Kevery {
   }
 
   /**
-   * Apply one live query decision.
+   * Apply one live query decision that keeps nothing; `processQuery` stores an escrowed query itself.
    *
    * Decision mapping:
    * - `accept` emits any carried cues
-   * - `escrow` persists query-not-found retry material
    * - `drop` suppresses malformed queries, while unsupported routes still
    *   emit the legacy `invalid` cue for the host/runtime
    *
@@ -507,14 +513,11 @@ export class Kevery {
    */
   private applyLiveQueryDecision(
     envelope: QueryEnvelope,
-    decision: QueryProcessDecision,
+    decision: QueryAccept | QueryDrop,
   ): void {
     switch (decision.kind) {
       case "accept":
         this.publishQueryCues(envelope.serder, decision.cues);
-        return;
-      case "escrow":
-        this.escrowQueryNotFoundEvent(envelope);
         return;
       case "drop":
         if (decision.reason === "unsupportedRoute") {
@@ -1523,8 +1526,10 @@ export class Kevery {
    * - `qnfs.` tracks retry state by requester + query SAID, matching KERIpy's
    *   requester-oriented query escrow model rather than collapsing retries
    *   into the event-digest key families
+   *
+   * @returns False when the same query of the same requester was already waiting.
    */
-  private escrowQueryNotFoundEvent(envelope: QueryEnvelope): void {
+  private escrowQueryNotFoundEvent(envelope: QueryEnvelope): boolean {
     const said = envelope.serder.said;
     const requester = queryRequester(envelope);
     if (!said) {
@@ -1569,7 +1574,7 @@ export class Kevery {
     }
 
     // `qnfs.` intentionally keeps KERIpy's requester-oriented retry key shape.
-    this.db.qnfs.add([requester, said], said);
+    return this.db.qnfs.add([requester, said], said);
   }
 
   /** Remove persisted query escrow artifacts once continuation is resolved or dropped. */
@@ -3159,7 +3164,7 @@ export class Kevery {
  * - transferable query endorsements arrive as `source + sigers`
  * - non-transferable query endorsements arrive as `cigars`
  */
-function queryRequester(envelope: QueryEnvelope): string | null {
+export function queryRequester(envelope: QueryEnvelope): string | null {
   if (envelope.source) {
     return envelope.source.qb64;
   }

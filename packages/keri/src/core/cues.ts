@@ -192,6 +192,8 @@ export interface StreamCue extends CueBase {
   pre: string;
   /** Queried attester/provider AID copied from q.src; requester authorization comes from the signed query evidence. */
   src: string;
+  /** AID of the requester that signed the query, when supplied. */
+  dest?: string;
   /** Topic names mapped to inclusive next-wanted mailbox ordinals. */
   topics: MbxTopicCursor;
 }

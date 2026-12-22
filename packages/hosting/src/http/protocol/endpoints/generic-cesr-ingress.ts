@@ -18,9 +18,9 @@ import {
   keepRawArrival,
   type KramLateReason,
   type ProtocolDispatchResult,
-  queryKey,
   type ReplyPacket,
   requestBytes,
+  requestKey,
   rethrowCleanupFailure,
   type StreamCue,
   ValidationError,
@@ -285,7 +285,8 @@ function* ingest(
           // Only a mailbox query is answered on this response. Every other answer is the responder's to send, so
           // claiming it here would lose it.
           const reply = new Deck<ReplyPacket>();
-          const claim = query?.mailbox && serder.said ? runtime.replies.claim(queryKey(serder.said), reply) : null;
+          const key = query?.mailbox ? requestKey(frame) : null;
+          const claim = key === null ? null : runtime.replies.claim(key, reply);
           let result: ProtocolDispatchResult;
           try {
             result = yield* runtime.protocol.dispatch(frame, {

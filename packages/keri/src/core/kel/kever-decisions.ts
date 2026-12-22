@@ -383,6 +383,8 @@ export interface QueryAccept {
 export interface QueryEscrow {
   kind: "escrow";
   reason: QueryEscrowReason;
+  /** The same query of the same requester was already waiting, so this copy shares its stored row and its answer. */
+  isRepeat?: true;
 }
 
 /** Live-query outcome for terminal invalid query material. */

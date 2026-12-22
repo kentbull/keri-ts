@@ -141,7 +141,7 @@ Deno.test("KEL and query recovery progress while an accepted EXN handler awaits 
     yield* input.processBytes(acceptedEventReplayMessage(source, sender.pre, 0).message);
     const query = parseBytes(requester.query(queried.pre, requester.pre, { route: "logs", q: {} }))[0];
     const answer = new Deck<ReplyPacket>();
-    const claim = protocol.replies.claim(queryKey(query.body.said!), answer);
+    const claim = protocol.replies.claim(queryKey(query.body.said!, requester.pre), answer);
     const serder = exchange("/flow", {}, {
       sender: sender.pre,
       diger: new Diger({ raw: Diger.digest(b("payload"), "E"), code: "E" }),

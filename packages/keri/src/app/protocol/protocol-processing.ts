@@ -1,5 +1,5 @@
 /** Shared protocol mutations and publication, independent of byte-input and network lifetimes. */
-import type { CesrFrame } from "cesr-ts";
+import { type CesrFrame, Ilks } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
 import type { RegistryObserver } from "../../acdc/observing.ts";
 import type { AgentCue, StreamCue } from "../../core/cues.ts";
@@ -7,7 +7,7 @@ import { Deck } from "../../core/deck.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
-import { Kevery } from "../../core/kel/eventing.ts";
+import { Kevery, queryRequester } from "../../core/kel/eventing.ts";
 import { consoleLogger } from "../../core/logger.ts";
 import type { WorkPacket } from "../../core/packets.ts";
 import { BasicReplyRouteHandler, Revery } from "../../core/routing.ts";
@@ -15,7 +15,7 @@ import type { Tevery } from "../../vdr/eventing.ts";
 import type { Verifier } from "../credentials/verifying.ts";
 import { Exchanger } from "../exchanges/exchanging.ts";
 import type { Habery } from "../identity/habbing.ts";
-import { QueryReplies } from "../queries/query-replies.ts";
+import { queryKey, QueryReplies } from "../queries/query-replies.ts";
 import { relayRefreshCue } from "../queries/relay-refresh.ts";
 import { packetOrDue, PROTOCOL_PACING } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
@@ -237,6 +237,7 @@ export class ProtocolProcessor {
         }
         const mailboxQueryAuthorized = !invalid && result.envelope.serder.route === "mbx"
           && kvy.isMailboxQueryAuthorized(queryEnvelopeFromDispatch(result.envelope));
+        self.recordWaitingQuery(result);
         // Published with this query's own cues; the cue router hands it to this host's querier.
         const refresh = self.relaying && !invalid ? relayRefreshCue(self.exc.hby, result, mailboxAid ?? null) : null;
         if (refresh) self.protocolCues.push(refresh);
@@ -248,6 +249,14 @@ export class ProtocolProcessor {
         self.publishCues();
       }
     });
+  }
+
+  /** Tell the claims that one more copy of a query waits for state, so its sender is answered whether it claimed or not. */
+  private recordWaitingQuery({ envelope, decision }: DispatchResult): void {
+    const { ilk, said } = envelope.serder;
+    if (ilk !== Ilks.qry || decision?.kind !== "escrow" || !said) return;
+    const isRepeat = "isRepeat" in decision && decision.isRepeat === true;
+    this.replies.recordWaiting(queryKey(said, queryRequester(queryEnvelopeFromDispatch(envelope))), isRepeat);
   }
 
   /** Answer claimed requests on their own reply Decks, then hand every other cue to the application consumer. */

@@ -68,7 +68,7 @@ Deno.test("a closed claim leaves nothing behind and later answers go to the back
 Deno.test("one publication is one packet, with a registry reply before its credential reply", () => {
   const replies = new QueryReplies();
   const reply = new Deck<ReplyPacket>();
-  const claim = replies.claim(queryKey("tsn"), reply);
+  const claim = replies.claim(queryKey("tsn", "recipient"), reply);
   const [registry, credential] = tsnPair("tsn");
   const background: ReplyCue = { kin: "reply", serder: replyEvent("/background", {}) };
   assertEquals(replies.answer([background, registry, credential]), [background]);
@@ -90,4 +90,35 @@ Deno.test("an event's receipts are claimed by its controller and SAID, not by it
   assertEquals(reply.toArray(), [{ cues: [receipt, witness] }]);
   asQuery.close();
   asEvent.close();
+});
+
+Deno.test("an answer more copies wait for than there are claims also goes to the background workers", () => {
+  const key = queryKey("query-a", "asker");
+  const cue: ReplayCue = { kin: "replay", querySaid: "query-a", dest: "asker", msgs: [new Uint8Array([1])] };
+  /** What the workers get after `copies` arrive, each a repeat or not, with `claimants` of them still waiting. */
+  const background = (claimants: number, copies: boolean[]): AgentCue[] => {
+    const replies = new QueryReplies();
+    const decks = Array.from({ length: claimants }, () => new Deck<ReplyPacket>());
+    const left = replies.claim(key, new Deck<ReplyPacket>());
+    for (const deck of decks) replies.claim(key, deck);
+    for (const isRepeat of copies) replies.recordWaiting(key, isRepeat);
+    left.close();
+    const cues = replies.answer([cue]);
+    for (const deck of decks) assertEquals(deck.length, 1);
+    return cues;
+  };
+  assertEquals(background(1, [false]), [], "the claimant is the only arrival");
+  assertEquals(background(2, [false, true]), [], "both arrivals wait here");
+  assertEquals(background(1, [true]), [cue], "an earlier copy arrived before the claim");
+  assertEquals(background(1, [false, true]), [cue], "another copy has no claim, or its requester left");
+});
+
+Deno.test("an answer addressed to another requester of the same query is not claimed", () => {
+  const replies = new QueryReplies();
+  const reply = new Deck<ReplyPacket>();
+  const claim = replies.claim(queryKey("query-a", "stranger"), reply);
+  const cue: ReplayCue = { kin: "replay", querySaid: "query-a", dest: "asker", msgs: [new Uint8Array([1])] };
+  assertEquals(replies.answer([cue]), [cue]);
+  assertEquals(reply.empty, true);
+  claim.close();
 });

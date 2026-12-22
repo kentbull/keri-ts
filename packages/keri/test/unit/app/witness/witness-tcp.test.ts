@@ -3,6 +3,7 @@ import { type CesrFrame, concatBytes, parseBytes, type SerderKERI, Vrsn_1_0 } fr
 import { call, type Operation, run, sleep, spawn } from "effection";
 import { assert, assertEquals, assertExists } from "jsr:@std/assert";
 import { createConnection, type Socket } from "node:net";
+import { createProtocolHandler } from "../../../../../hosting/src/http/protocol-handler.ts";
 import { startWitnessTcpServer } from "../../../../../tufa/src/host/witness-tcp.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
@@ -485,6 +486,128 @@ Deno.test("an event's receipts do not wait for the escrow pass that follows it",
       yield* until("the escrow pass", pass.entered);
       yield* until("the receipts", () => peer.received().length === 2);
       pass.release();
+    } finally {
+      yield* host.close();
+    }
+  });
+});
+
+/** Who else, beside the TCP connection that waits for the answer, sent the same query. */
+interface OtherAsker {
+  name: string;
+  /** Send it; `query` is the wire the connection sends, signed by `subject`. */
+  ask(host: TcpHost, query: Uint8Array): Operation<void>;
+  /** Whether the other copy arrives before the connection's. */
+  isFirst: boolean;
+}
+
+function* askByHttp({ runtime, witness }: TcpHost, query: Uint8Array): Operation<void> {
+  const handler = createProtocolHandler(runtime, { serviceHab: witness, witnessHab: witness });
+  const request = new Request("http://host.test/", {
+    method: "POST",
+    headers: { "Content-Type": "application/cesr" },
+    body: query as Uint8Array<ArrayBuffer>,
+  });
+  assertEquals((yield* call(() => handler(request))).status, 204);
+}
+
+const OTHER_ASKERS: OtherAsker[] = [
+  { name: "an earlier HTTP request", ask: askByHttp, isFirst: true },
+  { name: "a later HTTP request", ask: askByHttp, isFirst: false },
+  {
+    name: "an earlier TCP connection that left",
+    *ask(host, query) {
+      const peer = yield* host.connect();
+      peer.socket.write(query);
+      yield* until("its query waits", () => host.runtime.replies.size === 1);
+      peer.socket.resetAndDestroy();
+      yield* until("it left", () => host.runtime.replies.size === 0);
+    },
+    isFirst: true,
+  },
+];
+
+for (const { name, ask, isFirst } of OTHER_ASKERS) {
+  Deno.test(`a query waiting on TCP does not keep its answer from ${name} with the same query`, async () => {
+    await run(function*() {
+      const host = yield* tcpHost();
+      const { runtime, clock, source, subject, witness } = host;
+      try {
+        subject.interact();
+        yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 0), { local: true, escrows: true });
+        const query = subject.query(subject.pre, witness.pre, { route: "logs", q: { s: "1" } });
+        if (isFirst) yield* ask(host, query);
+        const waiting = yield* host.connect();
+        waiting.socket.write(query);
+        yield* until("the query waits", () => runtime.replies.size === 1);
+        if (!isFirst) yield* ask(host, query);
+        runtime.cues.clear();
+        const sent = sentBy(runtime);
+        yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
+        yield* tocks(clock);
+        yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 1), { local: true, escrows: true });
+        yield* until("the answer on the connection", () => waiting.received().length === 2);
+        yield* tocks(clock);
+        const replays = sent.filter(({ topic }) => topic === "/replay");
+        assertEquals(replays.map(({ dest }) => dest), [subject.pre, subject.pre], "the inception and the interaction");
+        assertEquals([runtime.replies.size, runtime.respondant.hasPending], [0, false]);
+      } finally {
+        yield* host.close();
+      }
+    });
+  });
+}
+
+Deno.test("someone who signs another asker's query as its own gets its own answer and not the asker's", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    const { runtime, clock, source, subject, witness } = host;
+    try {
+      subject.interact();
+      const stranger = source.makeHab("stranger");
+      yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 0), { local: true, escrows: true });
+      const query = subject.query(subject.pre, witness.pre, { route: "logs", q: { s: "1" } });
+      yield* askByHttp(host, query);
+      const other = yield* host.connect();
+      other.socket.write(stranger.endorse(parseBytes(query)[0].body as SerderKERI));
+      yield* until("the stranger's query waits", () => runtime.replies.size === 1);
+      runtime.cues.clear();
+      const sent = sentBy(runtime);
+      yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
+      yield* tocks(clock);
+      yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 1), { local: true, escrows: true });
+      yield* until("the stranger's answer", () => other.received().length >= 2);
+      yield* tocks(clock);
+      assertEquals(other.received().length, 2);
+      const replays = sent.filter(({ topic }) => topic === "/replay");
+      assertEquals(replays.map(({ dest }) => dest), [subject.pre, subject.pre]);
+    } finally {
+      yield* host.close();
+    }
+  });
+});
+
+Deno.test("a query answered at once is sent to its asker although the same query waits on TCP", async () => {
+  await run(function*() {
+    const host = yield* tcpHost();
+    const { runtime, clock, source, subject, witness } = host;
+    try {
+      subject.interact();
+      yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 0), { local: true, escrows: true });
+      const query = subject.query(subject.pre, witness.pre, { route: "logs", q: { s: "1" } });
+      const waiting = yield* host.connect();
+      waiting.socket.write(query);
+      yield* until("the query waits", () => runtime.replies.size === 1);
+      runtime.cues.clear();
+      const sent = sentBy(runtime);
+      // The state arrives with no escrow pass, so the asker's own copy is accepted while the first still waits.
+      yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 1), { local: true });
+      yield* askByHttp(host, query);
+      yield* until("the answer on the connection", () => waiting.received().length === 2);
+      yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
+      yield* tocks(clock);
+      const replays = sent.filter(({ topic }) => topic === "/replay");
+      assertEquals(replays.map(({ dest }) => dest), [subject.pre, subject.pre]);
     } finally {
       yield* host.close();
     }

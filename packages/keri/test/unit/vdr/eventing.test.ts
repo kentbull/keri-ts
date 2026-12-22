@@ -535,7 +535,7 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
       for (const [pvrsn, gvrsn] of [[Vrsn_1_0, Vrsn_1_0], [Vrsn_1_0, Vrsn_2_0], [Vrsn_2_0, Vrsn_2_0]]) {
         const request = query("tels", { ri: vcp.pre!, src: issuer.pre, i: iss.pre! }, { pre: issuer.pre, pvrsn });
         const answer = new Deck<ReplyPacket>();
-        const claim = runtime.replies.claim(queryKey(request.said!), answer);
+        const claim = runtime.replies.claim(queryKey(request.said!, issuer.pre), answer);
         try {
           const signed = messagize(request, {
             sigers: issuer.sign(request.raw, true),

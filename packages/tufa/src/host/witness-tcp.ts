@@ -4,13 +4,12 @@ import {
   type AgentRuntime,
   chunkBytes,
   Deck,
-  eventKey,
   type Hab,
   packetOrDue,
   type ProtocolDispatchResult,
-  queryKey,
   type ReplyClaim,
   type ReplyPacket,
+  requestKey,
   rethrowCleanupFailure,
   TransportError,
   UnsupportedTelReplayError,
@@ -37,17 +36,6 @@ interface RetainedQuery {
   reply: Deck<ReplyPacket>;
   /** Epoch milliseconds, on the runtime clock, when the connection gives up. */
   dueAt: number;
-}
-
-const EVENT_ILKS: readonly string[] = [Ilks.icp, Ilks.dip, Ilks.rot, Ilks.drt, Ilks.ixn];
-
-/** The key of the answer this frame gets on its own connection: a query's, or an event's receipts; null for neither. */
-function answerKeyOf({ body }: CesrFrame): string | null {
-  const { ilk, said, ked } = body;
-  if (!ilk || !said) return null;
-  if (ilk === Ilks.qry) return queryKey(said);
-  const pre = ked?.i;
-  return EVENT_ILKS.includes(ilk) && typeof pre === "string" ? eventKey(pre, said) : null;
 }
 
 /** What dispatch decided about one frame. */
@@ -325,7 +313,7 @@ function* processWitnessSocket(
            * @returns The answer to write, with its claim closed; null when this frame gets none now.
            */
           const answerFrame = function*(frame: CesrFrame): Operation<ReplyPacket | null> {
-            const key = answerKeyOf(frame);
+            const key = requestKey(frame);
             const reply = new Deck<ReplyPacket>();
             const claim = key === null ? null : runtime.replies.claim(key, reply);
             let isRetained = false;
