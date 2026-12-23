@@ -53,11 +53,11 @@ interface DelegateConfirmArgs {
   authenticate?: boolean;
   code?: string[];
   codeTime?: string;
-  /** Seconds to wait for a delegation request and for the group's anchor; default 30. */
+  /** Seconds for each wait: for a request, for the group's anchor, and for the delegate's event; default 30. */
   timeoutSeconds?: number;
 }
 
-/** Wall-clock budget for the request and anchor waits; `--timeout` seconds, else the library default. */
+/** Wall-clock budget of each wait; `--timeout` seconds, else the library default. */
 function waitBudgetMs(confirmArgs: DelegateConfirmArgs): number {
   return confirmArgs.timeoutSeconds === undefined
     ? DELEGATION_APPROVAL_TIMEOUT_MS
@@ -81,7 +81,7 @@ function* performDelegationApproval(
   const interactionApproval = confirmArgs.interact ?? false;
   const timeoutMs = waitBudgetMs(confirmArgs);
 
-  const waited = yield* waitForPendingDelegation(hby, { delegator: hab.pre }, { timeoutMs });
+  const waited = yield* waitForPendingDelegation(runtime.results, hby, { delegator: hab.pre }, { timeoutMs });
   if (waited.outcome === "timed-out") {
     throw new ValidationError(
       `No delegated events are awaiting approval for ${hab.pre} after ${timeoutMs}ms.`,
@@ -121,11 +121,8 @@ function* performDelegationApproval(
       event: interactionApproval ? "ixn" : "rot",
       auths,
     });
-    const result = yield* waitForDelegationApproval(
-      { db: hby.db, settle: () => settleDelegationApproval(deps, request) },
-      request,
-      { timeoutMs: 30_000 },
-    );
+    const result = yield* waitForDelegationApproval(runtime.results, { db: hby.db }, request, { timeoutMs });
+    settleDelegationApproval(deps, request);
     if (result.outcome === "timed-out") {
       throw new Error(`Runtime did not converge within ${result.timeoutMs}ms.`);
     }
@@ -186,7 +183,7 @@ function* approveGroupDelegation(
     return;
   }
 
-  const anchored = yield* waitForDelegationAnchor({ db: hby.db }, request, { timeoutMs });
+  const anchored = yield* waitForDelegationAnchor(runtime.results, { db: hby.db }, request, { timeoutMs });
   if (anchored.outcome === "timed-out") {
     throw new ValidationError(
       `The anchor for delegated ${request.ilk} ${request.said} was not accepted and receipted by ${hab.pre} within ${timeoutMs}ms. `
@@ -194,11 +191,8 @@ function* approveGroupDelegation(
     );
   }
   requestDelegatedEvent(deps, request, localGroupMember(hby, hab.pre).pre);
-  const result = yield* waitForDelegationApproval(
-    { db: hby.db, settle: () => settleDelegationApproval(deps, request) },
-    request,
-    { timeoutMs: 30_000 },
-  );
+  const result = yield* waitForDelegationApproval(runtime.results, { db: hby.db }, request, { timeoutMs });
+  settleDelegationApproval(deps, request);
   if (result.outcome === "timed-out") throw new Error(`Runtime did not converge within ${result.timeoutMs}ms.`);
   if (hby.db.delegables.get([request.delegate]).includes(request.said)) {
     throw new ValidationError(`Delegated event ${request.said} remained in delegables escrow after approval.`);

@@ -1,6 +1,6 @@
 /** Finite live presentation proof acquisition/release; original Grant authority and Admit remain separate. */
 import { startServer } from "@keri-ts/hosting";
-import { action, call, type Operation, scoped, spawn } from "effection";
+import { call, type Operation, scoped, spawn } from "effection";
 import { parseIntegerOption, parseNumberOption, parseStringOption, withRuntimeWorkers } from "keri-ts/cli";
 import {
   abandonUnblinding,
@@ -16,6 +16,7 @@ import {
   systemClock,
   ValidationError,
   waitForUnblinding,
+  waitForUnblindingBegun,
 } from "keri-ts/runtime";
 import { NodeHttpClient } from "keri-ts/runtime/node";
 import { withExistingHab } from "../support/context.ts";
@@ -38,13 +39,7 @@ export interface PresentationUnblindResult {
   completed: true;
   admitted: false;
 }
-/** Wait on the selected runtime's clock, releasing the timer on cancellation. */
-function* wait(runtime: AgentRuntime, milliseconds: number): Operation<void> {
-  yield* action<void>(resolve => {
-    const timer = runtime.clock.setTimeout(resolve, milliseconds);
-    return () => runtime.clock.clearTimeout(timer);
-  });
-}
+
 /**
  * One Unblind, individual or group, through the runtime's owner: consent, then `processOnce` under the host
  * workers while the wait observes. A group member also names the `proposer`, the signing member that authors the
@@ -73,13 +68,11 @@ export function* runUnblind(
     const begun = requester ? requestUnblind(ops, grant, options) : group ? answerUnblind(ops, grant, options) : null;
     const outcome = yield* withRuntimeWorkers(runtime, { hab: member, pollMailbox: true }, function*() {
       const stop = runtime.clock.now() + timeoutMs;
-      while (!begun && !ops.liveOf(grant) && !ops.settledOf(grant)) {
-        if (runtime.clock.now() >= stop) {
-          throw new ValidationError("Unblind reached its elapsed limit or original Grant deadline without Admit");
-        }
-        yield* wait(runtime, 50);
+      const { results } = runtime, taken = yield* waitForUnblindingBegun(results, ops, grant, { timeoutMs });
+      if (taken.outcome === "timed-out") {
+        throw new ValidationError("Unblind reached its elapsed limit or original Grant deadline without Admit");
       }
-      return yield* waitForUnblinding(ops, grant, { timeoutMs: Math.max(1, stop - runtime.clock.now()) });
+      return yield* waitForUnblinding(results, ops, grant, { timeoutMs: Math.max(0, stop - runtime.clock.now()) });
     });
     const exchange = runtime.exc.retainedInput(grant)!.serder;
     const xid = begun?.xid ?? String(exchange.ilk === "xip" ? exchange.said : exchange.sad!.x),

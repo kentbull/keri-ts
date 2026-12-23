@@ -47,7 +47,7 @@ The [post-merge qualification](../reports/runtime/EXPLICIT_RUNTIME_DEPENDENCIES_
 passed every maintained unit/interoperability owner and installed-package checks.
 
 [ADR-0013](../adr/adr-0013-simple-component-flows.md) governs concrete
-KERIpy-shaped owners, plain records and Deck/cue flows wired by composition.
+KERIpy-shaped owners, plain records and Deck flows wired by composition.
 Refactor responsibility/contracts first, then behavior. Add an abstraction only
 for a demonstrated current responsibility and caller; matching a Python class
 name does not justify a forwarding wrapper.

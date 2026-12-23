@@ -7,9 +7,12 @@
  */
 import { concatBytes, parseBytes, type Siger, Vrsn_2_0 } from "cesr-ts";
 import { run } from "effection";
-import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert";
 import { createHabery } from "keri-ts/db/lmdb";
-import { acceptedEventReplayMessage, exchange, type Hab, reply } from "keri-ts/runtime";
+import { acceptedEventReplayMessage, exchange, type Hab, reply, ValidationError } from "keri-ts/runtime";
+import { Command } from "npm:commander@^10.0.1";
+import { registerBootCmds } from "../src/cli/command-definitions/boot.ts";
+import { bootBackendCommand } from "../src/cli/commands/boot-service.ts";
 import { bootServiceConfig, publicKelEvidence } from "../src/roles/boot-service.ts";
 import {
   framed,
@@ -222,6 +225,26 @@ Deno.test("boot service: configuration follows kf-boot validation", () => {
     }
     assert(failed, JSON.stringify(bad));
   }
+});
+
+Deno.test("boot service: a setting that used to turn the cleanup off stops the start", async () => {
+  const message = "KF_BOOT_CLEANUP_RUNNER_ENABLED=false or --cleanup-runner false";
+  const base = {
+    WIT_BOOT_URL: "http://127.0.0.1:1",
+    WIT_PUBLIC_URL: "http://127.0.0.1:2",
+    WAT_BOOT_URL: "http://127.0.0.1:3",
+    WAT_PUBLIC_URL: "http://127.0.0.1:4",
+  };
+  assertThrows(() => bootServiceConfig({ ...base, CLEANUP_INTERVAL_SECONDS: "0" }), ValidationError, message);
+  assertEquals(bootServiceConfig({ ...base, CLEANUP_RUNNER_ENABLED: "false" }).cleanupRunnerEnabled, false);
+
+  let args: Record<string, unknown> = {};
+  const program = new Command().exitOverride();
+  registerBootCmds(program, (dispatched) => {
+    args = dispatched.args as Record<string, unknown>;
+  });
+  await program.parseAsync(["boot", "backend", "--cleanup-interval", "0"], { from: "user" });
+  await assertRejects(() => run(() => bootBackendCommand(args)), ValidationError, message);
 });
 
 Deno.test("boot service: enrollment KEL evidence omits the boot's own validator receipts", async () => {

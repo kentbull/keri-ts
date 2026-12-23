@@ -5,7 +5,7 @@
 # service is a `tufa` subcommand selected by the container command, for example
 # `witness start`, `registrar start` or `verifier run`. Keystores live under
 # /usr/local/var/keri, Tufa's primary store root.
-ARG NODE_IMAGE_TAG=25.9.0-bookworm-slim
+ARG NODE_IMAGE_TAG=24.24.0-bookworm-slim
 FROM node:${NODE_IMAGE_TAG}
 
 ARG TUFA_VERSION

@@ -24,7 +24,9 @@
 import type { SerderKERI, Versionage } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
+import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import type { Reger } from "../../db/reger.ts";
+import { deliverExchange } from "../delivery/forwarding.ts";
 import type { Hab } from "../identity/habbing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
@@ -43,7 +45,7 @@ import {
   storedGrantArtifacts,
   validateAdmitGrant,
 } from "./ipex-credentialing.ts";
-import { requireStoredExchange, sendCredentialStream } from "./ipex-grouping.ts";
+import { requireStoredExchange } from "./ipex-grouping.ts";
 
 /** Collaborators grant and admit need: the send set plus the credential store. */
 export interface IpexGrantDeps extends IpexSendDeps {
@@ -108,7 +110,14 @@ export function* sendIpexGrant(
   const genus = built.grant.gvrsn ?? gvrsn ?? built.grant.pvrsn;
   yield* acceptIpexExchange(deps, built.grant, built.wire, genus, "Local IPEX grant was not accepted.", agree);
   const deliveries = deliver
-    ? yield* sendCredentialStream(deps.postman, sender, recipient, [...built.support, built.wire])
+    ? yield* deliverExchange(deps.postman, {
+      src: sender.pre,
+      dest: recipient,
+      topic: CREDENTIAL_MAILBOX_TOPIC,
+      sender: sender.pre,
+      genus,
+      msgs: [...built.support, built.wire],
+    })
     : [];
   return { grant: built.grant, credential, support: built.support, wire: built.wire, deliveries };
 }
@@ -203,7 +212,16 @@ export function* sendIpexAdmit(
     "Local IPEX admit was not accepted.",
     grant.said!,
   );
-  const deliveries = deliver ? yield* sendCredentialStream(deps.postman, holder, recipient, [prepared.wire]) : [];
+  const deliveries = deliver
+    ? yield* deliverExchange(deps.postman, {
+      src: holder.pre,
+      dest: recipient,
+      topic: CREDENTIAL_MAILBOX_TOPIC,
+      sender: holder.pre,
+      genus,
+      msgs: [prepared.wire],
+    })
+    : [];
   return { admit: prepared.admit, grant, credential, saved, wire: prepared.wire, deliveries };
 }
 

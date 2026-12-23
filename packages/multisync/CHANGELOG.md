@@ -1,5 +1,22 @@
 # @keri-ts/multisync
 
+## 0.2.8
+
+### Patch Changes
+
+- Updated dependencies [42f0d38]
+- Updated dependencies [e6a6435]
+- Updated dependencies [707db66]
+- Updated dependencies [89d38dc]
+  - keri-ts@2.2.11
+
+## 0.2.7
+
+### Patch Changes
+
+- Updated dependencies [608da49]
+  - keri-ts@2.2.10
+
 ## 0.2.6
 
 ### Patch Changes

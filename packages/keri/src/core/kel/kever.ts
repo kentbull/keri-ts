@@ -15,10 +15,10 @@ import {
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import { encodeDateTimeToDater, makeNowIso8601 } from "../../time/mod.ts";
-import type { AgentCue } from "../cues.ts";
 import { DispatchOrdinal } from "../dispatch.ts";
 import { ValidationError } from "../errors.ts";
 import { KeyStateRecord } from "../records.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../requests.ts";
 import { readEventSeal } from "../wire-fields.ts";
 import type {
   AttachmentDecision,
@@ -32,6 +32,7 @@ import type {
   KeverReject,
   KeverTransition,
   RejectKind,
+  ValidationFindings,
 } from "./kever-decisions.ts";
 import { deriveRotatedWitnessSet } from "./witnesses.ts";
 
@@ -184,7 +185,7 @@ interface DelegatingEventLookup {
  *   instead of using exceptions as regular control flow
  * - exceptions remain for invariant failures, corrupt durable state, and misuse
  *   of accepted-state-only helpers
- * - decisions describe follow-up cues; this state machine neither owns a queue
+ * - decisions describe the queries to send; this state machine neither owns a queue
  *   nor admits, publishes, or retires runtime work
  */
 export class Kever {
@@ -470,8 +471,7 @@ export class Kever {
           local: init.local ?? false,
         },
       },
-      cues: attachments.attachments.cues,
-      ...(attachments.sourceSealRepairs ? { sourceSealRepairs: attachments.sourceSealRepairs } : {}),
+      ...validationFindings(attachments),
     };
   }
 
@@ -522,9 +522,13 @@ export class Kever {
   static validateAttachments(
     input: AttachmentValidationInput & { kever: Kever },
   ): AttachmentDecision {
-    const repairs: DelegationSourceRepair[] = [];
-    const decision = input.kever.validateAttachmentsInternal(input, repairs);
-    return repairs.length ? { ...decision, sourceSealRepairs: repairs } : decision;
+    const repairs: DelegationSourceRepair[] = [], remoteMembered: number[] = [];
+    const decision = input.kever.validateAttachmentsInternal(input, repairs, remoteMembered);
+    return {
+      ...decision,
+      ...(repairs.length ? { sourceSealRepairs: repairs } : {}),
+      ...(remoteMembered.length ? { remoteMembered } : {}),
+    };
   }
 
   /**
@@ -947,8 +951,7 @@ export class Kever {
           local,
         },
       },
-      cues: attachments.attachments.cues,
-      ...(attachments.sourceSealRepairs ? { sourceSealRepairs: attachments.sourceSealRepairs } : {}),
+      ...validationFindings(attachments),
     };
   }
 
@@ -1055,8 +1058,7 @@ export class Kever {
           local,
         },
       },
-      cues: attachments.attachments.cues,
-      ...(attachments.sourceSealRepairs ? { sourceSealRepairs: attachments.sourceSealRepairs } : {}),
+      ...validationFindings(attachments),
     };
   }
 
@@ -1080,8 +1082,8 @@ export class Kever {
   private validateAttachmentsInternal(
     input: AttachmentValidationInput,
     repairs: DelegationSourceRepair[],
+    remoteMembered: number[],
   ): AttachmentDecision {
-    const remoteMemberedCues: AgentCue[] = [];
     const verfers = [...input.verfers];
     const sigers = [...input.sigers];
     const wigers = [...input.wigers];
@@ -1109,11 +1111,7 @@ export class Kever {
             if (position >= 0) {
               sigers.splice(position, 1);
             }
-            remoteMemberedCues.push({
-              kin: "remoteMemberedSig",
-              serder: input.serder,
-              index: siger.index,
-            });
+            remoteMembered.push(siger.index);
           }
         }
       }
@@ -1153,7 +1151,6 @@ export class Kever {
         "misfit",
         input,
         `Nonlocal source for locally protected event ${said}.`,
-        remoteMemberedCues,
       );
     }
 
@@ -1162,7 +1159,6 @@ export class Kever {
         "partialSigs",
         input,
         `Event ${said} does not yet satisfy controller threshold ${formatThreshold(tholder)}.`,
-        remoteMemberedCues,
       );
     }
 
@@ -1179,7 +1175,6 @@ export class Kever {
           "partialSigs",
           input,
           `Event ${said} does not yet satisfy prior-next threshold ${formatThreshold(this.ntholder)}.`,
-          remoteMemberedCues,
         );
       }
     }
@@ -1220,17 +1215,7 @@ export class Kever {
           "partialWigs",
           input,
           `Event ${said} does not yet satisfy witness threshold ${input.toader.num}.`,
-          [
-            ...remoteMemberedCues,
-            {
-              kin: "query",
-              route: "logs",
-              q: {
-                s: input.serder.snh ?? undefined,
-              },
-              pre,
-            },
-          ],
+          [{ pre, route: "logs", q: { s: input.serder.snh ?? undefined }, answerWithinMs: QUERY_ANSWER_LIMIT_MS }],
         );
       }
     }
@@ -1243,12 +1228,7 @@ export class Kever {
       delpre,
       sourceSeal: input.sourceSeal ?? null,
     }, repairs);
-    if (delegation.kind !== "verified") {
-      if (remoteMemberedCues.length > 0 && delegation.kind === "escrow") {
-        delegation.cues = [...(delegation.cues ?? []), ...remoteMemberedCues];
-      }
-      return delegation;
-    }
+    if (delegation.kind !== "verified") return delegation;
 
     return {
       kind: "verified",
@@ -1259,7 +1239,6 @@ export class Kever {
         delpre,
         sourceSeal: delegation.attachments.sourceSeal ?? input.sourceSeal
           ?? null,
-        cues: [...remoteMemberedCues, ...(delegation.attachments.cues ?? [])],
       },
     };
   }
@@ -1367,12 +1346,7 @@ export class Kever {
         "partialDels",
         input,
         `Missing delegator KEL for ${delpre} while validating ${input.serder.said ?? "<unknown>"}.`,
-        [{
-          kin: "query",
-          route: "logs",
-          q: {},
-          pre: delpre,
-        }],
+        [{ pre: delpre, route: "logs", q: {}, answerWithinMs: QUERY_ANSWER_LIMIT_MS }],
       );
     }
 
@@ -1398,12 +1372,10 @@ export class Kever {
         input,
         `No delegation seal found for ${input.serder.said ?? "<unknown>"}.`,
         [{
-          kin: "query",
-          route: "logs",
-          q: {
-            s: input.sourceSeal ? ordinalHex(sourceSealOrdinal(input.sourceSeal)) : undefined,
-          },
           pre: delpre,
+          route: "logs",
+          q: { s: input.sourceSeal ? ordinalHex(sourceSealOrdinal(input.sourceSeal)) : undefined },
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         }],
       );
     }
@@ -1453,12 +1425,7 @@ export class Kever {
         "partialDels",
         input,
         `No original delegation seal found for accepted recovery target ${originalDelegatedEvent.said ?? "<unknown>"}.`,
-        [{
-          kin: "query",
-          route: "logs",
-          q: {},
-          pre: delpre,
-        }],
+        [{ pre: delpre, route: "logs", q: {}, answerWithinMs: QUERY_ANSWER_LIMIT_MS }],
       );
     }
 
@@ -1605,12 +1572,7 @@ export class Kever {
           "partialDels",
           input,
           `No delegating recovery chain found for ${candidate.said ?? "<unknown>"} under ${currentDelpre}.`,
-          [{
-            kin: "query",
-            route: "logs",
-            q: {},
-            pre: currentDelpre,
-          }],
+          [{ pre: currentDelpre, route: "logs", q: {}, answerWithinMs: QUERY_ANSWER_LIMIT_MS }],
         );
       }
 
@@ -1628,12 +1590,7 @@ export class Kever {
           "partialDels",
           input,
           `No original delegating recovery chain found for ${original.said ?? "<unknown>"} under ${currentDelpre}.`,
-          [{
-            kin: "query",
-            route: "logs",
-            q: {},
-            pre: currentDelpre,
-          }],
+          [{ pre: currentDelpre, route: "logs", q: {}, answerWithinMs: QUERY_ANSWER_LIMIT_MS }],
         );
       }
 
@@ -2131,7 +2088,7 @@ export class Kever {
     escrow: EscrowKind,
     init: KeverEventInit,
     message: string,
-    cues?: readonly AgentCue[],
+    queries?: readonly QueryRequest[],
   ): KeverEscrow {
     const serder = init.serder;
     return {
@@ -2153,7 +2110,7 @@ export class Kever {
           local: init.local ?? false,
         },
       },
-      cues,
+      queries,
     };
   }
 
@@ -2162,7 +2119,7 @@ export class Kever {
     escrow: EscrowKind,
     input: AttachmentValidationInput,
     message: string,
-    cues?: readonly AgentCue[],
+    queries?: readonly QueryRequest[],
   ): AttachmentEscrow {
     return {
       kind: "escrow",
@@ -2183,9 +2140,17 @@ export class Kever {
           local: input.local,
         },
       },
-      cues,
+      queries,
     };
   }
+}
+
+/** What validation found beside its verdict, for the decision of an accepted event to carry on to Kevery. */
+function validationFindings({ sourceSealRepairs, remoteMembered }: AttachmentDecision): ValidationFindings {
+  return {
+    ...(sourceSealRepairs ? { sourceSealRepairs } : {}),
+    ...(remoteMembered ? { remoteMembered } : {}),
+  };
 }
 
 /** Rehydrate one numeric primitive directly from a hex threshold expression. */

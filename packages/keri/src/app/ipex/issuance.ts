@@ -41,7 +41,7 @@
  * case is a planned follow-up; until then it needs a new Grant, and a held root nothing committed to is
  * replaced). A wallet that wants any of these keeps them itself from the `ChangeSink`.
  *
- * After a restart the first `processOnce` finds the pending Grants this runtime's identifiers are party
+ * After a restart the first pass finds the pending Grants this runtime's identifiers are party
  * to that hold a root and can finish without new key exchange ({@link resumableExchange}) and adopts
  * them: the holder waits for or verifies the issuer's update, an issuer whose update is already
  * accepted finishes. Neither signs: the issuer's update was anchored before the restart, and
@@ -58,9 +58,14 @@
  * steps are in `group-issuance.ts` and run inside the same `processOnce`. A group exchange in progress is not
  * resumed after a restart (its frozen coordinator and custodian are not stored): a group pending Grant with no root
  * reads `awaitingExchangeConsent`, and a member consents again with the same call. The custodian that retained the
- * root is adopted once the stores allow it, and a member the group completed without is followed: the same sweep
- * that finds resumable Grants begins the proof-only follow of each group Grant whose custodian's final proof is
- * stored, signing nothing, so a restart begins it again.
+ * root is adopted once the stores allow it, and a member the group completed without is followed: the same look at the
+ * pending Grants begins the proof-only follow of each group Grant whose custodian's final proof is stored, signing
+ * nothing, so a restart begins it again.
+ *
+ * What makes a pending Grant resumable can arrive after the Grant itself: the root, the registry update, the proof, a
+ * signer. So a Grant that is not ready stays a candidate until its deadline, and the packets that report such an
+ * arrival have it looked at again. Each candidate remembers the ids it waits for, so an event about another
+ * identifier, registry or Grant costs it nothing.
  *
  * Collaborators are narrow concrete owners (ADR-0013); no `AgentRuntime`.
  */
@@ -81,14 +86,19 @@ import { type DerivedUpdateStore, RegistryCustody } from "../../acdc/custody.ts"
 import { Dhke, grantTransactionId, registryUncommitted, resumableExchange } from "../../acdc/dhking.ts";
 import { QUERY_RESEND_MS } from "../../acdc/query-resend.ts";
 import type { Regery } from "../../acdc/registraring.ts";
+import { dueMs, HUMAN_WAIT_MS, nextAfter, timestampDueMs } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
+import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
+import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
+import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import { timestampMicros } from "../../time/mod.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { DELIVERY_WAIT_MS, OpenSends, type Poster } from "../delivery/forwarding.ts";
 import type { ExchangeInput, Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
 import { remoteGroupMembers } from "../multisig/multisig-messaging.ts";
+import type { WrapperLook } from "../multisig/stored-wrappers.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
 import {
@@ -97,9 +107,14 @@ import {
   DeliveryOutbox,
   type Outbound,
 } from "../runtime/delivery-outbox.ts";
+import { type PassResult, waitUntil } from "../runtime/doing.ts";
+import type { IpexAuxiliaries } from "../runtime/ipex-auxiliaries.ts";
+import { OperationTurn } from "../runtime/operation-turn.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, waitOnClock, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import type { Receiptor, WitnessAuthMap } from "../witness/receipting.ts";
 import {
   awaitsGroupProof,
@@ -110,7 +125,9 @@ import {
   type GroupIssuanceDeps,
   GroupParty,
   type GroupRouteBinding,
+  provenGrant,
   registerGroupRoutes,
+  registriesOf,
   stepGroup,
   storedGroupProof,
 } from "./group-issuance.ts";
@@ -122,6 +139,7 @@ import {
   type ProofSupportMark,
   storedExchangeWire,
 } from "./ipex-discloser.ts";
+import { concernsExchange } from "./ipexing.ts";
 
 /**
  * Milliseconds between the first resends of the issuer query, which the holder may have lost before consenting (a
@@ -131,13 +149,6 @@ import {
  * this interval up to a cap and stopping once the query is older than the multi-key acceptance window.
  */
 export const ISSUANCE_QUERY_RESEND_MS = QUERY_RESEND_MS;
-
-/**
- * Milliseconds between scans of the pending exchange escrow for Grants a restarted process can finish and group
- * Grants whose final proof a member follows. The scan repeats because what makes a Grant resumable can arrive after
- * the restart (an issuer's update accepted once the other members approve it), and a custodian's proof arrives late.
- */
-export const ISSUANCE_SWEEP_MS = 5_000;
 
 /** Which side of the exchange the local identifier is. */
 export type IssuanceRole = "issuer" | "holder";
@@ -201,18 +212,33 @@ export interface IssuanceDelivery {
 
 /**
  * Adapt a `Poster`; its delivery worker must be running (a one-shot CLI runs it under `withRuntimeWorkers`).
- * A wire of several complete messages (proof support plus Grant) goes as one ordered stream, which mailbox
- * forwarding needs; a single message goes as an ordinary send, which is what a direct peer's query route expects.
+ * Bytes that end in a counterparty exchange (the message names its `sender`) go behind that sender's key state
+ * ({@link Poster.sendExchange}), at the genus of the final frame. Otherwise a wire of several complete messages
+ * (proof support plus Grant) goes as one ordered stream, which mailbox forwarding needs; a single message goes as
+ * an ordinary send, which is what a direct peer's query route expects.
+ *
+ * A caller that repeats a message whose outcome is not known yet waits for the first one; it is not sent twice.
  */
-export function posterDelivery(postman: Pick<Poster, "send" | "sendStream" | "wait">): IssuanceDelivery {
+export function posterDelivery(
+  postman: Pick<Poster, "send" | "sendStream" | "sendExchange" | "wait">,
+): IssuanceDelivery {
+  const sends = new OpenSends(postman);
   return {
-    *deliver({ src, dest, msg, topic = CREDENTIAL_MAILBOX_TOPIC }) {
+    *deliver({ src, dest, msg, topic = CREDENTIAL_MAILBOX_TOPIC, sender }) {
       const event = { src, dest, topic };
-      const sent = parseBytes(msg).length > 1
-        ? postman.sendStream({ ...event, msgs: [msg] }, { notify: true })
-        : postman.send({ ...event, msg }, { notify: true });
-      const outcome = yield* postman.wait(sent);
-      if (outcome.kin === "failed") throw outcome.error;
+      const frames = parseBytes(msg), last = frames[frames.length - 1];
+      const key = [src, dest, topic, last?.body.said].join("|");
+      if (!sends.has(key)) {
+        sends.forgetAnswered();
+        const outcomes = sends.begin(key);
+        if (sender && last) {
+          const genus = last.gvrsn ?? last.body.gvrsn ?? last.body.pvrsn;
+          postman.sendExchange({ ...event, sender, genus, msgs: [msg] }, outcomes);
+        } else if (frames.length > 1) postman.sendStream({ ...event, msgs: [msg] }, outcomes);
+        else postman.send({ ...event, msg }, outcomes);
+      }
+      const outcome = yield* sends.outcome(key, DELIVERY_WAIT_MS);
+      if (outcome.kin !== "sent") throw outcome.error;
       return outcome.deliveries;
     },
   };
@@ -240,7 +266,7 @@ export interface IssuanceDeps extends AdmitDeps {
   /** Registry environment; `rgy.store` is the public registry store. */
   readonly rgy: Regery;
   /** Per-identifier DH owners (`runtime.ipex`), so several identifiers can issue on one runtime. */
-  readonly dhkes: { dhke(hab: Hab): Dhke };
+  readonly dhkes: Pick<IpexAuxiliaries, "dhke" | "dropEndedQueries">;
   /** Non-secret derivation coordinates of blinded registry updates. */
   readonly derived: DerivedUpdateStore;
   /** Delivery retry delays; {@link DEFAULT_RETRY_POLICY} when absent. */
@@ -249,6 +275,8 @@ export interface IssuanceDeps extends AdmitDeps {
   readonly queryResendMs?: number;
   /** Collaborators of group issuance; absent, this owner issues and holds as an individual only. */
   readonly group?: GroupIssuanceDeps;
+  /** Input of the loop that runs the passes, told of every operation begun; absent when the caller runs them. */
+  readonly work?: PacketPort<WorkPacket>;
 }
 
 /** One operation the user began or adopted; exists only while it is live in this process. */
@@ -266,6 +294,8 @@ export interface LiveIssuance {
   readonly registry: string;
   /** Null while a group issuer's Grant lacks member contributions: KRAM fixes the lifetime once the group authenticates it. */
   expires: bigint | null;
+  /** When an operation ends that still has no Grant deadline (epoch ms): the group's members did not sign the Grant. */
+  readonly signBy: number;
   /** Issuer only: what the loop sends and anchors. Absent for a holder. */
   readonly issuer?: {
     readonly credential: SerderACDC;
@@ -287,12 +317,14 @@ export interface LiveIssuance {
   /** Group party state, for an operation of a local group; such an operation has no {@link issuer} part. */
   readonly group?: GroupIssuance;
   phase: IssuancePhase;
+  /** The last step found the key exchange complete, so its query is not repeated. */
+  exchanged: boolean;
   /** Signed bytes the steps decided to send and delivery has not yet taken; a member briefly offline is retried. */
   readonly outbox: DeliveryOutbox;
   /** The steps are done; the operation ends once the outbox is empty. */
   finished: boolean;
-  /** A step is running; overlapping `processOnce` calls skip it. */
-  busy: boolean;
+  /** Overlapping `processOnce` calls skip an operation that another one is stepping. */
+  readonly turn: OperationTurn;
 }
 
 /** How long delivery failures may last on an operation that has no Grant deadline yet before it ends `failed`. */
@@ -316,6 +348,7 @@ export interface PreparedGrant {
   wire: Uint8Array;
 }
 
+const UNSIGNED = "The members of the group did not sign the Grant in time";
 const EXPIRED = "The selected Grant reached its original exchange deadline";
 const EXPIRED_LATE =
   "The selected Grant reached its original exchange deadline after the issuer's registry update arrived; a Grant is completed only while live, so ask the issuer for a new Grant";
@@ -328,22 +361,19 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** A Grant a restarted process can finish without a new key exchange. */
-interface Resumable {
+/** One local party of a pending Grant. */
+interface GrantParty {
   hab: Hab;
   grant: string;
   role: IssuanceRole;
 }
 
-/** A pending group Grant the local member follows to the custodian's stored proof, under the proof's election. */
-interface ProofFollow extends Resumable {
-  election: GroupElection;
-}
-
-/** What one sweep of the pending exchange escrow finds. */
-interface SweptGrants {
-  resumable: Resumable[];
-  follows: ProofFollow[];
+/** A party of a pending Grant that no operation holds, looked at again until it can be taken on or the Grant ends. */
+interface Candidate extends GrantParty {
+  /** The Grant's deadline (epoch ms); for a partial group Grant, which has none yet, the end of its members' time. */
+  dueAt: number;
+  /** The ids whose packets may make it resumable or followable ({@link awaitedBy}). */
+  awaits: ReadonlySet<string>;
 }
 
 /** What an operation that ended in this process reports until the process ends. */
@@ -368,12 +398,10 @@ export class IssuanceOperations {
   readonly discloser: IpexDiscloser;
   /** The DH child handlers this owner registered on the multiplexor, once a group operation began. */
   groupRoutes: GroupRouteBinding[] | null = null;
-  /** When the next scan for resumable Grants is due (host clock, ms); 0 until the first pass. */
-  private nextSweep = 0;
-  /** Grants a scan found resumable and adoption refused; they are not tried again in this process. */
+  /** Parties found resumable and refused by adoption, by {@link partyKey}; they are not tried again in this process. */
   private readonly refused = new Set<string>();
-  /** Grants an earlier process left resumable: each is adopted once, or dropped. */
-  private stale: Resumable[] = [];
+  /** Parties of pending Grants that nothing holds yet, by {@link partyKey}. */
+  private readonly candidates = new Map<string, Candidate>();
 
   constructor(readonly deps: IssuanceDeps) {
     this.discloser = new IpexDiscloser(deps.hby, deps.rgy.store, deps.exc, deps.receiptor);
@@ -402,6 +430,7 @@ export class IssuanceOperations {
   begin(op: LiveIssuance): void {
     this.ended.delete(partyKey(op.grant, op.role));
     this.live.set(partyKey(op.grant, op.role), op);
+    this.deps.work?.append({ kind: "begun" });
   }
 
   /** Remember how a party's operation on `grant` ended without a live operation to end. */
@@ -409,49 +438,94 @@ export class IssuanceOperations {
     this.ended.set(partyKey(grant, ended.role), ended);
   }
 
-  /** Whether a pass has work: a live operation, an adoption still owed, or a sweep of the pending Grants is due. */
-  active(): boolean {
-    return this.live.size > 0 || this.stale.length > 0 || this.deps.clock.now() >= this.nextSweep;
-  }
-
   /**
-   * Advance every live operation by one pass. Each pass is bounded by the operation's Grant deadline.
-   * Every {@link ISSUANCE_SWEEP_MS} a pass also scans the pending exchange escrow once ({@link sweptGrants}): it
-   * adopts the Grants the stores prove resumable and begins the proof-only follow of the group Grants whose
-   * custodian's proof is stored. Neither signs nor sends anything.
+   * Advance every live operation by one step, each bounded by its Grant deadline, after taking on the pending Grants
+   * the stores prove resumable and beginning the proof-only follow of the group Grants whose custodian's proof is
+   * stored. Neither signs nor sends anything.
+   *
+   * @param packets What happened since the last pass; omitted, everything is looked at.
    */
-  *processOnce(): Operation<void> {
-    if (this.deps.clock.now() >= this.nextSweep) {
-      this.nextSweep = this.deps.clock.now() + ISSUANCE_SWEEP_MS;
-      const known = new Set(this.stale.map(({ grant, role }) => partyKey(grant, role)));
-      const swept = sweptGrants(this.deps, (grant, role) => {
-        const key = partyKey(grant, role);
-        return this.live.has(key) || known.has(key) || this.refused.has(key) || this.ended.has(key);
-      });
-      this.stale.push(...swept.resumable);
-      for (const found of swept.follows) this.follow(found);
-    }
-    for (const found of [...this.stale]) {
-      if (yield* this.settle(found)) this.stale.splice(this.stale.indexOf(found), 1);
-    }
+  *processOnce(packets: PacketBatch = PacketBatch.full): Operation<PassResult> {
+    const startedAt = this.deps.clock.now();
+    yield* this.takeOnCandidates(packets);
+    const provable = this.provable(packets);
+    let progressed = false;
     for (const op of [...this.live.values()]) {
-      if (op.busy || this.live.get(partyKey(op.grant, op.role)) !== op) continue;
-      op.busy = true;
+      const { group } = op;
+      const mayProve = packets.isFull || !(group?.provenBy.isDisjointFrom(provable) ?? true);
+      if (mayProve) group?.expectProof();
+      const isLive = this.live.get(partyKey(op.grant, op.role)) === op;
+      if (!isLive || !op.turn.take()) continue;
       try {
-        const left = op.expires === null ? null : op.expires - BigInt(this.deps.clock.now()) * 1000n;
-        if (left !== null && left <= 0n) this.end(op, "expired", EXPIRED);
-        // A habitat that cannot sign yet waits for its signer; only its Grant deadline ends the operation meanwhile.
-        // A proof-only follow signs nothing, so it proceeds without one.
-        else if (!op.hab.canSign() && op.group?.mode !== "proofOnly") continue;
-        else if (
-          (yield* race([this.advance(op), ...(left === null ? [] : [this.timer(Number(left) / 1000)])])) === "expired"
-        ) this.end(op, "expired", EXPIRED);
-      } catch (error) {
-        this.end(op, "failed", message(error));
+        if (yield* this.advanceOrEnd(op)) progressed = true;
       } finally {
-        op.busy = false;
+        op.turn.release();
       }
     }
+    return { dueAt: nextAfter(startedAt, this.dueTimes()), progressed };
+  }
+
+  /** One turn of one operation: end it if its Grant did, step it if it can go on. True when the step changed it. */
+  private *advanceOrEnd(op: LiveIssuance): Operation<boolean> {
+    if (this.deps.clock.now() >= endOf(op)) {
+      this.end(op, "expired", op.expires === null ? UNSIGNED : EXPIRED);
+      return false;
+    }
+    // A habitat that cannot sign yet waits for its signer; only its end time ends the operation meanwhile.
+    if (!canStep(op)) return false;
+    const before = this.state(op);
+    const { expires } = op;
+    try {
+      const outcome = yield* expires === null
+        ? this.advance(op)
+        : race([this.advance(op), this.expired(expires)]);
+      if (outcome === "expired") this.end(op, "expired", EXPIRED);
+    } catch (error) {
+      this.end(op, "failed", message(error));
+    }
+    return this.state(op) !== before;
+  }
+
+  /** What a step can change and a next step can go on from; equal before and after a step that only looked. */
+  private state(op: LiveIssuance): string {
+    const { phase, outbox, group } = op;
+    return [
+      phase,
+      outbox.length,
+      outbox.delivered.length,
+      group?.approved,
+      group?.contributed,
+      group?.pending.size,
+      group?.registryUpdate?.said,
+    ].join();
+  }
+
+  /** The times at which an operation or a candidate has something to do that no packet announces. */
+  private *dueTimes(): Iterable<number> {
+    for (const { dueAt } of this.candidates.values()) yield dueAt;
+    for (const op of this.live.values()) {
+      yield endOf(op);
+      if (!canStep(op)) continue;
+      const { retryAt } = op.outbox;
+      if (retryAt !== null) yield retryAt;
+      const resendAt = this.nextQueryAt(op);
+      if (resendAt !== null) yield resendAt;
+    }
+  }
+
+  /** When the issuer's query goes again, or null: the exchange is complete, or there is no query to repeat. */
+  private nextQueryAt(op: LiveIssuance): number | null {
+    const { issuer, group } = op;
+    if (op.exchanged) return null;
+    if (issuer) return issuer.query ? issuer.nextQuery : null;
+    const window = multiKeyQueryWindow(this.deps.hby.db, Dhke.Route);
+    return group?.resend.nextAt(this.deps.clock.now(), window) ?? null;
+  }
+
+  /** Say that the operation on `grant` changed: to what waits in this runtime, then to the host's sink. */
+  changed(grant: string): void {
+    this.deps.hby.db.facts.send({ kind: "issuance", grant });
+    this.deps.changes?.push({ kind: "issuance", id: grant });
   }
 
   /** End a live operation: release its DH approval, remember why until the process ends, tell the sink. */
@@ -459,7 +533,7 @@ export class IssuanceOperations {
     this.release(op);
     const deadline = state === "expired" ? op.deadline : null;
     this.ended.set(partyKey(op.grant, op.role), { role: op.role, state, reason, ...(deadline && { deadline }) });
-    this.deps.changes?.push({ kind: "issuance", id: op.grant });
+    this.changed(op.grant);
   }
 
   /**
@@ -475,10 +549,12 @@ export class IssuanceOperations {
     return bound.map(op => op.grant);
   }
 
-  /** Grants of the live operations, and of those found resumable and not yet adopted, whose habitat is `pre`. */
+  /** Grants of the live operations, and of those the stores prove resumable, whose habitat is `pre`. */
   grantsOf(pre: string): string[] {
     const grants = [...this.live.values()].filter(op => op.hab.pre === pre).map(op => op.grant);
-    for (const found of this.stale) if (found.hab.pre === pre) grants.push(found.grant);
+    for (const { hab, grant, role } of this.candidates.values()) {
+      if (hab.pre === pre && resumable(this.deps, hab, grant, role)) grants.push(grant);
+    }
     return [...new Set(grants)];
   }
 
@@ -493,58 +569,153 @@ export class IssuanceOperations {
   }
 
   /**
-   * Adopt one Grant an earlier process left resumable, without signing: the holder waits for or verifies the
-   * update, an issuer whose update is already accepted finishes. A Grant the exchange can no longer resume is
-   * dropped and reads from the stores. False means the Keeper is locked and the Grant is retried.
+   * Find the parties of pending Grants that no operation holds, and take on those that are ready.
+   *
+   * The pending exchange escrow is read whole only on a full pass; otherwise an `escrowed` packet names the Grant, and
+   * a `habitat` packet the identifier whose Grants could not be told apart from a stranger's before.
+   *
+   * Looking at a candidate verifies its Grant again, so only the candidates that wait for something the packets name
+   * are looked at; all of them when the worker starts or keys become usable.
    */
-  private *settle(found: Resumable): Operation<boolean> {
-    const key = partyKey(found.grant, found.role);
-    if (this.live.has(key)) return true;
-    try {
-      found.hab.mgr.requireRegistryRootAccess();
-    } catch (error) {
-      if (error instanceof ValidationError) return false;
-      throw error;
-    }
-    // Another operations table over this runtime reached the Grant first (a command's own, beside the host's).
-    if (this.deps.dhkes.dhke(found.hab).holds(found.grant)) {
-      this.refused.add(key);
-      return true;
-    }
-    try {
-      yield* this.adopt(found);
-    } catch (error) {
-      this.refused.add(key);
-      // A refusal means the stores no longer prove it resumable and status reads from them; anything else is
-      // this Grant's failure alone and must not stop the other operations.
-      if (!(error instanceof ValidationError)) {
-        this.ended.set(key, { role: found.role, state: "failed", reason: message(error) });
-        this.deps.changes?.push({ kind: "issuance", id: found.grant });
+  private *takeOnCandidates(packets: PacketBatch): Operation<void> {
+    const { db } = this.deps.hby;
+    const arrived = packets.of("escrowed").filter(({ family }) => family === "epse").map(({ id }) => id);
+    const localized = new Set(packets.of("habitat").map(({ pre }) => pre));
+    if (packets.isFull || localized.size > 0) {
+      for (const [[grant]] of [...db.epse.getTopItemIter()]) {
+        this.addCandidates(grant, packets.isFull ? null : localized);
       }
     }
-    return true;
+    for (const grant of arrived) this.addCandidates(grant, null);
+    const looksAtAll = packets.isFull || packets.has("signerHeld");
+    const look: WrapperLook = packets.isFull ? "stored" : "indexed";
+    const named = this.namedByFacts(packets);
+    let hasEnded = false;
+    for (const [key, candidate] of [...this.candidates]) {
+      const isOver = this.deps.clock.now() >= candidate.dueAt;
+      if (isOver) hasEnded = true;
+      const isNamed = !candidate.awaits.isDisjointFrom(named);
+      if (isOver || this.isSpokenFor(key)) this.candidates.delete(key);
+      else if (looksAtAll || isNamed) yield* this.consider(key, candidate, look);
+    }
+    // A Grant may have ended while no process ran, so the first pass looks too.
+    if (hasEnded || packets.isFull) this.deps.dhkes.dropEndedQueries();
   }
 
   /**
-   * Begin the proof-only follow a sweep found, under the stored proof's election; it signs nothing, so it needs no
-   * unlocked Keeper. A refusal means the stores no longer support it: the Grant then reads from them and is not tried
-   * again in this process. Any other failure is this Grant's alone and ends it `failed`, as for an adoption.
+   * The ids a candidate may wait for that the packets name.
+   *
+   * - `escrowed`: the Grant arrived, or arrived again with more signatures
+   * - `exn`: the Grant was accepted
+   * - `exn` of a custodian's final proof, and `registry`: {@link provable}
+   * - `root`: the holder's root, or a member's copy, was retained
+   * - `kel`, `receipt`: a party's or an issuer's key state arrived
+   * - `habitat`: a local identifier or its member list changed
    */
-  private follow(found: ProofFollow): void {
-    const key = partyKey(found.grant, found.role);
-    try {
-      beginGroupProofFollow(this, found.grant, found.role, found.election.coordinator.said);
-    } catch (error) {
-      this.refused.add(key);
-      if (!(error instanceof ValidationError)) {
-        this.ended.set(key, { role: found.role, state: "failed", reason: message(error) });
-        this.deps.changes?.push({ kind: "issuance", id: found.grant });
-      }
+  private namedByFacts(packets: PacketBatch): ReadonlySet<string> {
+    return new Set([
+      ...packets.of("escrowed").map(({ id }) => id),
+      ...packets.of("exn").map(({ said }) => said),
+      ...this.provable(packets),
+      ...packets.of("root").map(({ aid }) => aid),
+      ...packets.of("kel").map(({ pre }) => pre),
+      ...packets.of("receipt").map(({ pre }) => pre),
+      ...packets.of("habitat").map(({ pre }) => pre),
+    ]);
+  }
+
+  /** The Grants whose final proof the packets report as stored, and the registries that advanced. */
+  private provable(packets: PacketBatch): ReadonlySet<string> {
+    const { exns } = this.deps.hby.db;
+    const grants = packets.of("exn").map(({ said }) => provenGrant(exns.get([said]))).filter((said) => said !== null);
+    return new Set([...grants, ...packets.of("registry").map(({ regk }) => regk)]);
+  }
+
+  /** Whether a party's Grant is held by an operation, or was given its answer in this process. */
+  private isSpokenFor(key: string): boolean {
+    return this.live.has(key) || this.refused.has(key) || this.ended.has(key);
+  }
+
+  /** Remember the local parties of one pending Grant, only those named by `habs` when it is given. */
+  private addCandidates(grant: string, habs: ReadonlySet<string> | null): void {
+    const parties = grantParties(this.deps.hby, grant);
+    if (!parties) return;
+    for (const [hab, role] of [[parties.issuer, "issuer"], [parties.holder, "holder"]] as const) {
+      if (!hab || (habs && !habs.has(hab.pre!)) || this.isSpokenFor(partyKey(grant, role))) continue;
+      const key = partyKey(grant, role), awaits = awaitedBy(this.deps.hby, hab, parties.serder);
+      // A Grant that arrives again keeps the time it was first seen with.
+      const dueAt = this.candidates.get(key)?.dueAt ?? this.deps.clock.now() + HUMAN_WAIT_MS;
+      this.candidates.set(key, { hab, grant, role, dueAt, awaits });
     }
   }
 
+  /**
+   * Take on a candidate whose stores are ready; keep one that waits; drop one whose Grant is no longer pending.
+   *
+   * @param look Where to look for a custodian's proof.
+   */
+  private *consider(key: string, candidate: Candidate, look: WrapperLook): Operation<void> {
+    const { deps } = this, { hab, grant, role } = candidate;
+    const parties = grantParties(deps.hby, grant);
+    if (!parties || deps.hby.habs.get(hab.pre!) !== hab || partyComplete(deps, grant, role)) {
+      this.candidates.delete(key);
+      return;
+    }
+    const deadline = deps.exc.exchangeDeadline(parties.serder), expires = deadline ? timestampMicros(deadline) : null;
+    if (expires !== null) candidate.dueAt = dueMs(expires);
+    // A group's members, or the nested evidence, may have changed since the last look.
+    candidate.awaits = awaitedBy(deps.hby, hab, parties.serder);
+    if (resumable(deps, hab, grant, role)) {
+      if (!isKeeperOpen(hab)) return;
+      this.candidates.delete(key);
+      yield* this.takeOn(candidate);
+      return;
+    }
+    const election = followable(deps, candidate, parties.serder, look);
+    if (!election) return;
+    this.candidates.delete(key);
+    this.follow(candidate, election);
+  }
+
+  /**
+   * Adopt one Grant an earlier process left resumable, without signing: the holder waits for or verifies the
+   * update, an issuer whose update is already accepted finishes. A Grant the exchange can no longer resume is
+   * refused and reads from the stores.
+   */
+  private *takeOn(found: GrantParty): Operation<void> {
+    try {
+      yield* this.adopt(found);
+    } catch (error) {
+      this.refuse(found, error);
+    }
+  }
+
+  /**
+   * Begin the proof-only follow under the stored proof's election; it signs nothing, so it needs no unlocked Keeper.
+   */
+  private follow(found: GrantParty, election: GroupElection): void {
+    try {
+      beginGroupProofFollow(this, found.grant, found.role, election.coordinator.said);
+    } catch (error) {
+      this.refuse(found, error);
+    }
+  }
+
+  /**
+   * Try this party no more in this process.
+   *
+   * - a refusal means the stores no longer support it, and status reads from them
+   * - any other failure is this Grant's alone and ends it `failed`, so it cannot stop the other operations
+   */
+  private refuse({ grant, role }: GrantParty, error: unknown): void {
+    this.refused.add(partyKey(grant, role));
+    if (error instanceof ValidationError) return;
+    this.remember(grant, { role, state: "failed", reason: message(error) });
+    this.changed(grant);
+  }
+
   /** Rebuild the live entry of a resumable Grant from the stored Grant and the held roots. */
-  private *adopt({ hab, grant, role }: Resumable): Operation<void> {
+  private *adopt({ hab, grant, role }: GrantParty): Operation<void> {
     const group = isLocalGroupHab(this.deps.hby, hab);
     const { retained, credential, deadline, expires } = selectGrant(this, hab, grant, role, group);
     if (group) {
@@ -564,13 +735,15 @@ export class IssuanceOperations {
       peer: wires ? retained.serder.sad!.ri as string : retained.serder.pre!,
       registry: credential.regid!,
       expires,
+      signBy: this.deps.clock.now() + HUMAN_WAIT_MS,
       issuer: wires ? { credential, ...wires, query: null, sent: true, supportMark: null, nextQuery: 0 } : undefined,
       phase: "rootRetained",
+      exchanged: false,
       outbox: new DeliveryOutbox(this.deps.retry),
       finished: false,
-      busy: false,
+      turn: new OperationTurn(this.deps.work),
     });
-    this.deps.changes?.push({ kind: "issuance", id: grant });
+    this.changed(grant);
   }
 
   /**
@@ -586,7 +759,7 @@ export class IssuanceOperations {
     const dh = this.deps.dhkes.dhke(hab), xid = dh.resume(grant, party);
     this.ended.delete(partyKey(grant, role));
     this.live.set(partyKey(grant, role), this.liveGroup(group, dh, xid, "rootRetained"));
-    this.deps.changes?.push({ kind: "issuance", id: grant });
+    this.changed(grant);
   }
 
   /** The live entry of a group operation; its lifetime is the Grant's once KRAM has accepted it, else unknown. */
@@ -602,16 +775,19 @@ export class IssuanceOperations {
       peer: group.peer,
       registry: group.registry,
       expires,
+      signBy: this.deps.clock.now() + HUMAN_WAIT_MS,
       group,
       phase,
+      exchanged: false,
       outbox: new DeliveryOutbox(),
       finished: false,
-      busy: false,
+      turn: new OperationTurn(this.deps.work),
     };
   }
 
-  private *timer(milliseconds: number): Operation<"expired"> {
-    yield* waitOnClock(this.deps.clock, milliseconds);
+  /** Return once a Grant deadline is reached, so a step that does not return is cut off there. */
+  private *expired(expires: bigint): Operation<"expired"> {
+    yield* waitUntil(this.deps.clock, dueMs(expires));
     return "expired";
   }
 
@@ -658,12 +834,15 @@ export class IssuanceOperations {
 
   /** One pass: send what is queued, step only once the queue is empty, send what the step queued. */
   private *advance(op: LiveIssuance): Operation<"stepped"> {
+    const owedBefore = op.outbox.length > 0;
     if (!(yield* this.drain(op))) return "stepped";
     if (!op.finished) yield* this.step(op);
-    if ((yield* this.drain(op)) && op.finished) {
-      this.release(op);
-      this.deps.changes?.push({ kind: "issuance", id: op.grant });
-    }
+    const owedByStep = op.outbox.length > 0;
+    const isSent = yield* this.drain(op);
+    if (isSent && op.finished) this.release(op);
+    // A phase counts as reached only once nothing is owed, so an emptied outbox is a change of its own.
+    const hasSentOwed = isSent && (owedBefore || owedByStep);
+    if (hasSentOwed || (isSent && op.finished)) this.changed(op.grant);
     return "stepped";
   }
 
@@ -671,13 +850,13 @@ export class IssuanceOperations {
   setPhase(op: LiveIssuance, phase: IssuancePhase): void {
     if (op.phase === phase) return;
     op.phase = phase;
-    this.deps.changes?.push({ kind: "issuance", id: op.grant });
+    this.changed(op.grant);
   }
 
   /**
    * Record one group operation the user consented to ({@link approveGroupIssuance},
    * {@link approveGroupIssuanceExchange}), or a proof-only follow, which needs no consent ({@link beginGroupProofFollow},
-   * begun by the sweep or by {@link followGroupIssuanceProof}). A holder approves DH here, with its
+   * begun by a pass or by {@link followGroupIssuanceProof}). A holder approves DH here, with its
    * consent; an issuer approves once the group has authenticated the Grant.
    */
   beginGroup(group: GroupIssuance): IssuanceBegun {
@@ -695,7 +874,8 @@ export class IssuanceOperations {
       : "exchangingKeys";
     this.ended.delete(partyKey(group.said, group.role));
     this.live.set(partyKey(group.said, group.role), this.liveGroup(group, dh, xid, phase));
-    deps.changes?.push({ kind: "issuance", id: group.said });
+    deps.work?.append({ kind: "begun" });
+    this.changed(group.said);
     return { grant: group.said, xid };
   }
 
@@ -722,12 +902,14 @@ export class IssuanceOperations {
       issuer.supportMark = this.discloser.proofSupportMark(issuer.raw, op.hab);
       issuer.sent = true;
     }
+    op.dh.answerHeld(op.xid);
     while (op.dh.outgoing.length) {
       const queued = op.dh.outgoing.pull()!;
       if (queued.kin === "sign") throw new ValidationError("Individual issuance cannot process group contributions");
       this.enqueue(op, { src: op.hab.pre!, dest: queued.dest, msg: queued.msg });
     }
-    if (!op.dh.complete(op.xid)) {
+    op.exchanged = op.dh.complete(op.xid);
+    if (!op.exchanged) {
       if (issuer?.query && this.deps.clock.now() >= issuer.nextQuery) {
         this.enqueue(op, { src: op.hab.pre!, dest: op.peer, msg: () => this.renewed(op, issuer) });
         issuer.nextQuery = this.deps.clock.now() + (this.deps.queryResendMs ?? ISSUANCE_QUERY_RESEND_MS);
@@ -792,6 +974,27 @@ export class IssuanceOperations {
   }
 }
 
+/** Whether a step of `op` can do anything: it may sign, or, as a proof-only follow, never does. */
+function canStep(op: LiveIssuance): boolean {
+  return op.hab.canSign() || op.group?.mode === "proofOnly";
+}
+
+/** Whether the Keeper gives access to registry roots; a locked one does not until it is unlocked. */
+function isKeeperOpen(hab: Hab): boolean {
+  try {
+    hab.mgr.requireRegistryRootAccess();
+    return true;
+  } catch (error) {
+    if (error instanceof ValidationError) return false;
+    throw error;
+  }
+}
+
+/** When an operation ends (epoch ms): at its Grant's deadline, or while there is none when its members' time is over. */
+function endOf({ expires, signBy }: Pick<LiveIssuance, "expires" | "signBy">): number {
+  return expires === null ? signBy : dueMs(expires);
+}
+
 /** Whether the clock has reached a Grant deadline in microseconds since the epoch. */
 function reached(clock: RuntimeClock, expires: bigint | null): boolean {
   return expires !== null && BigInt(clock.now()) * 1000n >= expires;
@@ -819,11 +1022,13 @@ function refuseLapsedGrant(deps: IssuanceDeps, grant: string): void {
  * anchor would be signed after the restart. A pure read of stores.
  */
 function resumable(deps: IssuanceDeps, hab: Hab, grant: string, role: IssuanceRole): boolean {
-  // A group exchange resumes only on the member the stores show to be its custodian.
-  if (isLocalGroupHab(deps.hby, hab) && !deriveGroupCustody(deps, hab, grant)) return false;
   const scope = resumableExchange({ hab, exc: deps.exc }, grant);
   if (!scope || (scope.issuer === hab.pre) !== (role === "issuer")) return false;
-  return role === "holder" || scope.registries.every((r) => deps.rgy.store.headEvent(r)?.ilk === "bup");
+  const isAnchored = scope.registries.every((r) => deps.rgy.store.headEvent(r)?.ilk === "bup");
+  if (role === "issuer" && !isAnchored) return false;
+  // A group exchange resumes only on the member the stores show to be its custodian. This reads every stored
+  // exchange, so it comes last.
+  return !isLocalGroupHab(deps.hby, hab) || !!deriveGroupCustody(deps, hab, grant);
 }
 
 /** The v2 Grant behind `grant` and the local parties to it, or null when it is not a Grant this runtime is party to. */
@@ -837,26 +1042,21 @@ function grantParties(hby: Habery, grant: string) {
 }
 
 /**
- * One scan of the pending exchange escrow, made every {@link ISSUANCE_SWEEP_MS}: each local party of a pending Grant
- * that `skip` does not exclude (the owner skips what it holds live, ended, refused or already found) is either
- * resumable, or a group member that follows the custodian's stored proof ({@link followable}). A pure read.
+ * What a party of pending Grant `serder` waits for before it can be resumed or followed, by the ids packets name.
+ *
+ * - the Grant itself, and its sender, whose key state authenticates it
+ * - the local party, and for a group its members, one of which may be the custodian
+ * - the registries of the disclosed credentials, and their issuers, whose key state anchors the updates
  */
-function sweptGrants(deps: IssuanceDeps, skip: (grant: string, role: IssuanceRole) => boolean): SweptGrants {
-  const swept: SweptGrants = { resumable: [], follows: [] };
-  for (const [[grant]] of [...deps.hby.db.epse.getTopItemIter()]) {
-    const parties = grantParties(deps.hby, grant);
-    if (!parties) continue;
-    for (const [hab, role] of [[parties.issuer, "issuer"], [parties.holder, "holder"]] as const) {
-      if (!hab || skip(grant, role)) continue;
-      if (resumable(deps, hab, grant, role)) {
-        swept.resumable.push({ hab, grant, role });
-        continue;
-      }
-      const election = followable(deps, hab, grant, role, parties.serder);
-      if (election) swept.follows.push({ hab, grant, role, election });
-    }
+function awaitedBy(hby: Habery, hab: Hab, serder: SerderKERI): ReadonlySet<string> {
+  const nests = loadNests(hby.db, serder.said!);
+  const awaits = new Set([serder.said!, serder.pre!, hab.pre!, ...registriesOf(nests)]);
+  for (const { body } of nests) if (body instanceof SerderACDC && body.issuer) awaits.add(body.issuer);
+  if (isLocalGroupHab(hby, hab)) {
+    awaits.add(localGroupMember(hby, hab.pre!).pre!);
+    for (const member of groupSigningMembers(hby, hab.pre!)) awaits.add(member);
   }
-  return swept;
+  return awaits;
 }
 
 /**
@@ -867,15 +1067,14 @@ function sweptGrants(deps: IssuanceDeps, skip: (grant: string, role: IssuanceRol
  */
 function followable(
   deps: IssuanceDeps,
-  hab: Hab,
-  grant: string,
-  role: IssuanceRole,
+  { hab, grant, role }: GrantParty,
   serder: SerderKERI,
+  look: WrapperLook,
 ): GroupElection | null {
   if (!isLocalGroupHab(deps.hby, hab) || partyComplete(deps, grant, role)) return null;
   const deadline = deps.exc.exchangeDeadline(serder), expires = deadline ? timestampMicros(deadline) : null;
   if (expires === null || reached(deps.clock, expires)) return null;
-  return storedGroupProof(deps, hab, grant);
+  return storedGroupProof(deps, hab, grant, look);
 }
 
 /** The terminal reading of a pending Grant no process can complete: ended by a restart, or by another exchange. */
@@ -1001,13 +1200,15 @@ export function* beginIssuance(
     peer: retained.serder.sad!.ri as string,
     registry: credential.regid!,
     expires,
+    signBy: deps.clock.now() + HUMAN_WAIT_MS,
     issuer: { credential, raw, grantWire, query, auths, sent: false, supportMark: null, nextQuery: 0 },
     phase: "exchangingKeys",
+    exchanged: false,
     outbox: new DeliveryOutbox(ops.deps.retry),
     finished: false,
-    busy: false,
+    turn: new OperationTurn(deps.work),
   });
-  deps.changes?.push({ kind: "issuance", id: grant });
+  ops.changed(grant);
   return { grant, xid };
 }
 
@@ -1197,31 +1398,64 @@ function heldRoot(deps: IssuanceDeps, hab: Hab, grant: string): boolean {
   return !!registry && hab.mgr.hasRegistryRoot(hab.pre!, registry);
 }
 
+/**
+ * What a wait on an issuance wants; an issuance that is done or ended satisfies every one.
+ * - `ended`: nothing less
+ * - `admit`: also where the holder's Admit consent is needed
+ * - `contributed`: also where an issuer member that is not the lead has given its part and the anchor is awaited
+ */
+export type IssuanceWant = "ended" | "admit" | "contributed";
+
 /** Options for {@link waitForIssuance}. */
 export interface IssuanceWaitOptions extends IssuanceParty {
   /** Wall-clock budget. */
   timeoutMs: number;
-  clock?: RuntimeClock;
-  /** Settle on this instead of any non-active state, e.g. a holder stopping where it needs the Admit consent. */
-  until?: (status: IssuanceStatus) => boolean;
+  /** Defaults to `ended`. */
+  want?: IssuanceWant;
+}
+
+/** Wait until an issuance reaches what `want` names, with every message of that step sent. */
+export interface IssuanceWatch extends IssuanceParty {
+  readonly kind: "issuance";
+  readonly ops: IssuanceOperations;
+  readonly grant: string;
+  readonly want: IssuanceWant;
+}
+
+export const ISSUANCE_WATCH: WatchRule<IssuanceWatch, IssuanceStatus> = {
+  wakes: {
+    issuance: (fact, watch) => fact.grant === watch.grant,
+    // Without a live operation the stored exchanges decide: the Grant's acceptance and its Admit.
+    exn: (fact, watch) => concernsExchange(watch.ops.deps.hby.db, fact.said, watch.grant),
+  },
+  key: ({ grant }) => grant,
+  read({ ops, grant, role, want }) {
+    const status = issuanceStatus(ops, grant, { role });
+    // A phase is not reached while the step that produced it still owes a delivery: the host would stop its workers first.
+    const isReached = isIssuanceAt(status, want) && !ops.owes(grant, role);
+    return { status, isReached, changesAt: status.state === "active" ? timestampDueMs(status.deadline) : null };
+  },
+};
+
+/** Whether `status` is what `want` names. */
+function isIssuanceAt(status: IssuanceStatus, want: IssuanceWant): boolean {
+  if (status.state !== "active") return true;
+  if (want === "ended") return false;
+  if (status.needs === "admit") return true;
+  return want === "contributed" && status.phase === "awaitingAnchor";
 }
 
 /**
- * Observe until the issuance is done or ended, or the budget expires. Starts no
+ * Observe until the issuance is where `want` says, or the budget expires. Starts no
  * worker and drives nothing: someone else must call `processOnce`.
  */
 export function* waitForIssuance(
+  results: ResultWatcher,
   ops: IssuanceOperations,
   grant: string,
-  { timeoutMs, clock = ops.deps.clock, until = (status) => status.state !== "active", role }: IssuanceWaitOptions,
+  { timeoutMs, want = "ended", role }: IssuanceWaitOptions,
 ): Operation<WaitResult<IssuanceStatus>> {
-  // A phase is not reached while the step that produced it still owes a delivery: the host would stop its workers first.
-  const settled = yield* observeUntil(() => until(issuanceStatus(ops, grant, { role })) && !ops.owes(grant, role), {
-    timeoutMs,
-    clock,
-  });
-  const status = issuanceStatus(ops, grant, { role });
-  return settled ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+  return yield* results.wait({ kind: "issuance", ops, grant, role, want }, timeoutMs);
 }
 
 /**
@@ -1250,12 +1484,14 @@ export function approveIssuanceExchange(ops: IssuanceOperations, grant: string):
     peer: retained.serder.pre!,
     registry: credential.regid!,
     expires,
+    signBy: deps.clock.now() + HUMAN_WAIT_MS,
     phase: "exchangingKeys",
+    exchanged: false,
     outbox: new DeliveryOutbox(ops.deps.retry),
     finished: false,
-    busy: false,
+    turn: new OperationTurn(deps.work),
   });
-  deps.changes?.push({ kind: "issuance", id: grant });
+  ops.changed(grant);
   return { grant, xid };
 }
 
@@ -1305,7 +1541,12 @@ export function* admitIssuance(deps: AdmitDeps, grant: string, options: AdmitOpt
 
 /** Deliver an accepted Admit; needs the host's delivery worker. Returns the destinations reached. */
 export function* deliverIssuanceAdmit(delivery: IssuanceDelivery, admitted: IssuanceAdmit): Operation<string[]> {
-  return yield* delivery.deliver({ src: admitted.src, dest: admitted.dest, msg: admitted.wire });
+  return yield* delivery.deliver({
+    src: admitted.src,
+    dest: admitted.dest,
+    msg: admitted.wire,
+    sender: admitted.admit.pre!,
+  });
 }
 
 /**
@@ -1353,6 +1594,6 @@ export function abandonIssuance(
   if (live) ops.end(live, "abandoned", reason);
   else {
     ops.remember(grant, { role: status.role, state: "abandoned", reason });
-    ops.deps.changes?.push({ kind: "issuance", id: grant });
+    ops.changed(grant);
   }
 }

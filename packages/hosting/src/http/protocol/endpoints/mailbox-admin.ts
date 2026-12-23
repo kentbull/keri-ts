@@ -171,7 +171,7 @@ export function confirmMailboxAuthorization(
   return null;
 }
 
-/** Settle mailbox-admin CESR ingress without responder-side cue forwarding. */
+/** Settle mailbox-admin CESR ingress without answering in the response. */
 export function* settleMailboxAdminIngress(
   runtime: AgentRuntime,
   bytes: Uint8Array,

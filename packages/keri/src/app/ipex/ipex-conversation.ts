@@ -24,21 +24,22 @@
  *   the evidence that it was sent.
  */
 import { concatBytes, Counter, type SerderKERI, type Versionage } from "cesr-ts";
-import { type Operation, sleep } from "npm:effection@^3.6.0";
+import type { Operation } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
 import { exchange } from "../../core/exchange/protocol-exchanging.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import type { Reger } from "../../db/reger.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { deliverExchange, type Poster } from "../delivery/forwarding.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
-import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
 import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import { credentialSaidFromGrant } from "./ipex-credentialing.ts";
-import { sendCredentialStream } from "./ipex-grouping.ts";
 import {
+  concernsExchange,
   IPEX_AGREE_ROUTE,
   IPEX_APPLY_ROUTE,
   IPEX_GRANT_ROUTE,
@@ -168,10 +169,9 @@ export function* acceptIpexExchange(
 }
 
 /**
- * Sign one prepared exchange, accept it locally and deliver it. A spurn goes out
- * as a one-message stream; every other verb as a queued message with a
- * completion notice. A failed delivery outcome throws its original error; the
- * accepted exchange stays stored.
+ * Sign one prepared exchange, accept it locally and deliver it behind the
+ * sender's key state ({@link deliverExchange}). A failed delivery outcome throws
+ * its original error; the accepted exchange stays stored.
  */
 function* signAcceptAndSend(
   deps: IpexSendDeps,
@@ -183,16 +183,15 @@ function* signAcceptAndSend(
   const genus = exn.gvrsn ?? exn.pvrsn;
   const wire = concatBytes(sender.endorse(exn, { pipelined: false, gvrsn: genus }), attachments);
   yield* acceptIpexExchange(deps, exn, wire, genus, "Local IPEX exchange was not accepted.", prior);
-  if (exn.route === IPEX_SPURN_ROUTE) {
-    return { exn, deliveries: yield* sendCredentialStream(deps.postman, sender, recipient, [wire]) };
-  }
-  const evt = deps.postman.send(
-    { src: sender.pre, dest: recipient, topic: CREDENTIAL_MAILBOX_TOPIC, msg: wire },
-    { notify: true },
-  );
-  const outcome = yield* deps.postman.wait(evt);
-  if (outcome.kin === "failed") throw outcome.error;
-  return { exn, deliveries: outcome.deliveries };
+  const deliveries = yield* deliverExchange(deps.postman, {
+    src: sender.pre,
+    dest: recipient,
+    topic: CREDENTIAL_MAILBOX_TOPIC,
+    sender: sender.pre,
+    genus,
+    msgs: [wire],
+  });
+  return { exn, deliveries };
 }
 
 /** Choices for {@link sendIpexApply}. */
@@ -325,10 +324,35 @@ export interface IpexWaitOptions {
   timeoutMs: number;
   /** `replied` (default) waits for an accepted response; `credential-saved` for a grant's credential to be saved. */
   until?: IpexWaitFor;
-  /** Elapsed milliseconds between reads. */
-  pollMs?: number;
-  clock?: RuntimeClock;
 }
+
+/** Wait until an exchange is answered, or a grant's credential is saved. */
+export interface IpexExchangeWatch {
+  readonly kind: "ipexExchange";
+  readonly deps: IpexStatusDeps;
+  readonly said: string;
+  readonly until: IpexWaitFor;
+}
+
+/** SAID of the credential the watched grant carries, if it is a grant and stored. */
+function grantedCredential({ deps, said }: IpexExchangeWatch): string | undefined {
+  const status = ipexExchangeStatus(deps, said);
+  return status.state === "unknown" ? undefined : status.credential?.said;
+}
+
+export const IPEX_EXCHANGE_WATCH: WatchRule<IpexExchangeWatch, IpexExchangeStatus> = {
+  wakes: {
+    // The exchange itself, or its answer.
+    exn: (fact, watch) => concernsExchange(watch.deps.hby.db, fact.said, watch.said),
+    // The credential a grant carries is saved apart from the grant.
+    credential: (fact, watch) => fact.said === grantedCredential(watch),
+  },
+  key: ({ said }) => said,
+  read({ deps, said, until }) {
+    const status = ipexExchangeStatus(deps, said);
+    return { status, isReached: reached(status, until) };
+  },
+};
 
 function reached(status: IpexExchangeStatus, until: IpexWaitFor): boolean {
   if (until === "credential-saved") return status.state !== "unknown" && !!status.credential?.saved;
@@ -343,16 +367,10 @@ function reached(status: IpexExchangeStatus, until: IpexWaitFor): boolean {
  * @returns `settled`, or `timed-out`; both carry the status read at return.
  */
 export function* waitForIpexExchange(
-  deps: IpexStatusDeps,
+  results: ResultWatcher,
+  { hby, reger }: IpexStatusDeps,
   said: string,
-  { timeoutMs, until = "replied", pollMs = 250, clock = systemClock }: IpexWaitOptions,
+  { timeoutMs, until = "replied" }: IpexWaitOptions,
 ): Operation<WaitResult<IpexExchangeStatus>> {
-  const deadline = clock.now() + timeoutMs;
-  while (true) {
-    const status = ipexExchangeStatus(deps, said);
-    if (reached(status, until)) return { outcome: "settled", status };
-    const remaining = deadline - clock.now();
-    if (remaining <= 0) return { outcome: "timed-out", status, timeoutMs };
-    yield* sleep(Math.min(pollMs, remaining));
-  }
+  return yield* results.wait({ kind: "ipexExchange", deps: { hby, reger }, said, until }, timeoutMs);
 }

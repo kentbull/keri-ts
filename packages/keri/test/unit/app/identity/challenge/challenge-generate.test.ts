@@ -32,12 +32,5 @@ Deno.test({
     for (const timeout of [-1, null, "", false, Infinity, 1e308]) {
       await assertRejects(() => run(() => challengeVerifyCommand({ name: "unopened", timeout })), Error, "timeout");
     }
-    for (const pollDelayMs of [0, -1, null, "", Infinity]) {
-      await assertRejects(
-        () => run(() => challengeVerifyCommand({ name: "unopened", pollDelayMs })),
-        Error,
-        "pollDelayMs",
-      );
-    }
   },
 });

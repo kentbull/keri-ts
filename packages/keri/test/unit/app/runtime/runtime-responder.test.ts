@@ -1,6 +1,7 @@
 import { parseBytes } from "cesr-ts";
 import { call, run, spawn } from "effection";
-import { assertEquals, assertRejects, assertStrictEquals } from "jsr:@std/assert";
+import { assertEquals, assertStrictEquals, assertThrows } from "jsr:@std/assert";
+import type { ResponseRequest } from "../../../../src/app/delivery/respondant.ts";
 import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { mailboxTopicKey } from "../../../../src/app/mailbox/mailboxing.ts";
@@ -9,24 +10,18 @@ import {
   createAgentRuntime,
   settleRuntimeIngress,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { inspectCesrStream, readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
-import {
-  drainWitnessCues,
-  processWitnessIngress,
-  processWitnessIngressSource,
-} from "../../../../src/app/witness/ingress.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { query as queryEvent, reply as replyEvent } from "../../../../src/core/protocol-eventing.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { ask, owedBy, replayOf, replyOf, takeOwed } from "../../../support/requests.ts";
 
-Deno.test("app/runtime-responder - receipt, witness, reply, and replay cues forward through poster instead of mailbox storage", async () => {
+Deno.test("app/runtime-responder - receipts, replies and replays go through Poster instead of mailbox storage", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const sender = hby.makeHab("sender"), recipient = hby.makeHab("recipient");
@@ -34,25 +29,27 @@ Deno.test("app/runtime-responder - receipt, witness, reply, and replay cues forw
     // A receipt is sent only where the recipient declared an end role to send it to.
     hby.db.ends.pin([recipient.pre!, EndpointRoles.controller, recipient.pre!], { allowed: true });
     hby.db.locs.pin([recipient.pre!, "https"], { url: "https://recipient.test/" });
-    const cues: AgentCue[] = [
-      { kin: "receipt", serder: recipient.kever!.serder },
-      { kin: "witness", serder: recipient.kever!.serder },
-      { kin: "reply", serder: replyEvent("/ksn", {}), src: sender.pre, dest: recipient.pre },
-      { kin: "replay", src: sender.pre, dest: recipient.pre, msgs: [Uint8Array.of(4)] },
+    const { serder } = recipient.kever!, body = replyEvent("/ksn", {});
+    sender.receipt = () => Uint8Array.of(1);
+    sender.witness = () => Uint8Array.of(2);
+    sender.endorse = () => Uint8Array.of(3);
+    const requests: ResponseRequest[] = [
+      { kind: "acknowledge", serder, receipt: true, witness: sender.pre },
+      replyOf(body, { src: sender.pre, dest: recipient.pre }),
+      replayOf([Uint8Array.of(4)], { src: sender.pre, dest: recipient.pre }),
     ];
     try {
-      for (const [index, cue] of cues.entries()) {
-        runtime.respondant.enqueueMsgs(sender, cue, [Uint8Array.of(index + 1)]);
-      }
+      for (const request of requests) runtime.respondant.work.append(request);
+      runtime.respondant.respondOnce(sender);
       assertEquals(
         runtime.postman.evts.toArray(),
         ["/receipt", "/receipt", "/reply", "/replay"].map((topic, index) => ({
           kin: "msg" as const,
+          outcomes: null,
           src: sender.pre,
           dest: recipient.pre,
           topic,
           msg: Uint8Array.of(index + 1),
-          replies: true,
         })),
       );
     } finally {
@@ -62,27 +59,17 @@ Deno.test("app/runtime-responder - receipt, witness, reply, and replay cues forw
   });
 });
 
-Deno.test("app/runtime-responder - stream cues stay with mailbox query correlation instead of poster delivery", async () => {
+Deno.test("app/runtime-responder - a mailbox stream nobody claimed reaches no delivery owner", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const hab = hby.makeHab("sender");
     const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock);
-    const retained: AgentCue[] = [];
-    runtime.mailboxDirector.retainQueryCue = (cue) => {
-      retained.push(cue);
-    };
-    const cue: AgentCue = {
-      kin: "stream",
-      serder: queryEvent("mbx", { i: hab.pre, src: hab.pre }),
-      pre: hab.pre,
-      src: hab.pre,
-      topics: { "/reply": 0 },
-    };
     try {
-      runtime.cues.push(cue);
-      yield* processCuesOnce(runtime, { hab });
-      assertEquals(runtime.postman.hasPending, false);
-      assertEquals(retained, [cue]);
+      const poll = hab.query(hab.pre, hab.pre, { route: "mbx", q: { topics: { "/reply": 0 } } });
+      const [frame] = parseBytes(poll);
+      const { mailboxQueryAuthorized } = yield* runtime.protocol.dispatch(frame);
+      assertEquals(mailboxQueryAuthorized, true);
+      assertEquals([owedBy(runtime), runtime.postman.hasPending], [[], false]);
     } finally {
       yield* runtime.close();
       yield* hby.close(true);
@@ -90,7 +77,7 @@ Deno.test("app/runtime-responder - stream cues stay with mailbox query correlati
   });
 });
 
-Deno.test("app/runtime-responder - receipt cues for witness-only recipients land in the hosted witness mailbox store", async () => {
+Deno.test("app/runtime-responder - receipts for witness-only recipients land in the hosted witness mailbox store", async () => {
   await run(function*() {
     const hby = yield* createHabery({
       name: `runtime-respondant-witness-fallback-${crypto.randomUUID()}`,
@@ -124,7 +111,7 @@ Deno.test("app/runtime-responder - receipt cues for witness-only recipients land
         ]);
 
         const message = new Uint8Array([8, 8, 8]);
-        runtime.respondant.enqueueMsgs(witness, { kin: "receipt", serder: recipient.kever!.serder }, [message]);
+        runtime.postman.send({ src: witness.pre, dest: recipient.pre, topic: "/receipt", msg: message });
         yield* runtime.postman.process();
 
         const stored = runtime.mailboxer?.getTopicMsgs(
@@ -137,14 +124,17 @@ Deno.test("app/runtime-responder - receipt cues for witness-only recipients land
           interpretations++;
           return witnessWire = receipt(...args);
         };
-        runtime.cues.push({ kin: "proof", said: "ignored by habitat interpretation" });
-        runtime.cues.push({ kin: "witness", serder: hby.db.getEvtSerder(recipient.pre, recipient.kever!.said)! });
-        yield* processWitnessIngress(
-          runtime,
-          witness,
-          acceptedEventReplayMessage(hby, recipient.pre, 0).message,
-          { local: true },
-        );
+        runtime.respondant.work.append({
+          kind: "acknowledge",
+          serder: hby.db.getEvtSerder(recipient.pre, recipient.kever!.said)!,
+          receipt: false,
+          witness: witness.pre,
+        });
+        yield* runtime.reactor.processBytes(acceptedEventReplayMessage(hby, recipient.pre, 0).message, {
+          local: true,
+          escrows: true,
+        });
+        runtime.respondant.respondOnce(witness);
         assertEquals(interpretations, 1, "delivery uses one witness interpretation");
         assertEquals(
           runtime.mailboxer!.getTopicMsgs(mailboxTopicKey(recipient.pre, "/receipt")),
@@ -159,21 +149,15 @@ Deno.test("app/runtime-responder - receipt cues for witness-only recipients land
         assertEquals(published, [message, witnessWire], "the worker preserves the existing local mailbox wire");
 
         const failure = new Error("replay construction failed");
-        const replay = {
-          kin: "replay" as const,
-          msgs: {
-            *[Symbol.iterator]() {
-              yield message;
-              throw failure;
-            },
+        const msgs = {
+          *[Symbol.iterator]() {
+            yield message;
+            throw failure;
           },
         };
-        runtime.cues.push(replay);
-        const failed = yield* call(() =>
-          assertRejects(() => run(() => drainWitnessCues(runtime, witness, runtime.cues, { deliver: false })))
-        );
-        assertStrictEquals(failed, failure);
-        assertStrictEquals(runtime.cues.peekHead(), replay, "failed construction preserves its source cue");
+        runtime.respondant.work.append(replayOf(msgs, { dest: recipient.pre }));
+        assertStrictEquals(assertThrows(() => runtime.respondant.respondOnce(witness)), failure);
+        assertEquals(runtime.postman.hasPending, false, "a partial replay is not sent");
       } finally {
         yield* runtime.close();
       }
@@ -212,9 +196,7 @@ Deno.test("witness source verifies actual counted Hab output before EOF and join
       const cleanup = Promise.withResolvers<void>();
       let continued = false, eof = false;
       const task = run(function*() {
-        yield* processWitnessIngressSource(
-          runtime,
-          witness,
+        yield* runtime.reactor.process(
           async function*(signal) {
             try {
               yield first;
@@ -229,7 +211,7 @@ Deno.test("witness source verifies actual counted Hab output before EOF and join
               await cleanup.promise;
             }
           },
-          { local: true, deliver: false },
+          { local: true, escrows: true },
         );
         continued = true;
       });
@@ -237,6 +219,7 @@ Deno.test("witness source verifies actual counted Hab output before EOF and join
       try {
         yield* call(() => seen.promise);
         assertEquals(provider.db.getKever(controller.pre)?.sn, 0);
+        runtime.respondant.respondOnce(witness);
         assertEquals(provider.db.wigs.get(dgKey(controller.pre, provider.db.getKever(controller.pre)!.said)).length, 1);
         assertEquals([eof, continued], [false, false]);
         let halted = false;
@@ -248,7 +231,7 @@ Deno.test("witness source verifies actual counted Hab output before EOF and join
         assertEquals(continued, false);
         assertEquals(provider.db.getKever(controller.pre)?.sn, 0, "cancelled input cannot deliver its later event");
 
-        yield* processWitnessIngress(runtime, witness, later, { local: true, deliver: false });
+        yield* runtime.reactor.processBytes(later, { local: true, escrows: true });
         assertEquals(provider.db.getKever(controller.pre)?.sn, 1);
       } finally {
         clearTimeout(timeout);
@@ -263,7 +246,7 @@ Deno.test("witness source verifies actual counted Hab output before EOF and join
   });
 });
 
-Deno.test("runtime Respondant preserves cues on preparation failure and progresses signed ingress during paused HTTP delivery", async () => {
+Deno.test("the responder reports a preparation failure and progresses signed ingress during paused HTTP delivery", async () => {
   let arrived!: () => void, release!: () => void;
   const receiving = new Promise<void>((resolve) => arrived = resolve);
   const gate = new Promise<void>((resolve) => release = resolve);
@@ -291,32 +274,26 @@ Deno.test("runtime Respondant preserves cues on preparation failure and progress
           recipient.makeEndRole(recipient.pre, EndpointRoles.controller, true),
           acceptedEventReplayMessage(remote, controller.pre, 0).message,
         ]);
-        runtime.cues.clear(); // Endpoint/KEL fixture setup is separate from the cue under test.
-        const cue = {
-          kin: "reply" as const,
-          src: sender.pre,
-          dest: recipient.pre,
-          serder: replyEvent("/loc/scheme", { eid: sender.pre, scheme: "http", url: "http://sender.test/" }),
-        };
-        const interpretation = sender.processCuesIter;
+        takeOwed(runtime); // Endpoint/KEL fixture setup is separate from the reply under test.
+        const body = replyEvent("/loc/scheme", { eid: sender.pre, scheme: "http", url: "http://sender.test/" });
+        const answer = replyOf(body, { src: sender.pre, dest: recipient.pre });
+        const endorse = sender.endorse;
         const active = runtime;
-        active.cues.push(cue);
+        active.respondant.work.append(answer);
 
-        const foreign = new Error("foreign cue preparation busy");
-        sender.processCuesIter = function*() {
-          throw foreign;
+        const failure = new Error("signing failed");
+        sender.endorse = () => {
+          throw failure;
         };
         try {
-          assertStrictEquals(
-            yield* call(() => assertRejects(() => run(() => processCuesOnce(active, { hab: sender })))),
-            foreign,
-          );
-          assertStrictEquals(active.cues.peekHead(), cue);
+          assertStrictEquals(assertThrows(() => active.respondant.respondOnce(sender)), failure);
+          assertEquals(active.postman.hasPending, false);
         } finally {
-          sender.processCuesIter = interpretation;
+          sender.endorse = endorse;
         }
+        active.respondant.work.append(answer);
         let returned = false;
-        yield* processCuesOnce(active, { hab: sender });
+        active.respondant.respondOnce(sender);
         const sending = yield* spawn(function*() {
           yield* active.postman.process();
           returned = true;
@@ -328,7 +305,7 @@ Deno.test("runtime Respondant preserves cues on preparation failure and progress
         const deadline = setTimeout(() => fail(new Error("Guarded ingress waited for paused delivery")), 2000);
         try {
           yield* call(() => Promise.race([receiving, expired]));
-          assertEquals(active.cues.empty, true, "source removal follows admitted transfer");
+          assertEquals(owedBy(active), [], "source removal follows admitted transfer");
           const later = controller.interact();
           const accepting = yield* spawn(function*() {
             yield* active.reactor.process((signal) => chunkBytes(later, { signal }), { local: true });
@@ -342,22 +319,15 @@ Deno.test("runtime Respondant preserves cues on preparation failure and progress
           yield* accepting;
           yield* sending;
           yield* active.postman.process();
-          assertEquals(
-            active.cues.toArray().map((cue) =>
-              cue.kin === "receipt"
-                ? [cue.kin, cue.serder.pre, cue.serder.said]
-                : [cue.kin]
-            ),
-            [["receipt", controller.pre, controller.kever!.said]],
-          );
-          active.cues.clear(); // Retire verified queued test work without masking any delivery-owner leak.
+          assertEquals(takeOwed(active), [
+            { kind: "acknowledge", serder: controller.kever!.serder, receipt: true, witness: null },
+          ]);
         } finally {
           clearTimeout(deadline);
           release();
           yield* sending.halt();
           yield* active.close();
         }
-        sender.processCuesIter = interpretation;
       } finally {
         release();
         yield* runtime.close();
@@ -396,23 +366,20 @@ Deno.test("witness recovery queries use the concrete query owner and sign only o
       systemClock,
     );
     try {
-      runtime.cues.push({
-        kin: "query",
-        pre: subject.pre,
-        src: subject.pre,
-        route: "logs",
-        q: {},
-        wits: [subject.pre],
-      });
-      yield* drainWitnessCues(runtime, witness, runtime.cues);
-      assertEquals([signatures, sent, runtime.cues.length, runtime.querying.hasPendingWork()], [0, 0, 0, true]);
+      runtime.querying.configure({ hab: witness });
+      runtime.querying.work.append(
+        ask({
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+          pre: subject.pre,
+          src: subject.pre,
+          route: "logs",
+          q: {},
+          wits: [subject.pre],
+        }),
+      );
+      assertEquals([signatures, sent, runtime.querying.hasPendingWork()], [0, 0, true]);
       yield* runtime.querying.deliverOnce();
-      assertEquals([signatures, sent, runtime.cues.length, runtime.querying.hasPendingWork()], [
-        1,
-        1,
-        0,
-        false,
-      ]);
+      assertEquals([signatures, sent, runtime.querying.hasPendingWork()], [1, 1, false]);
     } finally {
       witness.query = query;
       yield* runtime.close();
@@ -421,7 +388,7 @@ Deno.test("witness recovery queries use the concrete query owner and sign only o
   });
 });
 
-Deno.test("app/runtime-responder - a receipt cue for the runtime's own group is consumed without a delivery attempt", async () => {
+Deno.test("app/runtime-responder - a receipt for the runtime's own group is consumed without a delivery attempt", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const other = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
@@ -433,9 +400,14 @@ Deno.test("app/runtime-responder - a receipt cue for the runtime's own group is 
       }
       const mids = [member.pre!, peer.pre!];
       const created = hby.makeGroupHab("group", member, mids, mids, undefined, { isith: "1", nsith: "1", toad: 0 });
-      const cues = new Deck<AgentCue>([{ kin: "receipt", serder: created.serder }]);
-      assertEquals(runtime.respondant.enqueueCue(member, cues), "taken");
-      assertEquals([cues.empty, runtime.postman.evts.length], [true, 0]);
+      runtime.respondant.work.append({
+        kind: "acknowledge",
+        serder: created.serder,
+        receipt: true,
+        witness: null,
+      });
+      runtime.respondant.respondOnce(member);
+      assertEquals([runtime.respondant.hasPending, runtime.postman.evts.length], [false, 0]);
     } finally {
       yield* runtime.close();
       yield* other.close(true);
@@ -444,7 +416,7 @@ Deno.test("app/runtime-responder - a receipt cue for the runtime's own group is 
   });
 });
 
-Deno.test("app/runtime-responder - a receipt with no end role to send to is consumed or skipped, never attempted", async () => {
+Deno.test("app/runtime-responder - a receipt with no end role to send to is never attempted", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const other = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
@@ -455,13 +427,14 @@ Deno.test("app/runtime-responder - a receipt with no end role to send to is cons
         yield* dispatchEnvelope(envelopeFromFrame(parseBytes(wire)[0]), hby.rvy, hby.kevery);
       }
       // The stranger is known but has declared no end role, so there is nowhere to send its receipt.
-      const cues = new Deck<AgentCue>([{ kin: "receipt", serder: stranger.kever!.serder }]);
-      assertEquals(runtime.respondant.enqueueCue(sender, cues, sender), "taken");
-      assertEquals([cues.empty, runtime.postman.evts.length], [true, 0]);
-      runtime.respondant.enqueueMsgs(sender, { kin: "receipt", serder: stranger.kever!.serder }, [
-        Uint8Array.of(1),
-      ]);
-      assertEquals(runtime.postman.evts.length, 0);
+      runtime.respondant.work.append({
+        kind: "acknowledge",
+        serder: stranger.kever!.serder,
+        receipt: true,
+        witness: null,
+      });
+      runtime.respondant.respondOnce(sender);
+      assertEquals([runtime.respondant.hasPending, runtime.postman.evts.length], [false, 0]);
     } finally {
       yield* runtime.close();
       yield* other.close(true);

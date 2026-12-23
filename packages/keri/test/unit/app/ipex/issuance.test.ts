@@ -6,7 +6,7 @@
  * exclusive-create write of the prepared Grant), so nothing of it is ported.
  */
 import { bytesEqual, Counter, parseBytes, Vrsn_2_0 } from "cesr-ts";
-import { type Operation, run, sleep } from "effection";
+import { run, sleep } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import {
   abandonIssuance,
@@ -19,7 +19,9 @@ import {
   waitForIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
-import { deadlineOf, pastDeadline, pump, route, type Scenario, scenario } from "./issuance-fixtures.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
+import { takeQueries } from "../../../support/requests.ts";
+import { deadlineOf, pastDeadline, pump, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 const grantOptions = (s: Scenario, index = 0) => ({ recipient: s.holder.habs[index].pre!, message: "Issue" });
 const text = (msg: Uint8Array) => new TextDecoder().decode(msg);
@@ -32,17 +34,6 @@ function* settle(s: Scenario, ops: ReturnType<Scenario["owner"]>, grants: string
     yield* pump(s.holder, deliver);
     if (grants.every((g) => issuanceStatus(ops, g).state !== "active")) return;
   }
-}
-
-/** Assert that an operation refuses with a ValidationError containing `message`. */
-function* refuses(op: () => Operation<unknown>, message: string): Operation<void> {
-  try {
-    yield* op();
-  } catch (error) {
-    assert(error instanceof ValidationError && error.message.includes(message), String(error));
-    return;
-  }
-  throw new Error(`expected refusal: ${message}`);
 }
 
 /** The holder's explicit consent, which in these tests is the raw DH owner. */
@@ -137,11 +128,12 @@ Deno.test("a holder whose Grant support leaves out issuer KEL events asks once, 
     assert(grantWire, "the Grant went out without the issuer KEL events after the inception");
     assertEquals(holder.hby.db.getKever(hab.pre!)?.sn, 0);
 
-    const queries = [];
-    for (let cue = holder.runtime.cues.pull(); cue; cue = holder.runtime.cues.pull()) {
-      if (cue.kin === "query") queries.push(cue);
-    }
-    assertEquals(queries, [{ kin: "query", pre: hab.pre, route: "logs", q: { fn: "1" } }]);
+    assertEquals(takeQueries(holder.runtime), [{
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      pre: hab.pre,
+      route: "logs",
+      q: { fn: "1" },
+    }]);
     assertEquals(holder.rgy.store.head(reg.regid), null, "the registry inception waits for its anchoring KEL event");
 
     // Answer as the issuer's host would, replaying from the requested ordinal.
@@ -150,7 +142,7 @@ Deno.test("a holder whose Grant support leaves out issuer KEL events asks once, 
     assertEquals(holder.rgy.store.head(reg.regid)?.qb64, reg.regid);
     yield* holder.runtime.reactor.processBytes(grantWire);
     yield* holder.runtime.protocol.processEscrowsOnce();
-    assertEquals([...holder.runtime.cues].filter((cue) => cue.kin === "query"), [], "nothing more is asked");
+    assertEquals(takeQueries(holder.runtime), [], "nothing more is asked");
 
     // The issuer's first DH query reached a holder that did not hold the Grant yet; it resends after a second.
     s.clock.skew += 1100;
@@ -232,14 +224,14 @@ Deno.test("a holder that never replies leaves the wait timed-out; abandon is loc
     const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0), hab = s.issuer.habs[0];
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     yield* ops.processOnce();
-    const waited = yield* waitForIssuance(ops, grant, { timeoutMs: 150 });
+    const waited = yield* waitForIssuance(s.issuer.runtime.results, ops, grant, { timeoutMs: 150 });
     assertEquals(waited.outcome, "timed-out");
     assertEquals(waited.status.state, "active");
     assertEquals(waited.outcome === "timed-out" && waited.timeoutMs, 150);
     const sent = s.log.length;
     abandonIssuance(ops, grant, "no reply");
     assertEquals(issuanceStatus(ops, grant), { state: "abandoned", role: "issuer", reason: "no reply" });
-    assertEquals((yield* waitForIssuance(ops, grant, { timeoutMs: 150 })).outcome, "settled");
+    assertEquals((yield* waitForIssuance(s.issuer.runtime.results, ops, grant, { timeoutMs: 150 })).outcome, "settled");
     yield* ops.processOnce();
     assertEquals(s.log.length, sent);
     assertThrows(() => s.issuer.runtime.ipex!.dhke(hab).complete(grant), ValidationError);
@@ -510,21 +502,5 @@ Deno.test("a fresh query that reaches a peer holding a persisted one replaces it
     assertEquals(holderDh.outgoing.length, 1);
     yield* settle(s, ops, [grant]);
     assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "issued" });
-  });
-});
-
-Deno.test("a wait does not settle while the operation still owes a delivery for the step that reached its phase", async () => {
-  await run(function*() {
-    const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
-    const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
-    const outbox = ops.liveOf(grant)!.outbox;
-    outbox.enqueue({ src: s.issuer.habs[0].pre!, dest: s.holder.habs[0].pre!, msg: new Uint8Array([1]) });
-    // Any phase satisfies the condition, yet the queued message keeps the wait open.
-    const early = yield* waitForIssuance(ops, grant, { timeoutMs: 40, until: () => true });
-    assertEquals(early.outcome, "timed-out");
-    yield* ops.processOnce();
-    assertEquals(outbox.length, 0, "the owner pass delivered what was owed");
-    const late = yield* waitForIssuance(ops, grant, { timeoutMs: 40, until: () => true });
-    assertEquals(late.outcome, "settled");
   });
 });

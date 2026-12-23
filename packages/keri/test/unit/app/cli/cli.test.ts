@@ -4,6 +4,7 @@ import {
   concatBytes,
   Counter,
   CtrDexV1,
+  Dater,
   Prefixer,
   SerderACDC,
   SerderKERI,
@@ -54,6 +55,7 @@ import { verifyCommand } from "../../../../src/cli/tools/verify.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { assertOperationThrows, CLITestHarness, createMockArgs } from "../../../utils.ts";
 
 interface CmdResult {
@@ -201,8 +203,9 @@ Deno.test("CLI - IPEX apply runs queued delivery before closing its command stor
   let status = 204;
   const server = Deno.serve({ hostname: "127.0.0.1", port: 0, onListen() {} }, async (request) => {
     const { messages: received } = await inspectCesrStream(await readCesrRequestBytes(request));
-    assertEquals(received.length, 1);
-    messages.push(received[0]);
+    // The apply goes last, behind the sender's KEL.
+    assertEquals(received.map((message) => message.ilk), ["icp", "exn"]);
+    messages.push(received[1]);
     return new Response(status === 503 ? "service unavailable" : null, { status });
   });
   const url = `http://127.0.0.1:${server.addr.port}/`;
@@ -458,6 +461,7 @@ Deno.test("CLI - delegate confirm auto approves multiple unwitnessed events and 
         assertExists(dip.said);
         hby.db.putEvtSerder(dip.pre, dip.said, dip.raw);
         hby.db.sigs.put(dgKey(dip.pre, dip.said), template.sign(dip.raw, true));
+        hby.db.dtss.put(dgKey(dip.pre, dip.said), new Dater({ dts: makeNowIso8601() }));
         hby.db.delegables.add([dip.pre], dip.said);
         delegated.push({ pre: dip.pre, said: dip.said });
       }
@@ -583,6 +587,7 @@ Deno.test("CLI - delegate confirm does not pin aess or accept the delegate befor
         hby.db.wits.put(dgKey(dip.pre, dip.said), [
           new Prefixer({ qb64: witness.pre }),
         ]);
+        hby.db.dtss.put(dgKey(dip.pre, dip.said), new Dater({ dts: makeNowIso8601() }));
         hby.db.delegables.add([dip.pre], dip.said);
       } finally {
         yield* templateHby.close(true);
@@ -595,8 +600,9 @@ Deno.test("CLI - delegate confirm does not pin aess or accept the delegate befor
         name,
         headDirPath,
         alias: "delegator",
+        timeout: 1,
       })),
-      "Runtime did not converge within 30000ms.",
+      "Runtime did not converge within 1000ms.",
     );
 
     await run(function*() {

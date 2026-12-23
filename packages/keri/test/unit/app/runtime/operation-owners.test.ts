@@ -1,9 +1,9 @@
 /**
  * Runtime wiring of the operations owners: owner composition, DH owners created at the first
- * message that addresses an identifier, one fiber per owner, and root replication as a runtime reaction.
+ * message that addresses an identifier, one fiber for all owners, and root replication as a runtime reaction.
  */
 import { concatBytes, makeBlindState, parseBytes, SerderACDC, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, race, run, sleep, spawn, suspend } from "effection";
+import { call, type Operation, race, run, scoped, sleep, spawn, suspend } from "effection";
 import { assert, assertEquals, assertInstanceOf, assertThrows } from "jsr:@std/assert";
 import { publicOpeningAttachment } from "../../../../src/acdc/registering.ts";
 import { prepareIpexExn } from "../../../../src/app/ipex/ipex-building.ts";
@@ -17,13 +17,13 @@ import {
 } from "../../../../src/app/ipex/issuance.ts";
 import { envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
-import type { DoerPacing } from "../../../../src/app/runtime/doing.ts";
-import { operationOwnersDo, OWNER_TOCK_MS } from "../../../../src/app/runtime/operation-owners.ts";
+import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { DatabaseOperationError, ValidationError } from "../../../../src/core/errors.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { composeRuntime, counted, routeFacts, settle } from "../../../support/packet-runtime.ts";
 import { rotate, seed, type Side, storeGrant, type World, world } from "../../../support/registry-root-world.ts";
 import { scenario } from "../ipex/issuance-fixtures.ts";
 
@@ -31,17 +31,18 @@ function* until(condition: () => boolean, ms = 4000): Operation<void> {
   for (let waited = 0; !condition() && waited < ms; waited += 20) yield* sleep(20);
 }
 
-/** Run one side's postman and owners loops, as `runAgentRuntime` does; a shorter idle sleep keeps the tests quick. */
-function* running(side: Side, pacing: DoerPacing = { tockMs: OWNER_TOCK_MS, sweepTocks: 1 }): Operation<void> {
+/** Run one side's postman, fact router and owners loops, as `runAgentRuntime` does. */
+function* running(side: Side): Operation<void> {
   const { runtime } = side;
   yield* spawn(() => runtime.postman.deliverDo());
+  yield* routeFacts(runtime);
   yield* spawn(() =>
     operationOwnersDo({
       operations: runtime.operations!,
       rootReplicator: runtime.rootReplicator,
-      ipex: runtime.ipex!,
+      work: runtime.ownerWork,
       clock: runtime.clock,
-    }, pacing)
+    })
   );
 }
 
@@ -91,22 +92,6 @@ Deno.test("owners compose with in-memory tables on every runtime that has a regi
   });
 });
 
-Deno.test("runtime loop: a Dhke completion cue sends the owed copy with no explicit call", async () => {
-  await run(function*() {
-    const posted: Uint8Array[] = [];
-    const w = yield* posting(posted, OWNERS);
-    yield* seed(w);
-    yield* storeGrant(w.alice, [w.credential]);
-    reachable(w.alice, w.bob);
-    yield* running(w.alice);
-    w.alice.runtime.ipex!.dhke(w.alice.group!).replicated.push({ gid: w.gid, registries: [w.registry] });
-    yield* until(() => posted.length > 0);
-    assertEquals(posted.length, 1);
-    yield* sleep(3 * OWNER_TOCK_MS);
-    assertEquals(posted.length, 1, "a settled copy is not sent again");
-  });
-});
-
 Deno.test("runtime loop: an accepted rotation that adds a member re-seals the held root", async () => {
   await run(function*() {
     const posted: Uint8Array[] = [];
@@ -121,109 +106,85 @@ Deno.test("runtime loop: an accepted rotation that adds a member re-seals the he
     const current = [w.alice, w.bob, w.outsider];
     yield* rotate(w, current, current, "2");
     yield* until(() => posted.length >= 3);
-    yield* sleep(3 * OWNER_TOCK_MS);
+    yield* settle();
     assertEquals(posted.length, 3, "one copy for the newcomer and one for the rekeyed member, once");
   });
 });
 
-Deno.test("a completed group rotation makes the new member's root copy due on the next owner tock", async () => {
-  await run(function*() {
-    const posted: Uint8Array[] = [];
-    const w = yield* posting(posted, { ...OWNERS, newcomer: true });
-    yield* seed(w);
-    w.alice.rgy.store.retainOpening(w.event, w.opening);
-    reachable(w.alice, w.bob);
-    reachable(w.alice, w.outsider);
-    // Only tock 0 sweeps, so a later copy is due only because the Counselor put the group on the replicator's deck.
-    yield* running(w.alice, { tockMs: OWNER_TOCK_MS, sweepTocks: 1_000_000 });
-    yield* until(() => posted.length >= 1);
-    const current = [w.alice, w.bob, w.outsider];
-    const said = yield* rotate(w, current, current, "2");
-    const { counselor, hby } = w.alice.runtime;
-    const event = { pre: w.gid, sn: hby.db.getKever(w.gid)!.sn, said };
-    counselor.start(event);
-    yield* counselor.processOnce();
-    assert(counselor.complete(event));
-    const sentTo = (recipient: Side) => hby.db.rrsn.get([w.gid, w.registry, recipient.hab.pre!]);
-    yield* until(() => !!sentTo(w.outsider));
-    assert(sentTo(w.outsider), "the member rotated in is sent its copy");
-  });
-});
+/** Count the passes of the issuance owner, which every pass of the loop runs first. */
+function issuancePasses(side: Pick<Side, "runtime">): () => number {
+  return counted(side.runtime.operations!.issuance, "processOnce");
+}
 
-Deno.test("an idle runtime passes every tock and reads no protocol store; the first pass scans once", async () => {
+Deno.test("an idle owners loop sleeps: one pass, one scan of the pending escrow, no timer and no store read", async () => {
   await run(function*() {
-    const posted: Uint8Array[] = [];
-    const w = yield* posting(posted, OWNERS);
-    yield* seed(w);
-    const { operations } = w.bob.runtime, db = w.bob.hby.db;
-    const passes = { issuance: 0, presentation: 0, unblinding: 0 };
-    for (const name of Object.keys(passes) as (keyof typeof passes)[]) {
-      const owner = operations![name], once = owner.processOnce.bind(owner);
-      owner.processOnce = function*() {
-        passes[name]++;
-        yield* once();
-      };
+    const { hby, runtime, clock } = yield* composeRuntime();
+    try {
+      const passes = issuancePasses({ runtime });
+      const scans = counted(hby.db.epse, "getTopItemIter"), reads = counted(runtime.exc, "retainedInput");
+      yield* scoped(function*() {
+        yield* routeFacts(runtime);
+        yield* spawn(() =>
+          operationOwnersDo({
+            operations: runtime.operations!,
+            rootReplicator: runtime.rootReplicator,
+            work: runtime.ownerWork,
+            clock,
+          })
+        );
+        yield* settle();
+        assertEquals([passes(), scans(), reads()], [1, 1, 0]);
+        assertEquals(clock.pendingTimers, 0, "nothing is waiting, so nothing is timed");
+        clock.advance(24 * 60 * 60 * 1000);
+        yield* settle();
+        assertEquals(passes(), 1, "a day passes without a look");
+      });
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
     }
-    let scans = 0, retained = 0;
-    const scan = db.epse.getTopItemIter.bind(db.epse), retain = w.bob.runtime.exc.retainedInput.bind(w.bob.runtime.exc);
-    db.epse.getTopItemIter = function*(...args: Parameters<typeof scan>) {
-      scans++;
-      yield* scan(...args);
-    };
-    w.bob.runtime.exc.retainedInput = (...args: Parameters<typeof retain>) => {
-      retained++;
-      return retain(...args);
-    };
-    yield* running(w.bob, { tockMs: 20, sweepTocks: 1_000_000 });
-    yield* sleep(400);
-    assertEquals(passes, { issuance: 1, presentation: 0, unblinding: 0 }, "only the one-time sweep of issuance ran");
-    assertEquals([scans, retained], [1, 0], "one scan of the pending escrow, then no store reads by the owners");
-    assertEquals(posted, []);
   });
 });
 
-Deno.test("an operation begun between tocks is picked up on the next tock, with no wake", async () => {
+Deno.test("an operation begun while the loop sleeps wakes it", async () => {
   await run(function*() {
     const s = yield* scenario();
     const { issuance } = s.issuer.runtime.operations!;
-    let passes = 0;
-    const once = issuance.processOnce.bind(issuance);
-    issuance.processOnce = function*() {
-      passes++;
-      yield* once();
-    };
+    const passes = issuancePasses(s.issuer);
+    // No fact is routed: only the owner's own packet can wake the loop.
     yield* spawn(() =>
       operationOwnersDo({
         operations: s.issuer.runtime.operations!,
         rootReplicator: null,
-        ipex: s.issuer.runtime.ipex!,
+        work: s.issuer.runtime.ownerWork,
         clock: s.clock,
-      }, { tockMs: 20, sweepTocks: 1_000_000 })
+      })
     );
-    yield* sleep(50);
-    assertEquals(passes, 1, "the one-time sweep, then idle");
+    yield* until(() => passes() === 1);
     const reg = yield* s.registry(0);
     yield* proposeIssuance(issuance, {
       credential: reg.credential(),
       options: { recipient: s.holder.habs[0].pre!, message: "Issue" },
     });
-    yield* until(() => passes > 1, 1000);
-    assert(passes > 1, "the next tock found the operation");
+    yield* until(() => passes() > 1);
+    assert(passes() > 1, "the operation's own packet ran the next pass");
   });
 });
 
 Deno.test("a delivery that throws is retried, not failed, and the loop keeps serving", async () => {
   await run(function*() {
     const s = yield* scenario();
-    const { operations, ipex } = s.issuer.runtime;
+    const { operations } = s.issuer.runtime;
     // The runtime's own delivery path throws, as a Poster that refuses the wire does.
     (operations!.issuance.deps.delivery as { deliver: unknown }).deliver = function*() {
       throw new Error("refused");
     };
     yield* spawn(() =>
-      operationOwnersDo({ operations: operations!, rootReplicator: null, ipex: ipex!, clock: s.clock }, {
-        tockMs: 10,
-        sweepTocks: 1_000_000,
+      operationOwnersDo({
+        operations: operations!,
+        rootReplicator: null,
+        work: s.issuer.runtime.ownerWork,
+        clock: s.clock,
       })
     );
     const reg = yield* s.registry(0);
@@ -318,14 +279,14 @@ Deno.test("a peer Grant with a non-canonical registry root ends that operation a
     const support = s.owner().discloser.proofSupportFor(concatBytes(raw, issued.raw), [issuer.pre!]);
     yield* s.holder.runtime.reactor.processBytes(concatBytes(support, exchangeWire(issuer, exn, nests)));
     assert(s.holder.runtime.exc.retainedInput(exn.said!, { pending: true }), "the peer's Grant is held pending");
-    // The holder's resumable-Grant sweep reads the registry of every pending Grant; this one names no held root.
+    // The holder's look at a pending Grant reads the registry of every pending Grant; this one names no held root.
     const ops = s.holderOwner();
     yield* ops.processOnce();
     assertEquals(ops.liveOps(), [], "the Grant is not resumable, so no operation is adopted");
     // It reads as any Grant awaiting consent, and consenting to its exchange is refused for this Grant alone.
     assertEquals(pendingIssuanceGrants(ops).map(({ grant }) => grant), [exn.said]);
     assertThrows(() => approveIssuanceExchange(ops, exn.said!), ValidationError);
-    // The holder's runtime keeps running past the sweep that reads it.
+    // The holder's runtime keeps running past the look that reads it.
     const ended = yield* outcomeWithin(() => runAgentRuntime(s.holder.runtime, { pollMailbox: false }), 500);
     assertEquals(ended, "still running");
   });

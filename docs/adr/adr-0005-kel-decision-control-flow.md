@@ -60,36 +60,36 @@ decision-returning helpers such as:
 - duplicate versus likely-duplicitous routing
 - escrow persistence
 - duplicate late-attachment logging
-- post-acceptance cue emission
+- post-acceptance facts and requests
 
 Baser owns accepted-event row/FEL preparation and persistence through
 prepareKelEventLog/writeKelEventLog. It receives verified event material and the
 processing owner's delegated fact. Clone-order notification policy stays with
-Kevery; the storage seam neither decides validity nor publishes cues.
+Kevery; the storage seam neither decides validity nor publishes requests.
 
 Delegation lookup discoveries travel as concrete `sourceSealRepairs` in the
 attachment/event decision. Kever reads existing hints and sees earlier repairs
 within that evaluation, but does not write `aess`. Kevery applies discovered
 repairs in its existing write phase; a same-bucket escrow
-retry may still repair its hint without rewriting the escrow or publishing cues.
+retry may still repair its hint without rewriting the escrow or publishing requests.
 This preserves KERIpy's `fetchDelegatingEvent` recovery behavior while respecting
 the TypeScript decide/apply boundary. No generic effect language or transaction
 hook system is involved. The internal lookup is no longer a public Kever API.
 
-Kever's constructors and evaluation input have no cue-queue dependency. Any
-follow-up cue descriptions are returned in decisions or log preparation; the
+Kever's constructors and evaluation input have no output-queue dependency. The
+queries an escrow needs are returned in its decision (`queries`); the
 processing orchestrator controls acceptance, persistence and publication. This
 keeps the KERIpy mental model while making the control surface explicit in
 TypeScript.
 
 Kevery uses plain EventMetadata for finalized first-seen/log coordinates, clone
 notices and accepted cache state. Its control flow writes decision data, commits, then publishes accepted state
-and ordinary cue records. Metadata has no write/publish/release methods. Repair-only rejection needs no fabricated lifecycle object.
+and at most one `acknowledge` request. Metadata has no write/publish/release methods. Repair-only rejection needs no fabricated lifecycle object.
 
 When `processEvent` owns the native writer, one synchronous transaction covers
 decision, first-seen preparation and durable effects.
-Live accepted state and cues publish only after that commit succeeds; failed
-writes or commits publish no live state or cues. `processEvent` refuses an
+Live accepted state and requests publish only after that commit succeeds; failed
+writes or commits publish no live state or requests. `processEvent` refuses an
 already-active native writer before evaluation: the processing owner
 must observe its own successful commit before publishing. No production caller
 needs nested KEL processing. The unused public `applyDecision` entrypoint is removed;
@@ -98,7 +98,7 @@ API that can apply stale decisions outside the owning writer. An in-process Reac
 guard alone does not serialize another process writing the same LMDB environment.
 Event escrow replay uses this same owning writer: promotion or bucket movement
 and original-row removal commit before publication. A retry remaining in its
-current bucket leaves the existing row untouched and emits no additional cues.
+current bucket leaves the existing row untouched and asks nothing again before its schedule says so.
 
 ## Historical inception replay
 

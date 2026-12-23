@@ -57,7 +57,7 @@ export function pinDesignatedAliasesSchema(db: Baser): Schemer {
       `Embedded designated-alias schema SAID ${schemer.said} does not match ${DESIGNATED_ALIASES_SCHEMA_SAID}.`,
     );
   }
-  db.schema.pin(schemer.said, schemer);
+  db.pinSchema(schemer);
   return schemer;
 }
 

@@ -41,7 +41,7 @@ import { messageAttachmentGroups } from "../../core/protocol-serialization.ts";
 import type { Baser } from "../../db/basing.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import type { Reger } from "../../db/reger.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { deliverExchange, type Poster } from "../delivery/forwarding.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, localGroupMember, localIpexContribution } from "../multisig/group-members.ts";
@@ -63,10 +63,13 @@ import {
   type SignedGroupMessage,
   storedGroupMessage,
 } from "../multisig/multisig-messaging.ts";
+import { storedWrappers, type WrapperLook } from "../multisig/stored-wrappers.ts";
 import { type DispatchDecision, envelopeFromFrame } from "../protocol/parsering.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { Reactor } from "../protocol/reactor.ts";
 import { abortable } from "../runtime/abortable.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import {
   credentialGrantReady,
@@ -622,33 +625,39 @@ export function* publishInitialGroupIpex(
 ): Operation<GroupSendResult> {
   const outcomes: GroupDelivery[] = [];
   for (const message of yield* prepareGroupIpexMessages(hby, protocol, groupHab, embedded, childGvrsn)) {
-    const evt = postman.sendStream({
+    const deliveries = yield* deliverExchange(postman, {
       src: message.src,
       dest: message.recipient,
-      msgs: [message.message],
       topic: "multisig",
-    }, { notify: true });
-    const outcome = yield* postman.wait(evt);
-    if (outcome.kin === "failed") throw outcome.error;
+      sender: message.src,
+      genus: message.genus,
+      msgs: [message.message],
+    });
     outcomes.push({
       recipient: message.recipient,
       exnSaid: message.exnSaid,
       payloadSaid: message.payloadSaid,
       outcome: "delivered",
-      deliveries: outcome.deliveries,
+      deliveries,
     });
   }
   return groupSendResult(outcomes);
 }
 
-/** Approve stored wrappers for one IPEX child without external lead sending or acquiring stores/workers. */
+/**
+ * Approve stored wrappers for one IPEX child without external lead sending or acquiring stores/workers.
+ *
+ * Every copy is dispatched, not only a new one: an exchange below its threshold leaves escrow, with its signatures,
+ * after seconds, so a copy that arrives later completes the message only together with the earlier ones.
+ */
 export function* approveStoredMultisigIpexWrappers(
   hby: Habery,
   protocol: ProtocolProcessor,
   embeddedSaid: string,
   reger: Reger | null,
+  look: WrapperLook = "stored",
 ): Operation<void> {
-  for (const [, wrapper] of hby.db.exns.getTopItemIter()) {
+  for (const wrapper of storedWrappers(hby.db, embeddedSaid, look)) {
     if (wrapper.route !== MULTISIG_EXN_ROUTE) {
       continue;
     }
@@ -661,20 +670,115 @@ export function* approveStoredMultisigIpexWrappers(
   }
 }
 
+/** How far the members' approval of one IPEX message has come here. */
+export interface GroupIpexApprovalStatus {
+  /** The message is accepted. */
+  readonly complete: boolean;
+  /** How many stored member copies carry it. */
+  readonly copies: number;
+}
+
+/** The one thing a wait for group approval reads from the `ProtocolProcessor`. */
+export type AcceptedExchangeReader = Pick<ProtocolProcessor, "exc">;
+
+/** Wait until a group IPEX message is accepted, or until more than `seen` copies of it are stored. */
+export interface GroupIpexApprovalWatch {
+  readonly kind: "groupIpexApproval";
+  readonly protocol: AcceptedExchangeReader;
+  readonly db: Baser;
+  readonly said: string;
+  readonly seen: number;
+}
+
+export const GROUP_IPEX_APPROVAL_WATCH: WatchRule<GroupIpexApprovalWatch, GroupIpexApprovalStatus> = {
+  wakes: {
+    // The message itself, or another member's copy of it.
+    exn: () => true,
+  },
+  key: ({ said }) => said,
+  read(watch) {
+    const status = groupIpexApprovalStatus(watch.protocol, watch.db, watch.said);
+    return { status, isReached: status.complete || status.copies > watch.seen };
+  },
+};
+
+/** Read how far one message's approval has come; mutates nothing. */
+function groupIpexApprovalStatus(
+  { exc }: AcceptedExchangeReader,
+  db: Baser,
+  said: string,
+): GroupIpexApprovalStatus {
+  const isCopy = (wrapper: SerderKERI) =>
+    wrapper.route === MULTISIG_EXN_ROUTE && storedMultisigIpexBody(db, wrapper)?.said === said;
+  return { complete: exc.complete(said), copies: storedWrappers(db, said, "stored").filter(isCopy).length };
+}
+
+/** Collaborators of {@link collectGroupIpexApproval}. */
+export interface GroupIpexApprovalDeps {
+  readonly hby: Habery;
+  readonly protocol: ProtocolProcessor;
+  /** The credential store a grant's approval reads; null where the message carries no credential. */
+  readonly reger: Reger | null;
+}
+
 /**
- * The copies this member received of each v2 group IPEX message it has not accepted: per message, the child of each
- * stored, authenticated `/multisig/exn` wrapper that carries it, with its signatures and nests. A pure read; whether a
- * message may be taken from its copies is {@link groupIpexFollowable}'s rule.
+ * Take in the members' copies of one IPEX message as they are stored, until the message is accepted or the budget
+ * expires. The caller has given this member's part, so what the message itself refers to is stored already. The host
+ * runs the workers that bring the copies in.
+ *
+ * @returns Whether the message is accepted.
  */
-export function unacceptedGroupIpexCopies(hby: Habery, exchanger: Exchanger): CesrFrame[][] {
-  const copies = new Map<string, CesrFrame[]>();
-  for (const [, wrapper] of hby.db.exns.getTopItemIter()) {
-    if (wrapper.route !== MULTISIG_EXN_ROUTE || wrapper.pvrsn.major !== 2) continue;
-    const said = storedMultisigIpexBody(hby.db, wrapper)?.said;
-    if (!said || exchanger.complete(said) || !exchanger.verifyAccepted(wrapper.said!, MULTISIG_EXN_ROUTE)) continue;
-    copies.set(said, [...copies.get(said) ?? [], loadNests(hby.db, wrapper.said!)[0]]);
+export function* collectGroupIpexApproval(
+  results: ResultWatcher,
+  { hby, protocol, reger }: GroupIpexApprovalDeps,
+  said: string,
+  timeoutMs: number,
+): Operation<boolean> {
+  const { clock } = results, deadline = clock.now() + timeoutMs;
+  while (!protocol.exc.complete(said)) {
+    // Counted first: a copy stored while these are taken in is a reason to look again.
+    const { copies } = groupIpexApprovalStatus(protocol, hby.db, said);
+    yield* approveStoredMultisigIpexWrappers(hby, protocol, said, reger);
+    const watch: GroupIpexApprovalWatch = { kind: "groupIpexApproval", protocol, db: hby.db, said, seen: copies };
+    const { outcome } = yield* results.wait(watch, Math.max(0, deadline - clock.now()));
+    if (outcome === "timed-out") return false;
   }
-  return [...copies.values()];
+  return true;
+}
+
+/** Wait until a group IPEX proposal is stored that is not complete. */
+export interface MultisigIpexProposalWatch {
+  readonly kind: "multisigIpexProposal";
+  readonly db: Baser;
+}
+
+export const MULTISIG_IPEX_PROPOSAL_WATCH: WatchRule<MultisigIpexProposalWatch, SerderKERI | null> = {
+  wakes: {
+    exn: () => true,
+  },
+  key: () => "any",
+  read({ db }) {
+    const status = findPendingMultisigIpex(db);
+    return { status, isReached: status !== null };
+  },
+};
+
+/** The v2 group IPEX message a stored `/multisig/exn` wrapper carries; null when it is not such a wrapper. */
+export function carriedGroupIpex(db: Baser, wrapper: SerderKERI | null): SerderKERI | null {
+  const isWrapper = wrapper?.route === MULTISIG_EXN_ROUTE && wrapper.pvrsn.major === 2;
+  return isWrapper ? storedMultisigIpexBody(db, wrapper) : null;
+}
+
+/**
+ * The copies this member received of one v2 group IPEX message: the child of each stored, authenticated wrapper that
+ * carries it, with its signatures and nests. A pure read; whether the message may be taken from its copies is
+ * {@link groupIpexFollowable}'s rule.
+ */
+export function groupIpexCopies(hby: Habery, exchanger: Exchanger, said: string, look: WrapperLook): CesrFrame[] {
+  return storedWrappers(hby.db, said, look)
+    .filter((wrapper) => carriedGroupIpex(hby.db, wrapper)?.said === said)
+    .filter((wrapper) => exchanger.verifyAccepted(wrapper.said!, MULTISIG_EXN_ROUTE))
+    .map((wrapper) => loadNests(hby.db, wrapper.said!)[0]);
 }
 
 /**
@@ -765,7 +869,8 @@ export function* sendCompletedGroupIpex(
       throw new ValidationError("ACDC v2 group graph is unavailable for completed delivery.");
     }
     if (embedded.route === IPEX_GRANT_ROUTE) {
-      const nests = loadNests(hby.db, embedded.said!), aids = new Set([groupHab.pre]), regids = new Set<string>();
+      // The group's own KEL leads every exchange (Poster.sendExchange); this is the credential parties' support.
+      const nests = loadNests(hby.db, embedded.said!), aids = new Set<string>(), regids = new Set<string>();
       for (const node of nests) {
         const body = node.body as SerderACDC;
         if (body.issuer) aids.add(body.issuer);
@@ -774,7 +879,7 @@ export function* sendCompletedGroupIpex(
         const a = body.sad!.a as { rd?: unknown };
         if (a && typeof a === "object" && typeof a.rd === "string") regids.add(a.rd);
       }
-      messages.push(Counter.makeGVC(Vrsn_2_0));
+      aids.delete(groupHab.pre);
       for (const aid of aids) {
         const state = hby.db.getKever(aid);
         if (state) messages.push(...hby.db.cloneDelegation(state, Vrsn_2_0), ...hby.db.clonePreIter(aid, 0, Vrsn_2_0));
@@ -791,18 +896,21 @@ export function* sendCompletedGroupIpex(
     messages.push(...groupGrantSupport(hby, reger, embedded, recipient, gvrsn));
   }
 
-  if (embedded.pvrsn.major === 2) {
-    messages.push(yield* abortable(signal => collectBytes(exchanger!.replay(embedded.said!, signal))));
-    return yield* sendCredentialStream(postman, localGroupMember(hby, groupHab.pre), recipient, messages);
-  } else {
-    messages.push(storedExchangeMessage(hby, requireStoredExchange(hby, embedded.said), gvrsn));
-  }
-  return yield* sendCredentialBytes(
-    postman,
-    localGroupMember(hby, groupHab.pre),
-    recipient,
-    messages,
+  // The wire's own genus: a v2 exchange replays as stored; a legacy one is rebuilt at `gvrsn`.
+  const genus = embedded.pvrsn.major === 2 ? embedded.gvrsn ?? embedded.pvrsn : gvrsn;
+  messages.push(
+    embedded.pvrsn.major === 2
+      ? yield* abortable(signal => collectBytes(exchanger!.replay(embedded.said!, signal)))
+      : storedExchangeMessage(hby, requireStoredExchange(hby, embedded.said), gvrsn),
   );
+  return yield* deliverExchange(postman, {
+    src: localGroupMember(hby, groupHab.pre).pre,
+    dest: recipient,
+    topic: CREDENTIAL_MAILBOX_TOPIC,
+    sender: groupHab.pre,
+    genus,
+    msgs: messages,
+  });
 }
 
 /** Build credential support from the explicitly selected legacy store. */
@@ -855,57 +963,6 @@ export function storedExchangeMessage(
     pipelined: false,
     gvrsn,
   });
-}
-
-/**
- * Send raw credential/IPEX bytes over the credential mailbox topic.
- *
- * @param postman Borrowed Poster; its delivery worker must run while this operation awaits outcomes.
- * @param hab Local signing habitat; its state/store lifetime remains with the caller.
- * @param dest Final recipient AID.
- * @param msgs Complete signed credential/IPEX messages in required order.
- * @returns Successful destination URLs; failed concrete outcomes throw.
- */
-export function* sendCredentialBytes(
-  postman: Poster,
-  hab: Hab,
-  dest: string,
-  msgs: Uint8Array[],
-): Operation<string[]> {
-  const sent: string[] = [];
-  for (const msg of msgs) {
-    const evt = postman.send({
-      src: hab.pre,
-      dest,
-      msg,
-      topic: CREDENTIAL_MAILBOX_TOPIC,
-    }, { notify: true });
-    const outcome = yield* postman.wait(evt);
-    if (outcome.kin === "failed") throw outcome.error;
-    sent.push(...outcome.deliveries);
-  }
-  return sent;
-}
-
-/**
- * Send an initial IPEX command's prepared batch through one stream admission.
- *
- * @param postman Borrowed Poster; an independently running worker owns delivery.
- * @param hab Local source signer; bytes are already signed before admission.
- * @param dest Resolved final recipient AID.
- * @param msgs Finite ordered support and business messages sharing endpoint selection.
- * @returns Actual delivered URLs; a failed concrete outcome throws its original error.
- */
-export function* sendCredentialStream(
-  postman: Poster,
-  hab: Hab,
-  dest: string,
-  msgs: Uint8Array[],
-): Operation<string[]> {
-  const evt = postman.sendStream({ src: hab.pre, dest, topic: CREDENTIAL_MAILBOX_TOPIC, msgs }, { notify: true });
-  const outcome = yield* postman.wait(evt);
-  if (outcome.kin === "failed") throw outcome.error;
-  return outcome.deliveries;
 }
 
 function rebuildStoredExchangeGroups(db: Baser, said: string): TransIdxSigGroup[] {

@@ -40,7 +40,7 @@ optional KRAM remain independent; this is not v2 `RegistryStore` query support.
 Native reads return owned row bytes; cursor and replay lifetime remain storage responsibilities.
 
 Internal `prepareTsnQuery` prepares registry then optional credential reply data,
-correlated to the query SAID. Tevery.processQuery publishes those ordinary reply cues.
+correlated to the query SAID. Tevery.processQuery makes one `answer` with both.
 Unknown registries return unavailable; absent credentials retain the registry
 reply with a typed missing-credential diagnostic. Actual 714 parsed credential
 queries emit the registry reply then fail: `processQuery` passes `vcpre=` to
@@ -99,7 +99,7 @@ Broker families and existing query delivery. Reopen/retry rechecks accepted stat
 no parent proof confers credential acceptance. Existing `vcState` row hydration
 costs remain inherited, not a shared-memory qualification.
 
-The TSN cue serializer appends the signing habitat's attester prefix to each base
+The responder appends the signing habitat's attester prefix to each base
 route. Actual 714 emits bare TSN wire routes although its receivers require that
 suffix; this repair complements the recorded `vcState(vci)` query correction.
 Missing credentials return only the registry notice; no response or HTTP success
@@ -137,7 +137,7 @@ SAID. Foreign triples and child proofs remain independent. Known-invalid source
 results remain eligible for later signature fallback; missing state blocks it.
 Missing coordinates retain `bigint` precision, including beyond the database's
 safe-number range; intake emits exact hexadecimal missing-state queries.
-This read-only helper emits no cues and enables no public Kramer/runtime intake.
+This read-only helper sends nothing and enables no public Kramer/runtime intake.
 
 Internal KRAM time plans preserve inclusive microsecond admission/lifetime windows,
 XIP own-SAID openers, sender-local/shared XID precedence and original cached windows.
@@ -185,7 +185,7 @@ finite pruner using the trusted services clock. Configuration must cover admitte
 message types. V2 sender policy precedes all intake effects; v1 paths stay separate.
 Reactor dispatches the ready envelope and joins its concrete input operation.
 Dispatch returns the processed envelope, including combined KRAM proofs. HTTP refuses current pending,
-missing and replay outcomes despite older cues.
+missing and replay outcomes despite an earlier authorized copy.
 HTTP recovery queries enter the bounded coordinator and drain on ordinary host turns.
 No automatic ESSR decryption or child dispatch is enabled. Disclosed IPEX
 presentation registries use the retained trusted receipt; hidden and unfinished
@@ -211,12 +211,12 @@ private persistence strengthens retention across pruning without changing wire t
 
 Dispatch returns the processed envelope and decision as ordinary buffered data,
 including combined KRAM proofs and independent parent/child evidence. Reactor
-awaits actual protocol work and captures direct replies before publishing other
-cues. Mailbox signature authorization returns from that same protocol turn, so
+awaits actual protocol work and gives claimed answers to their requesters before any
+worker. Mailbox signature authorization returns from that same protocol turn, so
 later key-state changes cannot affect the snapshot. Reactor neither disposes
 ordinary frames nor invokes application consumers. HTTP query response
 authorization checks the current refusal as well as exact mailbox signatures;
-an older matching query cue cannot override a refused request. Nested-route
+an earlier authorized copy cannot override a refused request. Nested-route
 normalization guards remain in force.
 
 [Signed reference vectors](../../../packages/keri/test/fixtures/keripy-admission-vectors.json)

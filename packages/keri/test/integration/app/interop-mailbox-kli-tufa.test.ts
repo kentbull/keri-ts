@@ -9,6 +9,7 @@
  * The helper layer exists to keep those subprocess-heavy scenarios readable and
  * debuggable instead of burying the protocol assertions in process plumbing.
  */
+import { parseBytes } from "cesr-ts";
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
 import { run } from "npm:effection@^3.6.0";
 import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
@@ -675,10 +676,14 @@ Deno.test("Interop: kli mailbox add works against a tufa mailbox host and kli ch
           ?.allowed,
         true,
       );
-      assertEquals(
-        mailboxer.getTopicMsgs(mailboxTopicKey(alicePre, "/challenge")).length,
-        1,
+      // An exchange travels behind its sender's key state: Bob's inception, then the challenge response.
+      const stored = [...mailboxer.getTopicMsgs(mailboxTopicKey(alicePre, "/challenge"))].map((msg) =>
+        parseBytes(msg).at(-1)!.body
       );
+      assertEquals(stored.map((body) => [body.ilk, body.ked?.i, body.ked?.r ?? null]), [
+        ["icp", bobPre, null],
+        ["exn", bobPre, "/challenge/response"],
+      ]);
       yield* mailboxer.close();
     } finally {
       yield* hby.close();

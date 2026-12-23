@@ -11,18 +11,20 @@
 import { Ilks, parse, ParserError, type SerderKERI } from "cesr-ts";
 import { call, ensure, type Operation, run } from "effection";
 import {
-  drainWitnessCues,
+  Deck,
   type HostedRouteResolution,
   isCesrContentType,
   isKramLateReason,
   keepRawArrival,
   type KramLateReason,
+  type ProtocolDispatchResult,
+  type ReplyPacket,
   requestBytes,
   rethrowCleanupFailure,
+  type StreamRequest,
   ValidationError,
 } from "keri-ts/runtime";
 import { jsonNoContentResponse, textResponse } from "../responses.ts";
-import { drainRuntimeCues } from "../runtime-bridge.ts";
 import type { CesrIngressRoute, ProtocolRequestContext, ProtocolRoute } from "../types.ts";
 
 /** No hosted endpoint matched this generic ingress request. */
@@ -94,16 +96,13 @@ export function classifyCesrIngressRoute(
   return { kind: "runtimeIngress", mailboxAid };
 }
 
-/** Return the mailbox stream correlated with this already-authorized query. */
+/** Open the long-lived mailbox stream an authorized `mbx` query asked for. */
 function querySseResponse(
   context: ProtocolRequestContext,
-  said: string | null,
+  { pre, topics }: StreamRequest,
 ): Response {
-  if (!said) {
-    return textResponse("Query is missing said", 400);
-  }
   return new Response(
-    context.runtime!.mailboxDirector.streamQueryResponse(said),
+    context.runtime!.mailboxDirector.streamMailbox(pre, topics),
     {
       status: 200,
       headers: {
@@ -114,6 +113,24 @@ function querySseResponse(
     },
   );
 }
+/** The last query of one request body, which alone decides the response. */
+interface IngestedQuery {
+  serder: SerderKERI;
+  mailbox: boolean;
+  /** Whether this exact envelope, not an earlier one with its SAID, was authorized. */
+  authorized: boolean;
+  /** Set for a custom query no processor owns, which is acknowledged as received and no more. */
+  transportOnly?: boolean;
+  /** The mailbox stream this query was answered with, on the reply Deck this request claimed. */
+  stream: StreamRequest | null;
+}
+
+/** The mailbox stream in a request's answer, or null when it has none. */
+function streamIn(reply: Deck<ReplyPacket>): StreamRequest | null {
+  const packet = reply.pull();
+  return packet?.kind === "stream" ? packet : null;
+}
+
 /** Run one request in a single owned Effection task and join it on disconnect. */
 export async function handleGenericCesrIngress(
   context: ProtocolRequestContext,
@@ -213,7 +230,7 @@ function* ingest(
   // pending decision (`replay`, `authentication`, `missing`, `pending`, `timestamp`) keeps the 204 ack.
   // Divergence: KERIpy `HttpEnd.on_post` (indirecting.py) always answers 204.
   let late: KramLateReason | undefined;
-  let query: { serder: SerderKERI; mailbox: boolean; authorized: boolean; transportOnly?: boolean } | undefined;
+  let query: IngestedQuery | undefined;
   // Close and join the request parser before publishing a mailbox response.
   yield* call(function*() {
     const controller = new AbortController();
@@ -261,32 +278,40 @@ function* ingest(
               serder,
               mailbox: route.kind === "mailboxQueryStream",
               authorized: false,
+              stream: null,
             };
           }
-          const { decision, mailboxQueryAuthorized } = yield* runtime.protocol.dispatch(frame, {
-            local: route.kind === "witnessLocalIngress",
-            mailboxAid: route.kind === "witnessLocalIngress" ? hosted.endpoint?.eid : route.mailboxAid,
-            escrows: true,
-          });
+          // Only a mailbox query is answered on this response. Every other answer is the responder's to send, so
+          // claiming it here would lose it.
+          const reply = new Deck<ReplyPacket>();
+          const key = query?.mailbox ? runtime.protocol.requestKey(frame) : null;
+          const claim = key === null ? null : runtime.replies.claim(key, reply);
+          let result: ProtocolDispatchResult;
+          try {
+            result = yield* runtime.protocol.dispatch(frame, {
+              local: route.kind === "witnessLocalIngress",
+              mailboxAid: route.kind === "witnessLocalIngress" ? hosted.endpoint?.eid : route.mailboxAid,
+            });
+          } finally {
+            claim?.close();
+          }
+          const { decision, mailboxQueryAuthorized } = result;
           if (decision?.kind === "drop" && isKramLateReason(decision.reason)) late = decision.reason;
           // Each frame of a request body is its own arrival; a `/fwd` child enters through the reactor, never here.
           if (route.kind === "runtimeIngress" && route.mailboxAid) {
             yield* keepRawArrival(runtime.mailboxDirector, { frame, hostAid: route.mailboxAid, decision });
           }
           if (query) {
-            // SAIDs exclude attachments: authorize this exact envelope, not an older query cue.
+            // SAIDs exclude attachments: authorize this exact envelope, not an earlier copy of the query.
             query.transportOnly = decision?.kind === "drop"
               && (decision.reason === "missingProcessor" || decision.reason === "replay")
               && !["logs", "ksn", "mbx", "tels", "tsn"].includes(query.serder.route ?? "");
             query.authorized = decision?.kind !== "drop" && decision?.kind !== "pending"
               && decision?.kind !== "missing"
               && (!query.mailbox || mailboxQueryAuthorized);
+            query.stream = streamIn(reply);
           }
-          if (route.kind === "witnessLocalIngress") {
-            yield* drainWitnessCues(runtime, route.witnessHab, runtime.cues);
-          } else {
-            yield* drainRuntimeCues(runtime, context.policy.serviceHab, runtime.cues);
-          }
+          yield* runtime.protocol.processEscrowsOnce();
         });
       }
     } finally {
@@ -299,7 +324,9 @@ function* ingest(
   if (query.transportOnly) return jsonNoContentResponse();
   if (!query.authorized) return textResponse("Query requester is not authorized", 403);
   if (query.mailbox) {
-    const response = querySseResponse(context, query.serder.said ?? null);
+    // An authorized mailbox query publishes its stream before its dispatch returns, so there is nothing to wait for.
+    if (!query.stream) throw new Error("An authorized mailbox query published no stream");
+    const response = querySseResponse(context, query.stream);
     publish(response);
     return response;
   }

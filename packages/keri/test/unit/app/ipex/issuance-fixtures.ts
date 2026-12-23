@@ -2,8 +2,9 @@
  * Two-party fixtures for issuance operations: independent Haberys and registries joined by an in-process
  * delivery that hands bytes to the destination's reactor. No network, mailbox or witness is involved.
  */
-import type { SerderACDC } from "cesr-ts";
+import { parseBytes, type SerderACDC } from "cesr-ts";
 import { ensure } from "effection";
+import { assert } from "jsr:@std/assert";
 import { type Operation } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { MemoryDerivedUpdateStore } from "../../../../src/acdc/custody.ts";
@@ -20,6 +21,7 @@ import type { RuntimeClock } from "../../../../src/app/runtime/runtime-clock.ts"
 import type { ChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import type { Receiptor } from "../../../../src/app/witness/receipting.ts";
+import { ValidationError } from "../../../../src/core/errors.ts";
 import type { KramConfig } from "../../../../src/core/mailbox/kraming.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { timestampMicros } from "../../../../src/time/mod.ts";
@@ -27,20 +29,49 @@ import { timestampMicros } from "../../../../src/time/mod.ts";
 /** Windows in ms `[d, sl, ll, xl, psl, pll, pxl]`; a test that needs a query to age in real time passes tighter ones. */
 export const KRAM = { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } } as const;
 
+/** A timer armed on a {@link TestClock}. */
+interface TestTimer {
+  at: number;
+  callback: () => void;
+  handle?: ReturnType<typeof setTimeout>;
+}
+
 /**
- * Wall clock that tests can push forward; KRAM and the exchange deadline read it too. Habitats stamp messages
- * with real time, and a KRAM receiver clock may only run ahead of a stamp, so it starts ahead.
+ * Wall clock that tests can push forward; KRAM and the exchange deadline read it too. Pushing it forward brings the
+ * armed timers forward as well. Habitats stamp messages with real time, and a KRAM receiver clock may only run
+ * ahead of a stamp, so it starts ahead.
  */
 export class TestClock implements RuntimeClock {
-  skew = 0;
-  now(): number {
-    return Date.now() + this.skew;
+  #skew = 0;
+  readonly #timers = new Set<TestTimer>();
+  get skew(): number {
+    return this.#skew;
   }
-  setTimeout(callback: () => void, ms: number) {
-    return setTimeout(callback, ms);
+  set skew(ms: number) {
+    this.#skew = ms;
+    for (const timer of this.#timers) {
+      clearTimeout(timer.handle);
+      this.#arm(timer);
+    }
+  }
+  now(): number {
+    return Date.now() + this.#skew;
+  }
+  setTimeout(callback: () => void, ms: number): TestTimer {
+    const timer: TestTimer = { at: this.now() + ms, callback };
+    this.#timers.add(timer);
+    this.#arm(timer);
+    return timer;
   }
   clearTimeout(timer: unknown) {
-    clearTimeout(timer as number);
+    clearTimeout((timer as TestTimer).handle);
+    this.#timers.delete(timer as TestTimer);
+  }
+  #arm(timer: TestTimer): void {
+    timer.handle = setTimeout(() => {
+      this.#timers.delete(timer);
+      timer.callback();
+    }, Math.max(0, timer.at - this.now()));
   }
 }
 
@@ -118,8 +149,8 @@ export function* pump(from: Party, deliver: (sent: Sent) => Operation<string[]>)
   }
 }
 
-export interface Scenario {
-  clock: TestClock;
+export interface Scenario<Clock extends RuntimeClock = TestClock> {
+  clock: Clock;
   issuer: Party;
   holder: Party;
   log: Sent[];
@@ -139,13 +170,23 @@ export interface Scenario {
 }
 
 /** Issuer with `count` identifiers, holder with `count`, KELs exchanged so each side knows the other. */
-export function* scenario(
+export function scenario(
   count = 1,
   onReceipt = () => {},
   register = true,
   kram: KramConfig = KRAM,
 ): Operation<Scenario> {
-  const clock = new TestClock();
+  return scenarioOn(new TestClock(), count, onReceipt, register, kram);
+}
+
+/** {@link scenario} on a given clock, for a test that must not let time pass. */
+export function* scenarioOn<Clock extends RuntimeClock>(
+  clock: Clock,
+  count = 1,
+  onReceipt = () => {},
+  register = true,
+  kram: KramConfig = KRAM,
+): Operation<Scenario<Clock>> {
   const names = Array.from({ length: count }, (_, i) => `n${i}`);
   const issuer = yield* party(clock, "Issuer", names.map((n) => `i${n}`), onReceipt, true, kram);
   const holder = yield* party(clock, "Holder", names.map((n) => `h${n}`), undefined, register, kram);
@@ -224,4 +265,20 @@ export function deadlineOf(party: Party, grant: string): string {
 /** A clock skew that has just passed the Grant's original exchange deadline. */
 export function pastDeadline(party: Party, grant: string): number {
   return Number(timestampMicros(deadlineOf(party, grant))! / 1000n) - Date.now() + 1;
+}
+
+/** Assert that an operation refuses with a ValidationError containing `message`. */
+export function* refuses(op: () => Operation<unknown>, message: string): Operation<void> {
+  try {
+    yield* op();
+  } catch (error) {
+    assert(error instanceof ValidationError && error.message.includes(message), String(error));
+    return;
+  }
+  throw new Error(`expected refusal: ${message}`);
+}
+
+/** The SAIDs of the messages in `stream`, in order. */
+export function saidsOf(stream: Uint8Array): (string | null)[] {
+  return parseBytes(stream).map((frame) => frame.body.said);
 }

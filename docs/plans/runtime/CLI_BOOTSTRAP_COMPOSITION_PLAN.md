@@ -1,5 +1,7 @@
 # CLI initialization, OOBI bootstrap and option validation
 
+> Written when keri-ts had cues. It has none now: see [facts and requests](../../design-docs/runtime/FACTS_AND_REQUESTS.md).
+
 Status: approved release scope, queued after maintainer documentation (13h) and command-owned query cue/KSN cuts (13h1–13h2).
 Owner: [release plan cuts 13i–13k](../V2_RELEASE_COMPLETION_PLAN.md).
 

@@ -102,6 +102,12 @@ import { Schemer } from "../../../../src/core/scheming.ts";
 import { loadNests } from "../../../../src/db/exchange/exchange-nests.ts";
 import { credential, Credentialer, Regery, serializeCredential } from "../../../../src/vdr/credentialing.ts";
 import framing714 from "../../../fixtures/multisig-framing-714.json" with { type: "json" };
+import {
+  exchangesThroughSend,
+  exchangesThroughStream,
+  waitsAreSent,
+  waitsFail,
+} from "../../../support/poster-substitution.ts";
 import { approvePending } from "./approve-pending.ts";
 
 // @ts-expect-error Event publication cannot accept a registry proposal.
@@ -192,6 +198,7 @@ Deno.test("multisig publication records its actual local proposal before deliver
       try {
         let delivered: SerderKERI | undefined;
         // Only transmission is substituted; preparation, signing, intake and replay use real owners.
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = function(evt) {
           const [frame] = parseBytes(evt.msg);
           const serder = frame.body as SerderKERI;
@@ -211,11 +218,9 @@ Deno.test("multisig publication records its actual local proposal before deliver
           // KERIpy's Multiplexor indexes a v1 proposal by its `e` block SAID, shared by every member's wrapper.
           assertEquals(left.db.maids.get([multisigPayloadSaid(serder)!]).map((p) => p.qb64), [alice.pre]);
           delivered = serder;
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         };
-        runtime.postman.wait = function*(evt) {
-          return { kin: "sent", evt, deliveries: ["test-transmission"] };
-        };
+        waitsAreSent(runtime.postman, "test-transmission");
         const publication = yield* publishProposal(left, runtime.protocol, runtime.postman, alice, mids, {
           route: "/multisig/icp",
           attrs: { smids: mids, rmids: mids },
@@ -286,10 +291,9 @@ for (const localSender of [false, true]) {
           yield* runtime.close();
           yield* left.db.reopen();
           runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
-          runtime.postman.send = evt => ({ ...evt, kin: "msg" });
-          runtime.postman.wait = function*(evt) {
-            return { kin: "sent", evt, deliveries: ["test"] };
-          };
+          exchangesThroughSend(runtime.postman);
+          runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
+          waitsAreSent(runtime.postman, "test");
           const sign = alice.mgr.sign;
           if (localSender) {
             alice.mgr.sign = () => {
@@ -325,6 +329,7 @@ Deno.test("multisig join selects, signs and resumes v2 group inception and reply
         notifier,
       });
       try {
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = function(evt) {
           const [frame] = parseBytes(evt.msg);
           const serder = frame.body as SerderKERI;
@@ -340,11 +345,9 @@ Deno.test("multisig join selects, signs and resumes v2 group inception and reply
             assertEquals(serder.ked!.a, { gid: local.hab.pre, i: bob.pre });
             assertEquals(new SerderKERI({ sad: embeds.rpy }).pvrsn, Vrsn_2_0);
           }
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         };
-        runtime.postman.wait = function*(evt) {
-          return { kin: "sent", evt, deliveries: ["test"] };
-        };
+        waitsAreSent(runtime.postman, "test");
         const peer = signGroupMessage(bob, alice.pre, yield* multisigInceptExn(bob, mids, mids, remote.message));
         yield* runtime.reactor.processBytes(peer.message, { local: true });
         // The wrong group selects nothing: no signature, and the pending notice stays.
@@ -508,13 +511,12 @@ Deno.test("multisig join answers a v2 nested rotation proposal in its proposal's
       const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
       try {
         const sent: CesrFrame[] = [];
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = function(evt) {
           sent.push(parseBytes(evt.msg)[0]);
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         };
-        runtime.postman.wait = function*(evt) {
-          return { kin: "sent", evt, deliveries: ["test"] };
-        };
+        waitsAreSent(runtime.postman, "test");
         const proposed = signGroupMessage(
           bob,
           alice.pre,
@@ -1088,12 +1090,11 @@ for (const route of ["ixn", "vcp"] as const) {
           notifier,
         });
         try {
+          exchangesThroughSend(runtime.postman);
           runtime.postman.send = function(evt) {
-            return { ...evt, kin: "msg" };
+            return { ...evt, kin: "msg", outcomes: null };
           };
-          runtime.postman.wait = function*(evt) {
-            return { kin: "sent", evt, deliveries: ["test"] };
-          };
+          waitsAreSent(runtime.postman, "test");
           yield* runtime.reactor.processBytes(concatBytes(bob.endorse(wrapper, { pipelined: false }), attachments), {
             local: true,
           });
@@ -1207,6 +1208,7 @@ for (const kind of ["apply", "grant"] as const) {
             const partial = groupIpexPartial(right, remote.hab, embedded, attachments, genus);
             const hint = genus.major === 2 ? { cgvrsn: [2, 0] } : {};
             let initial: { serder: SerderKERI; message: Uint8Array } | undefined;
+            exchangesThroughStream(peerRuntime.postman);
             peerRuntime.postman.sendStream = function(evt) {
               const message = concatBytes(...evt.msgs), serder = new SerderKERI({ raw: message });
               assertEquals(
@@ -1215,19 +1217,13 @@ for (const kind of ["apply", "grant"] as const) {
                 "Initial proposal must precede transmission",
               );
               initial = { serder, message };
-              return { ...evt, msg: message, kin: "stream" };
+              return { ...evt, msg: message, kin: "stream", outcomes: null };
             };
-            let refuse = kind === "apply" && genus.major === 1;
+            const refuse = kind === "apply" && genus.major === 1;
             const refusal = new Error("initial IPEX delivery failed");
-            peerRuntime.postman.wait = function*(evt) {
-              if (refuse) {
-                refuse = false;
-                return { kin: "failed", evt, error: refusal, deliveries: [] };
-              }
-              return { kin: "sent", evt, deliveries: ["initial-transmission"] };
-            };
             let failedSaid: string | undefined;
             if (refuse) {
+              waitsFail(peerRuntime.postman, refusal);
               yield* call(() =>
                 assertRejects(
                   () =>
@@ -1249,6 +1245,7 @@ for (const kind of ["apply", "grant"] as const) {
               failedSaid = initial.serder.said!;
               yield* right.db.reopen();
             }
+            waitsAreSent(peerRuntime.postman, "initial-transmission");
             const publication = yield* publishInitialGroupIpex(
               right,
               peerRuntime.protocol,
@@ -1267,6 +1264,7 @@ for (const kind of ["apply", "grant"] as const) {
             yield* runtime.reactor.processBytes(initial.message, { local: true });
             let outgoing: { serder: SerderKERI; message: Uint8Array } | undefined;
             // Substitute transmission only; the peer admits the actual signed outgoing bytes below.
+            exchangesThroughSend(runtime.postman);
             runtime.postman.send = function(evt) {
               const serder = new SerderKERI({ raw: evt.msg });
               assertEquals(serder.ked!.a, { gid: local.hab.pre, ...hint, i: bob.pre });
@@ -1276,11 +1274,9 @@ for (const kind of ["apply", "grant"] as const) {
                 "Local approval must precede transmission",
               );
               outgoing = { serder: serder, message: evt.msg };
-              return { ...evt, kin: "msg" };
+              return { ...evt, kin: "msg", outcomes: null };
             };
-            runtime.postman.wait = function*(evt) {
-              return { kin: "sent", evt, deliveries: ["test"] };
-            };
+            waitsAreSent(runtime.postman, "test");
             if (kind === "grant") {
               const before = [...left.db.esigs.getTopItemIter([embedded.said!, ""])].map((
                 [keys, siger],
@@ -1526,10 +1522,9 @@ Deno.test("group TEL publication retains the original pending anchor across reop
           local: true,
         });
         yield* call(() => learn(right, local.hab));
-        runtime.postman.send = evt => ({ ...evt, kin: "msg" });
-        runtime.postman.wait = function*(evt) {
-          return { kin: "sent", evt, deliveries: ["test"] };
-        };
+        exchangesThroughSend(runtime.postman);
+        runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
+        waitsAreSent(runtime.postman, "test");
         const result = yield* inceptCredentialRegistry(runtime.vdr!, runtime.reactor, runtime.postman, local.hab, {
           registryName: "pending",
         });
@@ -1624,10 +1619,9 @@ Deno.test("group establishment-only registry inception, issuance and revocation 
     await run(function*() {
       const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
       try {
-        runtime.postman.send = evt => ({ ...evt, kin: "msg" });
-        runtime.postman.wait = function*(evt) {
-          return { kin: "sent", evt, deliveries: ["test"] };
-        };
+        exchangesThroughSend(runtime.postman);
+        runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
+        waitsAreSent(runtime.postman, "test");
         // Participants advance their own KELs before a group establishment adopts those keys.
         alice.rotate();
         bob.rotate();
@@ -1691,10 +1685,9 @@ Deno.test("propose* wrappers hand each group anchor of a legacy registry, issuan
     await run(function*() {
       const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
       try {
-        runtime.postman.send = evt => ({ ...evt, kin: "msg" });
-        runtime.postman.wait = function*(evt) {
-          return { kin: "sent", evt, deliveries: ["test"] };
-        };
+        exchangesThroughSend(runtime.postman);
+        runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
+        waitsAreSent(runtime.postman, "test");
         const deps = {
           rgy: runtime.vdr!,
           input: runtime.reactor,
@@ -1746,10 +1739,9 @@ Deno.test("VDR proposal preflight refuses mismatched evidence and waits for sche
     await run(function*() {
       const runtime = yield* createAgentRuntime(left, new FetchHttpClient(), systemClock, { notifier });
       try {
-        runtime.postman.send = evt => ({ ...evt, kin: "msg" });
-        runtime.postman.wait = function*(evt) {
-          return { kin: "sent", evt, deliveries: ["test"] };
-        };
+        exchangesThroughSend(runtime.postman);
+        runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
+        waitsAreSent(runtime.postman, "test");
         const rgy = runtime.vdr!;
         const registry = yield* inceptCredentialRegistry(rgy, runtime.reactor, runtime.postman, local.hab, {
           registryName: "registry",
@@ -1970,14 +1962,13 @@ Deno.test("group credential producers publish typed evidence and usable proposal
       const peerRuntime = yield* createAgentRuntime(right, new FetchHttpClient(), systemClock);
       try {
         const wires: Uint8Array[] = [];
+        exchangesThroughSend(runtime.postman);
         runtime.postman.send = function(evt) {
           assertEquals(evt.dest, bob.pre);
           wires.push(evt.msg);
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         };
-        runtime.postman.wait = function*(evt) {
-          return { kin: "sent", evt, deliveries: ["peer"] };
-        };
+        waitsAreSent(runtime.postman, "peer");
         const registry = yield* inceptCredentialRegistry(runtime.vdr!, runtime.reactor, runtime.postman, local.hab, {
           registryName: "typed",
         });
@@ -2400,7 +2391,8 @@ Deno.test("v2 IPEX group wrappers preserve child proofs and require explicit mem
             assertEquals(result.messages.length, 1);
             const sent = received.get(result.messages[0].recipient)?.at(-1);
             assertExists(sent);
-            const wrapper = parseBytes(sent)[0].body;
+            // The wrapper follows the member's key state in the delivered stream.
+            const wrapper = parseBytes(sent).at(-1)!.body;
             assertInstanceOf(wrapper, SerderKERI);
             assertEquals(wrapper.pvrsn, Vrsn_2_0);
             const children = loadNests(hby.db, wrapper.said!);

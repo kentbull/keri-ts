@@ -4,8 +4,8 @@
  * An edge's only view of third-party key state is its agent's: every edge query is addressed to the agent, which
  * answers from its own store. That store may be stale for an identifier the agent has no reason of its own to
  * follow. So when a relaying agent receives a `logs` or `ksn` query from a sender it serves about a subject that is
- * not one of its own, it also issues its own ordinary `logs` query for that subject, as an ordinary `query` cue its
- * own querier consumes. The agent is a forwarder, so that query goes directly to the subject's controller, agent or
+ * not one of its own, it also issues its own ordinary `logs` query for that subject, which its
+ * own query sender sends. The agent is a forwarder, so that query goes directly to the subject's controller, agent or
  * witness endpoint. This is on demand only, as KERIA queries for its Signify clients: no watching, no subscription
  * list, no new store.
  *
@@ -14,9 +14,9 @@
  * and answers once the refresh lands. A later edge query returns the refreshed state.
  */
 import { Ilks } from "cesr-ts";
-import type { QueryCue } from "../../core/cues.ts";
 import type { QueryEnvelope } from "../../core/kel/eventing.ts";
 import { Kever } from "../../core/kel/kever.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../core/requests.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { servingHost } from "../mailbox/forward-handler.ts";
 import { type DispatchResult, queryEnvelopeFromDispatch } from "../protocol/parsering.ts";
@@ -43,7 +43,7 @@ function authenticatedRequester(hby: Habery, query: QueryEnvelope): string | nul
 }
 
 /**
- * Decide whether one processed query makes a relaying host refresh its view of the subject, and return the query cue
+ * Decide whether one processed query makes a relaying host refresh its view of the subject, and return the query
  * that does it.
  *
  * Every condition must hold:
@@ -54,16 +54,16 @@ function authenticatedRequester(hby: Habery, query: QueryEnvelope): string | nul
  * - the host can address an attester for the subject now ({@link addressableAttesters}: one with an accepted
  *   location), so the request is sent on the querier's next pass instead of waiting in its queue.
  *
- * The cue is `{ route: "logs", q: {} }` for the subject, signed by the serving host: one full replay from the
+ * The query is `{ route: "logs", q: {} }` for the subject, signed by the serving host: one full replay from the
  * attester covers both routes, since `ksn` is answered from the same key state. A `tels` query is not refreshed:
  * its wire body names the registry and credential but not the issuer the querier selects attesters by.
  *
  * @param hby Borrowed habitats and accepted-state store of the relaying host.
  * @param result Processed envelope and the decision its owner made.
  * @param mailboxAid Receiving hosted endpoint AID, or null when the request named none.
- * @returns The refresh query cue, or null when this query refreshes nothing.
+ * @returns The refresh query, or null when this query refreshes nothing.
  */
-export function relayRefreshCue(hby: Habery, result: DispatchResult, mailboxAid: string | null): QueryCue | null {
+export function relayRefreshQuery(hby: Habery, result: DispatchResult, mailboxAid: string | null): QueryRequest | null {
   const { envelope, decision } = result;
   const serder = envelope.serder;
   if (envelope.local || serder.ilk !== Ilks.qry || (serder.route !== "logs" && serder.route !== "ksn")) return null;
@@ -75,5 +75,5 @@ export function relayRefreshCue(hby: Habery, result: DispatchResult, mailboxAid:
   const host = servingHost(hby, { sender: requester, origin: null }, mailboxAid);
   const hab = host ? hby.habs.get(host) : undefined;
   if (!hab || addressableAttesters(hab, subject).length === 0) return null;
-  return { kin: "query", pre: subject, route: "logs", q: {}, signer: hab.pre };
+  return { pre: subject, route: "logs", q: {}, signer: hab.pre, answerWithinMs: QUERY_ANSWER_LIMIT_MS };
 }

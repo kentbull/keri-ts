@@ -32,6 +32,7 @@ import {
   vetBlind,
 } from "../../acdc/regeventing.ts";
 import { publicOpeningAttachment } from "../../acdc/registering.ts";
+import { Deck } from "../../core/deck.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Kever } from "../../core/kel/kever.ts";
 import { messagize } from "../../core/protocol-serialization.ts";
@@ -53,7 +54,7 @@ import {
   validateRegistryProposal,
 } from "../credentials/credential-proposals.ts";
 import { telEventStatus } from "../credentials/tel-completion.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { DELIVERY_WAIT_MS, type Poster, type PosterOutcomes } from "../delivery/forwarding.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import {
   endpointRoleAccepted,
@@ -262,13 +263,19 @@ export function* publishAcdcV2Registry(
   const member = localGroupMember(hby, group.pre), outcomes: GroupDelivery[] = [];
   const wire = concatBytes(approval[0].raw, approval[1]);
   for (const recipient of remoteGroupMembers(hby, member, groupSigningMembers(hby, group.pre))) {
-    const evt = postman.sendStream({ src: member.pre, dest: recipient, msgs: [wire], topic: "multisig" }, {
-      notify: true,
-    });
-    const outcome = yield* postman.wait(evt);
+    const answers: PosterOutcomes = new Deck();
+    postman.sendExchange({
+      src: member.pre,
+      dest: recipient,
+      topic: "multisig",
+      sender: member.pre,
+      genus: approval[0].gvrsn ?? approval[0].pvrsn,
+      msgs: [wire],
+    }, answers);
+    const outcome = yield* postman.wait(answers, DELIVERY_WAIT_MS);
     const ref = { recipient, exnSaid: approval[0].said!, payloadSaid: (approval[0].sad!.a as { anc: string }).anc };
     outcomes.push(
-      outcome.kin === "failed"
+      outcome.kin !== "sent"
         ? failedGroupDelivery(ref, outcome.error)
         : { ...ref, outcome: "delivered", deliveries: outcome.deliveries },
     );
@@ -966,7 +973,6 @@ function registerRegistry(
         hab,
         reger: rgy.reger,
         tvy: rgy.tvy,
-        cues: rgy.cues,
         regk,
         estOnly: options.estOnly,
       }),

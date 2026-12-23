@@ -543,7 +543,7 @@ Deno.test("registerWithWitness registers and re-registers a rotated controller w
         };
 
         // Register at inception, then rotate onto the witness and twice more with the same secret.
-        const first = yield* registerWithWitness(account, witness, runtime.http);
+        const first = yield* registerWithWitness(account, witness, runtime.http, runtime.clock);
         assertEquals(first.oobi, allocated.oobis[0]);
         assertEquals(first.secret.length, 32);
         account.rotate({ adds: [witness.eid], toad: 1 });
@@ -554,14 +554,17 @@ Deno.test("registerWithWitness registers and re-registers a rotated controller w
         }
 
         // The secret is lost: re-registration with the full KEL answers to the current keys.
-        const renewed = yield* registerWithWitness(account, witness, runtime.http);
+        const renewed = yield* registerWithWitness(account, witness, runtime.http, runtime.clock);
         assertEquals(renewed.secret.length, 32);
         account.interact();
         assertEquals(yield* witnessed(renewed.secret), true);
 
         // A supplied batch secret (Locksmith's batch mode) is what the witness then uses.
         const batch = new Secret({ size: 20 }).base32;
-        assertEquals((yield* registerWithWitness(account, witness, runtime.http, { secret: batch })).secret, batch);
+        assertEquals(
+          (yield* registerWithWitness(account, witness, runtime.http, runtime.clock, { secret: batch })).secret,
+          batch,
+        );
         account.interact();
         assertEquals(yield* witnessed(batch), true);
       } finally {

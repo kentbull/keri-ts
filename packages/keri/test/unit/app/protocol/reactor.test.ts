@@ -13,10 +13,12 @@ import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { KeriDispatchEnvelope, TransIdxSigGroup, TransReceiptQuadruple } from "../../../../src/core/dispatch.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { Kevery, type QueryEnvelope } from "../../../../src/core/kel/eventing.ts";
+import { consoleLogger } from "../../../../src/core/logger.ts";
 import { query as makeQuerySerder } from "../../../../src/core/protocol-eventing.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { heldOutlets } from "../../../support/requests.ts";
 
 Deno.test("app/reactor - query parsing normalizes transferable last-establishment endorsements into source plus sigers", async () => {
   await run(function*() {
@@ -509,7 +511,7 @@ Deno.test("app/reactor - receipt parsing dispatches `rct` envelopes to Kevery", 
   });
 });
 
-Deno.test("app/reactor - malformed and unsupported queries do not throw, and unsupported routes emit invalid cues", async () => {
+Deno.test("app/reactor - malformed and unsupported queries do not throw, and unsupported routes are logged", async () => {
   await run(function*() {
     const hby = yield* createHabery({
       name: `reactor-qry-invalid-${crypto.randomUUID()}`,
@@ -526,23 +528,22 @@ Deno.test("app/reactor - malformed and unsupported queries do not throw, and uns
         nsith: "1",
         toad: 0,
       });
-      const reactor = new Reactor(protocolFixture(hby));
+      const outlets = heldOutlets(hby), reactor = new Reactor(protocolFixture(hby, { outlets }));
 
       yield* reactor.processBytes(
         hab.endorse(makeQuerySerder("ksn", { i: hab.pre })),
       );
 
-      assertEquals(reactor.protocol.cues.pull(), undefined);
-
-      yield* reactor.processBytes(hab.endorse(makeQuerySerder("bogus", { i: hab.pre, src: hab.pre })));
-
-      const cue = reactor.protocol.cues.pull();
-      assertExists(cue);
-      assertEquals(cue.kin, "invalid");
-      if (cue.kin !== "invalid") {
-        throw new Error("Expected invalid cue.");
+      const info = consoleLogger.info, logged: unknown[] = [];
+      consoleLogger.info = (_message, fields) => logged.push((fields as { reason?: unknown }).reason);
+      try {
+        yield* reactor.processBytes(hab.endorse(makeQuerySerder("bogus", { i: hab.pre, src: hab.pre })));
+      } finally {
+        consoleLogger.info = info;
       }
-      assertEquals(cue.reason, "Unsupported query route bogus.");
+
+      assertEquals(logged, ["Unsupported query route bogus."]);
+      assertEquals([outlets.responses.length, outlets.queries.length], [0, 0]);
     } finally {
       yield* hby.close();
     }
@@ -580,25 +581,15 @@ Deno.test("app/reactor - unverified `/ksn` replies stay recoverable through escr
         alice.kever!.state().asDict(),
       );
 
-      const reactor = new Reactor(protocolFixture(remote));
+      const outlets = heldOutlets(remote);
+      const reactor = new Reactor(protocolFixture(remote, { outlets }));
       yield* reactor.processBytes(icp);
 
-      while (!reactor.protocol.cues.empty) {
-        reactor.protocol.cues.pull();
-      }
-
+      outlets.queries.clear();
       yield* reactor.processBytes(rotatedReply);
 
       assertEquals(remote.db.rpes.cnt(), 1);
-      const cue = reactor.protocol.cues.pull();
-      assertExists(cue);
-      assertEquals(cue.kin, "query");
-      if (cue.kin !== "query") {
-        throw new Error(
-          "Expected reply escrow to enqueue a follow-on query cue.",
-        );
-      }
-      assertEquals(cue.pre, alice.pre);
+      assertEquals(outlets.queries.toArray().map(({ request }) => request.pre), [alice.pre]);
     } finally {
       yield* remote.close(true);
       yield* source.close(true);

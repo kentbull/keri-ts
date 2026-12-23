@@ -147,15 +147,11 @@ Deno.test("rejoinGroup rebuilds the group record from accepted state", async () 
     const member = heldMember();
     const gid = inceptGroup(ag, [member]);
     const w = yield* wallet(ag, member);
-    const prompted: string[] = [], changes = new MemoryChangeSink();
-    const prompt = (name: string) => ({ prompt: (pre: string) => void prompted.push(`${name}:${pre}`) });
+    const changes = new MemoryChangeSink();
     const deps: RejoinDeps = {
       hby: w.hby,
       oobiery: w.runtime.oobiery,
-      clock: systemClock,
-      mailboxPoller: prompt("poller"),
-      kelPublisher: prompt("publisher"),
-      rootReplicator: prompt("replicator"),
+      results: w.runtime.results,
       changes,
     };
     const oobi = groupOobi(ag, gid);
@@ -179,7 +175,6 @@ Deno.test("rejoinGroup rebuilds the group record from accepted state", async () 
     ]);
     assertEquals(w.hby.habByName("g")?.pre, gid);
     assert(w.hby.habs.get(gid)!.accepted);
-    assertEquals(prompted, [`poller:${gid}`, `publisher:${gid}`, `replicator:${gid}`]);
     assertEquals(changes.changes, [{ kind: "oobi", id: oobi }, { kind: "group", id: gid }]);
   });
 });

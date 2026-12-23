@@ -3,7 +3,7 @@
  * The issuer runs in its own owner, so both halves of one exchange are the library's code.
  */
 import { Encrypter, MtrDex, parseBytes, Salter, type SerderACDC } from "cesr-ts";
-import { run } from "effection";
+import { run, spawn } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { type Operation } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
@@ -24,18 +24,9 @@ import {
   waitForIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
-import { deadlineOf, pastDeadline, route, type Scenario, scenario } from "./issuance-fixtures.ts";
-
-/** Assert that an operation refuses with a ValidationError containing `message`. */
-function* refuses(op: () => Operation<unknown>, message: string): Operation<void> {
-  try {
-    yield* op();
-  } catch (error) {
-    assert(error instanceof ValidationError && error.message.includes(message), String(error));
-    return;
-  }
-  throw new Error(`expected refusal: ${message}`);
-}
+import { PacketBatch } from "../../../../src/core/packets.ts";
+import { settle, watchingRuntime } from "../../../support/packet-runtime.ts";
+import { deadlineOf, pastDeadline, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 /** One exchange up to the point where the holder has consented and the issuer has begun. */
 function* started(s: Scenario) {
@@ -86,11 +77,8 @@ Deno.test("holder: consent, exchange, wait for the registry update, finish, then
     assertEquals(s.holder.rgy.store.headEvent(reg.regid)!.ilk, "bup");
     assertEquals(s.holder.runtime.exc.complete(grant), true);
     assertEquals(s.holder.hby.db.erpy.get([grant]), null, "finishing the exchange creates no Admit");
-    const waited = yield* waitForIssuance(holderOps, grant, {
-      timeoutMs: 100,
-      until: (status) => status.state !== "active" || status.needs === "admit",
-    });
-    assertEquals(waited.outcome, "settled");
+    const { results } = s.holder.runtime, wanted = { timeoutMs: 100, want: "admit" } as const;
+    assertEquals((yield* waitForIssuance(results, holderOps, grant, wanted)).outcome, "settled");
 
     // Admit is its own consent: it signs, accepts locally, records, and is delivered separately.
     const admitted = yield* admitIssuance(holderOps.deps, grant, { message: "Accepted" });
@@ -202,6 +190,35 @@ Deno.test("approveIssuanceExchange after the deadline throws KramRefusedError wi
     assertEquals(status.refusal.deadline, deadline);
   });
 });
+
+Deno.test("a DH query nobody consented to leaves the store once its Grant has ended", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { holderHab, grant } = yield* started(s), { heldq } = s.holder.hby.db;
+    assertEquals([...heldq.getTopItemIter()].length, 1, "the query is kept until the holder consents");
+    s.clock.skew = pastDeadline(s.holder, grant);
+    assertThrows(() => s.holder.runtime.ipex!.dhke(holderHab).approve(grant), ValidationError);
+    assertEquals([...heldq.getTopItemIter()].length, 0);
+  });
+});
+
+for (const isRestarted of [false, true]) {
+  const when = isRestarted ? "when its owner starts again after that" : "at that moment, with nobody asking";
+  Deno.test(`a DH query of an ended Grant leaves the store ${when}`, async () => {
+    await run(function*() {
+      const s = yield* scenario(), { holderHab, holderOps, grant } = yield* started(s), { heldq } = s.holder.hby.db;
+      yield* holderOps.processOnce();
+      assertEquals(heldq.cnt(), 1);
+      s.clock.skew = pastDeadline(s.holder, grant);
+      if (isRestarted) {
+        // Nothing of the Grant is left in the store, and its owner has no memory of the query.
+        yield* s.holder.runtime.protocol.processEscrowsOnce();
+        s.holder.runtime.ipex!.release(holderHab.pre!);
+        yield* s.holderOwner().processOnce();
+      } else yield* holderOps.processOnce(new PacketBatch([]));
+      assertEquals(heldq.cnt(), 0);
+    });
+  });
+}
 
 Deno.test("holder refusals: another party's Grant, a repeat, an unaccepted Grant and an unknown Grant", async () => {
   await run(function*() {
@@ -590,5 +607,23 @@ Deno.test("the registry database keeps derivation coordinates durably as the run
       state: "issued",
       bound: { bn: "1", bd: "Ebound" },
     });
+  });
+});
+
+Deno.test("a wait does not settle while the operation still owes a delivery for the step that reached its phase", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { issuerOps, holderOps, grant } = yield* started(s);
+    const results = yield* watchingRuntime(s.holder.runtime);
+    approveIssuanceExchange(holderOps, grant);
+    const needsAdmit = () => "needs" in issuanceStatus(holderOps, grant);
+    yield* exchange(issuerOps, holderOps, needsAdmit);
+    let isOwed = true;
+    holderOps.owes = () => isOwed;
+    const wait = yield* spawn(() => waitForIssuance(results, holderOps, grant, { timeoutMs: 60_000, want: "admit" }));
+    yield* settle();
+    assertEquals(results.pending, 1, "the phase is reached, yet the queued message keeps the wait open");
+    isOwed = false;
+    s.holder.hby.db.facts.send({ kind: "issuance", grant });
+    assertEquals((yield* wait).outcome, "settled");
   });
 });

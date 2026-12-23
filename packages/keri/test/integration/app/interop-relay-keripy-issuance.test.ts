@@ -69,10 +69,13 @@ import {
   waitForPresentation,
 } from "keri-ts/runtime";
 import type { RegBaser } from "../../../src/acdc/regbasing.ts";
+import type { PosterOutcomes } from "../../../src/app/delivery/forwarding.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
+import { Deck } from "../../../src/core/deck.ts";
 import { loadNests } from "../../../src/db/exchange/exchange-nests.ts";
 import { openLmdbRegistry } from "../../../src/db/lmdb-stores.ts";
 import {
+  linkLibsodiumIntoHome,
   randomPort,
   resolveKeripyRuntime,
   spawnChild,
@@ -176,9 +179,9 @@ function adminDeps(runtime: AgentRuntime): MailboxAdminDeps {
   return {
     hby: runtime.hby,
     http: runtime.http,
+    clock: runtime.clock,
     reactor: runtime.reactor,
     protocol: runtime.protocol,
-    publisher: runtime.kelPublisher,
   };
 }
 
@@ -284,6 +287,7 @@ async function withKeriPyPeer(body: (peer: KeriPyRelayPeer) => Promise<void>): P
   if (!root || !python) throw new Error("The KERIpy peer requires KERIPY_CANDIDATE_ROOT and KERIPY_CANDIDATE_PYTHON.");
   const home = await Deno.makeTempDir({ prefix: "relay-keripy-issuance-" });
   try {
+    await linkLibsodiumIntoHome(home);
     const env: Record<string, string> = {
       ...Deno.env.toObject(),
       HOME: home,
@@ -510,10 +514,10 @@ function* credentialNode(credential: SerderACDC): Operation<Uint8Array> {
 function* sendRevocation(edge: Edge, sender: Hab, issuer: string, regk: string, py: KeriPyRelayPeer): Operation<void> {
   const msgs = [...edge.hby.db.clonePreIter(issuer, 0, Vrsn_2_0), ...edge.runtime.acdc!.store.cloneTelIter(regk)];
   const postman = edge.runtime.postman;
-  const outcome = yield* postman.wait(
-    postman.sendStream({ src: sender.pre!, dest: py.pre, msgs, topic: "credential" }, { notify: true }),
-  );
-  assert(outcome.kin !== "failed", `the revocation evidence was not sent: ${JSON.stringify(outcome)}`);
+  const outcomes: PosterOutcomes = new Deck();
+  postman.sendStream({ src: sender.pre!, dest: py.pre, msgs, topic: "credential" }, outcomes);
+  const outcome = yield* postman.wait(outcomes, 30_000);
+  assert(outcome.kin === "sent", `the revocation evidence was not sent: ${JSON.stringify(outcome)}`);
 }
 
 /** Wait for the KERIpy peer to accept the revoked head, then check that it reads the credential as revoked. */
@@ -575,9 +579,9 @@ function* singleSigIssuesAndRevokes(py: KeriPyRelayPeer): Operation<void> {
   const held = yield* keriPyHolds(py, grant, hab.pre!, credential.said!, regk);
   assertEquals(held, { state: "issued", said: issued.said!, sn: 1, head: issued.said!, current: "issued" });
   const admit = yield* call(() => py.admit(grant));
-  const answered = yield* waitForPresentation(edge.runtime.operations!.presentation, grant, {
+  const answered = yield* waitForPresentation(edge.runtime.results, edge.runtime.operations!.presentation, grant, {
     timeoutMs: BUDGET_MS,
-    until: (status) => status.state !== "active" && (status.state !== "done" || !!status.response),
+    want: "answered",
   });
   assertEquals((answered.status as { response?: { said: string } }).response?.said, admit, "the edge polled the Admit");
 
@@ -628,7 +632,7 @@ function* groupIssuesAndRevokes(py: KeriPyRelayPeer): Operation<void> {
     },
   );
   assertEquals(
-    (yield* waitForGroupIpex(runtime.operations!.groupIpex, grant, { timeoutMs: BUDGET_MS })).status,
+    (yield* waitForGroupIpex(runtime.results, runtime.operations!.groupIpex, grant, { timeoutMs: BUDGET_MS })).status,
     { state: "done", phase: "accepted" },
   );
   const held = yield* keriPyHolds(py, grant, group.pre!, credential.said!, regk);
@@ -660,7 +664,10 @@ function* keriPyRevokesHeld(py: KeriPyRelayPeer): Operation<void> {
     () => !!runtime.exc.retainedInput(grant, { pending: true }) || runtime.exc.complete(grant),
     "the edge to poll the KERIpy Grant from its mailbox at the agent",
   );
-  const outcome = yield* receiveIssuance(runtime.operations!.issuance, { grant, timeoutMs: BUDGET_MS });
+  const outcome = yield* receiveIssuance(runtime.results, runtime.operations!.issuance, {
+    grant,
+    timeoutMs: BUDGET_MS,
+  });
   assertEquals(outcome.outcome, "admitted", JSON.stringify(outcome));
   assert(loadNests(edge.hby.db, grant).some((frame) => frame.body.said === issued!.credential), "the edge holds it");
   const head = issued!.events.at(-1)!;

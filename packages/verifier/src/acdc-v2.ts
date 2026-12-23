@@ -44,9 +44,22 @@ export interface HistoricalInspection {
   /** Last authenticated per-node observation; optional omissions can retain earlier facts. Never current authority. */
   recordedRegistryStates: (ExchangeRegistryStateShape & { node: string })[];
 }
-/** Unavailable evidence remains separate from a known policy refusal or public revocation. */
+/**
+ * Why a Grant is refused. Each is a verdict on what the Grant holds or on accepted issuer events, which evidence that
+ * arrives later does not change:
+ *
+ * - `noCredential`: the Grant discloses no credential.
+ * - `invalidDisclosure`: the disclosed credentials do not form a well-shaped graph, or one breaks its own schema.
+ * - `chainRefused`: a proof, a registry state or an edge does not hold, for example because a credential that this one
+ *   depends on was revoked.
+ */
+export type AcdcV2Refusal = "noCredential" | "invalidDisclosure" | "chainRefused";
+
+/** Unavailable evidence (`missing`, which may still arrive) remains separate from a refusal or public revocation. */
 export interface AcdcV2Verification {
   kind: "issued" | "revoked" | "missing" | "refused";
+  /** Why the Grant is refused; null for every other kind. */
+  refusal: AcdcV2Refusal | null;
   credential: SerderACDC | null;
   observations: AcdcV2Observation[];
 }
@@ -146,17 +159,29 @@ export class AcdcV2Verifier {
     return { registry: regid, source, head, observedAt: stamp };
   }
 
+  /**
+   * Whether a registry shows only its inception. Its first update may still arrive, so a credential in it is not refused
+   * yet; the shared node authentication rejects it, because it judges one moment.
+   */
+  private isUnissued(regid: string): boolean {
+    return acceptedRegistryEvidence(this.evidence.store, regid)?.updates.length === 0;
+  }
+
   /** Require shared graph approval and full current standing over the exact retained credential views. */
   *verifyCurrent(grant: string): Operation<AcdcV2Verification> {
     const inspected = this.inspectHistorical(grant), observations: AcdcV2Observation[] = [];
-    const result = (kind: AcdcV2Verification["kind"]): AcdcV2Verification => ({
+    const result = (
+      kind: AcdcV2Verification["kind"],
+      refusal: AcdcV2Refusal | null = null,
+    ): AcdcV2Verification => ({
       kind,
+      refusal,
       credential: inspected.credential,
       observations,
     });
-    if (!inspected.credential) return result("refused");
+    if (!inspected.credential) return result("refused", "noCredential");
     const graph = walkIpexGraph(inspected.credential.said!, loadNests(this.hby.db, grant), ipexGrantWalk(this.exc));
-    if (!graph) return result("refused");
+    if (!graph) return result("refused", "invalidDisclosure");
     const registrations = new Map<string, RegistryState>();
     const verdicts = new Map<string, ChainVerdict>();
     const missing = (): ChainVerdict => ({
@@ -183,6 +208,10 @@ export class AcdcV2Verifier {
       else unavailable.add(regid);
     }
     for (const [said, node] of graph.nodes) {
+      if (node.body.regid && this.isUnissued(node.body.regid)) {
+        verdicts.set(said, missing());
+        continue;
+      }
       const auth = authenticateIpexNode(node.body, envelopeFromFrame(node), this.hby.db, this.evidence.store, true);
       verdicts.set(said, issuedNodeVerdict(auth));
       if (auth.kind !== "authenticated" || !node.body.regid) continue;
@@ -247,12 +276,12 @@ export class AcdcV2Verifier {
     }
     const truth = evaluateChain(graph, verdicts, this.hby.db);
     const rootState = registrations.get(inspected.credential.said!)?.state;
-    if (!truth) return result("refused");
+    if (!truth) return result("refused", "invalidDisclosure");
     if (rootState === "revoked" && verdicts.get(inspected.credential.said!)?.kind === "invalid") {
       return result("revoked");
     }
     if (truth.kind === "valid") return result("issued");
     if (truth.kind === "unknown") return result("missing");
-    return result("refused");
+    return result("refused", "chainRefused");
   }
 }

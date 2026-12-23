@@ -56,9 +56,9 @@ these checks qualify arbitrary legacy V8/NAN addons or untested worker use.
 
 ## Deno and process settings
 
-The selected [Deno 2.9.8 release](https://github.com/denoland/deno/releases/tag/v2.9.8)
-uses the in-tree `deno_v8` 0.5.0 dependency with default features disabled and
-`simdutf` enabled in its [workspace manifest](https://github.com/denoland/deno/blob/v2.9.8/Cargo.toml).
+The selected [Deno 2.9.10 release](https://github.com/denoland/deno/releases/tag/v2.9.10)
+uses the in-tree `deno_v8` 0.7.0 dependency with default features disabled and
+`simdutf` enabled in its [workspace manifest](https://github.com/denoland/deno/blob/v2.9.10/Cargo.toml).
 That dependency selection does not establish pointer compression or the release
 artifact's heap limit. The earlier Deno 2.8.2/rusty_v8 149.2.0 source observation
 is historical and does not describe the selected runtime. Verify actual release

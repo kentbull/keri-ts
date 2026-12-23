@@ -14,6 +14,7 @@ import type { Kever } from "../kel/kever.ts";
 import { TxnMsgCacheRecord } from "../records.ts";
 import { authenticateKramSource } from "./kram-auth.ts";
 import type { KramPolicy } from "./kram-policy.ts";
+import { kramExpiresAt } from "./kram-pruning.ts";
 import { normalizeKramSenderFactors, verifyKramSignatures } from "./kram-signatures.ts";
 import {
   evaluateKramTime,
@@ -165,6 +166,7 @@ export function stageKram(
       db.xdt.pin(plan.xid, new Dater({ qb64: encodeDateTimeToDater(plan.record.xdt!) }));
     } else db.msgc.pin(key, plan.record);
     db.pmkm.pin(key, incoming.serder);
+    db.facts.send({ kind: "staged", due: kramExpiresAt(plan.record) });
     for (const sig of fresh.pool) db.pmks.add(key, sig);
     if (fresh.pool.length) {
       db.pmsk.pin(key, [

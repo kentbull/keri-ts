@@ -3,7 +3,7 @@
  *
  * KERIpy correspondence:
  * - ports `keri.vdr.verifying.Verifier` credential save, chain verification,
- *   missing registry/schema/chain escrows, and verifier cue policy
+ *   missing registry/schema/chain escrows, and the `credential` fact
  *
  * TypeScript divergence:
  * - ordinary outcomes are explicit decisions instead of exception-only control
@@ -19,8 +19,7 @@ import {
   Saider,
   SerderACDC,
 } from "cesr-ts";
-import type { AgentCue } from "../../core/cues.ts";
-import { Deck } from "../../core/deck.ts";
+import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { consoleLogger } from "../../core/logger.ts";
 import type { VcStateRecordShape } from "../../core/records.ts";
@@ -51,21 +50,17 @@ export type VerifierDecision =
     cause?: unknown;
   };
 
-export type VerifierCue = Extract<
-  AgentCue,
-  { kin: "telquery" | "query" | "proof" | "saved" }
->;
-
 export interface CredentialStateProvider {
   vcState(vcid: string): VcStateRecordShape | null | undefined;
 }
 
 export interface VerifierOptions {
   reger: Reger;
-  cues?: Deck<AgentCue>;
   credentialExpiryMs?: number;
   missingRegistryTimeoutMs?: number;
   missingIssuerTimeoutMs?: number;
+  /** The runtime clock's epoch milliseconds, which stamps escrow rows; the system time when absent. */
+  now?: () => number;
 }
 
 /**
@@ -82,18 +77,18 @@ export class Verifier {
 
   readonly hby: Habery;
   readonly reger: Reger;
-  readonly cues: Deck<AgentCue>;
   readonly credentialExpiryMs: number;
   readonly missingRegistryTimeoutMs: number;
   readonly missingIssuerTimeoutMs: number;
+  private readonly now: () => number;
 
   constructor(hby: Habery, options: VerifierOptions) {
     this.hby = hby;
     this.reger = options.reger;
-    this.cues = options.cues ?? new Deck<AgentCue>();
     this.credentialExpiryMs = options.credentialExpiryMs ?? Verifier.DefaultCredentialExpiryMs;
     this.missingRegistryTimeoutMs = options.missingRegistryTimeoutMs ?? Verifier.DefaultMissingRegistryTimeoutMs;
     this.missingIssuerTimeoutMs = options.missingIssuerTimeoutMs ?? Verifier.DefaultMissingIssuerTimeoutMs;
+    this.now = options.now ?? Date.now;
   }
 
   /** KERIpy-style registry state machine map. */
@@ -126,6 +121,26 @@ export class Verifier {
     seqner: NumberPrimitive;
     saider: Diger;
   }): VerifierDecision {
+    const decision = this.settleCredential(args);
+    if (decision.kind === "escrow") this.sendEscrowed(decision.reason, decision.said);
+    return decision;
+  }
+
+  /** Say that a credential is waiting in an escrow. */
+  private sendEscrowed(family: VerifierEscrowReason, said: string): void {
+    this.reger.facts.send({ kind: "escrowed", family, id: said });
+  }
+
+  /**
+   * Validate and save or retain one credential, for an arrival and for an escrow retry alike. It does not say that
+   * the credential is waiting: a retry that says so would wake the worker that retried it.
+   */
+  private settleCredential(args: {
+    creder: SerderACDC;
+    prefixer: Prefixer;
+    seqner: NumberPrimitive;
+    saider: Diger;
+  }): VerifierDecision {
     const creder = args.creder;
     const said = credentialSaid(creder);
     // Parser hydration does not verify bodies; KERIpy's Serder does at parse time.
@@ -151,24 +166,24 @@ export class Verifier {
 
     const tever = teverFrom(this.tevers.get(regk));
     if (!tever) {
-      this.escrowDependency(args, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said, issr: issuer } });
+      this.escrowMRE(args);
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     const state = tever.vcState(said) ?? null;
     if (!state) {
-      this.escrowDependency(args, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said } });
+      this.escrowMRE(args);
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     if (this.isCredentialStateStale(state)) {
-      this.escrowDependency(args, "missingRegistry", { kin: "telquery", q: { ri: regk, i: said } });
+      this.escrowMRE(args);
       return { kind: "escrow", reason: "missingRegistry", said };
     }
 
     const schemer = resolveCachedSchema(this.hby, schema);
     if (!schemer) {
-      this.escrowDependency(args, "missingSchema", { kin: "query", q: { r: "schema", said: schema } });
+      this.escrowMSE(args);
       return { kind: "escrow", reason: "missingSchema", said };
     }
 
@@ -223,11 +238,11 @@ export class Verifier {
           };
         }
         if (!chainState) {
-          this.escrowDependency(args, "missingChain", { kin: "proof", said: node.n });
+          this.escrowMCE(args);
           return { kind: "escrow", reason: "missingChain", said };
         }
         if (this.isCredentialStateStale(chainState)) {
-          this.escrowDependency(args, "missingChain", { kin: "query", q: { r: "tels", pre: node.n } });
+          this.escrowMCE(args);
           return { kind: "escrow", reason: "missingChain", said };
         }
         if (chainState.et === Ilks.rev || chainState.et === Ilks.brv) {
@@ -241,28 +256,9 @@ export class Verifier {
       }
     }
 
-    const cue: VerifierCue = { kin: "saved", creder };
-
     this.saveCredential(args);
-    this.cues.push(cue);
-
+    this.reger.facts.send({ kind: "credential", said });
     return { kind: "accept", said };
-  }
-
-  /** Persist dependency evidence before publishing its ordinary query cue.
-   * Registry/schema queries follow new membership; chain retries always request their dependency.
-   */
-  private escrowDependency(
-    args: Parameters<Verifier["processCredential"]>[0],
-    reason: VerifierEscrowReason,
-    cue: Exclude<VerifierCue, { kin: "saved" }>,
-  ): void {
-    const inserted = reason === "missingRegistry"
-      ? this.escrowMRE(args)
-      : reason === "missingSchema"
-      ? this.escrowMSE(args)
-      : this.escrowMCE(args);
-    if (inserted || reason === "missingChain") this.cues.push(cue);
   }
 
   /** Missing registry escrow. */
@@ -273,7 +269,7 @@ export class Verifier {
     saider: Diger;
   }): boolean {
     this.reger.logCred(args.creder, args.prefixer, args.seqner, args.saider);
-    return this.reger.mre.put([credentialSaid(args.creder)], nowDater());
+    return this.reger.mre.put([credentialSaid(args.creder)], nowDater(this.now()));
   }
 
   /** Missing chain escrow. */
@@ -284,7 +280,7 @@ export class Verifier {
     saider: Diger;
   }): boolean {
     this.reger.logCred(args.creder, args.prefixer, args.seqner, args.saider);
-    return this.reger.mce.put([credentialSaid(args.creder)], nowDater());
+    return this.reger.mce.put([credentialSaid(args.creder)], nowDater(this.now()));
   }
 
   /** Missing schema escrow. */
@@ -295,14 +291,16 @@ export class Verifier {
     saider: Diger;
   }): boolean {
     this.reger.logCred(args.creder, args.prefixer, args.seqner, args.saider);
-    return this.reger.mse.put([credentialSaid(args.creder)], nowDater());
+    return this.reger.mse.put([credentialSaid(args.creder)], nowDater(this.now()));
   }
 
   /** Replay verifier escrows in KERIpy order: missing chain, schema, registry. */
-  processEscrows(): void {
-    this.processEscrow(this.reger.mce, "missingChain", this.missingIssuerTimeoutMs);
-    this.processEscrow(this.reger.mse, "missingSchema", this.missingIssuerTimeoutMs);
-    this.processEscrow(this.reger.mre, "missingRegistry", this.missingRegistryTimeoutMs);
+  processEscrows(nowMs: number = this.now()): number | null {
+    return earliest(
+      this.processEscrow(nowMs, this.reger.mce, "missingChain", this.missingIssuerTimeoutMs),
+      this.processEscrow(nowMs, this.reger.mse, "missingSchema", this.missingIssuerTimeoutMs),
+      this.processEscrow(nowMs, this.reger.mre, "missingRegistry", this.missingRegistryTimeoutMs),
+    );
   }
 
   /** Save a fully processed credential and KERIpy-compatible indexes. */
@@ -379,19 +377,22 @@ export class Verifier {
    *
    * @param db Pending credential identities and their original admission timestamps.
    * @param expectedReason Dependency family whose membership this pass owns.
-   * @param timeoutMs Maximum pending age in milliseconds; equality remains eligible.
+   * @param timeoutMs Pending age in milliseconds at which the row expires.
    */
   private processEscrow(
+    nowMs: number,
     db: { getTopItemIter(): Iterable<[string[], Dater]>; rem(keys: string[]): boolean },
     expectedReason: VerifierEscrowReason,
     timeoutMs: number,
-  ): void {
+  ): number | null {
+    let next: number | null = null;
     for (const [keys, dater] of db.getTopItemIter()) {
       const said = keys[0];
       if (!said) {
         continue;
       }
-      if (Date.now() - new Date(dater.dts).getTime() > timeoutMs) {
+      const expiresAt = new Date(dater.dts).getTime() + timeoutMs;
+      if (nowMs >= expiresAt) {
         if (db.rem([said])) {
           consoleLogger.warn("Verifier ejected credential escrow", {
             family: expectedReason,
@@ -404,7 +405,7 @@ export class Verifier {
       }
       const [creder, prefixer, seqner, saider] = this.reger.cloneCred(said);
       // Remote validation outcomes are typed; thrown failures retain their exact identity and escrow owner.
-      const decision = this.processCredential({ creder, prefixer, seqner, saider });
+      const decision = this.settleCredential({ creder, prefixer, seqner, saider });
       if (decision.kind === "accept" || decision.kind === "reject") {
         const removed = db.rem([said]);
         if (removed && decision.kind === "reject") {
@@ -421,9 +422,13 @@ export class Verifier {
         continue;
       }
       if (decision.reason !== expectedReason) {
+        this.sendEscrowed(decision.reason, said);
         db.rem([said]);
+        continue;
       }
+      next = earliest(next, expiresAt);
     }
+    return next;
   }
 
   private isCredentialStateStale(state: VcStateRecordShape): boolean {
@@ -459,8 +464,8 @@ function normalizedEdges(edge: unknown): Record<string, unknown>[] | null {
   return isRecord(edge) ? [edge] : null;
 }
 
-function nowDater(): Dater {
-  return new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) });
+function nowDater(nowMs: number): Dater {
+  return new Dater({ dts: makeNowIso8601(new Date(nowMs)) });
 }
 
 function parseIso8601Millis(value: string): number | null {

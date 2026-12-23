@@ -5,11 +5,13 @@ import { exchange } from "../../core/exchange/protocol-exchanging.ts";
 import { reply as replyEvent } from "../../core/protocol-eventing.ts";
 import { messagize } from "../../core/protocol-serialization.ts";
 import { Roles } from "../../core/roles.ts";
+import type { Baser } from "../../db/basing.ts";
 import type { Poster } from "../delivery/forwarding.ts";
 import { groupSigningMembers, localGroupMember } from "../multisig/group-members.ts";
 import { MULTISIG_RPY_ROUTE } from "../multisig/grouping.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { Reactor } from "../protocol/reactor.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
 import type { Hab, Habery } from "./habbing.ts";
 
 import {
@@ -45,6 +47,38 @@ export function endpointRoleAccepted(
 ): boolean {
   return hby.db.ends.get([cid, role, eid])?.allowed === true;
 }
+
+/** What an identifier's accepted reply says about one endpoint role; `absent` when there is none. */
+export type EndpointRoleState = "authorized" | "revoked" | "absent";
+
+/** Read the accepted state of one endpoint role; mutates nothing. */
+export function endpointRoleState(db: Baser, cid: string, role: string, eid: string): EndpointRoleState {
+  const end = db.ends.get([cid, role, eid]);
+  if (!end) return "absent";
+  return end.allowed ? "authorized" : "revoked";
+}
+
+/** Wait until `cid` has authorized or revoked `eid` in one role. */
+export interface EndpointRoleWatch {
+  readonly kind: "endpointRole";
+  readonly db: Baser;
+  readonly cid: string;
+  readonly role: string;
+  readonly eid: string;
+  readonly want: "authorized" | "revoked";
+}
+
+/** The status is the accepted state of the role. */
+export const ENDPOINT_ROLE_WATCH: WatchRule<EndpointRoleWatch, EndpointRoleState> = {
+  wakes: {
+    endRole: (fact, watch) => fact.cid === watch.cid,
+  },
+  key: ({ cid, role, eid }) => `${cid}/${role}/${eid}`,
+  read({ db, cid, role, eid, want }) {
+    const status = endpointRoleState(db, cid, role, eid);
+    return { status, isReached: status === want };
+  },
+};
 
 /** Load an accepted endpoint-role reply or throw a command-facing error. */
 export function loadAcceptedEndpointRole(

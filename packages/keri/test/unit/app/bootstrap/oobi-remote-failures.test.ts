@@ -11,11 +11,11 @@ import { Oobiery, oobiRequestExn, OobiRequestHandler } from "../../../../src/app
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient, type HttpClient } from "../../../../src/app/transport/http-client.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
+import { consoleLogger } from "../../../../src/core/logger.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { reserveTcpPort } from "../../../http-test-support.ts";
@@ -30,9 +30,6 @@ interface OobiScene {
   readonly hby: Habery;
   readonly source: Hab;
   readonly oobiery: Oobiery;
-  readonly cues: Deck<AgentCue>;
-  /** Semantic output the shared protocol processor published, such as a refused message's `invalid` cue. */
-  readonly protocolCues: Deck<AgentCue>;
 }
 
 /** Run `body` over a fresh resolver and a source identifier held by another Habery. */
@@ -42,10 +39,9 @@ function withOobiScene(http: HttpClient, body: (scene: OobiScene) => Operation<v
     const sourceHby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     try {
       const source = sourceHby.makeHab("source");
-      const cues = new Deck<AgentCue>();
       const reactor = new Reactor(protocolFixture(hby));
-      const oobiery = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, cues);
-      yield* body({ hby, source, oobiery, cues, protocolCues: reactor.protocol.cues });
+      const oobiery = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, systemClock);
+      yield* body({ hby, source, oobiery });
     } finally {
       yield* sourceHby.close(true);
       yield* hby.close(true);
@@ -60,13 +56,11 @@ function controllerOobi(source: Hab): Response {
   });
 }
 
-/** Assert `url` ended failed with `state`, left no queued or in-flight row, and published the failure cue. */
+/** Assert `url` ended failed with `state`, left no queued or in-flight row, with its reason. */
 function assertFailedJob(scene: OobiScene, url: string, state: string): void {
   assertEquals(scene.hby.db.oobis.get(url), null, "the failed job is not re-read");
   assertEquals(scene.hby.db.coobi.get(url), null);
   assertEquals(scene.hby.db.eoobi.get(url)?.state, state);
-  const failed = scene.cues.toArray().find((cue) => cue.kin === "oobiFailed" && cue.url === url);
-  assertEquals(failed, { kin: "oobiFailed", url, reason: state });
 }
 
 /** Run one pass per queued job; a pass that throws fails the test. */
@@ -198,10 +192,15 @@ Deno.test("an OOBI response message whose field does not decode is refused and t
     const good = `${GOOD_ORIGIN}/oobi/${scene.source.pre}/controller`;
     scene.oobiery.resolve(invalid);
     scene.oobiery.resolve(good);
-    yield* drain(scene.oobiery, 2);
+    const info = consoleLogger.info, logged: unknown[] = [];
+    consoleLogger.info = (_message, fields) => logged.push((fields as { ilk?: unknown }).ilk);
+    try {
+      yield* drain(scene.oobiery, 2);
+    } finally {
+      consoleLogger.info = info;
+    }
     // The malformed field ends only that message, as a refused receipt; the response itself was CESR.
-    const refused = scene.protocolCues.toArray().find((cue) => cue.kin === "invalid" && cue.serder.ilk === "rct");
-    assertExists(refused);
+    assertEquals(logged, ["rct"]);
     assertEquals([scene.hby.db.oobis.get(invalid), scene.hby.db.eoobi.get(invalid)], [null, null]);
     assertEquals(scene.hby.db.roobi.get(invalid)?.state, "resolved");
     assertEquals(scene.hby.db.roobi.get(good)?.state, "resolved");
@@ -271,7 +270,7 @@ Deno.test("a refused or unreachable well-known URL ends that authentication and 
       const refused = `http://user:secret@127.0.0.1:${closed}/.well-known/keri/oobi/${cid}`;
       const unreachable = `http://127.0.0.1:${closed}/.well-known/keri/oobi/${cid}`;
       for (const url of [refused, unreachable]) hby.db.mfa.pin(url, { state: "auth-pending", cid });
-      const authenticator = new Authenticator(hby, new FetchHttpClient());
+      const authenticator = new Authenticator(hby, new FetchHttpClient(), systemClock);
       yield* authenticator.processOnce();
       yield* authenticator.processOnce();
       for (const [url, state] of [[refused, "url-refused"], [unreachable, "transport-failed"]]) {

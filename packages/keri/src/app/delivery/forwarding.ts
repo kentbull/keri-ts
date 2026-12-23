@@ -4,11 +4,13 @@ import {
   type CesrFrame,
   collectPayload,
   concatBytes,
+  Counter,
   Diger,
   framePayload,
   MtrDex,
   parseBytes,
   ParserError,
+  type Versionage,
   Vrsn_2_0,
 } from "cesr-ts";
 import { call, type Operation, resource } from "npm:effection@^3.6.0";
@@ -24,17 +26,19 @@ import { transportMailboxTopic } from "../mailbox/topic-routing.ts";
 import { localGroupMember } from "../multisig/group-members.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { runtimeTurn } from "../runtime/runtime-turn.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { NETWORK_ATTEMPT_LIMIT_MS, withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
+import { NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { messengerFrom, messengerUrl, type MessengerUrls, streamMessengerFrom } from "../transport/messengering.ts";
 import { requireTcpDialer } from "../transport/tcp-dialer.ts";
 import { TransportError } from "../transport/transport-error.ts";
 import { introduce } from "./introducing.ts";
 import { type Relay, relayEndpoint, relayRefusal } from "./relaying.ts";
+import { senderKeyState } from "./sender-key-state.ts";
 
 /** Prepared signed source; Poster copies its bytes before publishing an ordinary admission. */
 export interface PosterMsg {
@@ -54,10 +58,6 @@ export interface PosterMsg {
    * Original signed message copied at admission; caller mutation cannot change queued work.
    */
   readonly msg: Uint8Array;
-  /**
-   * Request same-socket TCP reply processing; requires a protocol processor.
-   */
-  readonly replies?: boolean;
 }
 
 /** One finite stream whose endpoint selection is shared by every constituent message. */
@@ -66,32 +66,85 @@ export interface PosterStream extends Omit<PosterMsg, "msg"> {
   readonly msgs: readonly Uint8Array[];
 }
 
-/** Concrete queued operation identity, shared by execution and its optional completion waiter. */
-export interface PosterEvent extends PosterMsg {
-  /** Ordinary traversal or first-present-role stream delivery, selected by the producer operation. */
-  readonly kin: "msg" | "stream";
+/**
+ * One counterparty exchange message and its support, to be sent behind its sender's key state.
+ *
+ * `src` signs any forwarding wrapper and selects endpoints, as for {@link PosterMsg}; `sender` is the exchange's
+ * own `i`, which can differ (a group's exchange goes out from its local member).
+ */
+export interface PosterExchange {
+  /** Local AID whose endpoints and wrapper signature carry the delivery: the sender, or a group's local member. */
+  readonly src: string;
+  /** Final recipient AID. */
+  readonly dest: string;
+  /** Recipient mailbox topic. */
+  readonly topic: string;
+  /** The exchange's `i`: the identifier the receiver authenticates, whose key state goes first. */
+  readonly sender: string;
+  /** Attachment genus of the exchange, which selects the stream's genus and the key state's attachments. */
+  readonly genus: Versionage;
+  /** Complete signed support messages followed by the exchange itself, in delivery order. */
+  readonly msgs: readonly Uint8Array[];
 }
 
-/** Optional terminal observation of one concrete delivery attempt, not remote acceptance. */
-export type PosterOutcome =
-  | {
-    /** Terminal local attempt result; neither variant proves remote protocol acceptance. */
-    kin: "sent";
-    /** Exact admitted event identity matched by wait(evt), including repeated same-SAID sends. */
-    evt: PosterEvent;
-    /** Successful network URLs or local-mailbox:<eid> publications, including partial success. */
-    deliveries: string[];
-  }
-  | {
-    /** Terminal local attempt result; neither variant proves remote protocol acceptance. */
-    kin: "failed";
-    /** Exact admitted event identity matched by wait(evt), including repeated same-SAID sends. */
-    evt: PosterEvent;
-    /** Successful network URLs or local-mailbox:<eid> publications, including partial success. */
-    deliveries: string[];
-    /** Observed failure with original status/cause, including any aggregated target failures. */
-    error: unknown;
-  };
+/** How one admission traverses roles and which transport it uses. */
+export type PosterKin =
+  /** One CESR message to every controller and agent endpoint, then one mailbox, over ordinary transport. */
+  | "msg"
+  /** A finite stream to the first present role only, as KERIpy StreamPoster sends one. */
+  | "stream"
+  /** A counterparty exchange behind its sender's key state: every role, like "msg", sent as one stream. */
+  | "exchange";
+
+/** Where a producer reads what became of the messages it admitted with it, in admission order. */
+export type PosterOutcomes = Deck<PosterOutcome>;
+
+/** One queued operation; its identity tells apart repeated sends of the same SAID. */
+export interface PosterEvent extends PosterMsg {
+  /** Role traversal and transport, selected by the producer operation. */
+  readonly kin: PosterKin;
+  /** The producer's own Deck for this event's one outcome; null reports a failure on the console instead. */
+  readonly outcomes: PosterOutcomes | null;
+}
+
+/** Every target took the message; that is transmission, not remote protocol acceptance. */
+export interface PosterSent {
+  readonly kin: "sent";
+  /** The admitted event. */
+  readonly evt: PosterEvent;
+  /** Successful network URLs or local-mailbox:<eid> publications. */
+  readonly deliveries: string[];
+}
+
+/** At least one target did not take the message, or the Poster closed first. */
+export interface PosterFailed {
+  readonly kin: "failed";
+  /** The admitted event. */
+  readonly evt: PosterEvent;
+  /** The targets that did take it. */
+  readonly deliveries: string[];
+  /** Observed failure with original status/cause, including any aggregated target failures. */
+  readonly error: unknown;
+}
+
+/** What became of one admission. */
+export type PosterOutcome = PosterSent | PosterFailed;
+
+/** The waiter's own time ended first. The message is still queued or being sent, and its outcome still arrives. */
+export interface PosterTimedOut {
+  readonly kin: "timed-out";
+  /** The same fact as an error, for a caller that reports or throws what stopped it. */
+  readonly error: TransportError;
+}
+
+/** What {@link Poster.wait} returns; only `sent` has no `error`. */
+export type PosterWaitResult = PosterOutcome | PosterTimedOut;
+
+/**
+ * How long this library waits for the outcome of one message it sent: time for the four attempts of
+ * {@link NETWORK_ATTEMPT_LIMIT_MS} a recipient with several unreachable endpoints can take.
+ */
+export const DELIVERY_WAIT_MS = 4 * NETWORK_ATTEMPT_LIMIT_MS;
 
 /** Recipient policy captured synchronously from current accepted routing state for one attempt. */
 interface RawCesrRoute {
@@ -142,6 +195,9 @@ type PreparedCesrTarget =
     /** Prepared introduction/forwarding wire borrowed until this transport operation joins cleanup. */
     readonly message: Uint8Array;
   };
+
+/** A prepared target that needs a network attempt. */
+type RemoteCesrTarget = Exclude<PreparedCesrTarget, { kind: "stored" | "unsignable" }>;
 
 /**
  * A v2 message refused for a peer this node must treat as v1.
@@ -219,8 +275,10 @@ function remoteCesrTarget(
  *
  * Send to every controller and agent endpoint, then one mailbox (or provider-local
  * storage). Only recipients without those roles use one witness. Transport
- * completion and opt-in outcomes do not prove remote protocol acceptance. Finite
+ * completion and outcomes do not prove remote protocol acceptance. Finite
  * stream admissions use the first present role through the same execution owner.
+ * Counterparty exchanges ({@link Poster.sendExchange}) traverse every role like an
+ * ordinary message but go as one stream led by the sender's key state.
  *
  * With a relay (an edge runtime) there is no role traversal: every recipient other
  * than the relay gets one `/fwd` delivery to the relay, which does the forwarding,
@@ -240,12 +298,6 @@ export class Poster {
   readonly clock: RuntimeClock;
   /** Runnable signed messages in admission order; the delivery worker is the sole consumer. */
   readonly evts = new Deck<PosterEvent>();
-  /** Opt-in terminal outcomes, matched by concrete admitted event identity. */
-  readonly cues = new Deck<PosterOutcome>();
-  /** Events whose callers requested one terminal observation. */
-  private readonly notifications = new Set<PosterEvent>();
-  /** Enforce one active completion observer per event. */
-  private readonly waiters = new Set<PosterEvent>();
   /** Prevent overlapping drains of the runnable queue. */
   private processing = false;
   /** Terminal admission state; closing a Poster cannot be reversed. */
@@ -254,7 +306,7 @@ export class Poster {
   private active?: AbortController;
   /** Resolves after active delivery and its owned cleanup have joined. */
   private joined?: Promise<void>;
-  /** Borrowed same-socket protocol receiver; null explicitly selects send-only capability. */
+  /** Borrowed same-socket protocol receiver; null reads and discards what a TCP peer answers. */
   private readonly protocol: ProtocolProcessor | null;
   /** The agent every message goes through (an edge); null delivers directly (a forwarder). */
   readonly relay: Relay | null;
@@ -264,7 +316,7 @@ export class Poster {
    *
    * @param hby Borrowed local habitat collection and accepted-state database.
    * @param mbx Borrowed provider mailbox store, or null when local storage is unavailable.
-   * @param protocol Borrowed same-database processor for TCP replies; null permits send-only work.
+   * @param protocol Borrowed same-database processor for TCP replies; null reads and discards them.
    * @param http Borrowed HTTP implementation selected by composition.
    * @param clock Borrowed clock for transport deadlines; times are milliseconds.
    * @param relay The agent every message goes through; null selects ordinary direct role traversal.
@@ -289,14 +341,16 @@ export class Poster {
 
   /**
    * Admit signed source bytes; callers must observe an outcome before reporting transmission.
+   * Reserved for one CESR message that is not a counterparty exchange; exchanges use {@link sendExchange}.
    *
-   * @param evt Concrete source-message record; completion/failure lookup uses object identity, not message SAID.
-   * @param options Set notify to retain one terminal outcome for this admission; default false.
+   * @param evt Concrete source-message record.
+   * @param outcomes The caller's own Deck, which receives this admission's one outcome; read it with {@link wait}.
+   *   Omitted, a failure is reported on the console.
    * @returns A fresh admitted record with copied msg bytes; admission is not transmission.
    * @throws Closed owner or unsupported reply capability rejects before queue publication.
    */
-  send(evt: PosterMsg, { notify = false }: { notify?: boolean } = {}): PosterEvent {
-    return this.admit(evt, "msg", notify);
+  send(evt: PosterMsg, outcomes: PosterOutcomes | null = null): PosterEvent {
+    return this.admit(evt, "msg", outcomes);
   }
 
   /**
@@ -304,106 +358,98 @@ export class Poster {
    * All messages share one selected direct-endpoint set or one relay for the attempt.
    *
    * @param stream Signed source messages in production order; no iterator survives admission.
-   * @param options Set notify to request the same concrete-event completion contract as send.
+   * @param outcomes The caller's own Deck for the outcome, as for {@link send}.
    * @returns Copied queued stream identity; admission does not establish delivery.
    */
-  sendStream({ msgs, ...evt }: PosterStream, { notify = false }: { notify?: boolean } = {}): PosterEvent {
-    return this.admit({ ...evt, msg: concatBytes(...msgs) }, "stream", notify);
+  sendStream({ msgs, ...evt }: PosterStream, outcomes: PosterOutcomes | null = null): PosterEvent {
+    return this.admit({ ...evt, msg: concatBytes(...msgs) }, "stream", outcomes);
+  }
+
+  /**
+   * Admit a counterparty exchange behind its sender's current key state, as one ordered stream.
+   *
+   * KRAM assumes the requester has made its latest key state available to the requestee, and a v2 receiver that
+   * holds the sender at an earlier establishment event drops the exchange instead of escrowing it. So every
+   * exchange carries, in order: the genus selector (v2 and later), the sender's delegation chain and KEL
+   * ({@link senderKeyState}), the support messages, then the exchange. The key state is read now, at admission, so
+   * a later rotation is not carried by this event. Delivery traverses every role like {@link send} and sends each
+   * target this whole stream; a forwarded target gets each message in its own `/fwd`.
+   *
+   * @param exchange Delivery addressing, the exchange's sender and genus, and the support plus exchange messages.
+   * @param outcomes The caller's own Deck for the outcome, as for {@link send}.
+   * @returns Copied queued identity of kind "exchange"; admission does not establish delivery.
+   * @throws ValidationError when the sender has no accepted key state here; nothing is queued.
+   */
+  sendExchange(exchange: PosterExchange, outcomes: PosterOutcomes | null = null): PosterEvent {
+    const { sender, genus, msgs, ...evt } = exchange;
+    const selector = genus.major >= 2 ? [Counter.makeGVC(genus)] : [];
+    const msg = concatBytes(...selector, ...senderKeyState(this.hby.db, sender, genus), ...msgs);
+    return this.admit({ ...evt, msg }, "exchange", outcomes);
   }
 
   /**
    * Copy one source and atomically publish its concrete operation.
    * @param evt Resolved producer record; source bytes remain caller-owned until copied.
-   * @param kin Real ordinary or finite-stream operation, not a user routing preference.
-   * @param notify Whether this admission needs one terminal observation.
+   * @param kin Real ordinary, finite-stream or exchange operation, not a user routing preference.
+   * @param outcomes The producer's Deck for the outcome, or null.
    * @returns New identity owned by the runnable queue.
    */
-  private admit(evt: PosterMsg, kin: PosterEvent["kin"], notify: boolean): PosterEvent {
+  private admit(evt: PosterMsg, kin: PosterKin, outcomes: PosterOutcomes | null): PosterEvent {
     this.ensureOpen();
-    if (evt.replies && !this.protocol) throw new Error("TCP reply delivery requires a protocol processor");
-    const admitted = { ...evt, kin, msg: evt.msg.slice() };
-    if (notify) this.notifications.add(admitted);
+    const admitted: PosterEvent = { ...evt, kin, outcomes, msg: evt.msg.slice() };
     this.evts.push(admitted);
     return admitted;
   }
 
   /**
-   * Construct all source records before atomically publishing a complete cue or reply pair.
+   * Construct all source records before atomically publishing a complete response.
    *
-   * @param evts Finite iterable for one cue/pair; every record is checked and copied before atomic queue publication.
-   * @throws Any construction/capability failure leaves the runnable queue unchanged.
+   * @param evts Finite iterable for one response; every record is checked and copied before atomic queue publication.
+   * @throws Any construction failure leaves the runnable queue unchanged.
    */
   sendAll(evts: Iterable<PosterMsg>): void {
     this.ensureOpen();
     const pending: PosterEvent[] = [];
     for (const evt of evts) {
-      if (evt.replies && !this.protocol) throw new Error("TCP reply delivery requires a protocol processor");
-      pending.push({ ...evt, kin: "msg", msg: evt.msg.slice() });
+      pending.push({ ...evt, kin: "msg", outcomes: null, msg: evt.msg.slice() });
     }
-    // Publish only after every event has passed capability checks and byte copying.
+    // Publish only after every event's bytes were copied.
     this.evts.extend(pending);
   }
 
   /**
-   * Wait for one admission without owning its delivery.
-   * The delivery worker must run independently. Cancellation removes the observer and
-   * its notification; it does not withdraw queued work or abort the attempt.
+   * Wait for the next outcome on `outcomes`, at most `timeoutMs`.
    *
-   * @param evt Exact record returned by send with notify enabled.
-   * @returns This admission's sent or failed outcome, consuming its notification.
-   * @throws Missing notification, duplicate waiter or closure before an outcome is available.
+   * - the delivery worker must run independently, so never wait from the Poster's own fiber
+   * - running out of time or being halted does not withdraw the message or abort the attempt
+   * - a Deck the caller stops reading holds outcomes nobody reports, so report a `timed-out`
+   *
+   * @param outcomes The Deck the caller gave to {@link send}, {@link sendStream} or {@link sendExchange}; only the
+   *   caller reads it.
+   * @param timeoutMs How long the caller is willing to wait, on the Poster's clock.
+   * @returns The oldest outcome not read yet, or `timed-out`.
    */
-  *wait(evt: PosterEvent): Operation<PosterOutcome> {
-    if (!this.notifications.has(evt) && ![...this.cues].some((cue) => cue.evt === evt)) {
-      throw new Error("Event was not admitted with completion notification");
-    }
-    if (this.waiters.has(evt)) throw new Error("Event already has a completion waiter");
-    this.waiters.add(evt);
-    try {
-      while (true) {
-        const outcome = this.takeOutcome(evt);
-        if (outcome) return outcome;
-        this.ensureOpen();
-        yield* runtimeTurn();
-      }
-    } finally {
-      this.notifications.delete(evt);
-      this.waiters.delete(evt);
-      const abandoned = this.takeOutcome(evt);
-      if (abandoned) this.publishOutcome(abandoned);
-    }
+  *wait(outcomes: PosterOutcomes, timeoutMs: number): Operation<PosterWaitResult> {
+    yield* packetOrDue(this.clock, [outcomes], this.clock.now() + timeoutMs);
+    const timedOut = () => new TransportError(`The message was not sent within ${timeoutMs} ms; it is still queued.`);
+    return outcomes.pull() ?? { kin: "timed-out", error: timedOut() };
   }
 
   /**
-   * Consume only this event's outcome while preserving other observers' queue order.
+   * Deliver queued messages until halted.
    *
-   * @param evt Concrete source-message record; completion/failure lookup uses object identity, not message SAID.
-   * @returns Matching outcome, or undefined; other outcome order is preserved.
+   * - sleeps while nothing is queued, and starts as soon as a message is
+   * - does not return after `close()`; the host halts it
    */
-  private takeOutcome(evt: PosterEvent): PosterOutcome | undefined {
-    let found: PosterOutcome | undefined;
-    const count = this.cues.length;
-    for (let index = 0; index < count; index++) {
-      const cue = this.cues.pull()!;
-      if (cue.evt === evt) found = cue;
-      else this.cues.push(cue);
-    }
-    return found;
-  }
-
-  /**
-   * Run queued delivery independently of query response intake and producer lifetimes, as a fixed-tock doer:
-   * a pass only when something is queued (an emptiness check, no store read), then one tock. A message queued
-   * between tocks waits at most `tockMs` before its delivery starts.
-   */
-  *deliverDo(tockMs: number = PROTOCOL_TOCK_MS): Operation<void> {
-    while (!this.closed) {
-      if (!this.evts.empty) yield* this.process();
-      yield* waitOnClock(this.clock, tockMs);
+  *deliverDo(): Operation<never> {
+    while (true) {
+      yield* this.evts.nonEmpty();
+      yield* this.process();
+      yield* runtimeTurn();
     }
   }
 
-  /** Runnable and active work determine convergence; consumable observations do not. */
+  /** Whether a message is queued or being sent. */
   get hasPending(): boolean {
     return this.processing || !this.evts.empty;
   }
@@ -413,15 +459,14 @@ export class Poster {
     if (this.closed) throw new Error("Poster is closed");
   }
 
-  /** Abort/join active I/O, report unconsumed failures, then release process-local work. */
+  /** Stop admission, abort and join active I/O, then fail every message still queued to whoever waits for it. */
   *close(): Operation<void> {
-    // Stop admission first, then abort/join before forgetting process-local work.
     this.closed = true;
     this.active?.abort();
     if (this.joined) yield* call(() => this.joined!);
-    this.evts.clear();
-    this.notifications.clear();
-    while (!this.cues.empty) this.publishOutcome(this.cues.pull()!);
+    for (let evt = this.evts.pull(); evt !== undefined; evt = this.evts.pull()) {
+      evt.outcomes?.append({ kin: "failed", evt, deliveries: [], error: new Error("Poster is closed") });
+    }
   }
 
   /** Deliver the current FIFO contents; recognized refusals publish failure and allow later work. */
@@ -467,18 +512,16 @@ export class Poster {
   }
 
   /**
-   * Publish an opted-in terminal outcome or report an unobserved failure once.
-   * This owner retains no recovery history. Cancellation and close return abandoned
-   * observations here after removing their notification, so failed work stays visible.
+   * Hand one outcome to the producer that asked for it, or report a failure nobody asked about.
    *
    * @param outcome Completed attempt, including source identity, original cause and partial delivery.
    */
   private publishOutcome(outcome: PosterOutcome): void {
-    if (this.notifications.delete(outcome.evt)) {
-      this.cues.push(outcome);
+    const { src, dest, topic, outcomes } = outcome.evt;
+    if (outcomes) {
+      outcomes.append(outcome);
     } else if (outcome.kin === "failed") {
       // Report routing context and the original error, never the signed source bytes.
-      const { src, dest, topic } = outcome.evt;
       console.error("CESR delivery failed", { src, dest, topic, deliveries: outcome.deliveries }, outcome.error);
     }
   }
@@ -493,7 +536,7 @@ export class Poster {
    * construction/storage/cleanup errors are faults and propagate so process can
    * publish or report the failed outcome before exposing the error.
    *
-   * @param evt Concrete source-message record; completion/failure lookup uses object identity, not message SAID.
+   * @param evt Admitted event; its outcome carries this same record.
    * @param deliveries Mutable accumulator of successfully delivered target URLs, retained even if a later target throws.
    * @param signal Active Poster pass cancellation; forwarded into each messenger attempt.
    * @returns Sent if every target completes; otherwise a failure with partial successes.
@@ -555,7 +598,12 @@ export class Poster {
           }
           try {
             if (target.kind !== "stored") {
-              const refusal = yield* this.sendPreparedTarget(target, evt, signal);
+              const remote = target;
+              const refusal = yield* withinAttempt(
+                this.clock,
+                this.http,
+                (limited) => this.sendPreparedTarget(remote, evt, signal, limited),
+              );
               if (refusal) {
                 failed.push(refusal);
                 continue;
@@ -584,26 +632,25 @@ export class Poster {
     return { kin: "sent", evt, deliveries };
   }
 
-  /** Execute one prepared target, adapting completed HTTP refusal to this owner's fanout outcome. */
+  /** Execute one prepared target as one network attempt, adapting completed HTTP refusal to this owner's fanout outcome. */
   private *sendPreparedTarget(
-    target: Exclude<PreparedCesrTarget, { kind: "stored" | "unsignable" }>,
+    target: RemoteCesrTarget,
     evt: PosterEvent,
     signal: AbortSignal,
+    http: HttpClient,
   ): Operation<CesrHttpRefusal | undefined> {
-    if (target.kind === "tcp" && evt.replies) {
-      // Explicit duplex work retains its receive owner; send-only factories need none.
-      yield* requireTcpDialer(this.http).messenger(target.url, this.clock, this.protocol).send(target.message, {
-        signal,
-        replies: true,
-      });
+    // A recipient answers with a message of its own, through its own Poster, and never on this connection.
+    if (target.kind === "tcp") {
+      yield* requireTcpDialer(http).messenger(target.url, this.clock, this.protocol)
+        .send(target.message, { signal, expects: NO_RESPONSE });
       return;
     }
-    if (evt.kin === "stream") {
+    if (evt.kin !== "msg") {
       const response = yield* streamMessengerFrom(
         target.destination,
         target.urls,
         target.message,
-        this.http,
+        http,
         this.clock,
       ).send({ signal });
       if (response && !response.ok) {
@@ -619,9 +666,9 @@ export class Poster {
     const outcome = yield* messengerFrom(
       target.destination,
       target.urls,
-      this.http,
+      http,
       this.clock,
-    ).send(target.message, { signal });
+    ).send(target.message, { signal, expects: NO_RESPONSE });
     if (outcome && outcome.kind === "refuse") return outcome.error;
   }
 
@@ -638,10 +685,10 @@ export class Poster {
    * @param hab Local signing habitat borrowing accepted role/location state.
    * @param recipient Resolved final recipient AID.
    * @param topic Recipient mailbox topic; indirect routes require a nonempty topic.
-   * @param kin Ordinary messages traverse all primary roles; streams retain the first present role.
+   * @param kin Ordinary messages and exchanges traverse all primary roles; streams retain the first present role.
    * @returns Ordered role groups; no eligible role returns an empty array.
    */
-  private findBytesRoutes(hab: Hab, recipient: string, topic: string, kin: PosterEvent["kin"] = "msg"): RawCesrRoute[] {
+  private findBytesRoutes(hab: Hab, recipient: string, topic: string, kin: PosterKin = "msg"): RawCesrRoute[] {
     if (this.relay) return this.relayRoutes(hab, this.relay, recipient, topic);
     const ends = hab.endsFor(recipient);
     const roles: string[] = [Roles.controller, Roles.agent, Roles.mailbox].filter((role) =>
@@ -737,7 +784,7 @@ export class Poster {
    * @param hab Local habitat used to construct/sign this output; stores remain borrowed.
    * @param route Selected direct or forwarded endpoint group.
    * @param endpoint One selected endpoint AID and URL from the route.
-   * @param evt Original signed source and concrete ordinary/stream operation.
+   * @param evt Original signed source and concrete ordinary, stream or exchange operation.
    * @param frames The event's bytes, decoded once by {@link messageFrames}.
    * @returns A prepared remote target, or stored after authorized local mailbox publication.
    * @throws PeerVersionError when the wire needs a v2 reader that this peer is known not to be.
@@ -797,7 +844,8 @@ export class Poster {
    * @param recipient Final recipient AID, distinct from the intermediary endpoint.
    * @param topic Recipient mailbox topic used by the forwarding envelope.
    * @param evt Original signed source and operation; outer envelopes may be rebuilt.
-   * @param frames The event's decoded messages: exactly one for an ordinary event, each forwarded alone in a stream.
+   * @param frames The event's decoded messages: exactly one for an ordinary event, each forwarded alone in a stream
+   * or exchange.
    * @param endpoint Mailbox/witness endpoint selected for this attempt.
    * @returns Stored for a local endpoint, unsignable when the wrapper signer cannot sign now, or signed forwarding
    * wire with its introduction.
@@ -822,8 +870,9 @@ export class Poster {
     const signer = this.wrapperSigner(hab);
     // Poster does not retry: an event whose wrapper cannot be signed now fails like any other undeliverable one.
     if (!signer.canSign()) return { kind: "unsignable", signer: signer.pre! };
-    // A stream forwards each of its messages alone; an ordinary event is forwarded whole, so it must be one message.
-    if (evt.kin !== "stream" && frames.length !== 1) {
+    // A stream or exchange forwards each of its messages alone; an ordinary event is forwarded whole, so it must be
+    // one message.
+    if (evt.kin === "msg" && frames.length !== 1) {
       throw new UnsendableMessageError(`Forwarding to ${recipient} requires one complete CESR message.`);
     }
     // The provider reads the envelope, so it must read v2 whenever the envelope or child is v2.
@@ -837,7 +886,7 @@ export class Poster {
     for (const child of frames) forwarded.push(yield* buildForwardedDelivery(signer, { recipient, topic, child }));
     const intro = this.relayHoldsKel(signer, endpoint.eid) ? new Uint8Array() : introduce(signer, endpoint.eid);
     let message = concatBytes(intro, ...forwarded);
-    if (evt.kin === "stream") {
+    if (evt.kin !== "msg") {
       // This node's own wrappers around already-decoded children: a parse failure here is a fault.
       const prepared = parseBytes(message);
       if (prepared.some(frame => (frame.gvrsn?.major ?? 1) >= 2)) {
@@ -853,6 +902,98 @@ export class Poster {
     }
     return remoteCesrTarget(endpoint, message);
   }
+}
+
+/**
+ * Send one counterparty exchange behind its sender's key state ({@link Poster.sendExchange}) and wait for its outcome.
+ * The Poster's delivery worker must run independently while this waits.
+ *
+ * @param postman Borrowed Poster.
+ * @param exchange Addressing, sender, genus, and the support plus exchange messages in delivery order.
+ * @returns Successful destination URLs.
+ * @throws The original error of a failed delivery, or a TransportError when none is known after {@link DELIVERY_WAIT_MS}.
+ */
+export function* deliverExchange(postman: Poster, exchange: PosterExchange): Operation<string[]> {
+  const outcomes: PosterOutcomes = new Deck();
+  postman.sendExchange(exchange, outcomes);
+  const outcome = yield* postman.wait(outcomes, DELIVERY_WAIT_MS);
+  if (outcome.kin !== "sent") throw outcome.error;
+  return outcome.deliveries;
+}
+
+/**
+ * The sends of one owner whose outcome it has not read, each under a key that says what was sent.
+ *
+ * A wait that timed out says nothing about the message: it is still queued and its outcome still arrives. An owner
+ * that sent it again would send twice, so it asks here for the outcome of the same admission instead, and sends again
+ * only after a `failed` one.
+ */
+export class OpenSends {
+  private readonly waiting = new Map<string, OpenSend>();
+
+  constructor(private readonly postman: Pick<Poster, "wait">) {}
+
+  /** Whether what `key` names was sent and its outcome is not read yet. */
+  has(key: string): boolean {
+    return this.waiting.has(key);
+  }
+
+  /** The Deck to send what `key` names with. */
+  begin(key: string): PosterOutcomes {
+    const outcomes: PosterOutcomes = new Deck();
+    this.waiting.set(key, { outcomes, timedOut: null, answer: null });
+    return outcomes;
+  }
+
+  /**
+   * The outcome of what `key` names. The first call waits at most `timeoutMs`; once that ran out, a later call only
+   * looks. Anything but `timed-out` ends the entry.
+   */
+  *outcome(key: string, timeoutMs: number): Operation<PosterWaitResult> {
+    const send = this.waiting.get(key);
+    if (!send) throw new ValidationError(`Nothing was sent for ${key}.`);
+    const result = send.timedOut
+      ? send.answer ?? send.outcomes.pull() ?? send.timedOut
+      : yield* this.postman.wait(send.outcomes, timeoutMs);
+    if (result.kin === "timed-out") send.timedOut = result;
+    else this.waiting.delete(key);
+    return result;
+  }
+
+  /** Forget the answered sends nobody asked about again, for an owner whose keys do not always come back. */
+  forgetAnswered(): void {
+    for (const [key, { outcomes, answer }] of [...this.waiting]) {
+      if (answer || !outcomes.empty) this.waiting.delete(key);
+    }
+  }
+
+  /** Stop waiting for what `key` names; the message itself is not withdrawn. */
+  forget(key: string): void {
+    this.waiting.delete(key);
+  }
+
+  /** The Decks of the sends that outlasted a wait and are not answered yet, for the owner's worker to sleep on. */
+  overdue(): PosterOutcomes[] {
+    return [...this.waiting.values()].filter((send) => send.timedOut && !send.answer).map((send) => send.outcomes);
+  }
+
+  /**
+   * Take the answers of overdue sends off their Decks and keep them for {@link OpenSends.outcome}. A worker that sleeps
+   * on {@link OpenSends.overdue} calls this before each pass: a pass may be unable to use an answer yet, and one left on
+   * its Deck would start pass after pass.
+   */
+  takeAnswers(): void {
+    for (const send of this.waiting.values()) if (send.timedOut) send.answer ??= send.outcomes.pull() ?? null;
+  }
+}
+
+/** One send of {@link OpenSends}. */
+interface OpenSend {
+  readonly outcomes: PosterOutcomes;
+  /** The result of the wait that ran out; null while the first wait runs. */
+  timedOut: PosterTimedOut | null;
+  /** The outcome that came after that and that its owner has not asked for yet. */
+  answer: PosterWaitResult | null;
 }
 
 /** What one forwarded delivery wraps: its final recipient, mailbox topic and one decoded source message. */
@@ -914,7 +1055,7 @@ function* buildForwardedDelivery(hab: Hab, args: ForwardedDelivery): Operation<U
  * Include the sender's latest KEL before locally stored `/reply` payloads.
  *
  * KERIpy's `Revery` escrows transferable replies whose signer establishment
- * event is unknown. Python KLI does not route that escrow's follow-up query cue
+ * event is unknown. Python KLI does not route that escrow's follow-up query
  * during the bounded `kli query` command, so a local mailbox host must provide
  * the verification context with the reply itself for rotated `/ksn` replies.
  *

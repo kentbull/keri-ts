@@ -1,5 +1,6 @@
 /** Public ACDC registry database layout and joined LMDB lifecycle. */
 import { b, Diger, NumberPrimitive, Saider, SerderACDC } from "cesr-ts";
+import { FactPort } from "../core/packets.ts";
 import { DerivedUpdateRecord } from "../core/records.ts";
 import type { LMDBerOptions } from "../db/core/lmdber.ts";
 import { type StoreFamily, StoreOwner } from "../db/core/store-owner.ts";
@@ -20,6 +21,9 @@ export interface RegBaserOptions extends LMDBerOptions {
 export class RegBaser extends StoreOwner {
   /** Placement of this store kind. */
   static readonly Family: StoreFamily = { tail: "acdc/reg" };
+
+  /** Where this store's committed facts are sent; see `core/packets.ts`. */
+  readonly facts = new FactPort();
 
   /** Event-SAID -> parsed rip/bup body; body presence alone is not acceptance. */
   evts!: SerderSuber<SerderACDC>;

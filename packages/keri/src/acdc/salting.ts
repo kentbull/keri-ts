@@ -45,11 +45,15 @@ import {
   type Verfer,
   Vrsn_2_0,
 } from "cesr-ts";
+import type { Operation } from "effection";
 import type { ExchangeRouteHandler } from "../app/exchanges/exchanging.ts";
 import type { Hab, Habery } from "../app/identity/habbing.ts";
+import type { Manager } from "../app/identity/keeping.ts";
 import { groupWitnesserSelection, isLocalGroupHab, localGroupMember } from "../app/multisig/group-members.ts";
 import type { Notifier } from "../app/notifications/notifying.ts";
-import type { ChangeSink } from "../app/runtime/workflow-contract.ts";
+import type { ResultWatcher } from "../app/runtime/result-watcher.ts";
+import type { WatchRule } from "../app/runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../app/runtime/workflow-contract.ts";
 import { ValidationError } from "../core/errors.ts";
 import { Kever } from "../core/kel/kever.ts";
 import { exchange } from "../core/protocol-eventing.ts";
@@ -426,6 +430,15 @@ export class RegistryRoot implements ExchangeRouteHandler {
   contributor(gid: string, member: string): string | null {
     const gkever = this.hby.db.getKever(gid);
     return gkever ? contribution(this.hby.db, member, gkever.verfers)?.key ?? null : null;
+  }
+
+  /**
+   * The registries of `gid` whose root reached the local member as another member's copy. A pure read of the stored
+   * exchanges: a root that is held and not among them was retained by this member's own work.
+   */
+  copied(gid: string): Set<string> {
+    const member = this.hby.db.getHab(gid)?.mid;
+    return member ? copiedRoots(this.hby, gid, member) : new Set();
   }
 
   /** Return the registry SAIDs with a root retained locally for `gid`. */
@@ -864,4 +877,60 @@ export class RegistryRoot implements ExchangeRouteHandler {
     }
     return items;
   }
+}
+
+/** The registries whose root `member` of `group` was sent in a `/registry/root` copy; reads the stored exchanges. */
+export function copiedRoots(hby: Habery, group: string, member: string): Set<string> {
+  const registries = new Set<string>();
+  for (const [, copy] of hby.db.exns.getTopItemIter()) {
+    if (copy.route !== RegistryRoot.Route || copy.pre === member || copy.sad?.ri !== member) continue;
+    const data = copy.sad?.a as { gid?: string; rd?: string } | undefined;
+    if (data?.gid === group && typeof data.rd === "string") registries.add(data.rd);
+  }
+  return registries;
+}
+
+/** The one thing a wait for a registry root reads from a keystore's `Manager`. */
+export type RegistryRootReader = Pick<Manager, "hasRegistryRoot">;
+
+/** Wait until this keystore retains the root of one registry for `holder`. */
+export interface RegistryRootWatch {
+  readonly kind: "registryRoot";
+  readonly mgr: RegistryRootReader;
+  readonly holder: string;
+  readonly registry: string;
+}
+
+/** The status is whether the root is retained. */
+export const REGISTRY_ROOT_WATCH: WatchRule<RegistryRootWatch, boolean> = {
+  wakes: {
+    root: (fact, watch) => fact.aid === watch.holder,
+  },
+  key: ({ registry }) => registry,
+  read({ mgr, holder, registry }) {
+    const status = mgr.hasRegistryRoot(holder, registry);
+    return { status, isReached: status };
+  },
+};
+
+/** Collaborators of {@link waitForRegistryRoot}; a `Habery` is one. */
+export interface RegistryRootWaitDeps {
+  readonly mgr: RegistryRootReader;
+}
+
+/** Wait choices of {@link waitForRegistryRoot}. */
+export interface RegistryRootWaitOptions {
+  /** Wall-clock budget. */
+  timeoutMs: number;
+}
+
+/** Observe until the root of `registry` is retained for `holder`, or the budget expires. Starts no worker. */
+export function* waitForRegistryRoot(
+  results: ResultWatcher,
+  { mgr }: RegistryRootWaitDeps,
+  holder: string,
+  registry: string,
+  { timeoutMs }: RegistryRootWaitOptions,
+): Operation<WaitResult<boolean>> {
+  return yield* results.wait({ kind: "registryRoot", mgr, holder, registry }, timeoutMs);
 }

@@ -28,23 +28,30 @@ import {
   Vrsn_1_0,
   Vrsn_2_0,
 } from "../../../../../cesr/mod.ts";
-import { type Poster, type PosterEvent, type PosterMsg } from "../../../../src/app/delivery/forwarding.ts";
+import { type Poster, type PosterMsg } from "../../../../src/app/delivery/forwarding.ts";
 import { introduce } from "../../../../src/app/delivery/introducing.ts";
 import { createConfiger } from "../../../../src/app/identity/configing.ts";
-import { Anchorer, DELEGATE_REQUEST_ROUTE } from "../../../../src/app/identity/delegating.ts";
+import {
+  Anchorer,
+  DELEGATE_REQUEST_ROUTE,
+  DELEGATION_ANCHOR_QUERY_RETRY_MS,
+} from "../../../../src/app/identity/delegating.ts";
 import { eventPayloadMessage, eventReplayMessage, type Habery, SIGNER } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { createAgentRuntime, settleRuntimeIngress } from "../../../../src/app/runtime/agent-runtime.ts";
+import type { RuntimeClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { genusFramed } from "../../../../src/core/genus-framing.ts";
 
-import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { Kevery } from "../../../../src/core/kel/eventing.ts";
+import { DISCARD_REQUESTS, QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { fetchStoredTsgs } from "../../../../src/core/routing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
+import { kindsOf, owedBy } from "../../../support/requests.ts";
 
 function makeExchangeSerder(
   route: string,
@@ -340,24 +347,27 @@ Deno.test("Anchorer uses the proxy habitat for delegated inception and retries w
       const postman = {
         send(evt: PosterMsg) {
           sent.push({ sender: evt.src, recipient: evt.dest, topic: evt.topic, message: evt.msg });
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         },
-        *wait(evt: PosterEvent) {
-          return { kin: "sent", evt, deliveries: ["mock"] };
+        *wait() {
+          return { kin: "sent", deliveries: ["mock"] };
         },
       } as unknown as Poster;
+      exchangesThroughSend(postman);
       const querying = {
         enqueue(request: QueryRequest) {
           queuedQueries.push(request);
         },
       };
+      let elapsed = 0;
+      const later: RuntimeClock = { ...systemClock, now: () => elapsed };
       const coordinator = new Anchorer(
         hby,
         postman,
         querying,
         null,
         new NodeHttpClient(),
-        systemClock,
+        later,
       );
 
       const started = coordinator.beginLatest(delegate.pre, 0, {
@@ -409,6 +419,7 @@ Deno.test("Anchorer uses the proxy habitat for delegated inception and retries w
       assertEquals(event.pre, delegate.pre);
       assertEquals(event.ilk, "dip");
       assertEquals(queuedQueries, [{
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: delegator.pre,
         route: "logs",
         q: {
@@ -420,10 +431,12 @@ Deno.test("Anchorer uses the proxy habitat for delegated inception and retries w
         wits: [delegatorWitness.pre],
       }]);
 
-      for (let i = 0; i < 7; i += 1) {
+      elapsed = DELEGATION_ANCHOR_QUERY_RETRY_MS - 1;
+      for (let i = 0; i < 8; i += 1) {
         yield* coordinator.processAllOnce();
       }
-      assertEquals(queuedQueries.length, 1);
+      assertEquals(queuedQueries.length, 1, "passes alone do not repeat the query");
+      elapsed = DELEGATION_ANCHOR_QUERY_RETRY_MS;
       yield* coordinator.processAllOnce();
       assertEquals(queuedQueries.length, 2);
       assertEquals(hby.db.dune.cnt(), 1);
@@ -481,12 +494,13 @@ Deno.test("Anchorer completes delegated inception once the delegator approval is
 
         const postman = {
           send(evt: PosterMsg) {
-            return { ...evt, kin: "msg" };
+            return { ...evt, kin: "msg", outcomes: null };
           },
-          *wait(evt: PosterEvent) {
-            return { kin: "sent", evt, deliveries: ["mock"] };
+          *wait() {
+            return { kin: "sent", deliveries: ["mock"] };
           },
         } as unknown as Poster;
+        exchangesThroughSend(postman);
         const querying = {
           enqueue() {
             return;
@@ -543,6 +557,7 @@ Deno.test("Anchorer completes delegated inception once the delegator approval is
           delegator.interact({ data: [{ i: witnessed.pre, s: "0", d: event.said }] });
           const runtime = yield* createAgentRuntime(hby, new NodeHttpClient(), systemClock);
           try {
+            exchangesThroughSend(runtime.postman);
             runtime.postman.send = postman.send; // Reuse the fixture's delegator mailbox sink; witness TCP is real.
             runtime.postman.wait = postman.wait;
             runtime.delegating.beginLatest(witnessed.pre, 0, { communicationHab: proxy });
@@ -592,26 +607,28 @@ Deno.test("a delegator that cannot take the request does not end the delegating 
       let delegatorDown = true;
       const postman = {
         send(evt: PosterMsg) {
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         },
-        *wait(evt: PosterEvent) {
+        *wait() {
           return delegatorDown
             ? {
               kin: "failed",
-              evt,
               deliveries: [],
-              error: new ValidationError(`No end roles for ${evt.dest} to send raw CESR payload.`),
+              error: new ValidationError(`No end roles for ${delegator.pre} to send raw CESR payload.`),
             }
-            : { kin: "sent", evt, deliveries: ["mock"] };
+            : { kin: "sent", deliveries: ["mock"] };
         },
       } as unknown as Poster;
+      exchangesThroughSend(postman);
+      let elapsed = 0;
+      const later: RuntimeClock = { ...systemClock, now: () => elapsed };
       const coordinator = new Anchorer(
         hby,
         postman,
         { enqueue() {} },
         null,
         new NodeHttpClient(),
-        systemClock,
+        later,
       );
       coordinator.beginLatest(delegate.pre, 0, { communicationHab: proxy });
 
@@ -620,6 +637,7 @@ Deno.test("a delegator that cannot take the request does not end the delegating 
         assertEquals(kept.map((r) => r.kind), ["keep"]);
         assertEquals(hby.db.dpwe.cnt(), 1);
         assertEquals(hby.db.dune.cnt(), 0);
+        elapsed += 60_000; // past the send's backoff
       }
       delegatorDown = false;
       const advanced = yield* coordinator.processAllOnce();
@@ -656,13 +674,16 @@ Deno.test("a delegate witness that refuses or is unreachable does not end the de
         delegator.interact({ data: [{ i: witnessed.pre, s: "0", d: event.said }] });
         const postman = {
           send(evt: PosterMsg) {
-            return { ...evt, kin: "msg" };
+            return { ...evt, kin: "msg", outcomes: null };
           },
-          *wait(evt: PosterEvent) {
-            return { kin: "sent", evt, deliveries: ["mock"] };
+          *wait() {
+            return { kin: "sent", deliveries: ["mock"] };
           },
         } as unknown as Poster;
-        const coordinator = new Anchorer(hby, postman, { enqueue() {} }, null, new NodeHttpClient(), systemClock);
+        exchangesThroughSend(postman);
+        let elapsed = 0;
+        const later: RuntimeClock = { ...systemClock, now: () => elapsed };
+        const coordinator = new Anchorer(hby, postman, { enqueue() {} }, null, new NodeHttpClient(), later);
         coordinator.beginLatest(witnessed.pre, 0, { communicationHab: proxy });
         hby.db.dpwe.rem([witnessed.pre, "0"]);
         hby.db.dune.pin([witnessed.pre, "0"], event);
@@ -670,6 +691,7 @@ Deno.test("a delegate witness that refuses or is unreachable does not end the de
         const locate = (port: number) => hby.db.locs.pin([witness.pre, "http"], { url: `http://127.0.0.1:${port}` });
         for (const port of [(server.addr as Deno.NetAddr).port, closedPort]) {
           locate(port);
+          elapsed += 60_000; // past the send's backoff
           const kept = yield* coordinator.processAllOnce();
           assertEquals(kept.map((r) => r.kind), ["keep"]);
           assertEquals(hby.db.dune.cnt(), 1);
@@ -677,10 +699,12 @@ Deno.test("a delegate witness that refuses or is unreachable does not end the de
         }
         // A witness with no endpoint at all is the same retained outcome.
         hby.db.locs.rem([witness.pre, "http"]);
+        elapsed += 60_000;
         assertEquals((yield* coordinator.processAllOnce()).map((r) => r.kind), ["keep"]);
         assertEquals(hby.db.dune.cnt(), 1);
 
         status = 200;
+        elapsed += 60_000;
         locate((server.addr as Deno.NetAddr).port);
         // The same pass moves the published row on through dpub to completion.
         assertEquals((yield* coordinator.processAllOnce()).map((r) => r.kind), ["advance", "complete"]);
@@ -726,6 +750,7 @@ Deno.test("Anchorer fails delegated inception without an explicit proxy", async 
           throw new Error("delegated inception should not send without a proxy");
         },
       } as unknown as Poster;
+      exchangesThroughSend(postman);
       const querying = {
         enqueue() {
           throw new Error(
@@ -814,12 +839,13 @@ Deno.test("Anchorer uses the delegate habitat for delegated rotation and queues 
       const postman = {
         send(evt: PosterMsg) {
           sent.push({ sender: evt.src, recipient: evt.dest, message: evt.msg });
-          return { ...evt, kin: "msg" };
+          return { ...evt, kin: "msg", outcomes: null };
         },
-        *wait(evt: PosterEvent) {
-          return { kin: "sent", evt, deliveries: ["mock"] };
+        *wait() {
+          return { kin: "sent", deliveries: ["mock"] };
         },
       } as unknown as Poster;
+      exchangesThroughSend(postman);
       const querying = {
         enqueue(request: QueryRequest) {
           queuedQueries.push(request);
@@ -844,6 +870,7 @@ Deno.test("Anchorer uses the delegate habitat for delegated rotation and queues 
       );
       assertEquals(new SerderKERI({ raw: sent[1]!.message }).ilk, "drt");
       assertEquals(queuedQueries, [{
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: delegator.pre,
         route: "logs",
         q: {
@@ -1544,7 +1571,7 @@ Deno.test("Habery holds pending delegated group records during reopen, unaccepte
   });
 });
 
-Deno.test("Habery keeps a local kevery separate from runtime-owned kevery cues", async () => {
+Deno.test("a runtime's Kevery is not its Habery's, and only it asks for work to be done", async () => {
   const name = `habery-local-kevery-${crypto.randomUUID()}`;
   const headDirPath = `/tmp/tufa-habery-${crypto.randomUUID()}`;
 
@@ -1569,17 +1596,13 @@ Deno.test("Habery keeps a local kevery separate from runtime-owned kevery cues",
       assertStrictEquals(hby.kevery.local, true);
       assertStrictEquals(hby.kevery.lax, false);
       assertEquals(runtime.reactor.kvy === hby.kevery, false);
-      assertEquals(runtime.reactor.kvy.cues === runtime.cues, false);
-      assertEquals(runtime.cues === hby.kevery.cues, false);
-      const localCues = hby.kevery.cues.toArray();
+      assertStrictEquals(hby.kevery.requests, DISCARD_REQUESTS);
       const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
       try {
         const peer = remote.makeHab("peer");
         yield* settleRuntimeIngress(runtime, remote.db.clonePreIter(peer.pre));
         assertEquals(hby.db.getKever(peer.pre)?.said, peer.kever!.said);
-        assertEquals(runtime.reactor.kvy.cues.empty, true);
-        assertEquals(runtime.cues.toArray().map((cue) => cue.kin), ["receipt"]);
-        assertEquals(hby.kevery.cues.toArray(), localCues);
+        assertEquals(kindsOf(owedBy(runtime)), ["acknowledge"]);
       } finally {
         yield* runtime.close();
         yield* remote.close(true);

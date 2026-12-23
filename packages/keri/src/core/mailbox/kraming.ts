@@ -1,10 +1,10 @@
 /** Optional receiver-owned KRAM intake composed from policy, atomic staging and pruning. */
+import type { SerderKERI } from "cesr-ts";
 import type { Baser } from "../../db/basing.ts";
 import { makeNowIso8601, timestampMicros } from "../../time/mod.ts";
-import type { AgentCue, KramRefusedCue } from "../cues.ts";
-import { Deck } from "../deck.ts";
 import type { KeriDispatchEnvelope } from "../dispatch.ts";
 import { consoleLogger, type Logger } from "../logger.ts";
+import { DISCARD_REQUESTS, type KramRefused, QUERY_ANSWER_LIMIT_MS, type RequestPort } from "../requests.ts";
 import { type KramConfig, KramPolicy } from "./kram-policy.ts";
 import { KramPruner, type KramPruneResult } from "./kram-pruning.ts";
 import { type KramStageRefusal, stageKram } from "./kram-staging.ts";
@@ -25,48 +25,52 @@ export { DEFAULT_KRAM_CACHES, type KramConfig } from "./kram-policy.ts";
 
 /** Optional receiver intake returns ordinary decisions without owning parser input. */
 export class Kramer {
-  /** Shared runtime cues, or the standalone caller's drainable receiver-state notifications. */
-  readonly cues: Deck<AgentCue>;
+  /** Where the queries for missing sender state and the refusals the host is told of go. */
+  readonly requests: RequestPort;
   private readonly policy: KramPolicy;
   private readonly pruner: KramPruner;
   private readonly now: () => number;
 
   constructor(
     readonly db: Baser,
-    { config = {}, cues = new Deck<AgentCue>(), now = Date.now }: {
+    { config = {}, requests = DISCARD_REQUESTS, now = Date.now }: {
       config?: KramConfig;
-      cues?: Deck<AgentCue>;
+      requests?: RequestPort;
       now?: () => number;
     } = {},
     private readonly logger: Logger = consoleLogger,
   ) {
     this.now = now;
     this.policy = new KramPolicy(db, config, now);
-    this.cues = cues;
+    this.requests = requests;
     this.pruner = new KramPruner(db, this.policy, logger);
+  }
+
+  /** Whether this policy leaves the message alone, so that its evidence reaches dispatch as it arrived. */
+  exempts(serder: SerderKERI): boolean {
+    return this.policy.exempts(serder);
   }
 
   /** Decide intake synchronously; protocol dispatch consumes the returned evidence. */
   intake(envelope: KeriDispatchEnvelope): KramIntakeResult {
     this.policy.reconcile();
-    if (this.policy.exempts(envelope.serder)) return { kind: "ready", envelope };
+    if (this.exempts(envelope.serder)) return { kind: "ready", envelope };
     const clock = this.now();
     if (!Number.isSafeInteger(clock)) throw new Error("Invalid KRAM receiver clock");
     const receipt = makeNowIso8601(new Date(clock));
     if (timestampMicros(receipt) === null) throw new Error("Invalid KRAM receiver clock");
     const result = stageKram(this.db, this.policy, envelope, receipt);
     if (result.kind === "missing") {
-      this.cues.push({
-        kin: "query",
-        pre: result.sender,
-        route: "logs",
-        q: result.sn === null ? {} : { s: result.sn.toString(16) },
+      const q = result.sn === null ? {} : { s: result.sn.toString(16) };
+      this.requests.append({
+        kind: "ask",
+        request: { pre: result.sender, route: "logs", q, answerWithinMs: QUERY_ANSWER_LIMIT_MS },
       });
     }
     if (result.kind === "drop") {
       this.report(envelope, result);
-      const cue = this.refusedCue(envelope, result);
-      if (cue) this.cues.push(cue);
+      const refusal = this.reportable(envelope, result);
+      if (refusal) this.requests.append({ kind: "refused", refusal });
     }
     return result;
   }
@@ -76,12 +80,11 @@ export class Kramer {
    * caller receives its own refusal, and only the reasons KRAM decides after authentication are safe to signal:
    * `timestamp`, `replay` and `authentication` are reachable by anyone who can post bytes.
    */
-  private refusedCue(envelope: KeriDispatchEnvelope, refusal: KramDrop): KramRefusedCue | null {
+  private reportable(envelope: KeriDispatchEnvelope, refusal: KramDrop): KramRefused | null {
     if (envelope.local || !isKramLateReason(refusal.reason)) return null;
     const { serder } = envelope;
     const xid = kramExchangeId(serder), deadline = "deadline" in refusal ? refusal.deadline : undefined;
     return {
-      kin: "kramRefused",
       said: serder.said!,
       sender: serder.pre!,
       ilk: serder.ilk!,

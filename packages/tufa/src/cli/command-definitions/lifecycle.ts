@@ -383,7 +383,7 @@ function registerDelegateCmd(
       .option("--code-time <time>", "Time the witness codes were captured.")
       .option(
         "--timeout <seconds>",
-        "Seconds to wait for a delegation request to arrive and for a group delegator's anchor (default 30)",
+        "Seconds for each wait: for a request, a group delegator's anchor and the delegate's event (default 30)",
       ),
     dispatch,
     "delegate.confirm",

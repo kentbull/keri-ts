@@ -27,14 +27,14 @@ supplemental or unresolved last-reference failures query and reject the attempt
 without creating escrow. A rejection corresponding to KERIpy's
 `MissingSignatureError` preserves an already existing escrow for retry; it does
 not authorize a new one. Missing sender signatures and route dependency outcomes
-can create escrow. Sender-signature query cues and route dependency proof cues
-follow insertion of a new escrow row; missing-state query lists deduplicate their
+can create escrow. The queries for a sender's key state
+follow insertion of a new escrow row; they deduplicate their
 coordinates within each reference-equivalent invocation.
 
 After sender authentication, routes may name a complete missing schema SAID.
 `emse.` stores the EXN at `(EXN SAID, schema SAID)` and `emsd.` its shared absolute
-deadline. Each new pair emits `{kin: "query", q: {r: "schema", said: schemaSAID}}`;
-the host schema fetcher is unimplemented. Retry rechecks proofs and preserves
+deadline. Nobody is asked for it: the `schema` fact wakes the escrow.
+KERIpy emits a `query` cue there that no doer sends. Retry rechecks proofs and preserves
 signatures, source seals, nested/ESSR wire and mailbox/receiver provenance across
 reopen. The deadline is first admission plus 20 seconds, or existing TMSC `xdt + pxl`; receiver receipt time is not the transaction opener. Sequential schema
 dependencies keep that deadline. Equality remains eligible; strict expiry or
@@ -59,7 +59,7 @@ seals are reverified; a registered V2 handler then reuses ordinary context,
 schema, disclosure and node authentication. Its fresh-registry classification
 requires an accepted issuer RIP, exact Grant parties and independent authentication
 of every other disclosed node. The result contains the exact Grant and deduplicated
-registry IDs. This read-only lookup changes no evidence, caches, escrows or cues
+registry IDs. This read-only lookup changes no evidence, caches, escrows or requests
 and does not accept credentials or implement DHKE/network Unblind.
 ESSR commitment and qualified-payload syntax failures reject. Unexpected evidence
 read or hashing failures propagate and roll back the retry transaction.
@@ -67,8 +67,8 @@ Storage/corruption failures propagate and retain pending ownership. Readonly
 legacy opens leave absent schema-escrow tables absent. S3 owns IPEX schema gates.
 
 An incomplete duplicate reports its pending attempt even when the exchange was
-previously accepted. It cannot replace accepted evidence, create escrow, emit a
-new-escrow cue, or invoke handling. `complete(said)` reports durable acceptance
+previously accepted. It cannot replace accepted evidence, create escrow, ask
+again, or invoke handling. `complete(said)` reports durable acceptance
 separately from the current attempt's decision.
 
 Resolve known last-establishment references before sender escrow so later key

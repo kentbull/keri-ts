@@ -2,7 +2,6 @@ import { concatBytes } from "cesr-ts";
 import { type Operation, run, sleep } from "effection";
 import { assert, assertEquals, assertInstanceOf, assertStringIncludes } from "jsr:@std/assert";
 import { Verifier } from "../../../../src/app/credentials/verifying.ts";
-import type { PosterEvent, PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { ipexExchangeStatus } from "../../../../src/app/ipex/ipex-conversation.ts";
@@ -23,6 +22,7 @@ import type { Reger } from "../../../../src/db/reger.ts";
 import { Credentialer, Regery } from "../../../../src/vdr/credentialing.ts";
 import { Tevery } from "../../../../src/vdr/eventing.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { outputDeck } from "../../../support/requests.ts";
 
 const schemaSed = {
   $schema: "https://json-schema.org/draft/2020-12/schema",
@@ -61,21 +61,22 @@ function* party(name: string, schemer: Schemer, fail?: Error): Operation<Party> 
     toad: 0,
   });
   hby.db.schema.pin(schemer.said, schemer);
-  const revery = new Revery(hby.db);
-  const tevery = new Tevery({ db: hby.db, reger, rvy: revery });
+  const output = outputDeck();
+  const revery = new Revery(hby.db, { requests: output });
+  const tevery = new Tevery({ db: hby.db, reger, rvy: revery, requests: output });
   const verifier = new Verifier(hby, { reger });
-  const protocol = protocolFixture(hby, { revery, tevery, verifier });
+  const protocol = protocolFixture(hby, { output, revery, tevery, verifier });
   loadIpexHandlers(hby, protocol.exc);
   const posted: Party["posted"] = [];
-  const outcome = (evt: PosterEvent) =>
-    (fail
-      ? { kin: "failed", evt, deliveries: [], error: fail }
-      : { kin: "sent", evt, deliveries: ["http://peer.test/"] }) as unknown as PosterOutcome;
+  const outcome = fail
+    ? { kin: "failed", deliveries: [], error: fail }
+    : { kin: "sent", deliveries: ["http://peer.test/"] };
   const postman = {
     send: (evt: { dest: string; msg: Uint8Array }) => (posted.push(["send", evt.dest, [evt.msg]]), evt),
     sendStream: (evt: { dest: string; msgs: Uint8Array[] }) => (posted.push(["stream", evt.dest, evt.msgs]), evt),
-    *wait(evt: PosterEvent) {
-      return outcome(evt);
+    sendExchange: (evt: { dest: string; msgs: Uint8Array[] }) => (posted.push(["exchange", evt.dest, evt.msgs]), evt),
+    *wait() {
+      return outcome;
     },
   } as unknown as IpexGrantDeps["postman"];
   const changes = new MemoryChangeSink();
@@ -147,7 +148,7 @@ Deno.test("grant, settle and admit run a v1 credential end to end and a second a
       assert(sent.support.length > 0);
       assertEquals(issuer.posted.length, 1);
       const [kind, dest, messages] = issuer.posted[0]!;
-      assertEquals([kind, dest], ["stream", holder.hab.pre]);
+      assertEquals([kind, dest], ["exchange", holder.hab.pre]);
       assertEquals(concatBytes(...messages), concatBytes(...sent.support, sent.wire), "support precedes the grant");
       assertEquals(issuer.changes.changes, [{ kind: "ipex", id: sent.grant.said! }]);
       assertEquals(ipexExchangeStatus(issuer.deps, sent.grant.said!), {
@@ -179,7 +180,7 @@ Deno.test("grant, settle and admit run a v1 credential end to end and a second a
       assertEquals(admit.admit.route, "/ipex/admit");
       assertEquals(admit.admit.ked?.p, sent.grant.said);
       assertEquals([admit.credential, admit.saved], [credential, true]);
-      assertEquals(holder.posted.map(([kind, to]) => [kind, to]), [["stream", issuer.hab.pre]]);
+      assertEquals(holder.posted.map(([kind, to]) => [kind, to]), [["exchange", issuer.hab.pre]]);
       assertEquals(holder.posted[0]![2], [admit.wire]);
       assertEquals(ipexExchangeStatus(holder.deps, sent.grant.said!).state, "replied");
 

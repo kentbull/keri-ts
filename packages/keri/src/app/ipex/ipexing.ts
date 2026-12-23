@@ -39,6 +39,13 @@ export const IPEX_ROUTES = [
 ] as const;
 
 export type IpexRoute = typeof IPEX_ROUTES[number];
+
+const IPEX_ROUTE_SET: ReadonlySet<string> = new Set(IPEX_ROUTES);
+
+/** Whether `route` is one of the six IPEX routes. */
+export function isIpexRoute(route: string | null | undefined): route is IpexRoute {
+  return route !== null && route !== undefined && IPEX_ROUTE_SET.has(route);
+}
 export type { IpexVerb } from "../../core/exchange/protocol-exchanging.ts";
 
 /** Previous-route policy from KERIpy `PreviousRoutes`. */
@@ -99,8 +106,12 @@ export class IpexHandler implements ExchangeRouteHandler {
     this.notifier = notifier ?? null;
   }
 
+  /**
+   * A legacy answer is valid only against an accepted legacy prior: v1 reads
+   * `rp`/`a.i` and cannot see the v2 `ri`/`x` bindings, so a v2 prior is refused.
+   */
   verify(args: { serder: SerderKERI }): boolean {
-    if (args.serder.pvrsn.major !== 1) return false;
+    if (!isLegacyIpex(args.serder)) return false;
     const route = args.serder.route ?? "";
     if (route !== this.resource) {
       return false;
@@ -120,7 +131,7 @@ export class IpexHandler implements ExchangeRouteHandler {
     }
 
     const previous = this.hby.db.exns.get([prior]);
-    if (!previous) {
+    if (!previous || !isLegacyIpex(previous)) {
       return false;
     }
     const previousVerb = ipexVerbForRoute(previous.route ?? "");
@@ -129,7 +140,9 @@ export class IpexHandler implements ExchangeRouteHandler {
     }
 
     const allowed = PREVIOUS_IPEX_ROUTES.get(verb) ?? [];
-    return allowed.includes(previousVerb) && !this.hasPriorResponse(prior);
+    const followsPrior = allowed.includes(previousVerb);
+    const answeredByAnother = this.answeredByAnother(prior, args.serder.said!);
+    return followsPrior && !answeredByAnother;
   }
 
   handle(args: { serder: SerderKERI }): void {
@@ -152,8 +165,14 @@ export class IpexHandler implements ExchangeRouteHandler {
     });
   }
 
-  private hasPriorResponse(prior: string): boolean {
-    return this.hby.db.erpy.get([prior]) !== null;
+  /**
+   * Whether `prior` already has an accepted answer other than `said`. The accepted answer itself, replayed or
+   * re-imported, is not a competing answer, as the v2 handler treats it.
+   */
+  private answeredByAnother(prior: string, said: string): boolean {
+    const answer = this.hby.db.erpy.get([prior]);
+    if (!answer) return false;
+    return answer.qb64 !== said;
   }
 }
 
@@ -319,6 +338,12 @@ function rawMessage(message: Uint8Array | RawMessage): Uint8Array {
 
 /** Validate known signed response parties and the existing legacy predecessor graph. */
 export function validateIpexReply(prior: SerderKERI, verb: IpexVerb, sender: string, recipient: string): void {
+  if (!isLegacyIpex(prior)) {
+    throw new ValidationError(
+      "Prior IPEX exchange is a KERI v2 exchange, which a v1 answer cannot answer; "
+        + "answer it through the v2 presentation flow (present).",
+    );
+  }
   if (!(PREVIOUS_IPEX_ROUTES.get(verb) ?? []).some(route => prior.route === `/ipex/${route}`)) {
     throw new ValidationError("Prior IPEX exchange is missing or has the wrong route.");
   }
@@ -335,7 +360,7 @@ export function validateIpexReply(prior: SerderKERI, verb: IpexVerb, sender: str
  */
 export function ipexConversationReady(db: Baser, exn: SerderKERI): boolean {
   const verb = ipexVerbForRoute(exn.route ?? "");
-  if (!verb || !exn.pre || exn.pvrsn.major !== 1) throw new ValidationError("Unsupported IPEX conversation profile.");
+  if (!verb || !exn.pre || !isLegacyIpex(exn)) throw new ValidationError("Unsupported IPEX conversation profile.");
   const said = priorSaid(exn);
   if (!said) {
     if (!STARTABLE_WITHOUT_PRIOR.has(verb)) throw new ValidationError("IPEX response requires its predecessor.");
@@ -368,6 +393,11 @@ export function ipexRecipient(exn: SerderKERI, prior?: SerderKERI): string | nul
   return null;
 }
 
+/** The legacy route family serves only KERI v1 exchanges, answers and priors alike. */
+function isLegacyIpex(serder: SerderKERI): boolean {
+  return serder.pvrsn.major === 1;
+}
+
 function priorSaid(serder: SerderKERI): string {
   const prior = serder.ked?.p;
   return typeof prior === "string" ? prior : "";
@@ -380,6 +410,11 @@ function ipexVerbForRoute(route: string): IpexVerb | null {
   }
   const verb = parts[2];
   return isIpexVerb(verb) ? verb : null;
+}
+
+/** Whether the accepted or retained exchange `said` is `origin` itself or answers it. */
+export function concernsExchange(db: Baser, said: string, origin: string): boolean {
+  return said === origin || db.exns.get([said])?.sad?.p === origin;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

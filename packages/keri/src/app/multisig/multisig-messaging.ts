@@ -8,11 +8,11 @@
  * Neither completed transport nor collection of these identities proves group
  * acceptance. Callers must check their own accepted KEL/RPY/TEL/credential state.
  */
-import { concatBytes, Counter, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
+import { concatBytes, Counter, type SerderKERI, type Versionage, Vrsn_2_0 } from "cesr-ts";
 import type { Operation } from "effection";
 import { isV2RegistryRoute, multisigChildField } from "../../core/exchange/protocol-exchanging.ts";
 import type { Baser } from "../../db/basing.ts";
-import type { Poster } from "../delivery/forwarding.ts";
+import { deliverExchange, type Poster } from "../delivery/forwarding.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
@@ -33,7 +33,10 @@ export interface GroupMessageRef {
 
 /** Complete signed proposal ready for local admission or concrete transmission. */
 export interface SignedGroupMessage extends GroupMessageRef {
+  /** The signing member: the wrapper's `i`, whose key state is sent ahead of the wrapper. */
   src: string;
+  /** Attachment genus of the wrapper's own signatures. */
+  genus: Versionage;
   message: Uint8Array;
 }
 
@@ -171,6 +174,7 @@ export function* prepareGroupMessage(
     recipient,
     exnSaid: stored.said!,
     payloadSaid: multisigPayloadSaid(stored)!,
+    genus: stored.gvrsn ?? stored.pvrsn,
     message,
   };
 }
@@ -192,7 +196,8 @@ export function signGroupMessage(
 ): SignedGroupMessage {
   const payloadSaid = multisigPayloadSaid(serder);
   if (!serder.said || !payloadSaid) throw new Error("Constructed multisig wrapper lacks its proposal identity");
-  const endorsed = member.endorse(serder, { pipelined: false, gvrsn: serder.gvrsn ?? serder.pvrsn });
+  const genus = serder.gvrsn ?? serder.pvrsn;
+  const endorsed = member.endorse(serder, { pipelined: false, gvrsn: genus });
   const message = serder.pvrsn.major === 2
     ? concatBytes(
       serder.raw,
@@ -208,12 +213,15 @@ export function signGroupMessage(
     recipient,
     exnSaid: serder.said,
     payloadSaid,
+    genus,
     message,
   };
 }
 
 /**
- * Publish prepared bytes on the multisig topic and await this admission's outcome.
+ * Publish prepared bytes on the multisig topic behind the member's key state and await this admission's outcome.
+ * A member rotates its own key before a group rotation, so a co-member can still hold the member's earlier key
+ * state; the wrapper therefore goes as an exchange ({@link Poster.sendExchange}).
  * The caller must run Poster.deliverDo concurrently and keep its stores alive.
  * A failed outcome throws its original error; earlier successful fanout is not
  * rolled back. Cancellation stops observation, not already admitted delivery.
@@ -223,20 +231,20 @@ export function* sendGroupMessage(
   postman: Poster,
   prepared: SignedGroupMessage,
 ): Operation<GroupDelivery> {
-  const evt = postman.send({
+  const deliveries = yield* deliverExchange(postman, {
     src: prepared.src,
     dest: prepared.recipient,
-    msg: prepared.message,
     topic: "multisig",
-  }, { notify: true });
-  const outcome = yield* postman.wait(evt);
-  if (outcome.kin === "failed") throw outcome.error;
+    sender: prepared.src,
+    genus: prepared.genus,
+    msgs: [prepared.message],
+  });
   return {
     recipient: prepared.recipient,
     exnSaid: prepared.exnSaid,
     payloadSaid: prepared.payloadSaid,
     outcome: "delivered",
-    deliveries: [...outcome.deliveries],
+    deliveries: [...deliveries],
   };
 }
 

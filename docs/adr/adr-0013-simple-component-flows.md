@@ -9,7 +9,7 @@
 
 ## Governing model
 
-Use recognizable KERIpy composition: concrete components, ordinary records, cues,
+Use recognizable KERIpy composition: concrete components, ordinary records, facts, requests,
 Decks, receive buffers and explicit local operations. KERIpy also shares domain
 objects and calls subordinates directly; this is not a pure actor architecture.
 Choose the design that cuts future cost in this codebase. Refactor responsibility
@@ -48,10 +48,116 @@ client object identity never chooses failure semantics.
 A shared Deck is not broadcast. Define its consumer and routing; fan out only when
 actual consumers require it. Preserve demonstrated ordering without global ordering.
 
+### How a worker runs
+
+Every background worker is a component with one input Deck, wired at composition. Its loop is the same everywhere:
+
+1. sleep until the Deck holds a packet, or until the earliest time the worker holds: a retry or an expiry of one item;
+2. take the packets and run one pass, which reads the store again;
+3. give the host one turn, so that a worker with more to do does not keep timers, sockets and requests from running;
+4. go on at once when a packet came meanwhile, or when the pass says it can continue.
+
+Nothing runs on a fixed interval. There is no rest between passes, no sweep and no option that sets a pace, because a
+worker with nothing to do does not run and holds no timer. KERIpy re-runs each Doer on every cycle of a Doist, which
+cannot suspend a Doer until something happens. Effection can, so keri-ts keeps the components, Decks and pass bodies and
+drops only the empty cycles.
+
+- The clock appears in a loop only as a stored due time of an item. The
+  [waiting-work policy](../design-docs/runtime/WAITING_WORK_POLICY.md) lists each one.
+- A due time that has passed must be acted on, moved or forgotten by the pass it starts. One that is left behind starts
+  pass after pass.
+- A pass takes everything off the Decks its worker sleeps on, also what it cannot use yet, which it keeps itself. A Deck
+  that is left with something in it starts pass after pass too.
+- A remote party that pushes nothing has to be asked again at a time. That is a
+  [pull](../design-docs/runtime/WAITING_WORK_POLICY.md#asking-somebody-who-pushes-nothing), with its interval in the
+  policy, and never a way to notice local state.
+- A test holds the clock still while workers run. It advances the clock only to a time it is about.
+
+### Facts, the fact router and its wiring table
+
+Background workers learn of committed state from typed facts. An owner of state sends a fact after its commit, the fact
+router is the one reader of those outputs, and a wiring table at composition (`factWiring`) copies each fact to the
+input Decks of the workers that depend on it.
+
+- A fact names one kind of state change and carries what identifies the changed item. No catch-all facts (`changed`,
+  `updated`, `tick`).
+- A row of the wiring table lists only workers whose pass reads that state. Each cell has a stated reason, kept as a
+  comment beside the table; a worker added "just in case" is a defect.
+- Publishers append only to their own output Deck, workers read only their own input Deck, and the wiring table is the
+  only place the two meet. No Deck has more than one reader.
+- A worker's pass scans stored rows only for what its packets name, and everything on `started`. What it holds in memory
+  it looks at on every packet: an index from packet to held item is a second place to forget an input.
+- What a pass cannot do now is parked with the reason it waits for: a packet kind, or its own retry or expiry time. An
+  expiry is applied before the check that parks the item, so an item waiting for a signer still ends in time.
+
+### Adding a fact
+
+1. Add the kind to `Fact` (`core/packets.ts`). It names one change of state and carries what identifies the item.
+2. Send it where the state is committed: the owner of the store calls `facts.send` after its commit, on a change only.
+3. Add its row to `factWiring` with the workers whose pass reads that state, and one comment line with the reason for each.
+4. Give each new cell its case in `fact-wiring.test.ts`: the waiting work moves when the fact is routed, and stays where it
+   is when it is not.
+5. When a wait reads the state, name the fact in that watch's rule and add a scene to `watch-rules.test.ts`.
+
+A request is not added this way. It has exactly one consumer, which composition names in `RequestOutlets`, and it never
+goes through the fact table.
+
+### Work requests are not facts
+
+A processor that decides somebody must do something makes a typed request (`core/requests.ts`). Nothing stored says that
+it is owed, so it differs from a fact in three ways.
+
+- It has exactly one consumer, named once at composition (`RequestOutlets`), and never goes through the fact router.
+- It is held from the moment it is made: the consumer's input Deck exists before the processor does.
+- One decision makes one packet with everything it calls for.
+
+Work is not derived from a fact that happens to come with it: `kel` is also sent for replayed and local events, which owe
+nobody a receipt. What only the host may want to know is a report, told to it directly after the commit. An output with
+no reader is not made ([facts and requests](../design-docs/runtime/FACTS_AND_REQUESTS.md)).
+
+### A request carries its reply Deck
+
+A wait for one answer from one producer does not use a shared Deck, a slot or a callback. The requester makes a Deck,
+passes it with the request and is its only reader; the producer appends the whole answer as one packet.
+
+- The requester sleeps on that Deck and on a deadline, never on the Deck alone. Where the producer answers before the
+  request call returns, there is nothing to wait for and no deadline.
+- Every deadline, and what happens at it, is listed in the
+  [waiting-work policy](../design-docs/runtime/WAITING_WORK_POLICY.md).
+- A claim takes the answer from its ordinary owner. A requester that is refused, fails or is cancelled gives up its
+  claim and hands any answer on its Deck back to that owner, so no answer is lost with its Deck.
+- An answer is correlated by request, which does not authorize it. The requester uses it only when its own decision
+  allows.
+
+### A wait on stored state goes to the result watcher
+
+A wait for something to become true in the store has no single producer, so it has no request to carry a reply Deck. It
+goes to one worker, `runtime.results` (`ResultWatcher`).
+
+- The requester hands it a typed watch, which names a condition and carries the store or owner to read, and a time limit.
+  It gets the result on its own reply Deck: `settled`, or `timed-out`, with the status read at that moment.
+- The watcher sleeps on its one input Deck, and on the earliest time at which a status it watches changes by itself. For
+  each fact it looks again only at the watches that fact can satisfy.
+- Each kind of watch has one rule, beside the status it reads: the facts that can satisfy it, and how to read it.
+  `result-watches.ts` is the one literal list of rules. A caller never passes a predicate.
+- A new kind of wait is a new rule. When no fact announces its condition yet, the owner of that state sends one after its
+  commit, and `factWiring` gets the cell. A rule that names a fact not wired to the watcher fails a test, and so does a
+  wired fact no rule names.
+- `watch-rules.test.ts` has a scene for every fact of every rule: the owner commits the change while the clock stands
+  still, and that fact alone ends the wait.
+- A wait only observes. It starts no worker, and what it waits for goes on after a timeout. The requester alone keeps the
+  deadline, so a host that runs no workers still gets `timed-out`.
+- At the deadline the requester reads once more. A condition that is true then settles the wait, but it means that a fact
+  was not sent: the watcher logs an error with the kind and key of the watch and counts it in `missedPackets`.
+- A watch lives in memory and goes with its requester. A watcher that starts late looks at every watch once.
+
+A host adds at most one component of its own, through `runtime.applicationWork`, which gets the facts wired to it. The
+verifier is the example.
+
 ## Decisions, contracts and commits
 
 State machines decide with plain domain data. Processing owners apply decisions,
-persist in their own transactions and publish live state/cues after commit. A
+persist in their own transactions and publish live state, facts and requests after commit. A
 helper returning inside a caller's transaction does not prove commit completion.
 Independent Baser/Reger environments are not one atomic transaction.
 
@@ -59,7 +165,7 @@ Keep state-sensitive evaluation/application in a synchronous owner transaction.
 Prepare asynchronous evidence first, then revalidate current state at commit.
 ProtocolProcessor dispatches to those owners without a global lock; independent
 inputs and escrow scans may progress during EXN durability or handler cleanup. It
-captures committed replies before application publication and returns decision data.
+hands claimed answers to their requesters before any worker and returns decision data.
 Output owners sign, route and consume request slots directly.
 
 Tevery owns registry/credential TSN admission, route registration and dependency
@@ -99,7 +205,7 @@ belong to actual transport/workflow owners. Incoming bytes use the separately
 composed protocol intake. Reuse existing pull streams; do not add buffering merely
 to make every flow look uniform.
 
-Requests ask for work; cues convey facts or follow-up work; outcomes say what
+Requests ask for work; facts say what changed; outcomes say what
 completed. Queued, locally transmitted, stream-processed, protocol-accepted and
 remotely acknowledged are different claims. Add correlation only for actual
 concurrency. Preserve existing completion semantics without a general RPC layer.
@@ -109,31 +215,33 @@ ordinary records do not need a synthetic resource protocol.
 The [runtime contract](../design-docs/runtime/INGRESS_AND_EGRESS.md) defines Poster as
 the single queued execution owner. Respondant and other producers construct and
 publish source messages; the host runs Poster.deliverDo independently of query
-delivery. Ingress publishes without driving the postman. Optional outcomes refer
-to a concrete queue admission, not an old success for the same SAID; cancelling
-their observation does not withdraw published work. EXN construction belongs to
+delivery. Ingress publishes without driving the postman. A producer that wants the outcome
+of an admission passes its own Deck with it and reads it there under a time limit; it never
+gets an old success for the same SAID, and ending the wait does not withdraw published work. EXN construction belongs to
 the producer, with standalone callers starting and joining an explicit worker.
 
 Respondant constructs every local replay message and every correlated reply before
 atomic publication. Poster owns ordinary FIFO events and sequential target loops.
 Recognized failures produce outcomes with partial successful deliveries and allow
-later selected targets/events to run. Actual waiters keep concrete-event matching.
-Poster reports unobserved or abandoned failed outcomes at its delivery boundary,
+later selected targets/events to run.
+Poster reports a failure no producer asked about at its delivery boundary,
 with source/destination/topic, partial delivery and the original error. It keeps
 no recovery history or retry/discard API. Reporting adds no logger dependency,
 framework, callback or replacement queue. Unexpected faults publish/report then
-propagate. Optional completion cues do not determine pending work. There is no
+propagate. Outcomes do not determine pending work. There is no
 cursor, automatic retry, exact final-packet cache or cross-batch fairness mechanism.
 Deferred capabilities require the evidence in the
 [reliability roadmap](../plans/runtime/cue-reliability-roadmap.md).
-Transport boundaries distinguish local transmission from processed duplex receive
-and remote acceptance. Ordinary HTTP sends require body EOF; TCP transmit-only
-sends join local drain/cleanup without waiting for arbitrary peer EOF. Concrete
+Transport boundaries distinguish local transmission from processed answers
+and remote acceptance. Ordinary HTTP sends require body EOF; TCP sends always read the
+peer and require an [orderly end](../design-docs/runtime/INGRESS_AND_EGRESS.md#how-a-tcp-send-ends)
+of the connection, within a time limit. Each TCP caller states the response it expects and
+how long it waits for it; the transport guesses neither. Concrete
 network failures retain causes; source/parser/storage/cleanup failures propagate.
 These checks do not replace broader release qualification.
 
-CLI and long-lived hosts start the same workers. Finite commands use accepted-state
-predicates and elapsed deadlines, then join workers before returning or closing
+CLI and long-lived hosts start the same workers. Finite commands wait for accepted
+state through the result watcher, then join workers before returning or closing
 stores. Phase-specific tests invoke the operation under test. No serial whole-runtime
 pump, turn-count completion formula or second scheduler replaces this model.
 
@@ -175,7 +283,7 @@ does not authorize changes to unrelated live databases.
 ## Grounding and acceptance
 
 Recorded protocol reference: KERIpy `7143832813cac6a394ab1faf9be83bb3372be87c`.
-Directing composes parser/connection/processors; Hab owns cue interpretation;
+Directing composes parser/connection/processors; the responder signs what processors ask for;
 Respondant composes reply output; query doers and Decks carry correspondence.
 The separately declared mailbox fork adds its own mailbox host. Verify current
 imports/pins using [reference environments](../plans/qualification/REFERENCE_ENVIRONMENTS.md).

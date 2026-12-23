@@ -80,7 +80,7 @@ historical protocol claim or execute archived proposals.
 - [lmdb-dumper.md](../../reference/db/KV_INVENTORY.md): Classified inventory/example; removed obsolete scheduling; preserved provenance.
 - [ACDC_TEL_IPEX_VERIFIER_MAINTAINER_GUIDE.md](../../design-docs/credentials/ACDC_TEL_VERIFIER.md): Reviewed ownership/status and links; retained normative substance in subject design.
 - [ATTACHMENT_COUNTER_GVRSN_MAINTAINER_GUIDE.md](../../design-docs/cesr/ATTACHMENT_COUNTER_GVRSN.md): Reviewed ownership/status and links; retained normative substance in subject design.
-- [CUE_ARCHITECTURE_CROSS_RUNTIME.md](../../design-docs/runtime/CUES.md): Reviewed ownership/status and links; retained normative substance in subject design.
+- [CUE_ARCHITECTURE_CROSS_RUNTIME.md](../../design-docs/runtime/FACTS_AND_REQUESTS.md): Reviewed ownership/status and links; retained normative substance in subject design.
 - [DELEGATION_MULTISIG_ENDPOINT_ROLES_MAINTAINER_GUIDE.md](../../design-docs/kel/DELEGATION_AND_ENDPOINTS.md): Reviewed ownership/status and links; retained normative substance in subject design.
 - [MAILBOX_ARCHITECTURE_ACROSS_KERIPY_AND_KERI_TS.md](../../design-docs/mailbox/MAILBOX.md): Reviewed ownership/status and links; retained normative substance in subject design.
 - [QUERY_REPLY_CORRESPONDENCE_AND_WATCHER_SUPPORT.md](../../design-docs/runtime/QUERY_REPLY.md): Reviewed ownership/status and links; retained normative substance in subject design.

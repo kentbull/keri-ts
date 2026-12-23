@@ -1,6 +1,8 @@
 /** Durable legacy TEL publication progress, separate from observer acceptance. */
 import { Diger, NumberPrimitive, NumDex, Prefixer, Saider, Seqner, type SerderKERI, Verfer } from "cesr-ts";
+import { Deck } from "../core/deck.ts";
 import { DatabaseOperationError, ValidationError } from "../core/errors.ts";
+import type { WorkPacket } from "../core/packets.ts";
 import type { Baser } from "../db/basing.ts";
 import { dgKey } from "../db/core/keys.ts";
 import type { Reger } from "../db/reger.ts";
@@ -38,6 +40,9 @@ type Anchor = [Prefixer, NumberPrimitive, Diger];
  * claims remote TEL acceptance. No network work occurs inside a writer.
  */
 export class TelPublication {
+  /** Input of the publication worker: what this owner queued or moved, and the facts its targets wait on. */
+  readonly work = new Deck<WorkPacket>();
+
   /** Borrow accepted KEL authority and the issuer's existing TEL environment. */
   constructor(readonly db: Baser, readonly reger: Reger) {}
 
@@ -64,6 +69,7 @@ export class TelPublication {
       && !this.reger.tede.get(coordinates).some(sameAnchor)
     ) {
       this.reger.tmse.add(keys, seal);
+      this.work.append({ kind: "tracked" });
     }
     this.advance();
   }
@@ -82,6 +88,7 @@ export class TelPublication {
       && !this.pendingReceipts().some((target) => target.witnesses.length === 0)
       && !this.pendingPublications().some((target) => target.witnesses.length === 0)
     ) return;
+    const published: TelPublicationTarget[] = [];
     this.reger.transaction(() => {
       for (const [keys, seal] of [...this.reger.tmse.getTopItemIter()]) {
         const target = this.target(keys, seal);
@@ -93,9 +100,13 @@ export class TelPublication {
         if (target.witnesses.length === 0) this.receipted(target);
       }
       for (const target of this.pendingPublications()) {
-        if (target.witnesses.length === 0) this.published(target);
+        if (target.witnesses.length > 0) continue;
+        this.recordPublished(target);
+        published.push(target);
       }
     });
+    for (const target of published) this.sendPublished(target);
+    this.work.append({ kind: "tracked" });
   }
 
   /** Snapshot accepted anchors awaiting an actual complete receipt/fanout attempt. */
@@ -108,7 +119,7 @@ export class TelPublication {
 
   /** Commit receipt completion only after the I/O owner returned and all unique proofs still verify. */
   receipted(target: TelPublicationTarget): void {
-    if (!this.allReceipts(target)) throw new ValidationError("TEL anchor is missing required witness receipts.");
+    if (!this.hasAllReceipts(target)) throw new ValidationError("TEL anchor is missing required witness receipts.");
     const seal = this.seal(target);
     this.reger.transaction(() => {
       this.reger.tede.add(this.keys(target), [seal[0], seal[1], new Saider({ qb64: target.anchorSaid })]);
@@ -126,7 +137,18 @@ export class TelPublication {
 
   /** Record finished local publication; an interrupted attempt leaves its ordinary dissemination escrow. */
   published(target: TelPublicationTarget): void {
-    if (!this.allReceipts(target) || this.reger.tels.getOn(target.pre, target.sn)?.qb64 !== target.said) {
+    this.recordPublished(target);
+    this.sendPublished(target);
+  }
+
+  /** Say that one TEL event is published, once the transaction that recorded it is over. */
+  private sendPublished({ pre, sn }: TelPublicationTarget): void {
+    this.reger.facts.send({ kind: "telPublished", pre, sn });
+  }
+
+  /** Move one target from dissemination to completion. */
+  private recordPublished(target: TelPublicationTarget): void {
+    if (!this.hasAllReceipts(target) || this.reger.tels.getOn(target.pre, target.sn)?.qb64 !== target.said) {
       throw new ValidationError("TEL publication dependencies changed before completion.");
     }
     const seal = this.seal(target);
@@ -161,7 +183,7 @@ export class TelPublication {
   }
 
   /** Reverify by unique roster index; multiple signatures from one witness never fill another's slot. */
-  private allReceipts(target: TelPublicationTarget): boolean {
+  hasAllReceipts(target: TelPublicationTarget): boolean {
     const current = this.target(this.keys(target), this.seal(target));
     if (!current || current.said !== target.said) return false;
     const anchor = this.db.getEvtSerder(target.issuer, target.anchorSaid);

@@ -9,7 +9,7 @@ buffered receiving loop.
 | ---------------------------------- | ------------------------------------------------------------------------- |
 | parser/decoder.ts                  | Decode complete finite ranges, enclosure bounds and local genus scopes.   |
 | parser/parser.ts                   | Accumulate fragments and request more bytes on shortage; join the source. |
-| parser/complete.ts                 | Synchronous parseBytes through the same finite decoder.                   |
+| parser/complete.ts                 | Synchronous parseFirst and parseBytes through the same finite decoder.    |
 | parser/body.ts                     | Decode native, non-native or opaque body framing.                         |
 | parser/attachments.ts              | Hydrate finite v1/v2 evidence leaves and tuples.                          |
 | parser/essr.ts                     | Derive raw/qualified byte views from ordered Texters.                     |

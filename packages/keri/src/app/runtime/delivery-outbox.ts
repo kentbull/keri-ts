@@ -18,6 +18,8 @@ export interface Outbound {
   /** The signed bytes, or a producer called at delivery for a message that must be timely when it leaves (a query). */
   msg: Uint8Array | (() => Uint8Array);
   topic?: string;
+  /** See {@link DeliveryMessage.sender}. */
+  sender?: string;
 }
 
 /** Signed bytes handed to the transport. */
@@ -26,6 +28,12 @@ export interface DeliveryMessage {
   dest: string;
   msg: Uint8Array;
   topic?: string;
+  /**
+   * The `i` of the counterparty exchange these bytes end with, when they do. Delivery then sends that identifier's
+   * key state first, so a receiver that has not seen its latest rotation can authenticate the exchange. Absent for
+   * bytes that end in anything else, such as a query or a proof-support replay.
+   */
+  sender?: string;
 }
 
 /** Delivery of signed bytes; resolves once the transport reports an outcome and throws when it failed. */
@@ -90,6 +98,12 @@ export class DeliveryOutbox {
       };
   }
 
+  /** When the head message may be tried again (epoch ms), or null when nothing waits for a retry. */
+  get retryAt(): number | null {
+    const isRetrying = this.queue.length > 0 && this.backoff.attempts > 0;
+    return isRetrying ? this.backoff.next : null;
+  }
+
   /** Queue a message behind the others. */
   enqueue(message: Outbound): void {
     this.queue.push(message);
@@ -106,9 +120,9 @@ export class DeliveryOutbox {
       const now = clock.now();
       if (!this.backoff.due(now)) return false;
       try {
-        const { src, dest, msg, topic } = this.queue[0];
+        const { src, dest, msg, topic, sender } = this.queue[0];
         this.delivered.push(
-          ...yield* transport.deliver({ src, dest, msg: typeof msg === "function" ? msg() : msg, topic }),
+          ...yield* transport.deliver({ src, dest, msg: typeof msg === "function" ? msg() : msg, topic, sender }),
         );
         this.queue.shift();
         this.backoff.succeeded();

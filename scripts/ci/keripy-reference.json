@@ -1,5 +1,5 @@
 {
-  "commit": "06aa382e3bb35c4c6e5f4d909b3a4c7eaceeb67d",
+  "commit": "ea079c6f99df44a6762be0095206724147f43d28",
   "candidate": {
     "applications": {
       "dolly": { "repository": "kentbull/dolly", "commit": "7f9ebe35dbe5288e91ddd86c760946e5e94269eb" },
@@ -27,11 +27,12 @@
   },
   "profiles": {
     "candidate": {
-      "commit": "06aa382e3bb35c4c6e5f4d909b3a4c7eaceeb67d",
+      "commit": "ea079c6f99df44a6762be0095206724147f43d28",
       "python": "3.14",
-      "hio": "0.7.20",
-      "lmdb": "2.3.0",
-      "falcon": "4.3.1",
+      "hio": "0.7.24+kentbull.2",
+      "hioSource": "git+https://github.com/kentbull/hio.git@22412a3ea9f8ab40a412f72bcfa94b3efe4be199",
+      "lmdb": "3.0.0",
+      "falcon": "4.4.0",
       "exportGenus": 2,
       "protocolVersionArgument": true,
       "repository": "kentbull/keripy",

@@ -1,6 +1,7 @@
 /** Verifier application package entrypoint. */
 export {
   type AcdcV2Observation,
+  type AcdcV2Refusal,
   type AcdcV2Verification,
   AcdcV2Verifier,
   type AcdcV2VerifierOptions,
@@ -12,10 +13,16 @@ export {
   VerifierCueBaser,
   type VerifierCueBaserOptions,
   type VerifierCueCounts,
+  type VerifierDeadLetter,
+  VerifierDeadLetterRecord,
+  type VerifierEvidenceFailure,
+  VerifierEvidenceFailureRecord,
+  type VerifierEvidenceReason,
 } from "./src/cue-store.ts";
 export {
   validatorsFromVerifierConfig,
   type VerifierBusinessValidator,
   type VerifierBusinessValidatorContext,
+  type VerifierPolicyRefusalKind,
 } from "./src/policy.ts";
-export type { VerifierWebhookBody } from "./src/webhook.ts";
+export type { VerifierWebhookAction, VerifierWebhookBody, VerifierWebhookFailure } from "./src/webhook.ts";

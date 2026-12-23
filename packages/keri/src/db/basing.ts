@@ -23,7 +23,7 @@ import {
   type Versionage,
   Vrsn_1_0,
 } from "cesr-ts";
-import { action, type Operation } from "npm:effection@^3.6.0";
+import { type Operation, suspend } from "npm:effection@^3.6.0";
 import {
   type AttachmentCounterName,
   attachmentCounterPayloadQb64b,
@@ -31,11 +31,13 @@ import {
   attachmentOrdinal,
   resolveAttachmentGvrsn,
 } from "../core/attachment-countering.ts";
+import { Deck } from "../core/deck.ts";
 import type { DispatchOrdinal } from "../core/dispatch.ts";
 import { DatabaseNotOpenError, DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import type { KELEventState } from "../core/kel/kever-decisions.ts";
 import { Kever } from "../core/kel/kever.ts";
 import { consoleLogger, type Logger } from "../core/logger.ts";
+import { FactPort } from "../core/packets.ts";
 import {
   BlindedImageTuple,
   BlindedStateQuadrupleTuple,
@@ -77,6 +79,7 @@ import {
   WellKnownAuthN,
   type WellKnownAuthNShape,
 } from "../core/records.ts";
+import type { Schemer } from "../core/scheming.ts";
 import { readEventSeal } from "../core/wire-fields.ts";
 import { encodeDateTimeToDater, makeNowIso8601 } from "../time/mod.ts";
 import type { DBer, ScanOptions, StoreIdentity, Table } from "./core/dber.ts";
@@ -186,6 +189,8 @@ export interface BaserOptions extends LMDBerOptions {
  *   subset is actively driven by `Habery`/CLI in this arc
  */
 export class Baser extends StoreOwner {
+  /** What was committed here that a worker may wait on. The runtime's fact router is its only reader. */
+  readonly facts = new FactPort();
   /** Placement of this store kind. */
   static readonly Family: StoreFamily = { tail: "db", maxTables: 128 };
 
@@ -286,6 +291,8 @@ export class Baser extends StoreOwner {
   public rrsn!: Komer<RootSentRecord>;
   /** keri-ts only. The KEL a mailbox was last given: (identifier, mailbox) -> establishment SAID, time and outcome. */
   public kpub!: Komer<KelPublishedRecord>;
+  /** keri-ts only. When a delegation or group workflow began here: (identifier, event SAID) -> time; see `HumanWaits`. */
+  public wbeg!: CesrSuber<Dater>;
   public chas!: CesrIoSetSuber<Diger>; // Accepted signed challenge-response exchange SAIDs.
   public reps!: CesrIoSetSuber<Diger>; // Successful signed challenge-response exchange SAIDs.
   public wkas!: IoSetKomer<WellKnownAuthN>; // Authorized well-known OOBI records.
@@ -390,6 +397,12 @@ export class Baser extends StoreOwner {
         { cause: error },
       );
     }
+  }
+
+  /** Store one schema and say so: credentials and exchanges wait for schemas. */
+  pinSchema(schemer: Schemer): void {
+    this.schema.pin(schemer.said, schemer);
+    this.facts.send({ kind: "schema", said: schemer.said });
   }
 
   /** Bind the KERIpy-style named subdbs; `StoreOwner.reopen` runs this in one transaction. */
@@ -719,6 +732,9 @@ export class Baser extends StoreOwner {
 
     // KEL last given to each mailbox, keyed by identifier and mailbox.
     this.kpub = new Komer<KelPublishedRecord>(this.store, { subkey: "kpub.", recordClass: KelPublishedRecord });
+
+    // Begin times of the workflows that wait for people, keyed by identifier and event SAID.
+    this.wbeg = new CesrSuber<Dater>(this.store, { subkey: "wbeg.", ctor: Dater });
 
     // Accepted signed challenge-response exchange-message SAIDs keyed by the
     // signer prefix.
@@ -1229,22 +1245,26 @@ export class Baser extends StoreOwner {
     return next;
   }
 
-  /** Fix prospective FEL metadata before the processing owner admits follow-up work or writes. */
-  prepareKelEventLog(args: KELEventState): { fn: number | null; dater: Dater } {
+  /**
+   * Fix prospective FEL metadata before the processing owner admits follow-up work or writes.
+   *
+   * @param nowMs The first-seen time (epoch ms) of an event that carries none.
+   */
+  prepareKelEventLog(args: KELEventState, nowMs: number): { fn: number | null; dater: Dater } {
     const pre = args.serder.pre;
     if (!pre || !args.serder.said || args.serder.sn === null) {
       throw new ValidationError("logEvent requires pre, said, and sn.");
     }
     return {
       fn: args.first ? this.nextFelOrdinal(pre) : null,
-      dater: args.frc?.dt ?? new Dater({ qb64: encodeDateTimeToDater(makeNowIso8601()) }),
+      dater: args.frc?.dt ?? new Dater({ dts: makeNowIso8601(new Date(nowMs)) }),
     };
   }
 
   /**
    * Persist verified accepted/duplicate event material under the caller's synchronous writer.
    * The processing owner supplies the validated delegated fact, admits follow-up
-   * work before this call, and publishes live state/cues after native commit.
+   * work before this call, and publishes live state, facts and requests after native commit.
    * This owns row layout and first-seen checks, not decisions, queues or transport.
    */
   writeKelEventLog(
@@ -1820,15 +1840,10 @@ export class BaserDoer {
    * This is the direct replacement for the Python doer staying alive between
    * `enter()` and `exit()` calls.
    */
-  *run(options: Partial<BaserOptions> = {}): Operation<never> {
+  *run(options: Partial<BaserOptions> = {}): Operation<void> {
     yield* this.enter(options);
     try {
-      while (true) {
-        yield* action((resolve) => {
-          const timeoutId = setTimeout(() => resolve(undefined), 0);
-          return () => clearTimeout(timeoutId);
-        });
-      }
+      yield* suspend();
     } finally {
       yield* this.exit();
     }

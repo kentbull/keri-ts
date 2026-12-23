@@ -6,6 +6,7 @@ import { proposeGroupInteraction } from "../../../../src/app/multisig/proposing.
 import { type JoinDeps, joinProposal } from "../../../../src/cli/messaging/group-join.ts";
 import { waitForAcceptance } from "../../../../src/cli/messaging/group-wait.ts";
 import { approvePrompt } from "../../../../src/cli/messaging/multisig.ts";
+import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
 import { peerInteraction, readDeps, type Scenario, scenario } from "../multisig/proposal-fixture.ts";
 
 function joinDeps(s: Scenario): JoinDeps {
@@ -19,6 +20,7 @@ function joinDeps(s: Scenario): JoinDeps {
     registryStore: null,
     vdr: null,
     counselor: s.runtime.counselor,
+    results: s.runtime.results,
   };
 }
 
@@ -30,7 +32,8 @@ function countSigns(s: Scenario) {
     if ((args[1] as { indices?: number[] } | undefined)?.indices) counts.signs++;
     return sign(...args);
   }) as typeof sign;
-  s.runtime.postman.send = evt => ({ ...evt, kin: "msg" });
+  exchangesThroughSend(s.runtime.postman);
+  s.runtime.postman.send = evt => ({ ...evt, kin: "msg", outcomes: null });
   return counts;
 }
 
@@ -70,7 +73,7 @@ Deno.test("join without --auto prompts for each proposal and approves only the o
       const second = yield* peerInteraction(s, [{ n: 2 }]);
       const stub = stubPrompts(["n", "y"]);
       try {
-        const joined = yield* joinProposal(joinDeps(s), { deadline: Date.now() + 500, ...joinPrompts({}) });
+        const joined = yield* joinProposal(joinDeps(s), { timeoutMs: 500, ...joinPrompts({}) });
         assertEquals(joined?.proposal.said, second.signed.exnSaid);
         assertEquals(stub.asked, ["\nJoin [Y|n]? ", "\nJoin [Y|n]? "]);
       } finally {
@@ -91,7 +94,7 @@ Deno.test("join without --auto signs nothing when every proposal is declined, as
       const second = yield* peerInteraction(s, [{ n: 2 }]);
       const stub = stubPrompts(["n", "n", "y"]);
       try {
-        const joined = yield* joinProposal(joinDeps(s), { deadline: Date.now() + 600, ...joinPrompts({}) });
+        const joined = yield* joinProposal(joinDeps(s), { timeoutMs: 600, ...joinPrompts({}) });
         assertEquals(joined, null);
         assertEquals(stub.asked.length, 2, "a declined proposal is not offered again while the command waits");
       } finally {
@@ -114,7 +117,7 @@ Deno.test("join --auto approves one pending proposal without prompting and leave
       const stub = stubPrompts([]);
       try {
         const joined = yield* joinProposal(joinDeps(s), {
-          deadline: Date.now() + 500,
+          timeoutMs: 500,
           ...joinPrompts({ auto: true }),
         });
         assertEquals(joined?.proposal.said, first.signed.exnSaid);
@@ -141,7 +144,7 @@ Deno.test("a proposer waiting for its event never signs another stored proposal"
         { fallbackAfterMs: 0 },
       );
       assertEquals(counts.signs, 1, "only the proposer's own event is signed");
-      const accepted = yield* waitForAcceptance(s.left, s.runtime, sent.event, Date.now() + 300);
+      const accepted = yield* waitForAcceptance(s.runtime, sent.event, 300);
       assertEquals(accepted, false, "the second member never signed");
       assertEquals(counts.signs, 1);
       assertEquals(findGroupProposal(readDeps(s), unrelated.signed.exnSaid)?.local, "unapproved");
@@ -161,7 +164,7 @@ Deno.test("join --said refuses a proposal that belongs to another group and sign
               joinProposal(joinDeps(s), {
                 said: signed.exnSaid,
                 group: s.alice.pre,
-                deadline: Date.now(),
+                timeoutMs: 0,
                 ...joinPrompts({ auto: true }),
               })
             ),
@@ -183,7 +186,7 @@ Deno.test("join --kind approves only a proposal of that kind and leaves an earli
       try {
         // The only pending proposal is an interaction: asking for a bup approves nothing.
         const none = yield* joinProposal(joinDeps(s), {
-          deadline: Date.now() + 400,
+          timeoutMs: 400,
           kind: "bup",
           ...joinPrompts({ auto: true }),
         });
@@ -194,7 +197,7 @@ Deno.test("join --kind approves only a proposal of that kind and leaves an earli
         let refused = "";
         try {
           yield* joinProposal(joinDeps(s), {
-            deadline: Date.now() + 400,
+            timeoutMs: 400,
             said: first.signed.exnSaid,
             kind: "bup",
             ...joinPrompts({ auto: true }),
@@ -204,7 +207,7 @@ Deno.test("join --kind approves only a proposal of that kind and leaves an earli
         }
         assertEquals(refused.includes("not bup"), true, refused);
         const joined = yield* joinProposal(joinDeps(s), {
-          deadline: Date.now() + 400,
+          timeoutMs: 400,
           kind: "ixn",
           ...joinPrompts({ auto: true }),
         });

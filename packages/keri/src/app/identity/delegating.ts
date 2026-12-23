@@ -12,28 +12,38 @@
  * - proxy communication is a selected local habitat, not an implicit runtime
  *   side effect
  */
-import { Diger, type SerderKERI } from "cesr-ts";
+import { concatBytes, Diger, type SerderKERI } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
-import type { QueryRequest } from "../../core/cues.ts";
+import { Deck } from "../../core/deck.ts";
+import { nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { DELEGATE_MAILBOX_TOPIC, REPLAY_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
+import type { WorkPacket } from "../../core/packets.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../core/requests.ts";
 import { Schemes } from "../../core/schemes.ts";
+import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
-import { type Poster } from "../delivery/forwarding.ts";
+import { DELIVERY_WAIT_MS, OpenSends, type Poster } from "../delivery/forwarding.ts";
 import { createExchangeMessage } from "../exchanges/exchange-messaging.ts";
 import type { ExchangeAttachment, Exchanger, ExchangeRouteHandler } from "../exchanges/exchanging.ts";
 import { isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
+import { humanWaitEnded, HumanWaits } from "../runtime/human-wait.ts";
+import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
+import { type ChangeSink } from "../runtime/workflow-contract.ts";
+import { NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
-import { deliverWitnessMessage, type WitnessDelivery } from "../witness/receipt-client.ts";
+import { deliverWitnessMessage, type WitnessDelivery, type WitnessDeliveryOptions } from "../witness/receipt-client.ts";
 import { eventPayloadMessage, eventReplayMessage, type Hab, type Habery } from "./habbing.ts";
 
 export const DELEGATE_REQUEST_ROUTE = "/delegate/request";
 
-/** Runtime passes to wait between repeated delegator-witness anchor queries. */
-const DELEGATION_ANCHOR_QUERY_RETRY_PASSES = 8;
+/** Time between repeated delegator-witness anchor queries. */
+export const DELEGATION_ANCHOR_QUERY_RETRY_MS = 8_000;
 
 /** Keep the delegation request row after the delegator could not take it; the next pass sends it again. */
 function retainedForDelegator(pre: string, said: string, error: unknown): DelegationWorkflowResult {
@@ -88,6 +98,8 @@ export interface DelegationWorkflowStatus {
   phase: DelegationPhase | null;
   proxyDependent: boolean;
   complete: boolean;
+  /** The delegator did not approve in time and nobody is asked any more; `begin` asks again. */
+  ended: boolean;
 }
 
 /** Internal escrow tuple with the durable key and required event fields split out. */
@@ -194,7 +206,11 @@ export function pinAuthorizingSeal(
       "Cannot pin delegated authorizing seal without complete event material.",
     );
   }
-  hby.db.aess.pin(dgKey(pre, said), [sner, new Diger({ qb64: dig })]);
+  const key = dgKey(pre, said);
+  const stored = hby.db.aess.get(key);
+  hby.db.aess.pin(key, [sner, new Diger({ qb64: dig })]);
+  // The KEL publisher holds a delegated event until its seal is stored.
+  if (stored?.[1].qb64 !== dig) hby.db.facts.send({ kind: "anchored", pre, said });
 }
 
 function completionDiger(serder: SerderKERI): Diger {
@@ -347,8 +363,10 @@ export interface AnchorQueryDeps {
   readonly hby: Habery;
   /** Query producer port; composition owns the consuming coordinator. */
   readonly querying: { enqueue(request: QueryRequest): void };
-  /** Retry-pass bookkeeping per `<pre>:<snh>`; owned by the caller, one map per owner. */
-  readonly retryPasses: Map<string, number>;
+  /** When each `<pre>:<snh>` was last queried; owned by the caller, one map per owner. */
+  readonly queriedAt: Map<string, number>;
+  /** Clock those times are read from. */
+  readonly clock: Pick<RuntimeClock, "now">;
 }
 
 /** Enqueue one anchor query to the delegator's first sorted witness, when its endpoint is known. */
@@ -365,12 +383,13 @@ function enqueueAnchorQuery(
     q: { fn: "0", s: "0", a: eventAnchor(serder) },
     signer: communicationHab.pre,
     wits: [witness],
+    answerWithinMs: QUERY_ANSWER_LIMIT_MS,
   });
 }
 
 /**
- * Publish the initial delegator-witness anchor query and seed the retry-pass
- * bookkeeping so the first retry starts the backoff window instead of querying again.
+ * Publish the initial delegator-witness anchor query and record when, so the first retry waits
+ * {@link DELEGATION_ANCHOR_QUERY_RETRY_MS} instead of querying again.
  */
 export function queueDelegatorWitnessQuery(
   deps: AnchorQueryDeps,
@@ -395,7 +414,7 @@ export function queueDelegatorWitnessQuery(
   }
 
   enqueueAnchorQuery(deps, serder, delpre, witness, communicationHab);
-  deps.retryPasses.set(id, -1);
+  deps.queriedAt.set(id, deps.clock.now());
 }
 
 /** Retry bounded delegator-witness queries while waiting for the anchor; returns why the wait continues. */
@@ -424,25 +443,39 @@ export function retryDelegatorWitnessQuery(
     return `Delegator anchor has not been learned locally yet and witness ${witness} has no HTTP endpoint known locally.`;
   }
 
-  const pass = deps.retryPasses.get(id);
-  if (pass === undefined) {
-    enqueueAnchorQuery(deps, serder, delpre, witness, communicationHab);
-    deps.retryPasses.set(id, 0);
-    return `Delegator anchor has not been learned locally yet; queried delegator witness ${witness}.`;
-  }
-
-  const nextPass = pass + 1;
-  if (nextPass < DELEGATION_ANCHOR_QUERY_RETRY_PASSES) {
-    deps.retryPasses.set(id, nextPass);
-    const remaining = DELEGATION_ANCHOR_QUERY_RETRY_PASSES
-      - nextPass;
-    return `Delegator anchor has not been learned locally yet; next delegator witness query retry in ${remaining} pass(es).`;
+  const queried = deps.queriedAt.get(id);
+  if (queried !== undefined) {
+    const remaining = queried + DELEGATION_ANCHOR_QUERY_RETRY_MS - deps.clock.now();
+    if (remaining > 0) {
+      return `Delegator anchor has not been learned locally yet; next delegator witness query retry in ${remaining} ms.`;
+    }
   }
 
   enqueueAnchorQuery(deps, serder, delpre, witness, communicationHab);
-  deps.retryPasses.set(id, 0);
+  deps.queriedAt.set(id, deps.clock.now());
   return `Delegator anchor has not been learned locally yet; queried delegator witness ${witness}.`;
 }
+
+/** What {@link OpenSends} knows one message of a workflow by. */
+function sendKey(serder: SerderKERI, step: SendStep): string {
+  return `${workflowId(serder)}:${step}`;
+}
+
+/** The messages a delegation workflow gives to the Poster: the request, the event it asks for, the approved event. */
+type SendStep = "request" | "event" | "replay";
+
+const SEND_STEPS: readonly SendStep[] = ["request", "event", "replay"];
+
+/** Choices of {@link Anchorer.begin}. */
+export interface BeginDelegationOptions {
+  /** Local proxy that signs the delegation traffic, pinned for this process. */
+  communicationHab?: Hab;
+  /** The workflow goes on with the time it already has, as when the Counselor resumes one after a restart. */
+  resumes?: boolean;
+}
+
+/** Packets after which a failed send is worth trying before its retry time. */
+const SEND_WAKING_PACKETS: ReadonlySet<WorkPacket["kind"]> = new Set(["signerHeld", "location"] as const);
 
 /**
  * Delegation workflow coordinator for delegated inception and rotation events.
@@ -472,7 +505,7 @@ export function retryDelegatorWitnessQuery(
  *   delegate's witnesses so the flow stays readable against KERIpy
  *
  * Maintainer mental model:
- * - `Anchorer` owns workflow progression, not generic cue delivery and not
+ * - `Anchorer` owns workflow progression, not generic delivery and not
  *   low-level event parsing
  * - each call to `processAllOnce()` advances the durable escrows at most one
  *   phase per workflow based on currently known local state
@@ -480,6 +513,9 @@ export function retryDelegatorWitnessQuery(
  *   learned locally and pinned into `aess.`
  */
 export class Anchorer {
+  /** This worker's input. */
+  readonly work = new Deck<WorkPacket>();
+
   /** Borrowed identities and durable delegation escrow stores. */
   readonly hby: Habery;
   /** Queued delivery owner; phase transitions wait for the matching successful outcome. */
@@ -490,12 +526,20 @@ export class Anchorer {
   readonly http: HttpClient;
   /** Borrowed clock for this owner's actual network deadlines. */
   readonly clock: RuntimeClock;
-  /** Borrowed receive processing for witness sends; absent explicitly permits transmit-only delivery. */
+  /** Borrowed processor of what TCP witnesses answer; null reads and discards it. */
   readonly protocol: ProtocolProcessor | null;
   /** Process-local proxy selection per delegated event; cleared when the workflow ends. */
   readonly communicationHabPins = new Map<string, string>();
-  /** Existing query retry-pass bookkeeping; independent of Poster delivery retry. */
-  readonly anchorQueryRetryPasses = new Map<string, number>();
+  /** When each workflow's anchor was last queried; independent of Poster delivery retry. */
+  readonly anchorQueriedAt = new Map<string, number>();
+  /** Workflows whose request or publication could not be sent, and when each is tried again. */
+  private readonly sendRetries = new Map<string, RetryBackoff>();
+  /** The messages given to the Poster whose outcome is not known yet. */
+  private readonly sends: OpenSends;
+  /** The steps the delegator already took, so a retry sends only what failed. */
+  private readonly delivered = new Set<string>();
+  /** When workflows began, and when they are over. */
+  private readonly waits: HumanWaits;
   /** Shared anchor-discovery inputs over this owner's collaborators and retry bookkeeping. */
   private readonly anchorQuery: AnchorQueryDeps;
 
@@ -508,6 +552,7 @@ export class Anchorer {
    * @param protocol Same-database reply processor, or null when receive support is absent.
    * @param http Borrowed HTTP implementation selected by composition.
    * @param clock Borrowed clock with epoch-millisecond now and millisecond timer delays.
+   * @param changes Optional sink told `{kind:"delegation", id:"<pre>:<sn>"}` when a workflow ends unapproved.
    */
   constructor(
     hby: Habery,
@@ -516,6 +561,7 @@ export class Anchorer {
     protocol: ProtocolProcessor | null,
     http: HttpClient,
     clock: RuntimeClock,
+    private readonly changes?: ChangeSink,
   ) {
     if (protocol && protocol.kvy.db !== hby.db) {
       throw new RangeError("Anchorer protocol processor must use the same database");
@@ -523,8 +569,10 @@ export class Anchorer {
     this.hby = hby;
     this.protocol = protocol;
     this.postman = postman;
+    this.sends = new OpenSends(postman);
+    this.waits = new HumanWaits(hby.db, clock);
     this.querying = querying;
-    this.anchorQuery = { hby, querying, retryPasses: this.anchorQueryRetryPasses };
+    this.anchorQuery = { hby, querying, queriedAt: this.anchorQueriedAt, clock };
     this.http = http;
     this.clock = clock;
   }
@@ -545,27 +593,28 @@ export class Anchorer {
   }
 
   /**
-   * Start one delegated event in witness-receipt escrow and replace any previous local proxy pin.
+   * Start one delegated event in witness-receipt escrow and replace any previous local proxy pin. The workflow
+   * waits for people as {@link HumanWaits} says; beginning it again starts that time again unless it resumes.
    *
    * @param serder Delegated event whose witness/approval workflow is started or reset.
-   * @param options Optional communicationHab pins a local proxy signer for this process.
    */
-  begin(
-    serder: SerderKERI,
-    options: { communicationHab?: Hab } = {},
-  ): void {
+  begin(serder: SerderKERI, options: BeginDelegationOptions = {}): void {
     const key = eventKey(serder);
     const id = workflowId(serder);
     // Reset durable phase membership before pinning this process's communication signer.
     this.hby.db.dpwe.pin(key, serder);
     this.hby.db.dune.rem(key);
     this.hby.db.dpub.rem(key);
-    this.anchorQueryRetryPasses.delete(id);
+    this.anchorQueriedAt.delete(id);
+    this.sendRetries.delete(id);
+    this.forgetSends(id);
+    if (!options.resumes) this.waits.begin(workflowPre(serder), workflowSaid(serder));
     if (options.communicationHab) {
       this.communicationHabPins.set(id, options.communicationHab.pre);
     } else {
       this.communicationHabPins.delete(id);
     }
+    this.work.append({ kind: "begun" });
   }
 
   /** Begin workflow processing from the currently accepted event for an AID. */
@@ -607,7 +656,9 @@ export class Anchorer {
       ?? null;
     const completed = this.complete(pre, snh);
     if (!serder) {
-      return { phase: null, proxyDependent: false, complete: completed };
+      const said = completed ? null : this.hby.db.kels.getLast(pre, parseInt(snh, 16));
+      const ended = said !== null && humanWaitEnded(this.hby.db, pre, said);
+      return { phase: null, proxyDependent: false, complete: completed, ended };
     }
 
     const phase = this.hby.db.dpwe.get(key)
@@ -622,6 +673,7 @@ export class Anchorer {
       phase,
       proxyDependent: typeof pinned === "string" && pinned.length > 0,
       complete: completed,
+      ended: false,
     };
   }
 
@@ -644,6 +696,108 @@ export class Anchorer {
     return false;
   }
 
+  /**
+   * Advance delegation workflows whenever something they wait on is committed, until halted. Its only timers are a
+   * failed send, an anchor query and the end of a workflow coming due. The outcome of a message that is still queued
+   * wakes it too.
+   */
+  *delegateDo(): Operation<never> {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(this.clock, [this.work, ...this.sends.overdue()], dueAt);
+      this.takePackets();
+      this.sends.takeAnswers();
+      const startedAt = this.clock.now();
+      yield* this.processAllOnce();
+      dueAt = nextAfter(startedAt, this.dueTimes());
+      yield* runtimeTurn();
+    }
+  }
+
+  /** Empty the input. A signer or a way to reach the delegator lets a failed send be tried at once. */
+  private takePackets(): void {
+    for (let packet = this.work.pull(); packet !== undefined; packet = this.work.pull()) {
+      if (SEND_WAKING_PACKETS.has(packet.kind)) this.sendRetries.clear();
+    }
+  }
+
+  /** When failed sends, anchor queries and the ends of workflows come due. */
+  private dueTimes(): number[] {
+    const times = [...this.sendRetries.values()].map((retry) => retry.next);
+    for (const queried of this.anchorQueriedAt.values()) times.push(queried + DELEGATION_ANCHOR_QUERY_RETRY_MS);
+    const { dpwe, dune } = this.hby.db;
+    for (const table of [dpwe, dune]) {
+      for (const [, serder] of table.getTopItemIter()) {
+        times.push(this.waits.dueAt(workflowPre(serder), workflowSaid(serder)));
+      }
+    }
+    return times;
+  }
+
+  /** Finish one workflow durably and tell group counseling, which waits on it. */
+  private sendDelegated(pre: string, serder: SerderKERI): void {
+    this.hby.db.cdel.appendOn(pre, completionDiger(serder));
+    this.hby.db.facts.send({ kind: "delegated", pre, said: workflowSaid(serder) });
+    this.clearWorkflowPins(serder);
+    this.waits.finish(pre, workflowSaid(serder));
+    this.changes?.push({ kind: "delegation", id: `${pre}:${serder.sn}` });
+  }
+
+  /** Whether a send that failed for this workflow must still wait. */
+  private sendWaits(id: string): boolean {
+    const retry = this.sendRetries.get(id);
+    return retry !== undefined && !retry.due(this.clock.now());
+  }
+
+  /** Delay this workflow's next send. */
+  private sendFailed(id: string, error: unknown): void {
+    const retry = this.sendRetries.get(id) ?? new RetryBackoff(PERSISTENT_RETRY_POLICY);
+    retry.failed(this.clock.now(), error);
+    this.sendRetries.set(id, retry);
+  }
+
+  /**
+   * End a workflow whose row is still in `table` when it is over ({@link HumanWaits}). The pass tried the workflow
+   * first, so an approval that is stored by then completes it. The accepted event stays; `begin` asks again.
+   *
+   * An approved workflow never ends here: what remains is to give the approval to witnesses, which is retried.
+   *
+   * @returns The pass's own result, or the failure when the workflow ended here.
+   */
+  private endWhenOver(
+    table: Baser["dune"],
+    [keys, serder, pre, said]: DelegationEscrowContext,
+    result: DelegationWorkflowResult,
+  ): DelegationWorkflowResult {
+    if (!table.get(keys) || this.isApproved(serder)) return result;
+    if (!this.waits.isOver(pre, said, this.canAsk(serder))) return result;
+    const phase = table === this.hby.db.dpwe ? "waitingWitnessReceipts" : "waitingDelegatorAnchor";
+    table.rem(keys);
+    this.clearWorkflowPins(serder);
+    this.waits.end(said);
+    const reason = "The delegated event was not approved in time.";
+    console.error("Delegation workflow ended", { pre, sn: serder.snh, said, phase }, reason);
+    this.hby.db.facts.send({ kind: "delegationEnded", pre, said });
+    this.changes?.push({ kind: "delegation", id: `${pre}:${serder.sn}` });
+    return { kind: "fail", pre, said, phase, reason };
+  }
+
+  /** Whether the delegator's approving event is held. */
+  private isApproved(serder: SerderKERI): boolean {
+    return approvingEvent(this.hby, serder, this.hby.habs.get(workflowPre(serder))) !== null;
+  }
+
+  /**
+   * Whether this process can put the question: it knows who sends it, and that habitat's signer is held. A delegated
+   * inception found after a restart has no sender until a host begins it again with a proxy.
+   */
+  private canAsk(serder: SerderKERI): boolean {
+    const hab = this.hby.habs.get(workflowPre(serder));
+    const proxy = this.communicationHabPins.get(workflowId(serder));
+    if (proxy) return this.hby.habs.get(proxy)?.canSign() ?? false;
+    return (serder.sn ?? 0) > 0 && (hab?.canSign() ?? false);
+  }
+
   /** Advance delegation escrows using the protocol receiver selected at construction. */
   *processAllOnce(): Operation<DelegationWorkflowResult[]> {
     // A pass advances the existing phases in dependency order, using finite escrow snapshots.
@@ -653,18 +807,16 @@ export class Anchorer {
         [[string, string], SerderKERI]
       >
     ) {
-      results.push(
-        yield* this.processPartialWitnessEscrow(escrowContext(keys, serder)),
-      );
+      const context = escrowContext(keys, serder);
+      results.push(this.endWhenOver(this.hby.db.dpwe, context, yield* this.processPartialWitnessEscrow(context)));
     }
     for (
       const [keys, serder] of [...this.hby.db.dune.getTopItemIter()] as Array<
         [[string, string], SerderKERI]
       >
     ) {
-      results.push(
-        yield* this.processUnanchoredEscrow(escrowContext(keys, serder)),
-      );
+      const context = escrowContext(keys, serder);
+      results.push(this.endWhenOver(this.hby.db.dune, context, yield* this.processUnanchoredEscrow(context)));
     }
     for (
       const [keys, serder] of [...this.hby.db.dpub.getTopItemIter()] as Array<
@@ -694,7 +846,8 @@ export class Anchorer {
       hab = workflowHab(this.hby, serder);
     } catch (error) {
       this.hby.db.dpwe.rem(keys);
-      this.communicationHabPins.delete(workflowId(serder));
+      this.clearWorkflowPins(serder);
+      this.waits.finish(pre, said);
       return {
         kind: "fail",
         pre,
@@ -708,6 +861,7 @@ export class Anchorer {
     if (!delpre) {
       this.hby.db.dpwe.rem(keys);
       this.clearWorkflowPins(serder);
+      this.waits.finish(pre, said);
       return {
         kind: "fail",
         pre,
@@ -754,37 +908,42 @@ export class Anchorer {
       };
     }
 
+    // The delegator already approved, as an interrupted workflow that begins again finds: there is nothing to ask.
+    if (this.isApproved(serder)) {
+      this.hby.db.dpwe.rem(keys);
+      this.hby.db.dune.pin(keys, serder);
+      return {
+        kind: "advance",
+        pre,
+        said,
+        from: "waitingWitnessReceipts",
+        to: "waitingDelegatorAnchor",
+        reason: "The delegator's approving event is already held.",
+      };
+    }
+
+    if (this.sendWaits(workflowId(serder))) {
+      return {
+        kind: "keep",
+        pre,
+        said,
+        phase: "waitingWitnessReceipts",
+        reason: "Delegation request is not delivered yet; waiting to send it again.",
+      };
+    }
+
     // Do not ask the delegator to approve until the delegate's own witnesses
     // have receipted the event. That preserves the KERIpy approval ordering
     // and avoids anchoring an event the delegate cannot yet complete.
-    const message = eventPayloadMessage(this.hby, serder);
-    const { msg } = createExchangeMessage(communicationHab, {
-      dest: delpre,
-      exchangeRecipient: null,
-      route: DELEGATE_REQUEST_ROUTE,
-      payload: {
-        delpre,
-      },
-      embeds: { evt: message },
-    });
-    const postman = this.postman;
-    const request = postman.send({
-      src: communicationHab.pre,
-      dest: delpre,
-      msg,
-      topic: DELEGATE_MAILBOX_TOPIC,
-    }, { notify: true });
+    if (this.needsSending(serder, "request")) this.sendRequest(serder, communicationHab, delpre);
     // Admission alone cannot release the next send or the delegation phase transition.
-    const requested = yield* postman.wait(request);
-    if (requested.kin === "failed") return retainedForDelegator(pre, said, requested.error);
-    const replay = postman.send({
-      src: communicationHab.pre,
-      dest: delpre,
-      msg: message,
-      topic: DELEGATE_MAILBOX_TOPIC,
-    }, { notify: true });
-    const replayed = yield* postman.wait(replay);
-    if (replayed.kin === "failed") return retainedForDelegator(pre, said, replayed.error);
+    const requested = yield* this.stepFailure(serder, "request");
+    if (requested !== null) return retainedForDelegator(pre, said, requested);
+
+    if (this.needsSending(serder, "event")) this.sendEvent(serder, communicationHab, delpre);
+    const replayed = yield* this.stepFailure(serder, "event");
+    if (replayed !== null) return retainedForDelegator(pre, said, replayed);
+    this.sendRetries.delete(workflowId(serder));
     // KERIpy issues the first delegator-witness anchor query in the same
     // publish phase that forwards the delegation request and raw event bytes.
     // Keep that ordering here so delegate-side approval discovery does not
@@ -800,6 +959,69 @@ export class Anchorer {
       to: "waitingDelegatorAnchor",
       reason: `Forwarded delegated event ${said} to delegator ${delpre} through ${communicationHab.pre}.`,
     };
+  }
+
+  /** Ask the delegator to approve `serder`. */
+  private sendRequest(serder: SerderKERI, communicationHab: Hab, delpre: string): void {
+    const { serder: request, msg } = createExchangeMessage(communicationHab, {
+      dest: delpre,
+      exchangeRecipient: null,
+      route: DELEGATE_REQUEST_ROUTE,
+      payload: {
+        delpre,
+      },
+      embeds: { evt: eventPayloadMessage(this.hby, serder) },
+    });
+    this.postman.sendExchange({
+      src: communicationHab.pre,
+      dest: delpre,
+      topic: DELEGATE_MAILBOX_TOPIC,
+      sender: communicationHab.pre,
+      genus: request.gvrsn ?? request.pvrsn,
+      msgs: [msg],
+    }, this.sends.begin(sendKey(serder, "request")));
+  }
+
+  /** Send the delegator the event it is asked to approve. */
+  private sendEvent(serder: SerderKERI, communicationHab: Hab, delpre: string): void {
+    this.postman.send({
+      src: communicationHab.pre,
+      dest: delpre,
+      msg: eventPayloadMessage(this.hby, serder),
+      topic: DELEGATE_MAILBOX_TOPIC,
+    }, this.sends.begin(sendKey(serder, "event")));
+  }
+
+  /** Whether the message of this step was neither delivered nor is on its way. */
+  private needsSending(serder: SerderKERI, step: SendStep): boolean {
+    const key = sendKey(serder, step);
+    return !this.delivered.has(key) && !this.sends.has(key);
+  }
+
+  /**
+   * Why this step's message is not delivered, or null when it is.
+   *
+   * A message that is still queued after the wait stays the one message of its step: only a failed one is sent again,
+   * after the retry delay. A second request would be a different exchange, which the delegator cannot recognize.
+   */
+  private *stepFailure(serder: SerderKERI, step: SendStep): Operation<unknown | null> {
+    const key = sendKey(serder, step);
+    if (this.delivered.has(key)) return null;
+    const outcome = yield* this.sends.outcome(key, DELIVERY_WAIT_MS);
+    if (outcome.kin === "sent") {
+      this.delivered.add(key);
+      return null;
+    }
+    if (outcome.kin === "failed") this.sendFailed(workflowId(serder), outcome.error);
+    return outcome.error;
+  }
+
+  /** Forget what a workflow sent. */
+  private forgetSends(id: string): void {
+    for (const step of SEND_STEPS) {
+      this.sends.forget(`${id}:${step}`);
+      this.delivered.delete(`${id}:${step}`);
+    }
   }
 
   /** Wait for locally accepted delegator evidence; pin its seal before completing or publishing to witnesses. */
@@ -851,8 +1073,7 @@ export class Anchorer {
 
     if ((hab.kever?.wits.length ?? 0) === 0) {
       this.hby.db.dune.rem(keys);
-      this.hby.db.cdel.appendOn(pre, completionDiger(serder));
-      this.clearWorkflowPins(serder);
+      this.sendDelegated(pre, serder);
       return {
         kind: "complete",
         pre,
@@ -862,9 +1083,20 @@ export class Anchorer {
       };
     }
 
-    // A delegator or witness that cannot take the publication keeps this row for the next pass.
+    // A delegator or witness that cannot take the publication keeps this row until the send is due again.
+    if (this.sendWaits(workflowId(serder))) {
+      return {
+        kind: "keep",
+        pre,
+        said,
+        phase: "waitingDelegatorAnchor",
+        reason: "Delegation publication is not delivered yet; waiting to send it again.",
+      };
+    }
     const published = yield* this.publishDelegator(serder);
     if (published.kind === "unreachable") {
+      const isQueued = this.sends.has(sendKey(serder, "replay"));
+      if (!isQueued) this.sendFailed(workflowId(serder), published.error);
       return {
         kind: "keep",
         pre,
@@ -892,8 +1124,7 @@ export class Anchorer {
     const [keys, serder, pre, said] = context;
 
     this.hby.db.dpub.rem(keys);
-    this.hby.db.cdel.appendOn(pre, completionDiger(serder));
-    this.clearWorkflowPins(serder);
+    this.sendDelegated(pre, serder);
     return {
       kind: "complete",
       pre,
@@ -928,10 +1159,12 @@ export class Anchorer {
   private clearWorkflowPins(serder: SerderKERI): void {
     const id = workflowId(serder);
     this.communicationHabPins.delete(id);
-    this.anchorQueryRetryPasses.delete(id);
+    this.anchorQueriedAt.delete(id);
+    this.sendRetries.delete(id);
+    this.forgetSends(id);
   }
 
-  /** Choose the pinned proxy, local group member or existing communication habitat for publication. */
+  /** Choose the pinned proxy, the local group member or the delegate itself for publication. */
   private publicationTransportHab(serder: SerderKERI, hab: Hab): Hab {
     const pinned = this.communicationHabPins.get(workflowId(serder));
     if (pinned) {
@@ -941,7 +1174,8 @@ export class Anchorer {
         `Delegation workflow ${workflowId(serder)}`,
       );
     }
-    return isLocalGroupHab(this.hby, hab) ? localGroupMember(this.hby, hab.pre!) : this.communicationHab(serder, hab);
+    // The event is approved, so its own identifier can send; a proxy was only needed to ask for the approval.
+    return isLocalGroupHab(this.hby, hab) ? localGroupMember(this.hby, hab.pre!) : hab;
   }
 
   /**
@@ -964,41 +1198,44 @@ export class Anchorer {
 
     // Publish the delegator chain first, then replay the approving event. This
     // matches the witness-visible material KERIpy sends for delegated approval.
-    for (const msg of this.hby.db.cloneDelegation(kever)) {
+    // A replay that was sent already means that the chain was.
+    const approvedEvent = eventReplayMessage(this.hby, kever.serder);
+    // These events have their receipts already, so no witness owes one for them.
+    const options: WitnessDeliveryOptions = {
+      http: this.http,
+      clock: this.clock,
+      protocol: this.protocol,
+      expects: NO_RESPONSE,
+    };
+    if (!kever.delpre || this.needsSending(serder, "replay")) {
+      const chain = concatBytes(...this.hby.db.cloneDelegation(kever));
       for (const witness of kever.wits) {
-        const delivery = yield* deliverWitnessMessage(transportHab, witness, msg, this.http, this.clock, this.protocol);
+        const delivery = yield* deliverWitnessMessage(transportHab, witness, chain, options);
         if (delivery.kind === "unreachable") return delivery;
       }
+      if (kever.delpre) {
+        this.postman.send({
+          src: transportHab.pre,
+          dest: kever.delpre,
+          topic: REPLAY_MAILBOX_TOPIC,
+          msg: approvedEvent,
+        }, this.sends.begin(sendKey(serder, "replay")));
+      }
     }
-
-    // Publish the approving event only after the complete delegation chain has been sent.
-    const approvedEvent = eventReplayMessage(this.hby, kever.serder);
     if (kever.delpre) {
-      const postman = this.postman;
-      const evt = postman.send({
-        src: transportHab.pre,
-        dest: kever.delpre,
-        topic: REPLAY_MAILBOX_TOPIC,
-        msg: approvedEvent,
-      }, { notify: true });
-      const outcome = yield* postman.wait(evt);
-      if (outcome.kin === "failed") {
+      const key = sendKey(serder, "replay");
+      const outcome = this.delivered.has(key) ? null : yield* this.sends.outcome(key, DELIVERY_WAIT_MS);
+      if (outcome && outcome.kin !== "sent") {
         return {
           kind: "unreachable",
           witness: kever.delpre,
           error: outcome.error instanceof Error ? outcome.error : new Error(String(outcome.error)),
         };
       }
+      this.delivered.add(key);
     }
     for (const witness of kever.wits) {
-      const delivery = yield* deliverWitnessMessage(
-        transportHab,
-        witness,
-        approvedEvent,
-        this.http,
-        this.clock,
-        this.protocol,
-      );
+      const delivery = yield* deliverWitnessMessage(transportHab, witness, approvedEvent, options);
       if (delivery.kind === "unreachable") return delivery;
     }
     return { kind: "delivered" };

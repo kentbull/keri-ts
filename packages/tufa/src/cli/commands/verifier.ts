@@ -1,9 +1,22 @@
 import { Registrar } from "@keri-ts/registrar";
-import { AcdcV2Verifier, createVerifierCueBaser, validatorsFromVerifierConfig, VerifierAgent } from "@keri-ts/verifier";
+import {
+  AcdcV2Verifier,
+  createVerifierCueBaser,
+  validatorsFromVerifierConfig,
+  VerifierAgent,
+  type VerifierDeadLetter,
+} from "@keri-ts/verifier";
 import type { Versionage } from "cesr-ts";
-import { parseBooleanOption, parseGvrsn, parseNumberOption, parseStringOption } from "keri-ts/cli";
+import {
+  parseBooleanOption,
+  parseGvrsn,
+  parseIntegerOption,
+  parseNumberOption,
+  parseStringOption,
+  withRuntimeWorkers,
+} from "keri-ts/cli";
 import { ValidationError } from "keri-ts/runtime";
-import { action, type Operation } from "npm:effection@^3.6.0";
+import type { Operation } from "npm:effection@^3.6.0";
 import { withAgentRuntime } from "../support/context.ts";
 
 interface VerifierRunArgs {
@@ -18,10 +31,15 @@ interface VerifierRunArgs {
   once?: boolean;
   intervalMs?: number;
   timeoutMs?: number;
+  webhookWindowMs?: number;
+  evidenceWindowMs?: number;
 }
 
+/** A webhook that was given up, as the command reports it. */
+type FailedWebhookReport = Omit<VerifierDeadLetter, "payload">;
+
 /**
- * Run the verifier workflow once or on its configured interval, closing its workflow store before the enclosing runtime/Habery.
+ * Run the verifier workflow once, or beside the runtime's workers until halted, closing its workflow store before the enclosing runtime/Habery.
  *
  * @param args Parsed command flags and positionals; required identifiers and policy values are validated before effects.
  */
@@ -38,6 +56,8 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
     once: parseBooleanOption(args.once, "once"),
     intervalMs: numberArg(args.intervalMs, 1000, "intervalMs"),
     timeoutMs: numberArg(args.timeoutMs, undefined, "timeoutMs"),
+    webhookWindowMs: windowArg(args.webhookWindowMs, "webhookWindowMs"),
+    evidenceWindowMs: windowArg(args.evidenceWindowMs, "evidenceWindowMs"),
   };
   requireNonEmpty(runArgs.name, "Name");
   requireNonEmpty(runArgs.hook, "Webhook URL");
@@ -91,29 +111,41 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
           reger,
           cdb,
           runtime.protocol,
-          runtime.cues,
           runtime.http,
-          () => runtime.clock.now(),
+          runtime.clock,
           validatorsFromVerifierConfig(config),
           {
             hook,
             acdcV2: acdcV2Verifier,
             gvrsn: runArgs.gvrsn,
             timeoutMs: runArgs.timeoutMs,
+            webhookWindowMs: runArgs.webhookWindowMs,
+            evidenceWindowMs: runArgs.evidenceWindowMs,
+            observeIntervalMs: runArgs.intervalMs,
             requireKnownSchemas: isRecord(config) && config.requireKnownSchemas === true,
           },
         );
 
         if (runArgs.once ?? false) {
           const result = yield* agent.processOnce();
-          return { result, counts: cdb.getCounts() };
+          const failedWebhooks = cdb.deadLetters().map(failedWebhookReport);
+          const failedEvidence = cdb.evidenceFailures().map((failed) => failed.asDict());
+          return { result, counts: cdb.getCounts(), failedWebhooks, failedEvidence };
         }
 
-        while (true) {
-          const result = yield* agent.processOnce();
-          console.log(JSON.stringify({ result, counts: cdb.getCounts() }));
-          yield* sleep(runArgs.intervalMs ?? 1000);
-        }
+        // The command owns this store, so it takes its own mail: Grants arrive here and nowhere else.
+        const hab = acdcV2Hab ?? undefined;
+        yield* withRuntimeWorkers(runtime, { hab, pollMailbox: true }, function*() {
+          runtime.applicationWork.connect(agent.work);
+          try {
+            while (true) {
+              const result = yield* agent.nextPass();
+              console.log(JSON.stringify({ result, counts: cdb.getCounts() }));
+            }
+          } finally {
+            runtime.applicationWork.disconnect();
+          }
+        });
       } catch (error) {
         failure = { error };
         throw error;
@@ -138,11 +170,10 @@ export function* verifierRunCommand(args: Record<string, unknown>): Operation<vo
   if (completed) console.log(JSON.stringify(completed));
 }
 
-function* sleep(ms: number): Operation<void> {
-  yield* action((resolve) => {
-    const timeoutId = setTimeout(() => resolve(undefined), ms);
-    return () => clearTimeout(timeoutId);
-  });
+/** Report a failed webhook without its payload, which repeats the credential's attributes. */
+function failedWebhookReport(failed: VerifierDeadLetter): FailedWebhookReport {
+  const { action, credential, grants, failures, firstFailedAt, deadLetteredAt, lastFailure } = failed;
+  return { action, credential, grants, failures, firstFailedAt, deadLetteredAt, lastFailure };
 }
 
 function numberArg(value: unknown, fallback: number | undefined, label: string): number | undefined {
@@ -150,6 +181,13 @@ function numberArg(value: unknown, fallback: number | undefined, label: string):
   if (parsed !== undefined && parsed < 0) {
     throw new ValidationError(`${label} must not be negative.`);
   }
+  return parsed;
+}
+
+/** A retry window in whole milliseconds; undefined leaves the default to the agent. */
+function windowArg(value: unknown, label: string): number | undefined {
+  const parsed = parseIntegerOption(value, label);
+  if (parsed !== undefined && parsed < 0) throw new ValidationError(`${label} must not be negative.`);
   return parsed;
 }
 

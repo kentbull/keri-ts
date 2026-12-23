@@ -20,12 +20,14 @@
  *   collaborators. `completeMailboxAdmin` is the shared tail they reuse.
  */
 import { concatBytes } from "cesr-ts";
-import { call, type Operation, sleep } from "npm:effection@^3.6.0";
+import { call, type Operation } from "npm:effection@^3.6.0";
 import { ValidationError } from "../../core/errors.ts";
 import { Roles } from "../../core/roles.ts";
 import type { Poster } from "../delivery/forwarding.ts";
 import {
   endpointRoleAccepted,
+  type EndpointRoleState,
+  endpointRoleState,
   type GroupRoleResult,
   loadAcceptedEndpointRole,
   proposeGroupEndpointRole,
@@ -33,11 +35,12 @@ import {
 import type { Hab, Habery } from "../identity/habbing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
-import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import type { WaitResult } from "../runtime/workflow-contract.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { buildCesrStreamRequest } from "../transport/cesr-http.ts";
 import type { HttpClient } from "../transport/http-client.ts";
-import type { KelPublisher } from "./kel-publisher.ts";
 import { kelHeads, pinKelPublished } from "./kel-publishing.ts";
 import { collectKelSubmission, type KelSubmission } from "./kel-submission.ts";
 import { fetchEndpointUrls, preferredUrl } from "./mailboxing.ts";
@@ -48,15 +51,12 @@ export interface MailboxAdminDeps {
   readonly hby: Habery;
   /** Borrowed HTTP implementation used for the provider admin request. */
   readonly http: HttpClient;
+  /** Runtime clock that limits each request to the provider. */
+  readonly clock: RuntimeClock;
   /** Parser/dispatcher that accepts the signed reply into local state. */
   readonly reactor: Reactor;
   /** Escrow processing over the same database as `hby`. */
   readonly protocol: ProtocolProcessor;
-  /**
-   * The runtime's KEL publisher, told once a mailbox role is accepted locally so the next tock derives what the
-   * mailbox is owed instead of waiting for the publisher's minute sweep.
-   */
-  readonly publisher?: Pick<KelPublisher, "prompt">;
 }
 
 /** Accepted end-role state for one controller and mailbox. */
@@ -64,7 +64,7 @@ export interface MailboxStatus {
   /** Mailbox AID the status describes. */
   readonly mailbox: string;
   /** `authorized` when the role is allowed, `revoked` when a cut is accepted, else `absent`. */
-  readonly state: "authorized" | "revoked" | "absent";
+  readonly state: EndpointRoleState;
 }
 
 /** Finite provider response; non-success statuses are data for the caller. */
@@ -104,9 +104,7 @@ export function requireMailboxEndpointUrl(hby: Habery, mailbox: string): string 
 
 /** Read the accepted mailbox end-role state for `pre`; mutates nothing. */
 export function mailboxStatus(hby: Habery, pre: string, mailbox: string): MailboxStatus {
-  const end = hby.db.ends.get([pre, Roles.mailbox, mailbox]);
-  if (!end) return { mailbox, state: "absent" };
-  return { mailbox, state: end.allowed ? "authorized" : "revoked" };
+  return { mailbox, state: endpointRoleState(hby.db, pre, Roles.mailbox, mailbox) };
 }
 
 /**
@@ -167,6 +165,7 @@ export function* completeMailboxAdmin(
   const established = kelHeads(deps.hby, hab.pre);
   const response = yield* postMailboxAdmin(
     deps.http,
+    deps.clock,
     endpointUrl,
     mailbox,
     collectKelSubmission(deps.hby, hab.pre),
@@ -176,6 +175,12 @@ export function* completeMailboxAdmin(
     throw new ValidationError(`Mailbox admin request failed with HTTP ${response.status}: ${response.body}`);
   }
 
+  // The publisher need not send a KEL this request just carried. The record precedes the role, whose acceptance is what
+  // makes the publisher look; without an authorized role a record is dropped.
+  if (allow && established) {
+    pinKelPublished(deps.hby.db, hab.pre, mailbox, established, deps.clock);
+    deps.hby.db.facts.send({ kind: "kelPublication", pre: hab.pre });
+  }
   yield* deps.reactor.processBytes(rpy, {});
   yield* deps.protocol.processEscrowsOnce();
 
@@ -186,9 +191,6 @@ export function* completeMailboxAdmin(
   if (!allow && status.state !== "revoked") {
     throw new ValidationError("Mailbox removal was not accepted into local state.");
   }
-  // The publisher need not send a KEL this request just carried.
-  if (allow && established) pinKelPublished(deps.hby.db, hab.pre, mailbox, established, systemClock);
-  deps.publisher?.prompt(hab.pre);
   return status;
 }
 
@@ -235,32 +237,36 @@ export function* completeGroupMailbox(
 export interface MailboxWaitOptions {
   /** State to wait for. */
   want: "authorized" | "revoked";
-  /** Epoch milliseconds after which the wait returns `timed-out`. */
-  deadline: number;
-  /** Clock the deadline is read against; defaults to the system clock. */
-  clock?: RuntimeClock;
-  /** Elapsed milliseconds between reads. */
-  pollMs?: number;
+  /** Wall-clock budget. */
+  timeoutMs: number;
 }
 
 /** Outcome of `waitForMailboxState`; a deadline is a value, not a throw. */
-export type MailboxWaitResult = WaitResult<MailboxStatus, Record<never, never>>;
+export type MailboxWaitResult = WaitResult<MailboxStatus>;
+
+/** Collaborators of {@link waitForMailboxState}. */
+export interface MailboxStateDeps {
+  /** Borrowed accepted-state stores. */
+  readonly hby: Habery;
+}
 
 /**
- * Observe `read` until it reports the wanted state or the deadline passes. It
+ * Observe the accepted mailbox role of `pre` until it is in the wanted state or the budget expires. It
  * starts no workers: whoever owns the runtime makes the state change.
  */
 export function* waitForMailboxState(
-  read: () => MailboxStatus,
-  { want, deadline, clock = systemClock, pollMs = 250 }: MailboxWaitOptions,
+  results: ResultWatcher,
+  { hby }: MailboxStateDeps,
+  pre: string,
+  mailbox: string,
+  { want, timeoutMs }: MailboxWaitOptions,
 ): Operation<MailboxWaitResult> {
-  while (true) {
-    const status = read();
-    if (status.state === want) return { outcome: "settled", status };
-    const remaining = deadline - clock.now();
-    if (remaining <= 0) return { outcome: "timed-out", status };
-    yield* sleep(Math.min(pollMs, remaining));
-  }
+  const role = Roles.mailbox;
+  const waited = yield* results.wait(
+    { kind: "endpointRole", db: hby.db, cid: pre, role, eid: mailbox, want },
+    timeoutMs,
+  );
+  return { ...waited, status: { mailbox, state: waited.status } };
 }
 
 /**
@@ -269,29 +275,32 @@ export function* waitForMailboxState(
  */
 function* postMailboxAdmin(
   http: HttpClient,
+  clock: RuntimeClock,
   url: string,
   mailbox: string,
   submission: KelSubmission,
   rpy: Uint8Array,
 ): Operation<MailboxAdminResponse> {
-  const raw = yield* postMailboxAdminCesr(http, url, mailbox, concatBytes(submission.replay, rpy));
+  const raw = yield* postMailboxAdminCesr(http, clock, url, mailbox, concatBytes(submission.replay, rpy));
   if (raw.ok || (raw.status !== 406 && raw.status !== 415)) return raw;
-  return yield* postMailboxAdminMultipart(http, url, mailbox, submission, rpy);
+  return yield* postMailboxAdminMultipart(http, clock, url, mailbox, submission, rpy);
 }
 
 /** Send finite administrative CESR bytes with `CESR-DESTINATION` selecting the hosted mailbox. */
 export function* postMailboxAdminCesr(
   http: HttpClient,
+  clock: RuntimeClock,
   url: string,
   mailbox: string,
   bytes: Uint8Array,
 ): Operation<MailboxAdminResponse> {
   const request = buildCesrStreamRequest(bytes, { destination: mailbox });
-  const response = yield* http.request(mailboxAdminUrl(url), {
-    method: "POST",
-    headers: request.headers,
-    body: request.body,
-  });
+  const response = yield* withinAttempt(clock, http, (limited) =>
+    limited.request(mailboxAdminUrl(url), {
+      method: "POST",
+      headers: request.headers,
+      body: request.body,
+    }));
   // Administrative JSON/diagnostics are finite metadata, not an unbounded stream.
   return { ok: response.ok, status: response.status, body: new TextDecoder().decode(response.body) };
 }
@@ -302,6 +311,7 @@ export function* postMailboxAdminCesr(
  */
 export function* postMailboxAdminMultipart(
   http: HttpClient,
+  clock: RuntimeClock,
   url: string,
   mailbox: string,
   submission: Pick<KelSubmission, "kel" | "delkel">,
@@ -318,10 +328,11 @@ export function* postMailboxAdminMultipart(
   const prepared = new Response(form);
   prepared.headers.set("CESR-DESTINATION", mailbox);
   const bytes = yield* call(() => prepared.arrayBuffer());
-  const response = yield* http.request(mailboxAdminUrl(url), {
-    method: "POST",
-    headers: prepared.headers,
-    body: bytes,
-  });
+  const response = yield* withinAttempt(clock, http, (limited) =>
+    limited.request(mailboxAdminUrl(url), {
+      method: "POST",
+      headers: prepared.headers,
+      body: bytes,
+    }));
   return { ok: response.ok, status: response.status, body: decoder.decode(response.body) };
 }

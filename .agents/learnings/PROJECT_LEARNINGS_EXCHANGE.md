@@ -27,7 +27,7 @@ that commitment. Supplemental signatures still require current establishment key
 
 Strict missing extras query/reject without creating escrow. Missing sender source
 state escrows only for opted-in routes; MissingSignatureError counterparts preserve
-existing escrow. Signature/dependency cues follow actual new escrow insertion.
+existing escrow. Queries for a sender's key state follow actual new escrow insertion.
 Ordinary Decks carry records without reservation, inspection or retained-byte credit.
 Authentication queries deduplicate coordinates in input order; already published
 queries remain available after later verification or rejection. Nested evidence publishes in the owning writer; hydrated frames are ordinary values.
@@ -35,7 +35,7 @@ ESSR/nested helpers have no policy, tree/copy budget or token/byte quota. There 
 no asynchronous admission guard, archive or file lifecycle. Retry reads current
 LMDB proofs, fragments and deadlines; terminal removal commits in that writer
 and joins the actual database flush. Determine whether to
-publish a pending cue from the escrow write result, not a pre-I/O membership plan.
+ask from the escrow write result, not a pre-I/O membership plan.
 An incomplete duplicate remains pending without replacing accepted rows or rerunning
 handling; `complete(said)` reports durable acceptance, not the current attempt.
 `verifyAccepted(said, route)` separately reauthenticates stored outer factors,
@@ -107,9 +107,12 @@ separate. No proof retry renews the original lifetime. Requester Unblind replies
 superset of the required suffix within the original request, with every selected
 opening independently verified before reply acceptance; responders remain minimal. Pending DH authorization substitutes
 only eligible fresh-registry node-own proofs, then requires a valid full graph;
-unresolved DI2I authority cannot borrow the registry proof exception. Group DH public evidence
-aggregates use Poster.sendStream; Poster.send is reserved for one CESR message,
-including when the destination is a witness-hosted mailbox.
+unresolved DI2I authority cannot borrow the registry proof exception. Every counterparty
+exn, including multisig member wrappers, goes through `Poster.sendExchange`: all-role
+traversal like `send`, stream transport, and the exn sender's (`i`, not a group's
+wrapping member) delegation chain and KEL first, since KRAM drops an exn signed at an
+establishment the receiver lacks. `send` remains for one non-exn CESR message, including
+to a witness-hosted mailbox; `sendStream` for first-role finite streams such as group DH evidence.
 Exact file consent uses `acceptPreparedGrantContribution` for a retained partial
 or accepted Grant. Its writer enforces the original deadline, no terminal reply,
 and identical nested wire evidence before normal authentication. Unlike proof
@@ -177,7 +180,7 @@ select witness mailboxes. After distributed group rotation, commit the selected
 member order only after the exact rotation and ordered keys have been accepted.
 ESSR syntax failures reject; unexpected evidence read/hash failures propagate
 before retry can remove pending proofs or fragments.
-Schema query cues do not imply a host fetcher or completed IPEX schema gates.
+A missing schema asks nobody and does not complete IPEX schema gates.
 
 ## Route ownership
 
@@ -185,7 +188,9 @@ Generic XIP dispatch and Exchanger admission/retry use the same independent send
 authentication and evidence stores as EXN. Selected v2-spec public vectors own
 the four-codec XIP/EXN body contract; an XIP uses its own SAID for transaction
 schema deadlines. The handler still owns route acceptance. IPEX openers are XIP and derive their identity from their own SAID; EXN replies
-carry that identity in x and preserve the accepted prior chain. Only Offer/Grant
+carry that identity in x and preserve the accepted prior chain. An IPEX conversation never
+crosses KERI versions: the v1 and v2 handlers each refuse a prior of the other version, because
+neither can check the other's recipient binding (v1 `rp`/`a.i`, v2 `ri`/`x`). Only Offer/Grant
 XIP routes admit child trees. The selected wire uses exactly one outer DAG list,
 q.dp=[plan], while the graph owner retains one internal flat plan. Empty inner
 plans inherit with a prior or mean no disclosure at an opener; vacuous Grants
@@ -230,8 +235,8 @@ A member takes a group message it did not sign when the copies it received alrea
 carry the group's threshold: ixn/rot/rpy and v2 registry proposals on receipt
 (`alreadyComplete`), and v2 `/multisig/exn` IPEX children by `groupIpexFollowable`
 (local group, `groupThresholdSigned` over every received copy, prior accepted, not
-a group issuer's DH Grant), on receipt or on the group IPEX owner's
-`GROUP_IPEX_FOLLOW_MS` sweep. That adds no signature, so it is not consent. KERIpy
+a group issuer's DH Grant), on receipt or when a packet the group IPEX owner
+follows on (an exchange, key state, a habitat) arrives. That adds no signature, so it is not consent. KERIpy
 replays a child only after local approval; keri-ts diverges so every member (weight 0
 included) holds what the group completed and its KRAM knows the thread before the
 counterparty answers (otherwise `unknownThread`).
@@ -511,7 +516,7 @@ KRAM pruning closes read cursors before atomic cleanup. Finite orphan scans rest
 can postpone cleanup. Remove the shared opener only after the final participant.
 
 Optional runtime KRAM returns explicit intake decisions to parser dispatch;
-never authorize HTTP from an older cue after refusal. ESSR and nested evidence are ordinary parsed values.
+never authorize HTTP from an earlier copy after refusal. ESSR and nested evidence are ordinary parsed values.
 Completed nonexempt intake passes receiverTime explicitly through dispatch.
 There is no receipt token or envelope WeakMap. Freeze the first exchange
 receiverTime through route proof escrow, retry and reopen; recheck publication
@@ -564,3 +569,20 @@ publication correlates registry/issuance routes with their required named childr
 and known gid/usage fields. Derive the signed genus hint from the local anchor,
 and serialize the credential source proof in that genus too; a valid local
 credential does not prove the outgoing embedded proof is parseable.
+
+Group history replay (`app/ipex/disclosure-replaying.ts`): the four public reads (`listGroupDisclosures`,
+`exportDisclosureStream`, `listApplyThreads`, `exportApplyThread`) are version-neutral and dispatch on the head
+exchange's `pvrsn.major`; `disclosure-replaying-v1.ts` and `-v2.ts` own the Grant's credential source and the
+support framing. v2 reads nests and frames support through `proofSupportFor`, genus counter first. v1 sends the
+party KELs plus the KERIpy `sendCredential` artifacts from the `Reger`, with no genus counter (it arrived with v2),
+and refuses an exchange stored at attachment genus 2. The exports take `ReplaySources` (`replaySources(runtime)`:
+the discloser, and the `Reger` or null); `supportStream` gives v2 only the discloser and v1 only the `Reger`, so a
+runtime without a `Reger` still exports v2. `acceptedAnswer` requires the prior's major, so a thread never changes
+version midway. The two list reads stay separate: a disclosure needs an accepted Admit, an Apply thread (any AID,
+single-sig or group) needs only the presenter's answer to an Apply. The v1 `IpexHandler` treats a replayed or
+re-imported accepted answer as itself, not as a competing answer, as the v2 handler does; KERIpy refuses any
+recorded answer there. A retained import (`ExchangeInput.retained`) skips KRAM and is verified
+historically (`handler.verify({ historical })`, as `verifyAccepted` does): its Grant binds each node at the
+registry update its own proofs open, so a credential revoked since still imports; network intake never sets
+`retained` and stays current. keri-ts#1061 still refuses a retained Grant of a credential that names a
+presentation registry.

@@ -7,9 +7,8 @@
  * member or frozen DH custodian is the old member, and an Unblind holding it. Each ends through its owner's
  * own end path, which releases the approval and drops the held `heldq`/`heldu` rows. Group IPEX messages and
  * presentations keep no member binding (their contributions are already signed and the member is read live),
- * so they are left to run. It then prompts the mailbox poller, the KEL publisher and the root replicator for the
- * group, so each acts as the new member on its next tock instead of at its next sweep. Nothing is signed and no
- * event is made.
+ * so they are left to run. The changed record is what makes the mailbox poller, the KEL publisher and the root
+ * replicator act as the new member. Nothing is signed and no event is made.
  *
  * Last, the old member is retired with `retireIdentifier` (its stored keys deleted, its mailbox workers
  * stopped, every KEL and BADA record about it kept) unless the caller set `keepPrevious` or
@@ -68,9 +67,6 @@ export function replaceGroupMember(runtime: AgentRuntime, input: ReplaceGroupMem
   if (previous === member.pre) throw new ValidationError(`Member ${previous} is already the local member of ${group}.`);
   hby.joinGroupHab(group, alias, member, input.smids, input.rmids ?? input.smids, record.domain);
   const reason = `Local member ${previous} of group ${group} was replaced by ${member.pre}`;
-  runtime.mailboxPoller.prompt(group);
-  runtime.kelPublisher.prompt(group);
-  runtime.rootReplicator?.prompt(group);
   const ops = runtime.operations;
   const issuance = ops?.issuance.endBoundToMember(group, previous, reason) ?? [];
   const unblinding = ops?.unblinding.endBoundToMember(group, previous, reason) ?? [];

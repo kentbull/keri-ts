@@ -14,8 +14,8 @@
  *   accepted, lets the elected lead send the completed message to its recipient. It signs nothing beyond the
  *   contribution that the consent recorded.
  * - A member that did not sign a message the others' signatures complete (a weight-0 member, say) takes it with no
- *   call: intake on receipt of a wrapper whose copies carry the group's threshold, or else `processOnce`'s periodic
- *   sweep once the exchange the message answers is accepted. That adds no signature, so it is not consent; the
+ *   call: intake on receipt of a wrapper whose copies carry the group's threshold, or else a pass
+ *   once the exchange the message answers is accepted. That adds no signature, so it is not consent; the
  *   member then holds what the group completed and can accept the counterparty's answer in its thread.
  * - {@link groupIpexStatus} is a pure read and {@link waitForGroupIpex} only observes.
  *
@@ -29,45 +29,66 @@ import { concatBytes, Counter, type SerderKERI, type Versionage, Vrsn_2_0 } from
 import type { Operation } from "npm:effection@^3.6.0";
 import type { RegistryDisclosure } from "../../acdc/regeventing.ts";
 import type { Regery } from "../../acdc/registraring.ts";
+import { HUMAN_WAIT_MS, nextAfter } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
+import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
-import { type RegistryEventRef, registryEventStatus, settleRegistryEvent } from "../credentials/registry-settling.ts";
+import { type RegistryEventRef, registryEventStatus } from "../credentials/registry-settling.ts";
 import type { Poster } from "../delivery/forwarding.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
-import { isLocalGroupHab } from "../multisig/group-members.ts";
+import { groupSigningMembers, isLocalGroupHab } from "../multisig/group-members.ts";
 import { groupIpexFollowable, MULTISIG_EXN_ROUTE } from "../multisig/grouping.ts";
 import type { GroupSendResult } from "../multisig/multisig-messaging.ts";
 import { type RegistryProposeDeps } from "../multisig/proposing.ts";
+import { type WrapperLook } from "../multisig/stored-wrappers.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
+import type { PassResult } from "../runtime/doing.ts";
+import { OperationTurn } from "../runtime/operation-turn.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import { RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import { IpexAdmitter } from "./ipex-admitting.ts";
 import { attachPresentationProof, type PreparedGrantBody } from "./ipex-discloser.ts";
 import {
   acceptGroupIpexCopies,
   approveMultisigIpexLocally,
   approveStoredMultisigIpexWrappers,
+  carriedGroupIpex,
   findStoredMultisigIpex,
   groupIpexApproved,
+  groupIpexCopies,
   prepareAcdcV2GroupIpex,
   publishGroupIpexProposal,
   publishInitialGroupIpex,
   requireAcdcV2GroupUse,
   sendCompletedGroupIpex,
   storedMultisigIpexBody,
-  unacceptedGroupIpexCopies,
 } from "./ipex-grouping.ts";
 import { isIssuanceOrigin } from "./ipex-node-authentication.ts";
 import { IPEX_GRANT_ROUTE } from "./ipexing.ts";
 
-/** Milliseconds between collections of the other members' stored contributions. */
-export const GROUP_IPEX_COLLECT_MS = 250;
-/** Milliseconds between sweeps for group messages this member holds completed but has not accepted. */
-export const GROUP_IPEX_FOLLOW_MS = 5_000;
 /** How long delivery failures may last before an operation ends `failed`; a group IPEX message has no deadline. */
 export const GROUP_IPEX_RETRY_BOUND_MS = 600_000;
+
+/**
+ * How long an operation waits for the other members or for a registry update before it ends `abandoned`, and how long
+ * a message nobody here consented to is looked at again; a group IPEX message has no deadline of its own.
+ */
+export const GROUP_IPEX_ABANDON_MS = HUMAN_WAIT_MS;
+
+const ABANDONED = "The other members did not complete the message in time";
+
+/** A group message this member did not sign and has not accepted. */
+interface UnacceptedMessage {
+  readonly body: SerderKERI;
+  /** When it is no longer looked at (epoch ms). */
+  readonly giveUpAt: number;
+  /** The identifiers and messages whose packets may make it acceptable ({@link followedBy}). */
+  awaits: ReadonlySet<string>;
+}
 
 /**
  * Terminal states that are not completion; each carries a reason. `expired` means this member's own KRAM refused the
@@ -104,6 +125,8 @@ export interface GroupIpexDeps {
   readonly changes?: ChangeSink;
   /** Collaborators of a group registry update; a Grant that carries a presentation proof needs them. */
   readonly registry?: RegistryProposeDeps;
+  /** Input of the loop that runs the passes, told of every operation begun; absent when the caller runs them. */
+  readonly work?: PacketPort<WorkPacket>;
 }
 
 /**
@@ -135,8 +158,12 @@ interface LiveGroupIpex {
   delivered: boolean;
   deliveries: string[];
   readonly retry: RetryBackoff;
-  nextCollect: number;
-  busy: boolean;
+  /** Where the next step collects the members' stored contributions; null until another one arrives. */
+  collect: WrapperLook | null;
+  /** When the operation ends `abandoned` if the group has not completed the message (epoch ms). */
+  readonly abandonAt: number;
+  /** Overlapping `processOnce` calls skip an operation that another one is stepping. */
+  readonly turn: OperationTurn;
 }
 
 /** What an accepted operation of this process sent: the member wrappers it published and the completed message's deliveries. */
@@ -201,74 +228,170 @@ function* contribute(
   return own;
 }
 
+/**
+ * What a message nobody here consented to waits for, as the packets name it.
+ *
+ * - the message itself: another copy of it was stored
+ * - the exchange it answers: that was accepted
+ * - the group: the key state its signatures are checked against arrived, or the group became local
+ * - the group's members: a signer's key state arrived
+ */
+function followedBy(hby: Habery, body: SerderKERI): ReadonlySet<string> {
+  const group = body.pre!, prior = body.sad?.p;
+  const awaits = new Set([body.said!, group, ...groupSigningMembers(hby, group)]);
+  if (typeof prior === "string" && prior) awaits.add(prior);
+  return awaits;
+}
+
 /** The live table of group IPEX operations and its driver; one per host runtime. */
 export class GroupIpexOperations {
   readonly live = new Map<string, LiveGroupIpex>();
   readonly ended = new Map<string, { state: GroupIpexEndState; reason: string }>();
   /** What accepted operations published and delivered in this process; not durable. */
   readonly outcomes = new Map<string, GroupIpexOutcome>();
-  /** Messages this member's KRAM refused to take from their copies in this process; a sweep tries them no more. */
+  /** Messages this member's KRAM refused to take from their copies in this process; they are tried no more. */
   readonly unfollowable = new Set<string>();
-  /** When the next sweep for completed group messages is due. */
-  private nextFollow = 0;
+  /** Messages this member did not sign and has not accepted, by SAID. */
+  private readonly unaccepted = new Map<string, UnacceptedMessage>();
 
   constructor(readonly deps: GroupIpexDeps) {}
 
-  /** Whether a pass has work: a live operation, or a sweep for completed group messages is due. */
-  active(): boolean {
-    return this.live.size > 0 || this.deps.clock.now() >= this.nextFollow;
-  }
-
   /**
-   * Advance every live operation by one pass. Every {@link GROUP_IPEX_FOLLOW_MS} a pass also takes the group messages
-   * this member did not sign but holds completed ({@link follow}); that signs and sends nothing.
+   * Advance every live operation by one step, after taking the group messages this member did not sign but holds
+   * completed ({@link follow}); that signs and sends nothing.
+   *
+   * @param packets What happened since the last pass; omitted, everything is looked at.
    */
-  *processOnce(): Operation<void> {
-    if (this.deps.clock.now() >= this.nextFollow) {
-      this.nextFollow = this.deps.clock.now() + GROUP_IPEX_FOLLOW_MS;
-      yield* this.follow();
-    }
+  *processOnce(packets: PacketBatch = PacketBatch.full): Operation<PassResult> {
+    const startedAt = this.deps.clock.now();
+    const carried = this.noteArrivals(packets);
+    yield* this.follow(packets, carried);
+    let progressed = false;
     for (const op of [...this.live.values()]) {
-      // A group whose local member cannot sign yet waits for its signer.
-      if (op.busy || !this.live.has(op.said) || !op.group.canSign()) continue;
-      op.busy = true;
+      const isLive = this.live.get(op.said) === op;
+      if (!isLive || !op.turn.take()) continue;
       try {
-        yield* this.step(op);
-      } catch (error) {
-        this.end(op, error instanceof KramRefusedError ? "expired" : "failed", message(error));
+        if (yield* this.advanceOrEnd(op)) progressed = true;
       } finally {
-        op.busy = false;
+        op.turn.release();
       }
     }
+    return { dueAt: nextAfter(startedAt, this.dueTimes()), progressed };
+  }
+
+  /** One turn of one operation: end it if it waited too long, step it if it can sign. True when the step changed it. */
+  private *advanceOrEnd(op: LiveGroupIpex): Operation<boolean> {
+    if (this.deps.clock.now() >= op.abandonAt) {
+      this.end(op, "abandoned", ABANDONED);
+      return false;
+    }
+    // A group whose local member cannot sign yet waits for its signer.
+    if (!op.group.canSign()) return false;
+    const before = this.state(op);
+    try {
+      yield* this.step(op);
+    } catch (error) {
+      this.end(op, error instanceof KramRefusedError ? "expired" : "failed", message(error));
+    }
+    return this.live.has(op.said) && this.state(op) !== before;
+  }
+
+  /** What a step can change and a next step can go on from; equal before and after a step that only looked. */
+  private state(op: LiveGroupIpex): string {
+    return [op.phase, op.outbound?.kind, op.delivered].join();
+  }
+
+  /** The times at which an operation or an unaccepted message has something to do that no packet announces. */
+  private *dueTimes(): Iterable<number> {
+    for (const { giveUpAt } of this.unaccepted.values()) yield giveUpAt;
+    for (const op of this.live.values()) {
+      yield op.abandonAt;
+      if (op.group.canSign() && op.retry.attempts > 0) yield op.retry.next;
+    }
   }
 
   /**
-   * Accept each stored group IPEX message whose received copies already carry the group's threshold
-   * ({@link groupIpexFollowable}), adding no signature, so this member holds what the group completed without it.
-   * Intake takes such a message on receipt; this sweep takes what intake could not yet, such as an answer that arrived
-   * before the exchange it answers. A message with a live operation is left to that operation's own collection.
+   * Sort the wrappers that arrived: a contribution to a live operation, or a copy of a message nobody consented to.
+   * Returns the messages they carry.
    */
-  private *follow(): Operation<void> {
-    const { hby, exc, protocol } = this.deps;
-    for (const copies of unacceptedGroupIpexCopies(hby, exc)) {
-      const said = copies[0].body.said!;
-      if (this.live.has(said) || this.unfollowable.has(said) || !groupIpexFollowable(hby, copies)) continue;
+  private noteArrivals(packets: PacketBatch): ReadonlySet<string> {
+    const { db } = this.deps.hby, carried = new Set<string>();
+    const arrived = packets.isFull
+      ? [...db.exns.getTopItemIter()].map(([, wrapper]) => wrapper)
+      : packets.of("exn").map(({ said }) => db.exns.get([said]));
+    for (const wrapper of arrived) {
+      const body = carriedGroupIpex(db, wrapper), said = body?.said;
+      if (!body || !said) continue;
+      carried.add(said);
+      const op = this.live.get(said);
+      if (op) op.collect ??= "indexed";
+      else if (!this.unaccepted.has(said)) {
+        const giveUpAt = this.deps.clock.now() + GROUP_IPEX_ABANDON_MS;
+        this.unaccepted.set(said, { body, giveUpAt, awaits: followedBy(this.deps.hby, body) });
+      }
+    }
+    return carried;
+  }
+
+  /**
+   * Accept each group IPEX message whose received copies already carry the group's threshold
+   * ({@link groupIpexFollowable}), adding no signature, so this member holds what the group completed without it.
+   * Intake takes such a message on receipt; this takes what intake could not yet, such as an answer that arrived
+   * before the exchange it answers. A message with a live operation is left to that operation's own collection.
+   *
+   * Looking at a message verifies every copy of it, so only the messages that wait for something the packets name are
+   * looked at; all of them when the worker starts or keys become usable.
+   *
+   * @param packets What happened since the last pass.
+   * @param carried The messages carried by the wrappers that arrived.
+   */
+  private *follow(packets: PacketBatch, carried: ReadonlySet<string>): Operation<void> {
+    const { hby, exc, protocol, clock } = this.deps;
+    const looksAtAll = packets.isFull || packets.has("signerHeld");
+    const named = new Set([
+      ...carried,
+      ...packets.of("exn").map(({ said }) => said),
+      ...packets.of("kel").map(({ pre }) => pre),
+      ...packets.of("habitat").map(({ pre }) => pre),
+    ]);
+    for (const [said, unaccepted] of [...this.unaccepted]) {
+      const isOver = clock.now() >= unaccepted.giveUpAt || exc.complete(said) || this.unfollowable.has(said);
+      if (isOver) {
+        this.unaccepted.delete(said);
+        continue;
+      }
+      if (this.live.has(said)) continue;
+      const isNamed = !unaccepted.awaits.isDisjointFrom(named);
+      if (!looksAtAll && !isNamed) continue;
+      const copies = groupIpexCopies(hby, exc, said, packets.isFull ? "stored" : "indexed");
+      // The group's members may have changed since the last look.
+      unaccepted.awaits = followedBy(hby, unaccepted.body);
+      if (!groupIpexFollowable(hby, copies)) continue;
       try {
         yield* acceptGroupIpexCopies(protocol, copies);
       } catch (error) {
         if (!(error instanceof KramRefusedError)) throw error;
         this.unfollowable.add(said);
+        this.unaccepted.delete(said);
         continue;
       }
-      if (exc.complete(said)) this.deps.changes?.push({ kind: "ipex", id: said });
+      if (!exc.complete(said)) continue;
+      this.unaccepted.delete(said);
+      this.changed(said);
     }
+  }
+
+  /** Say that the message `said` changed: to what waits in this runtime, then to the host's sink. */
+  private changed(said: string): void {
+    this.deps.hby.db.facts.send({ kind: "groupIpex", said });
+    this.deps.changes?.push({ kind: "ipex", id: said });
   }
 
   /** End a live operation and tell the sink. */
   end(op: LiveGroupIpex, state: GroupIpexEndState, reason: string): void {
     this.live.delete(op.said);
     this.ended.set(op.said, { state, reason });
-    this.deps.changes?.push({ kind: "ipex", id: op.said });
+    this.changed(op.said);
   }
 
   /** Record an operation the user consented to. */
@@ -292,17 +415,19 @@ export class GroupIpexOperations {
       delivered: !deliver,
       deliveries: [],
       retry: new RetryBackoff(),
-      nextCollect: 0,
-      busy: false,
+      collect: "stored",
+      abandonAt: this.deps.clock.now() + GROUP_IPEX_ABANDON_MS,
+      turn: new OperationTurn(this.deps.work),
     });
-    this.deps.changes?.push({ kind: "ipex", id: said });
+    this.deps.work?.append({ kind: "begun" });
+    this.changed(said);
     return { said };
   }
 
   private setPhase(op: LiveGroupIpex, phase: GroupIpexPhase): void {
     if (op.phase === phase) return;
     op.phase = phase;
-    this.deps.changes?.push({ kind: "ipex", id: op.said });
+    this.changed(op.said);
   }
 
   /** Run a delivery; a failure keeps the work for a later pass until failures have lasted the bound. */
@@ -347,7 +472,7 @@ export class GroupIpexOperations {
   }
 
   private *step(op: LiveGroupIpex): Operation<void> {
-    const { hby, protocol, postman, exc, rgy, clock } = this.deps;
+    const { hby, protocol, postman, exc, rgy } = this.deps;
     if (op.prerequisite) {
       const awaited = op.prerequisite;
       const superseding = this.supersededBy(awaited.anchor);
@@ -355,10 +480,9 @@ export class GroupIpexOperations {
         this.end(op, "failed", `The registry update was superseded by ${superseding}`);
         return;
       }
-      const read = { db: hby.db, store: rgy.store, protocol };
-      if (registryEventStatus(read, awaited.anchor).state !== "accepted") {
-        if ((yield* settleRegistryEvent(read, awaited.anchor)).state !== "accepted") return;
-      }
+      // The escrow worker accepts the update; the `registry` fact it sends brings the operation back here.
+      const read = { db: hby.db, store: rgy.store };
+      if (registryEventStatus(read, awaited.anchor).state !== "accepted") return;
       op.outbound = { kind: "initial", wire: yield* this.signAfterUpdate(op, awaited) };
       op.prerequisite = null;
       this.setPhase(op, "publishing");
@@ -374,10 +498,11 @@ export class GroupIpexOperations {
       op.outbound = null;
       this.setPhase(op, "awaitingMembers");
     }
-    if (!exc.complete(op.said) && clock.now() >= op.nextCollect) {
-      op.nextCollect = clock.now() + GROUP_IPEX_COLLECT_MS;
+    if (!exc.complete(op.said) && op.collect !== null) {
+      const look = op.collect;
+      op.collect = null;
       // This operation exists only because this member consented, so collecting reuses its recorded contribution.
-      yield* approveStoredMultisigIpexWrappers(hby, protocol, op.said, null);
+      yield* approveStoredMultisigIpexWrappers(hby, protocol, op.said, null, look);
     }
     if (!exc.complete(op.said)) return;
     const embedded = hby.db.exns.get([op.said])!;
@@ -408,7 +533,7 @@ export class GroupIpexOperations {
       members: op.publication?.members ?? [],
       sent: op.deliveries,
     });
-    this.deps.changes?.push({ kind: "ipex", id: op.said });
+    this.changed(op.said);
   }
 }
 
@@ -601,22 +726,55 @@ export function groupIpexMessages(ops: GroupIpexOperations, said: string): Group
   return ops.live.get(said)?.publication?.messages ?? ops.outcomes.get(said)?.messages ?? [];
 }
 
+/**
+ * What a wait on a group IPEX message wants; a message that is accepted and delivered, or ended, satisfies both.
+ * - `ended`: nothing less
+ * - `published`: also once this member has sent its wrappers to the others
+ */
+export type GroupIpexWant = "ended" | "published";
+
 /** Options for {@link waitForGroupIpex}. */
 export interface GroupIpexWaitOptions {
   /** Wall-clock budget. */
   timeoutMs: number;
-  clock?: RuntimeClock;
-  /** Settle on this instead of any non-active state. */
-  until?: (status: GroupIpexStatus) => boolean;
+  /** Defaults to `ended`. */
+  want?: GroupIpexWant;
 }
 
-/** Observe until the message is accepted and delivered, or ended, or the budget expires. Starts no worker. */
+/** Wait until a group IPEX message reaches what `want` names. */
+export interface GroupIpexWatch {
+  readonly kind: "groupIpex";
+  readonly ops: GroupIpexOperations;
+  readonly said: string;
+  readonly want: GroupIpexWant;
+}
+
+export const GROUP_IPEX_WATCH: WatchRule<GroupIpexWatch, GroupIpexStatus> = {
+  wakes: {
+    groupIpex: (fact, watch) => fact.said === watch.said,
+    // Without a live operation the message is done when it is accepted.
+    exn: (fact, watch) => fact.said === watch.said,
+  },
+  key: ({ said }) => said,
+  read({ ops, said, want }) {
+    const status = groupIpexStatus(ops, said);
+    return { status, isReached: isGroupIpexAt(status, want) };
+  },
+};
+
+/** Whether `status` is what `want` names. */
+function isGroupIpexAt(status: GroupIpexStatus, want: GroupIpexWant): boolean {
+  if (status.state !== "active") return true;
+  if (want === "ended") return false;
+  return status.phase !== "publishing" && status.phase !== "awaitingRegistryUpdate";
+}
+
+/** Observe until the message is where `want` says, or the budget expires. Starts no worker. */
 export function* waitForGroupIpex(
+  results: ResultWatcher,
   ops: GroupIpexOperations,
   said: string,
-  { timeoutMs, clock = ops.deps.clock, until = (status) => status.state !== "active" }: GroupIpexWaitOptions,
+  { timeoutMs, want = "ended" }: GroupIpexWaitOptions,
 ): Operation<WaitResult<GroupIpexStatus>> {
-  const settled = yield* observeUntil(() => until(groupIpexStatus(ops, said)), { timeoutMs, clock });
-  const status = groupIpexStatus(ops, said);
-  return settled ? { outcome: "settled", status } : { outcome: "timed-out", status, timeoutMs };
+  return yield* results.wait({ kind: "groupIpex", ops, said, want }, timeoutMs);
 }
