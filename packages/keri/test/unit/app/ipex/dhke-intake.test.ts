@@ -27,7 +27,7 @@ import {
 } from "../../../../src/app/ipex/issuance.ts";
 import { envelopeFromFrame, restoreAuxiliaryQuery } from "../../../../src/app/protocol/parsering.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
-import { reply } from "../../../../src/core/protocol-eventing.ts";
+import { query, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { DhkeRoundRecord, OobiRecord } from "../../../../src/core/records.ts";
 import { ExchangeRecord } from "../../../../src/db/exchange/exchange-records.ts";
@@ -48,7 +48,7 @@ import {
   signedQuery,
   text,
 } from "./dhke-fixtures.ts";
-import { deadlineOf, pastDeadline, type Scenario, scenario, type Sent } from "./issuance-fixtures.ts";
+import { deadlineOf, KRAM, pastDeadline, type Scenario, scenario, type Sent } from "./issuance-fixtures.ts";
 
 Deno.test("a query taken before consent is answered when consent comes just before the Grant's deadline", async () => {
   await run(function*() {
@@ -317,6 +317,59 @@ Deno.test("a late reply is refused outside the life of its Grant, and from anyon
     s.clock.skew = pastDeadline(s.issuer, grant);
     for (const offset of [-60_000, 0]) yield* sendReply(s, holder, { ...shape, offset });
     assertEquals(issuerRoot(s, reg.regid), null, "the Grant has ended");
+  });
+});
+
+/** The one drift `d` of the scenario's KRAM windows, in milliseconds. */
+const DRIFT = KRAM.caches["~"][0];
+
+Deno.test("a query and a reply may be dated KRAM's drift before their Grant, and not a millisecond more", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    s.clock.skew += 60_000;
+    const atHolder = new DhkeRounds(s.holder.hby.db), atIssuer = new DhkeRounds(s.issuer.hby.db);
+    const { opened: grantDate, due } = rowOf(s, holder, grant)!;
+    const from = Date.parse(grantDate!), end = Date.parse(due!);
+    const isCovered = (at: number) => {
+      const shape = { pvrsn: Vrsn_2_0, stamp: makeNowIso8601(new Date(at)) };
+      const asked = query(DHKE_ROUTE, {}, { ...shape, pre: issuer.pre!, replyRoute: DHKE_ROUTE });
+      const answered = reply(DHKE_ROUTE, {}, { ...shape, pre: holder.pre! });
+      return [
+        atHolder.covers(holder.pre!, grant, asked, s.clock.now()),
+        atIssuer.covers(issuer.pre!, grant, answered, s.clock.now()),
+      ];
+    };
+    assertEquals(isCovered(from - DRIFT), [true, true], "the drift below the Grant's date");
+    assertEquals(isCovered(from - DRIFT - 1), [false, false], "one more millisecond");
+    assertEquals(isCovered(end - 1), [true, true], "the last moment of the Grant");
+    assertEquals(isCovered(end), [false, false], "the Grant's end has no drift");
+  });
+});
+
+Deno.test("a query of an issuer whose clock runs behind its Grant's date is taken minutes later", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { reg, grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const grantDate = Date.parse(rowOf(s, holder, grant)!.opened!);
+    s.clock.skew += 120_000;
+    const before = (ms: number) => grantDate - ms - s.clock.now();
+    yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset: before(3 * DRIFT) });
+    assertEquals(rowOf(s, holder, grant)!.querySaid, undefined, "beyond the drift");
+    const { said } = yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset: before(DRIFT / 2) });
+    assertEquals(rowOf(s, holder, grant)!.querySaid, said);
+  });
+});
+
+Deno.test("a reply of a holder whose clock runs behind the Grant's date is taken minutes later", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { reg, grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const phase = () => s.issuer.hby.db.dhrd.get([issuer.pre!, grant])!.phase;
+    const grantDate = Date.parse(rowOf(s, holder, grant)!.opened!);
+    s.clock.skew += 120_000;
+    const before = (ms: number) => grantDate - ms - s.clock.now();
+    yield* sendReply(s, holder, { xid: grant, regid: reg.regid, offset: before(3 * DRIFT) });
+    assertEquals(phase(), "agree", "beyond the drift");
+    yield* sendReply(s, holder, { xid: grant, regid: reg.regid, offset: before(DRIFT / 2) });
+    assertEquals(phase(), "commit");
   });
 });
 

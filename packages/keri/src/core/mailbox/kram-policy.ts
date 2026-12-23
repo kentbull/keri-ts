@@ -91,6 +91,14 @@ export function multiKeyQueryWindow(db: Baser, route: string): number | null {
   return storedCacheType(db, "qry", route)?.ll ?? null;
 }
 
+/**
+ * How far the clock of a message's sender may differ from the receiver's under the windows this store was configured
+ * with, in milliseconds: the drift `d`. Zero when this store has no KRAM cache types (KRAM never ran on it).
+ */
+export function clockDrift(db: Baser, ilk: string, route: string | null): number {
+  return storedCacheType(db, ilk, route)?.d ?? 0;
+}
+
 /** What decides whether a query is timely. */
 export interface QueryDate {
   route: string;

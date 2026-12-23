@@ -17,6 +17,7 @@ import { scopeId } from "../app/identity/scope-ledger.ts";
 import { envelopeFromFrame } from "../app/protocol/parsering.ts";
 import { timestampDueMs } from "../core/due.ts";
 import { ValidationError } from "../core/errors.ts";
+import { clockDrift } from "../core/mailbox/kram-policy.ts";
 import {
   type DhkeOutcome,
   type DhkePhase,
@@ -135,7 +136,9 @@ export class DhkeRounds {
    * sender and `aid`, at `now` (epoch ms). A query comes from the Grant's sender and a reply from its recipient. The row
    * exists only once the Grant's sender was verified.
    *
-   * A reply dated by a clock that runs behind the issuer's can seem older than its Grant; KRAM's own lag still takes it.
+   * The sender's clock may run behind the one that dated the Grant, so a date up to KRAM's drift `d` before the Grant's
+   * own is inside too. Without that, a message of such a sender would be refused for the whole round once KRAM's lag is
+   * over, because it is never dated again.
    */
   covers(aid: string, xid: string, message: SerderKERI, now: number): boolean {
     const row = this.open(aid, xid, now);
@@ -145,7 +148,10 @@ export class DhkeRounds {
     if (!isQueryToHere && !isReplyToHere) return false;
     const date = timestampMicros(message.stamp), opened = timestampMicros(row.opened), due = timestampMicros(row.due);
     if (date === null || opened === null || due === null) return false;
-    return opened <= date && date < due;
+    const drift = BigInt(clockDrift(this.db, message.ilk!, message.route)) * 1000n;
+    const isTooOld = date < opened - drift;
+    const isPastEnd = date >= due;
+    return !isTooOld && !isPastEnd;
   }
 
   /**

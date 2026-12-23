@@ -191,8 +191,8 @@ Operations on IPEX exchanges end as follows. The Grant's own deadline is the pro
   (`transactionTaken`), and an ended round is never opened again: a new exchange needs a new opener.
 - The receiver keeps one query for each round. Only a later-dated query takes its place, three times at most
   (`MAX_QUERY_REPLACEMENTS`), before or after consent.
-- The holder takes a query whose date is inside the life of the live Grant it names: not before the Grant's own date, before
-  its deadline, and not in the future by more than KRAM's drift `d`. The Grant has to be stored here, verified, addressed to
+- The holder takes a query whose date is inside the life of the live Grant it names: not more than KRAM's drift `d` (1 s) before
+  the Grant's own date, because the sender's clock may run behind, before its deadline, and not in the future by more than KRAM's drift `d`. The Grant has to be stored here, verified, addressed to
   this holder, and sent by the query's sender. KRAM's lag for a query's date (`d + sl`, 6 s with the default rows, or
   `d + ll`, 61 s, for an issuer with several keys) does not apply to it, because no copy is dated again: a holder that read
   the first one later would lose them all. What the lag does against replays the round does: an identical copy changes
