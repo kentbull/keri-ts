@@ -40,8 +40,10 @@
 
   - The member that proposes the group's Grant runs the key exchange. There is no election, and no `coordinator` or `custodian`
     option any more, neither in the API nor in `tufa ipex`.
-  - One approval of the Grant also signs the key exchange and the registry update that follow from it. A member signs the update
-    only after it read in it what the group approved.
+  - A member signs nothing without its host's call. `groupRoundProposals` lists the key exchange query or reply and the registry
+    update of a Grant that wait for it, also those the
+    member made itself, and `approveGroupRoundProposal` signs one of them. An update is signed only if it says
+    what the group approved. `tufa ipex` approves them for the Grant its command was run for.
   - The registry salt travels sealed to every current key of every member, in the field `salts` of `/multisig/bup` and
     `/multisig/rpy`. Members that sign without reading and writing `salts` cannot take part in such a group.
   - A member whose key is not Ed25519, or is held where no sealed box can be opened, is refused by name before the group anchors a
@@ -57,6 +59,7 @@
 
   - One group member that cannot be reached no longer holds up the messages for the others.
   - A partly signed group Grant is not dropped after ten seconds while its members still sign.
+  - A member sends its own key state ahead of its group messages, so a member that missed its rotation takes them.
 - 8905e95: No background loop rests on the clock. A worker runs when something it waits for arrives or comes due, takes its next
   packet as soon as it is done with the last, and never runs otherwise.
 

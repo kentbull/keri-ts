@@ -51,6 +51,7 @@ import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { approvePending } from "../multisig/approve-pending.ts";
+import { approveRounds } from "./approve-rounds.ts";
 
 const KRAM = { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } } as const;
 const BUDGET_MS = 60_000;
@@ -204,6 +205,7 @@ Deno.test("a group holder admits through the library: propose, list, approve, ac
         issuer.hab.pre,
       ]]);
       const begun = approveGroupIssuanceExchange(side.runtime.operations!.issuance, grant);
+      yield* spawn(() => approveRounds(side.runtime.operations!.issuance));
       assertEquals(
         side.runtime.operations!.issuance.liveOf(grant)!.xid,
         begun.xid,

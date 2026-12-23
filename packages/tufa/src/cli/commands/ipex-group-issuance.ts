@@ -17,13 +17,16 @@ import {
   type AgentRuntime,
   approveGroupIssuance,
   approveGroupIssuanceExchange,
+  approveGroupRoundProposal,
   consoleLogger,
   groupIssuanceProof,
   groupIssuanceProposals,
+  groupRoundProposals,
   type Hab,
   type IssuanceGrantOptions,
   type IssuanceOperations,
   type IssuanceStatus,
+  issuanceStatus,
   localGroupMember,
   type PreparedGroupGrant,
   prepareGroupIssuance,
@@ -154,8 +157,35 @@ export function* runGroupDerivedIssuance(
 }
 
 /**
- * Consent, wait to the elapsed limit, and report. Every member stays until the update is accepted: it signs the key
- * exchange and the update without being asked again. A holder stops where it needs its separate Admit consent.
+ * Wait until the issuance of `grant` is over, and approve what its round asks this member to sign meanwhile.
+ *
+ * The library signs nothing for a member by itself. The person who ran this command asked for the whole issuance of this
+ * one Grant, so the command, as their host, approves its query or reply and its registry update. It approves nothing of
+ * another Grant. A proposal the library refuses ends the command by its name.
+ */
+function* approveOwnRound(
+  runtime: AgentRuntime,
+  grant: string,
+  { timeoutMs, auths }: GroupIssuanceOptions,
+): Operation<IssuanceStatus> {
+  const ops = owner(runtime), deadline = runtime.clock.now() + timeoutMs;
+  while (true) {
+    const remainingMs = deadline - runtime.clock.now();
+    if (remainingMs <= 0) return issuanceStatus(ops, grant);
+    const waited = yield* waitForIssuance(runtime.results, ops, grant, { timeoutMs: remainingMs, want: "approval" });
+    const { status } = waited, isAsked = status.state === "active" && status.needs === "approval";
+    if (waited.outcome === "timed-out" || !isAsked) return status;
+    const waiting = groupRoundProposals(ops, { grant }).filter(({ approved, refusal }) => !approved && !refusal);
+    for (const { id } of waiting) {
+      yield* approveGroupRoundProposal(ops, id, { anchor: { auths, fallbackAfterMs: 0 } });
+    }
+  }
+}
+
+/**
+ * Consent, wait to the elapsed limit, and report. Every member stays until the update is accepted, and the command
+ * approves what this Grant's round asks of it ({@link approveOwnRound}). A holder stops where it needs its separate Admit
+ * consent.
  */
 function* runGroupIssuance(
   runtime: AgentRuntime,
@@ -171,10 +201,10 @@ function* runGroupIssuance(
       anchor: { auths, fallbackAfterMs: 0 },
     })
     : approveGroupIssuanceExchange(ops, selected);
-  const { status } = yield* withRuntimeWorkers(
+  const status = yield* withRuntimeWorkers(
     runtime,
     { hab: member, pollMailbox: true },
-    () => waitForIssuance(runtime.results, ops, grant, { timeoutMs, want: "admit" }),
+    () => approveOwnRound(runtime, grant, { timeoutMs, auths }),
   );
   if (!isIssued(status)) {
     if (status.state === "active") abandonIssuance(ops, grant, ELAPSED);

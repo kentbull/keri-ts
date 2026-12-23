@@ -71,7 +71,8 @@ Group identifiers are not covered yet.
 
 A group acts through its members' separate consents. The proposer starts something; every other member sees
 the same item in `proposals.list()` and consents with `proposals.approve(id)`. The wallet chooses the library call
-from the proposal's kind (a key or reply event, a registry event, a group IPEX message, a group issuance Grant), and
+from the proposal's kind (a key or reply event, a registry event, a group IPEX message, a group issuance Grant, or what
+that Grant's round asks for next), and
 the runtime's Counselor and owners finish the work.
 
 ```ts
@@ -89,8 +90,8 @@ await w.groups.completeMailbox(g.group, mailbox); // ... then one member posts i
 
 // Credentials keep their single-signature calls; a group identifier selects the group path.
 await w.groups.inceptRegistry(g.group, "members");
-await w.credentials.issue({ pre: g.group, registry: "members", credential: { issuee: holder, attribute } }); // any one member
-await w.credentials.receive(grant); // a holder group member: consent, Admit, record
+await w.credentials.issue({ pre: g.group, registry: "members", credential: { issuee: holder, attribute } }); // any one member; then `needs-approval`
+await w.credentials.receive(grant); // a holder group member: consent, Admit, record; or `needs-approval` for the reply
 await w.credentials.present({ verb: "grant", pre: g.group, selection, options });
 await w.credentials.unblind(grant); // as disclosee or as discloser
 ```
@@ -99,7 +100,7 @@ Group calls return the same typed outcomes with the status read at return: `comp
 `unknown` or `timed-out` for an event; `approved`, `complete`, `ended` or `timed-out` for `proposals.approve`.
 `proposals.list({ all: true })` includes proposals already consented to. `proposals.dismiss(id)` removes an
 event proposal's local notices (KERI has no reject message). Any member begins a group issuance;
-the other issuer members consent once, through `proposals.approve`, and their runtimes sign the rest. A group Admit and a group presentation are
+the other issuer members approve the Grant, and every issuer member, the one that began it first, approves its query and its registry update, each through `proposals.approve`. A group Admit and a group presentation are
 delivered by the elected lead member once every contribution is in.
 
 `recordIssued` verifies accepted local issuance and accepts an explicit blinded

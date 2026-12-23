@@ -311,8 +311,9 @@ export function issuanceSteps(lane: IssuanceLane): Step[] {
       needs: [lane.reload ? RELOAD : CONSENT],
       run: async (ctx) => {
         const { grant } = facts(ctx);
-        // The browser's one consent also signs the key exchange and the update, after a reload too.
-        const [issued] = await finish<any>(ctx.facts.proposer as never, ctx.facts.holding as never);
+        // The browser approves the query and the update, each by itself and after a reload too.
+        const approving = start("browser approves the round", ctx.page("approveRound", { grant }));
+        const [issued, , round] = await finish<any>(ctx.facts.proposer as never, ctx.facts.holding as never, approving);
         const lines = jsonLines(issued.stdout);
         const outcome = lines.find((line) => line.registryIssued === true);
         assert(outcome, `the proposer did not report the registry update issued:\n${issued.stdout}`);
@@ -323,7 +324,7 @@ export function issuanceSteps(lane: IssuanceLane): Step[] {
           copies.every((copy) => copy.recipient !== facts(ctx).member),
           `the browser member read the root in the update and needs no copy: ${JSON.stringify(copies)}`,
         );
-        return { registry: outcome.registry, rootCopies: copies.length };
+        return { registry: outcome.registry, rootCopies: copies.length, approved: round.kinds };
       },
     },
     {

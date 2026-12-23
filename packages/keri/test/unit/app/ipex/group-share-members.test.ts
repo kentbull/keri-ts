@@ -10,7 +10,7 @@ import {
   groupIpexStatus,
   proposeGroupAdmit,
 } from "../../../../src/app/ipex/group-ipex.ts";
-import type { IssuanceNotice } from "../../../../src/app/ipex/group-issuance.ts";
+import { type IssuanceNotice, RoundProposalRefused } from "../../../../src/app/ipex/group-issuance.ts";
 import { AwaitingRootError } from "../../../../src/app/ipex/group-root.ts";
 import { abandonIssuance, type IssuanceStatus } from "../../../../src/app/ipex/issuance.ts";
 import { wrapForGroup } from "../../../../src/app/multisig/dhke-wrappers.ts";
@@ -19,8 +19,11 @@ import { query } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import {
   type Agent,
+  approve,
   approveExchange,
   approveGrant,
+  approveWhatIsAsked,
+  asked,
   completed,
   consentAll,
   groupProof,
@@ -81,6 +84,7 @@ function* assertOver(world: World, agent: Agent, grant: string, state: IssuanceS
 test("a member without weight, and one nobody waited for, get the root and the Grant", function*() {
   const isith = ["1/2", "1/2", "0"];
   const world = yield* openWorld({ members: ["ia", "ib", "ic"], isith }, { members: ["ha", "hb", "hc"], isith });
+  yield* approveWhatIsAsked(world.agents);
   const grant = yield* propose(world), [, ib] = world.issuers, [ha, hb] = world.holders;
   yield* approveGrant(ib, grant);
   yield* approveExchange(ha, grant);
@@ -94,6 +98,7 @@ test("two of three members finish while the third is away, and it catches up whe
     { members: ["ia", "ib", "ic"], ...TWO_OF_THREE },
     { members: ["ha", "hb", "hc"], ...TWO_OF_THREE },
   );
+  yield* approveWhatIsAsked(world.agents);
   const [ia, ib, ic] = world.issuers, [ha, hb, hc] = world.holders;
   yield* world.stop(ic);
   yield* world.stop(hc);
@@ -137,6 +142,7 @@ test("a member without the root signs no Admit, and signs it once its copy came"
 
 test("a member approves a Grant days after it was proposed, also after a restart of both", function*() {
   const world = yield* openWorld(ISSUERS, HOLDERS), grant = yield* propose(world), [ia, ib] = world.issuers;
+  yield* approveWhatIsAsked(world.agents);
   yield* until(() => ib.runtime.exc.complete(grant) || shown(ib, grant) !== "", "the proposal");
   yield* sleep(300);
   world.clock.skew += DAY_MS / 2;
@@ -177,10 +183,11 @@ test("a group rotation before the Grant is signed voids it, and a new Grant on t
 
 test("a member that rotates while its update waits gets the salt under its new key", function*() {
   const world = yield* openWorld({ members: ["ia", "ib"] }, { members: ["ha"] });
+  yield* approveWhatIsAsked(world.agents);
   const [ia, ib] = world.issuers, grant = yield* propose(world);
   yield* approveGrant(ib, grant);
   yield* until(() => holdsGrant(world.holders[0], grant), "the Grant");
-  yield* until(() => rowOf(ib, grant)?.phase === "agree", "the member's round");
+  yield* until(() => world.dh.some(({ ilk }) => ilk === "qry"), "the query it approved to go out");
   yield* world.stop(ib);
   yield* approveExchange(world.holders[0], grant);
   yield* until(() => rowOf(ia, grant)?.phase === "confirm", "the custodian's update");
@@ -191,8 +198,26 @@ test("a member that rotates while its update waits gets the salt under its new k
 });
 
 for (const side of ["issuers", "holders"] as const) {
+  test(`a member of the ${side} that rotated and told nobody takes part under its new key`, function*() {
+    const one = { members: ["one"] },
+      world = yield* openWorld(
+        side === "issuers" ? ISSUERS : one,
+        side === "holders" ? HOLDERS : one,
+      );
+    yield* approveWhatIsAsked(world.agents);
+    const grant = yield* propose(world), [, rotated] = world[side];
+    rotated.member.rotate();
+    for (const issuer of world.issuers.slice(1)) yield* approveGrant(issuer, grant);
+    for (const holder of world.holders) yield* approveExchange(holder, grant);
+    yield* completed(world, grant);
+    yield* settled(world);
+  });
+}
+
+for (const side of ["issuers", "holders"] as const) {
   test(`the ${side}' group rotates after the Grant is signed, and the round goes on with the same bodies`, function*() {
     const world = yield* openWorld(ISSUERS, HOLDERS), grant = yield* propose(world);
+    yield* approveWhatIsAsked(world.agents);
     yield* approveGrant(world.issuers[1], grant);
     for (const holder of world.holders) yield* until(() => holdsGrant(holder, grant), "the Grant");
     yield* until(() => world.dh.some(({ ilk }) => ilk === "qry"), "the query");
@@ -208,6 +233,7 @@ for (const side of ["issuers", "holders"] as const) {
 
 test("a custodian lost before it proposes the update leaves the registry usable for another Grant", function*() {
   const world = yield* openWorld({ members: ["ia", "ib", "ic"], ...TWO_OF_THREE }, { members: ["ha"] });
+  yield* approveWhatIsAsked(world.agents);
   const [ia, ib, ic] = world.issuers, [ha] = world.holders, lost = yield* propose(world);
   yield* approveGrant(ib, lost);
   yield* until(() => holdsGrant(ha, lost) && rowOf(ib, lost)?.phase === "agree", "the Grant");
@@ -233,8 +259,12 @@ test("a custodian lost after its proposal is not needed: the members finish and 
   yield* approveGrant(ib, grant);
   yield* approveGrant(ic, grant);
   yield* approveExchange(world.holders[0], grant);
-  yield* until(() => ib.hab.mgr.hasRegistryRoot(ib.hab.pre!, world.registry), "the proposal");
+  for (const member of [ia, ib]) yield* approve(member, yield* asked(member, grant, "qry"));
+  yield* approve(ia, yield* asked(ia, grant, "bup"));
+  const updates = [yield* asked(ib, grant, "bup"), yield* asked(ic, grant, "bup")];
   yield* world.stop(ia);
+  yield* approve(ib, updates[0]);
+  yield* approve(ic, updates[1]);
   yield* completed(world, grant, others);
   yield* settled(world, others);
   yield* world.restart(ia);
@@ -243,25 +273,24 @@ test("a custodian lost after its proposal is not needed: the members finish and 
   yield* settled(world);
 });
 
-test("a custodian whose members are away dates its query again at most twice, and sends none of the bodies", function*() {
+test("a custodian whose members are away for days makes one query, and sends it to nobody", function*() {
   const world = yield* openWorld(ISSUERS, { members: ["ha"] }), [ia, ib] = world.issuers;
   const grant = yield* propose(world);
   yield* approveGrant(ib, grant);
-  yield* until(() => rowOf(ia, grant)?.phase === "agree", "the signed Grant");
+  yield* approve(ia, yield* asked(ia, grant, "qry"));
   yield* world.stop(ib);
-  const bodies = new Set<string>();
+  const { said } = rowOf(ia, grant)!.proposed!;
   for (let day = 0; day < 5; day++) {
-    yield* sleep(200);
-    const { proposed } = rowOf(ia, grant)!;
-    if (proposed) bodies.add(proposed.said);
+    yield* sleep(100);
+    assertEquals(rowOf(ia, grant)!.proposed!.said, said, `the same body on day ${day}`);
     world.clock.skew += DAY_MS + 1_000;
   }
-  assert(bodies.size <= 3, `${bodies.size} bodies`);
-  assertEquals(world.dh, [], "the holder got none of them");
+  assertEquals(world.dh, [], "the holder got no query");
 });
 
 test("members sign no query of a member that is not the custodian", function*() {
   const world = yield* openWorld(ISSUERS, { members: ["ha"] }), [ia, ib] = world.issuers;
+  yield* approveWhatIsAsked(world.agents);
   const grant = yield* propose(world);
   yield* approveGrant(ib, grant);
   yield* until(() => rowOf(ia, grant)?.phase === "agree", "the signed Grant");
@@ -283,7 +312,7 @@ test("members sign no query of a member that is not the custodian", function*() 
   yield* completed(world, grant);
 });
 
-test("a member does not sign an update that says something else than it approved, and says why", function*() {
+test("an update that says something else than the Grant is not signed, and its approval is refused by name", function*() {
   const world = yield* openWorld(ISSUERS, { members: ["ha"] }), [, ib] = world.issuers;
   const { stage } = RegistryAuthor.prototype;
   RegistryAuthor.prototype.stage = function(reg, credential, _state, options) {
@@ -293,6 +322,15 @@ test("a member does not sign an update that says something else than it approved
   const grant = yield* consentAll(world), noticeOf = () => (statusOf(ib, grant) as { notice?: IssuanceNotice }).notice;
   yield* until(() => noticeOf() !== undefined, () => `a notice at ${shown(ib, grant)}`);
   assertEquals(noticeOf(), { reason: "updateMismatch", registry: world.registry });
+  const update = yield* asked(ib, grant, "bup");
+  assertEquals(update.refusal, "updateMismatch");
+  let refused: unknown;
+  try {
+    yield* approve(ib, update);
+  } catch (error) {
+    refused = error;
+  }
+  assert(refused instanceof RoundProposalRefused && refused.reason === "updateMismatch", `refused by name: ${refused}`);
   assertEquals(headOf(world, ib), "rip");
   assertEquals(rootOf(world, ib), null);
 });
@@ -308,13 +346,14 @@ test("a custodian with a wrong salt: its members sign, the holder says it cannot
   const world = yield* openWorld(ISSUERS, { members: ["ha"] }), [ha] = world.holders;
   deriveWrongly(world.issuers[0]);
   const grant = yield* consentAll(world);
-  yield* completed(world, grant, world.issuers);
   yield* until(() => statusOf(ha, grant).state === "headUnopenable", () => shown(ha, grant));
   assertEquals(rootOf(world, ha), null);
-  yield* assertOver(world, ha, grant, "headUnopenable");
+  // The holder says it once, so its process must not end before both issuers heard it.
   for (const issuer of world.issuers) {
     yield* until(() => statusOf(issuer, grant).state === "spurned", () => shown(issuer, grant));
+    assertEquals(headOf(world, issuer), "bup");
   }
+  yield* assertOver(world, ha, grant, "headUnopenable");
   // Not awaited as a rejection: the refusal comes before the first wait.
   const again = propose(world)[Symbol.iterator]();
   assertThrows(() => again.next(), Error, "accepted anchored RIP without updates");
@@ -325,6 +364,7 @@ test("a custodian with a wrong salt: its members sign, the holder says it cannot
 
 test("a holder member with a wrong salt waits for its root, and the one that answered finishes", function*() {
   const world = yield* openWorld({ members: ["ia"] }, HOLDERS), [ha, hb] = world.holders;
+  yield* approveWhatIsAsked(world.agents);
   const grant = yield* propose(world);
   yield* approveExchange(ha, grant);
   // Its member's salts are lost, so nothing it holds opens the update.
@@ -342,6 +382,7 @@ test("two members that answer at once both have their reply signed, and one root
   const world = yield* openWorld({ members: ["ia"] }, HOLDERS),
     [ha, hb] = world.holders,
     grant = yield* propose(world);
+  yield* approveWhatIsAsked(world.agents);
   for (const holder of world.holders) yield* until(() => holdsGrant(holder, grant), "the Grant");
   yield* until(() => world.dh.filter(({ ilk }) => ilk === "qry").length >= 2, "the query at both");
   // Neither hears of the other's reply before it made its own.
@@ -356,8 +397,9 @@ test("two members that answer at once both have their reply signed, and one root
   yield* settled(world);
 });
 
-test("a holder group takes a query it first reads minutes after its date, and repeats its one reply", function*() {
+test("a holder group takes a query it first reads minutes after its date, and repeats what it replied", function*() {
   const world = yield* openWorld({ members: ["ia"] }, HOLDERS), { loses } = world, replies: string[] = [];
+  yield* approveWhatIsAsked(world.agents);
   let isLosingQueries = true, isLosingReplies = true;
   loses.to = (_agent, body) => {
     const [query] = dhSaids(body, "qry"), [reply] = dhSaids(body, "rpy");
@@ -376,7 +418,9 @@ test("a holder group takes a query it first reads minutes after its date, and re
   world.clock.skew += 61_000;
   yield* completed(world, grant);
   yield* settled(world);
-  assert(replies.length > 1 && new Set(replies).size === 1, `one body, sent again: ${replies.join()}`);
+  // Members that hear of the query before each other's reply each make one, and make no other after it.
+  const bodies = new Set(replies), isOneEach = bodies.size <= world.holders.length;
+  assert(isOneEach && replies.length > bodies.size, `at most one body a member, sent again: ${replies.join()}`);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -419,6 +463,7 @@ const ENDINGS: GivingUp[] = [
 for (const { name, who, isThere, consents } of ENDINGS) {
   test(`given up by ${name}: nothing secret stays, also after a restart`, function*() {
     const world = yield* openWorld(ISSUERS, HOLDERS), grant = yield* propose(world);
+    yield* approveWhatIsAsked(world.agents);
     const agent = world.agents.find((candidate) => candidate.name === who)!;
     for (const one of world.agents.filter((candidate) => consents.includes(candidate.name))) {
       yield* world.issuers.includes(one) ? approveGrant(one, grant) : approveExchange(one, grant);
@@ -432,6 +477,7 @@ for (const { name, who, isThere, consents } of ENDINGS) {
 
 test("a round without an answer ends at the Grant's deadline for every member, with no secret left", function*() {
   const world = yield* openWorld(ISSUERS, HOLDERS), grant = yield* propose(world);
+  yield* approveWhatIsAsked(world.agents);
   yield* approveGrant(world.issuers[1], grant);
   for (const holder of world.holders) yield* until(() => holdsGrant(holder, grant), "the Grant");
   yield* approveExchange(world.holders[0], grant);

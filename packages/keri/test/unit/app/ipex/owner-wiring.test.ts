@@ -79,7 +79,8 @@ function* updatedGroup(clock: ManualRuntimeClock) {
   // Another member's part of the exchange, which this member's store does not show.
   const before = runtime.hby.db.dhrd.get([group.pre, grant])!;
   dh.approve(grant);
-  const { wire } = dh.proposeReply(grant)!;
+  dh.prepareReply(grant);
+  const { wire } = dh.proposeReply(grant);
   yield* s.issuer.runtime.reactor.processBytes(new TextEncoder().encode(wire));
   for (let pass = 0; pass < 3; pass++) yield* issuerOps.processOnce();
   assertEquals(runtime.acdc!.store.headEvent(reg.regid)?.ilk, "bup");

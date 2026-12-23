@@ -100,9 +100,13 @@ An issuer's round is `confirm` only once its update is staged; ending earlier dr
 the root and frees the registry. `DhkeRounds.end` sends `roundEnded`, and the
 operation owners delete the round's secrets, so any path may end a round.
 A group uses the same `Dhke` and row. The member that proposed the Grant is its
-custodian; there is no election. Members sign its query (`/multisig/qry`) before the
-Grant leaves the group, so a peer's clock starts only when the query is ready. In a
-holder group any consenting member replies; replies may compete, and the issuer's
+custodian; there is no election. The library signs nothing for a member by itself:
+its query, reply and registry update wait in `groupRoundProposals` until the host
+calls `approveGroupRoundProposal`, also at the member that made them. An update's
+anchor is computed as the next group event and is not stored before that call. A host may automate that (tufa does, for its own
+command's Grant); no option in keri-ts may. The Grant leaves at its threshold,
+because KERIpy takes one only near its date; the query follows when approved. In a
+holder group any consenting member may reply; replies may compete, and the issuer's
 anchored update decides whose salts count. Signatures are pooled from stored
 wrappers, never from memory. An open round holds its partly signed Grant in escrow
 past the ordinary partial-signature timeout.

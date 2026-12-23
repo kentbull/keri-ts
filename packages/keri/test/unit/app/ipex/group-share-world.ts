@@ -30,7 +30,10 @@ import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import {
   approveGroupIssuance,
   approveGroupIssuanceExchange,
+  approveGroupRoundProposal,
   groupIssuanceProposals,
+  type GroupRoundProposal,
+  groupRoundProposals,
   proposeGroupIssuance,
 } from "../../../../src/app/ipex/group-issuance.ts";
 import {
@@ -441,8 +444,50 @@ export function* approveExchange(agent: Agent, grant: string): Operation<void> {
   else approveGroupIssuanceExchange(ops(agent), grant);
 }
 
-/** Everybody consents. */
+/** The proposals of one Grant's round that wait for `agent`. */
+export function pendingOf(agent: Agent, grant: string): GroupRoundProposal[] {
+  return groupRoundProposals(ops(agent), { grant }).filter(({ approved }) => !approved);
+}
+
+/** Wait until a proposal of `kind` waits for `agent`, and return it. */
+export function* asked(agent: Agent, grant: string, kind: GroupRoundProposal["kind"]): Operation<GroupRoundProposal> {
+  const find = () => pendingOf(agent, grant).find((proposal) => proposal.kind === kind);
+  yield* until(() => find() !== undefined, () => `${agent.name} to be asked for ${kind}, at ${shown(agent, grant)}`);
+  return find()!;
+}
+
+/** One approval of `agent`: the call a person or a host's policy makes. */
+export function* approve(agent: Agent, { id }: GroupRoundProposal): Operation<void> {
+  yield* approveGroupRoundProposal(ops(agent), id);
+}
+
+/**
+ * Be the host of `agents` with a policy of its own: approve whatever a round asks of them. The library has none, so a test
+ * without this call, or one of {@link approve}, sees nothing signed.
+ */
+export function* approveWhatIsAsked(agents: Agent[]): Operation<void> {
+  for (const agent of agents) {
+    yield* spawn(function*() {
+      while (true) {
+        yield* sleep(5);
+        const { runtime, starts } = agent;
+        if (!isUp(agent) || !runtime) continue;
+        try {
+          const wanted = groupRoundProposals(ops(agent)).find(({ approved, refusal }) => !approved && !refusal);
+          if (wanted) yield* approve(agent, wanted);
+        } catch (error) {
+          // The process is gone, and its person approves again if it still asks.
+          const wasStopped = !isUp(agent) || agent.starts !== starts || agent.runtime !== runtime;
+          if (!wasStopped) throw error;
+        }
+      }
+    });
+  }
+}
+
+/** Everybody consents, and approves what the round asks. */
 export function* consentAll(world: World): Operation<string> {
+  yield* approveWhatIsAsked(world.agents);
   const grant = yield* propose(world);
   for (const agent of world.issuers.slice(1)) yield* approveGrant(agent, grant);
   for (const agent of world.holders) yield* approveExchange(agent, grant);
@@ -546,6 +591,7 @@ function* quiet({ agents }: World): Operation<void> {
 export function* roundWithKill(world: World, victim: Agent, killAt = Infinity): Operation<number> {
   victim.commits = 0;
   victim.killAt = killAt;
+  yield* approveWhatIsAsked(world.agents);
   yield* spawn(function*() {
     yield* until(() => victim.isKilled, "nothing", Infinity);
     yield* world.restart(victim);

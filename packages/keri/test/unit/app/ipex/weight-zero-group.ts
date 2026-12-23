@@ -65,6 +65,7 @@ import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { loadNests } from "../../../../src/db/exchange/exchange-nests.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
+import { approveRounds } from "./approve-rounds.ts";
 
 export const KRAM = { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } } as const;
 export const BUDGET_MS = 60_000;
@@ -343,6 +344,7 @@ export function* grantToGroup(g: WeightZeroGroup, steps: GrantSteps = {}): Opera
   yield* until(() => !!edge.runtime.exc.retainedInput(grant, { pending: true }), "the edge member to hold the Grant");
   if (steps.beforeConsent) yield* steps.beforeConsent(grant);
   approveGroupIssuanceExchange(edge.runtime.operations!.issuance, grant);
+  yield* spawn(() => approveRounds(edge.runtime.operations!.issuance));
   const edgeWaiting = yield* waitForIssuance(edge.runtime.results, edge.runtime.operations!.issuance, grant, {
     timeoutMs: BUDGET_MS,
     want: "admit",

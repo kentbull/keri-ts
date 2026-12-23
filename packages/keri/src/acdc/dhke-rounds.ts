@@ -34,9 +34,6 @@ import { makeNowIso8601, timestampMicros } from "../time/mod.ts";
 /** How many later-dated queries may replace the first one of a round; an issuer that opens its Grant again sends one. */
 export const MAX_QUERY_REPLACEMENTS = 3;
 
-/** How many bodies one member makes for its group in one round, and how many of each other member it signs. */
-export const MAX_GROUP_BODIES = 3;
-
 /** How many queries whose sender proved nothing yet are held for one round. A later one never displaces an earlier one. */
 export const MAX_RAW_QUERIES = 4;
 
@@ -312,20 +309,6 @@ export class DhkeRounds {
   /** Keep the body the local member asks its group to sign, before any other member sees it. */
   propose(aid: string, xid: string, proposed: GroupBodyShape): void {
     this.write(aid, xid, { ...this.get(aid, xid), proposed });
-  }
-
-  /**
-   * Record that the local member signs the body `said` that `maker` made. Written before the signature goes out, so that a
-   * process that ends in between counts one body too many and never one too few.
-   *
-   * @returns False when it has signed as many bodies of that member as it may.
-   */
-  cosign(aid: string, xid: string, maker: string, said: string): boolean {
-    const row = this.get(aid, xid)!, { [maker]: signed = [], ...others } = row.cosigned ?? {};
-    if (signed.includes(said)) return true;
-    if (signed.length >= MAX_GROUP_BODIES) return false;
-    this.write(aid, xid, { ...row, cosigned: { ...others, [maker]: [...signed, said] } });
-    return true;
   }
 
   /** The signed message of `aid` in the round, or null while it made none or once the round is over. */

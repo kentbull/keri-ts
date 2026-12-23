@@ -141,6 +141,11 @@ function currentSignatures(group: Hab, { body, child }: DhkeContribution): Map<n
   return found;
 }
 
+/** Whether a member's contribution has a signature that counts under the group's present keys. */
+export function isSignedNow(group: Hab, contribution: DhkeContribution): boolean {
+  return currentSignatures(group, contribution).size > 0;
+}
+
 /**
  * The group's message with the body `said`, signed by its members, or null while they are below the threshold.
  *

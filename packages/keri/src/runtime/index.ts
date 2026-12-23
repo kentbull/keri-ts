@@ -990,17 +990,23 @@ export { RETRY_BASE_MS, RETRY_MAX_MS, RetryBackoff } from "../app/runtime/retry-
 export {
   approveGroupIssuance,
   approveGroupIssuanceExchange,
+  approveGroupRoundProposal,
   type GroupApprovalOptions,
   type GroupConsentOptions,
   type GroupIssuanceDeps,
   groupIssuanceProof,
   type GroupIssuanceProposal,
   groupIssuanceProposals,
+  type GroupRoundFilter,
+  type GroupRoundKind,
+  type GroupRoundProposal,
+  groupRoundProposals,
   type IssuanceNotice,
   type NoticeReason,
   type PreparedGroupGrant,
   prepareGroupIssuance,
   proposeGroupIssuance,
+  RoundProposalRefused,
   takeGroupIssuanceProof,
 } from "../app/ipex/group-issuance.ts";
 
