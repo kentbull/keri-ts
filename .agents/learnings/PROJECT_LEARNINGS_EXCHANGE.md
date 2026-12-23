@@ -95,6 +95,9 @@ suite by opening the anchored update. Judge a peer's key with `agreementKeyFrom*
 before deriving, because noble converts and libsodium's X25519 accepts mixed-order
 points. An issuer derives only after a witness confirmed the reply's signer
 (`PeerKeyState`); notices of other AIDs are accepted by Kevery and prove nothing.
+An issuer's round is `confirm` only once its update is staged; ending earlier drops
+the root and frees the registry. `DhkeRounds.end` sends `roundEnded`, and the
+operation owners delete the round's secrets, so any path may end a round.
 `Dhke` is the group owner, with process-local keys and
 stable retry bytes. Groups explicitly approve
 their own accepted coordinator and custodian, freezing the historical verified
