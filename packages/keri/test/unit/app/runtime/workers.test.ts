@@ -3,7 +3,7 @@
  * timer, so a missing packet leaves work unrun; no test here advances the clock past a deadline to make work run.
  * The retry times of TEL publication and delegation sends are tested here too.
  */
-import { type Operation, run, sleep, spawn } from "effection";
+import { type Operation, run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { concatBytes, MtrDex, Signer } from "../../../../../cesr/mod.ts";
 import { AUTH_KEY_STATE_LIMIT_MS } from "../../../../src/app/bootstrap/authenticating.ts";
@@ -21,7 +21,6 @@ import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Signaler } from "../../../../src/app/notifications/signaling.ts";
 import { UNSENDABLE_QUERY_LIMIT_MS } from "../../../../src/app/queries/witness-inquisitor.ts";
 import { type AgentRuntime, createAgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
-import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
 import type { RetryBackoff } from "../../../../src/app/runtime/retry-backoff.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.ts";
@@ -33,20 +32,9 @@ import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { TelPublication } from "../../../../src/vdr/tel-publication.ts";
-import { keylessReply, tocks } from "../../../support/packet-runtime.ts";
+import { elapse, keylessReply, settle } from "../../../support/packet-runtime.ts";
 import { waitsAreSent } from "../../../support/poster-substitution.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer, slowBody } from "../../../support/runtime-fakes.ts";
-
-/** Let every pending microtask and settled promise run. */
-function* flush(): Operation<void> {
-  yield* sleep(5);
-}
-
-/** Advance the manual clock and let what it released run. */
-function* elapse(clock: ManualRuntimeClock, ms: number = PROTOCOL_TOCK_MS): Operation<void> {
-  clock.advance(ms);
-  yield* flush();
-}
 
 /** A runtime over a fresh temporary store and a manual clock. */
 function* compose(): Operation<{ hby: Habery; runtime: AgentRuntime; clock: ManualRuntimeClock }> {
@@ -73,10 +61,10 @@ function* route(runtime: AgentRuntime): Operation<void> {
   const facts = new Deck<Fact>();
   connectFacts([runtime.hby.db.facts, runtime.hby.mgr.facts], facts);
   yield* spawn(() => factRouterDo(facts, factWiring(runtime)));
-  yield* flush();
+  yield* settle();
 }
 
-Deno.test("the authentication worker runs for its packets, one tock apart, and arms no timer while idle", async () => {
+Deno.test("the authentication worker runs for its packets and at no other time", async () => {
   await run(function*() {
     const { hby, runtime, clock } = yield* compose();
     try {
@@ -85,14 +73,12 @@ Deno.test("the authentication worker runs for its packets, one tock apart, and a
       const passes = counted(runtime.authenticator, "processOnce");
       yield* spawn(() => runtime.authenticator.authDo());
       runtime.authenticator.work.append({ kind: "started" });
-      yield* flush();
-      assertEquals([passes(), clock.pendingTimers], [1, 1], "a pass at start, then one tock");
+      yield* settle();
+      assertEquals([passes(), clock.pendingTimers], [1, 0], "a pass at start, and no timer after it");
       runtime.authenticator.work.append({ kind: "started" });
-      yield* flush();
-      assertEquals(passes(), 1, "a packet during the rest waits for it");
-      yield* elapse(clock);
-      assertEquals(passes(), 2, "and runs one tock later");
-      yield* elapse(clock);
+      yield* settle();
+      assertEquals(passes(), 2, "the next packet runs the next pass, with no time passed");
+      yield* settle();
       yield* elapse(clock, 3_600_000);
       assertEquals([passes(), clock.pendingTimers], [2, 0], "an hour passes with no pass and no timer");
     } finally {
@@ -110,18 +96,15 @@ Deno.test("a well-known job queued before its identifier is known is authenticat
       const sender = source.makeHab("sender");
       yield* route(runtime);
       yield* spawn(() => runtime.authenticator.authDo());
-      yield* flush();
-      yield* elapse(clock);
+      yield* settle();
       const url = `http://auth.test/.well-known/keri/oobi/${sender.pre}`;
       runtime.oobiery.resolve(url);
-      yield* flush();
+      yield* settle();
       assertEquals([hby.db.woobi.cnt(), hby.db.rmfa.cnt()], [1, 0], "it waits for the key state");
-      yield* elapse(clock);
-      yield* elapse(clock);
+      yield* settle();
       assertEquals(clock.pendingTimers, 1, "the only timer is the time it is given up");
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, sender.pre, 0).message);
-      yield* flush();
-      for (let pass = 0; pass < 3; pass++) yield* elapse(clock);
+      yield* settle();
       assertEquals([hby.db.woobi.cnt(), hby.db.mfa.cnt(), hby.db.rmfa.cnt()], [0, 0, 1]);
       assertEquals(clock.pendingTimers, 0);
     } finally {
@@ -141,7 +124,7 @@ Deno.test("a well-known job whose identifier stays unknown is given up when its 
       const url = `http://auth.test/.well-known/keri/oobi/${source.makeHab("sender").pre}`;
       hby.db.woobi.pin(url, { date: "2020-01-01T00:00:00.000Z", state: "queued" });
       runtime.authenticator.work.append({ kind: "started" });
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.woobi.cnt(), 1, "the date it was queued with does not end it");
       const since = Date.parse(hby.db.woobi.get(url)!.date!);
       yield* elapse(clock, since + AUTH_KEY_STATE_LIMIT_MS - clock.now() - 1);
@@ -167,12 +150,12 @@ Deno.test("an OOBI host that accepts and never answers holds the worker for one 
       runtime.oobiery.resolve(silent);
       yield* spawn(() => runtime.oobiery.oobiDo());
       runtime.oobiery.work.append({ kind: "started" });
-      yield* flush();
+      yield* settle();
       runtime.oobiery.resolve(next);
       yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
       assertEquals(hby.db.eoobi.cnt(), 0);
       yield* elapse(clock, 1);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.eoobi.get(silent)?.state, "transport-failed");
       assertEquals(hby.db.eoobi.get(next)?.state, "http-404");
     } finally {
@@ -200,9 +183,9 @@ Deno.test("a key event log that arrives slowly but steadily resolves, though it 
       runtime.oobiery.resolve(url);
       yield* spawn(() => runtime.oobiery.oobiDo());
       runtime.oobiery.work.append({ kind: "started" });
-      yield* flush();
+      yield* settle();
       for (let piece = 0; piece < pieces; piece++) yield* elapse(clock, 5_000);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.roobi.get(url)?.state, "resolved");
       assertEquals(hby.db.getKever(controller.pre)?.sn, 40);
     } finally {
@@ -241,7 +224,7 @@ Deno.test("each committing owner publishes its fact, and the router delivers it 
       runtime.respondant.work.clear();
       yield* route(runtime);
       for (const fact of kept) hby.mgr.facts.send(fact);
-      yield* flush();
+      yield* settle();
       assertEquals([...runtime.respondant.work].map((packet) => packet.kind), ["signerHeld"]);
       assertEquals([...runtime.querying.work].map((packet) => packet.kind), ["signerHeld"]);
       assertEquals([...runtime.authenticator.work], []);
@@ -286,24 +269,22 @@ Deno.test("a signal is gone at exactly its lifetime, an older one pushed later g
     const clock = new ManualRuntimeClock(Date.now()), signaler = new Signaler({ now: () => clock.now() });
     const topics = () => signaler.list().map(({ topic }) => topic);
     yield* spawn(() => signaler.signalDo(clock));
-    yield* flush();
-    yield* elapse(clock);
+    yield* settle();
     assertEquals(clock.pendingTimers, 0);
     const pushedAt = clock.now();
     signaler.push({}, "/new");
     signaler.push({}, "/old", { dt: new Date(pushedAt - 60_000) });
-    yield* flush();
-    yield* elapse(clock);
+    yield* settle();
     yield* elapse(clock, pushedAt + Signaler.SignalTimeoutMs - 60_000 - 1 - clock.now());
     assertEquals(topics(), ["/new", "/old"]);
     yield* elapse(clock, 1);
     assertEquals(topics(), ["/new"]);
-    yield* elapse(clock);
+    yield* settle();
     yield* elapse(clock, pushedAt + Signaler.SignalTimeoutMs - 1 - clock.now());
     assertEquals(topics(), ["/new"]);
     yield* elapse(clock, 1);
     assertEquals(topics(), []);
-    yield* elapse(clock);
+    yield* settle();
     assertEquals(clock.pendingTimers, 0);
   });
 });
@@ -325,12 +306,10 @@ Deno.test("an unsignable response is parked with only its expiry pending, and ho
       yield* route(runtime);
       yield* spawn(() => runtime.respondant.respondDo(keyless));
       runtime.respondant.work.append(answer);
-      yield* flush();
-      yield* elapse(clock);
-      yield* elapse(clock); // past the rest after the parking pass
+      yield* settle();
       assertEquals([runtime.postman.evts.length, clock.pendingTimers], [0, 1]);
       hby.mgr.hold([signer]);
-      yield* flush();
+      yield* settle();
       assertEquals(runtime.postman.evts.length, 1, "sent with no clock advance");
     } finally {
       yield* hby.close(true);
@@ -346,14 +325,12 @@ Deno.test("a parked response is dropped at its limit", async () => {
       yield* route(runtime);
       yield* spawn(() => runtime.respondant.respondDo(keyless));
       runtime.respondant.work.append(answer);
-      yield* flush();
-      yield* elapse(clock);
-      yield* elapse(clock);
+      yield* settle();
       yield* elapse(clock, PARKED_RESPONSE_LIMIT_MS);
-      yield* elapse(clock);
+      yield* settle();
       assertEquals(clock.pendingTimers, 0);
       hby.mgr.hold([signer]);
-      yield* flush();
+      yield* settle();
       assertEquals(runtime.postman.evts.length, 0, "nothing was kept to send");
     } finally {
       yield* hby.close(true);
@@ -388,12 +365,11 @@ Deno.test("a query host that accepts and never answers holds the sender for one 
         route: "ksn",
         q: {},
       });
-      yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
-      yield* flush();
+      yield* spawn(() => runtime.querying.deliverDo());
+      yield* settle();
       yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
       assertEquals(http.requests.length, 1);
-      yield* elapse(clock, 1);
-      yield* tocks(clock);
+      yield* elapse(clock, 1_000); // the last millisecond, and what the limit allows for the upload
       assert(http.requests.length > 1, "the request behind it was sent");
       assertEquals(runtime.querying.hasPendingWork(), false);
     } finally {
@@ -410,25 +386,23 @@ Deno.test("an unsendable query is parked until a wake or its limit", async () =>
       const signer = hby.makeHab("signer");
       runtime.querying.configure({ hab: signer });
       const passes = counted(runtime.querying, "deliveryPass");
-      yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
+      yield* spawn(() => runtime.querying.deliverDo());
       runtime.querying.enqueue({
         answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao",
         route: "logs",
         q: {},
       });
-      yield* flush();
-      yield* elapse(clock);
-      yield* elapse(clock);
+      yield* settle();
       assertEquals([passes(), clock.pendingTimers], [2, 1], "the only timer is the expiry");
       yield* elapse(clock, 60_000);
       assertEquals(passes(), 2);
       runtime.querying.work.append({ kind: "location", eid: "Eunrelated" });
-      yield* flush();
+      yield* settle();
       assertEquals(passes(), 3, "a wake tries it again at once");
-      yield* elapse(clock);
+      yield* settle();
       yield* elapse(clock, UNSENDABLE_QUERY_LIMIT_MS);
-      yield* elapse(clock);
+      yield* settle();
       assertEquals([runtime.querying.hasPendingWork(), clock.pendingTimers], [false, 0]);
     } finally {
       yield* runtime.close();
@@ -451,12 +425,11 @@ Deno.test("a parked response is retried when key state is accepted", async () =>
       yield* route(runtime);
       yield* spawn(() => runtime.respondant.respondDo(keyless));
       runtime.respondant.work.append(answer);
-      yield* flush();
-      for (let tock = 0; tock < 3; tock++) yield* elapse(clock);
+      yield* settle();
       assertEquals(runtime.postman.evts.length, 0);
       keyless.canSign = canSign;
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, sender.pre, 0).message);
-      yield* flush();
+      yield* settle();
       assertEquals(runtime.postman.evts.length, 1);
     } finally {
       yield* source.close(true);
@@ -474,10 +447,9 @@ Deno.test("a parked query goes out when the key state, location and end role it 
       const remote = source.makeHab("remote");
       const passes = counted(runtime.querying, "deliveryPass");
       yield* route(runtime);
-      yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
+      yield* spawn(() => runtime.querying.deliverDo());
       runtime.querying.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: remote.pre, route: "logs", q: {} });
-      yield* flush();
-      yield* elapse(clock);
+      yield* settle();
       const facts = [
         acceptedEventReplayMessage(source, remote.pre, 0).message,
         remote.makeLocScheme("http://remote.test/", remote.pre, Schemes.http),
@@ -486,8 +458,7 @@ Deno.test("a parked query goes out when the key state, location and end role it 
       for (const [index, message] of facts.entries()) {
         const before = passes();
         yield* runtime.reactor.processBytes(message);
-        yield* flush();
-        yield* elapse(clock);
+        yield* settle();
         assert(passes() > before, `message ${index} wakes the query sender`);
       }
       assertEquals(runtime.querying.hasPendingWork(), false, "sent long before its limit");
@@ -509,15 +480,12 @@ Deno.test("a query with no habitat to sign it goes out when one is created, and 
       yield* runtime.reactor.processBytes(remote.makeLocScheme("http://remote.test/", remote.pre, Schemes.http));
       yield* runtime.reactor.processBytes(remote.makeEndRole(remote.pre, Roles.controller, true));
       yield* route(runtime);
-      yield* spawn(() => runtime.querying.deliverDo(PROTOCOL_TOCK_MS));
+      yield* spawn(() => runtime.querying.deliverDo());
       runtime.querying.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: remote.pre, route: "logs", q: {} });
-      yield* flush();
-      yield* elapse(clock);
-      yield* elapse(clock);
+      yield* settle();
       assertEquals(runtime.querying.hasPendingWork(), true);
       const signer = hby.makeHab("signer");
-      yield* flush();
-      yield* elapse(clock);
+      yield* settle();
       assertEquals(runtime.querying.hasPendingWork(), false, "the new habitat signs it");
 
       const canSign = signer.canSign.bind(signer);
@@ -528,14 +496,11 @@ Deno.test("a query with no habitat to sign it goes out when one is created, and 
         route: "logs",
         q: { s: "0" },
       });
-      yield* flush();
-      yield* elapse(clock);
-      yield* elapse(clock);
+      yield* settle();
       assertEquals(runtime.querying.hasPendingWork(), true);
       signer.canSign = canSign;
       hby.mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
-      yield* flush();
-      yield* elapse(clock);
+      yield* settle();
       assertEquals(runtime.querying.hasPendingWork(), false, "any held signer retries what is parked");
     } finally {
       yield* runtime.close();

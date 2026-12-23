@@ -6,9 +6,9 @@ import type { OobiRecord } from "../../core/records.ts";
 import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { persistResolvedContact } from "../identity/organizing.ts";
-import { packetOrDue, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import { withinAttempt } from "../transport/attempt.ts";
 import { type HttpClient, isRequestableHttpUrl } from "../transport/http-client.ts";
 import { isWellKnownOobiUrl, type OobiJobFailure, oobiJobFailure, parseOobiUrl } from "./oobiery.ts";
@@ -103,12 +103,12 @@ export class Authenticator {
    * accepted key state), when a job that waits for key state is due to be given up, and again while passes move
    * jobs. With nothing to do it arms no timer.
    */
-  *authDo(tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
+  *authDo(): Operation<never> {
     while (true) {
       yield* packetOrDue(this.clock, [this.work], this.nextExpiry);
       this.work.clear();
       const progressed = yield* this.processOnce();
-      yield* waitOnClock(this.clock, tockMs);
+      yield* runtimeTurn();
       if (progressed) this.work.append({ kind: "progressed" });
     }
   }

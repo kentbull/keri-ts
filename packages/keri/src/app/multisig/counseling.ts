@@ -57,8 +57,9 @@ import { HumanWaits } from "../runtime/human-wait.ts";
 import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import type { WatchRule } from "../runtime/watch-rule.ts";
-import { type ChangeSink, waitOnClock, type WaitResult } from "../runtime/workflow-contract.ts";
+import { type ChangeSink, type WaitResult } from "../runtime/workflow-contract.ts";
 import type { WitnessAuthMap } from "../witness/receipting.ts";
 import { groupSigningMembers, groupWitnesser, isLocalGroupHab, localGroupMember } from "./group-members.ts";
 import { failedGroupDelivery, type GroupDelivery, remoteGroupMembers } from "./multisig-messaging.ts";
@@ -145,6 +146,8 @@ export interface GroupForwarding {
   forward(event: GroupEventRef, members: readonly string[]): Operation<GroupForwardResult>;
   /** What receives the outcomes of the copies still on their way, for the Counselor to sleep on. */
   waitingOn(): readonly PacketSource[];
+  /** Take the outcomes that came off those sources, so that each wakes the Counselor once. `forward` reads them. */
+  takeAnswers(): void;
 }
 
 /** Forwarding attempts of one completed event before the Counselor stops retrying its failed members. */
@@ -282,17 +285,17 @@ export class Counselor {
    * receipt attempt, a forward, an anchor query, a publishing fallback or the end of the wait coming due.
    *
    * @param clock The runtime clock the retry times are kept in, with its timers.
-   * @param tockMs At most one pass per this many milliseconds.
    */
-  *counselDo(clock: RuntimeClock, tockMs: number): Operation<never> {
+  *counselDo(clock: RuntimeClock): Operation<never> {
     let dueAt: number | null = null;
     while (true) {
       yield* packetOrDue(clock, [this.work, ...(this.forwarding?.waitingOn() ?? [])], dueAt);
       this.work.clear();
+      this.forwarding?.takeAnswers();
       const startedAt = clock.now();
       yield* this.processOnce();
       dueAt = nextAfter(startedAt, this.dueTimes());
-      yield* waitOnClock(clock, tockMs);
+      yield* runtimeTurn();
     }
   }
 

@@ -25,9 +25,9 @@ import { introduce } from "../delivery/introducing.ts";
 import { type Relay, relayEndpoint, relayRefusal } from "../delivery/relaying.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
-import { packetOrDue, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import { withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
 import { type ExpectedResponse, NO_RESPONSE } from "../transport/expected-response.ts";
@@ -40,7 +40,7 @@ import { TransportError } from "../transport/transport-error.ts";
 /** First eligible role used by KERIpy WitnessInquisitor before random endpoint selection. */
 const QUERY_ROLE_PRIORITY = [Roles.controller, Roles.agent, Roles.witness];
 
-/** How long a query that cannot be sent is kept: the five minutes 9,600 one-tock passes used to give. */
+/** How long a query that cannot be sent is kept: five minutes. */
 export const UNSENDABLE_QUERY_LIMIT_MS = 300_000;
 
 /** What the sender's input Deck carries: queries to send, and what may let a parked one be sent. */
@@ -479,7 +479,7 @@ export class WitnessInquisitor {
    * a habitat or the default signer changed, or a signer was held. With nothing queued the only timer is the earliest
    * parked request's expiry. A `started` packet of its own gives requests an earlier run left parked one try.
    */
-  *deliverDo(tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
+  *deliverDo(): Operation<never> {
     this.work.append({ kind: "started" });
     let dueAt: number | null = null;
     while (true) {
@@ -492,7 +492,7 @@ export class WitnessInquisitor {
       }
       const expiries = this.parked.map(({ unsendableSince }) => unsendableSince! + UNSENDABLE_QUERY_LIMIT_MS);
       dueAt = expiries.length ? Math.min(...expiries) : null;
-      yield* waitOnClock(this.clock, tockMs);
+      yield* runtimeTurn();
     }
   }
 

@@ -25,7 +25,7 @@ import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
-import { flush, watching } from "../../../support/packet-runtime.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 import { KRAM, TestClock } from "./issuance-fixtures.ts";
 
 interface Posted {
@@ -313,7 +313,7 @@ Deno.test("waitForIpexExchange only observes: a timeout is a value and the host'
   const replied = await run(function*() {
     const results = yield* watching([]);
     const wait = yield* spawn(() => waitForIpexExchange(results, deps, "Egrant", { timeoutMs: 60_000 }));
-    yield* flush();
+    yield* settle();
     add("Eadmit", "/ipex/admit", { p: "Egrant" });
     erpy.set("Egrant", { qb64: "Eadmit" });
     results.work.append({ kind: "exn", said: "Eadmit" });
@@ -325,7 +325,7 @@ Deno.test("waitForIpexExchange only observes: a timeout is a value and the host'
   const credential = await run(function*() {
     const results = yield* watching([]), options = { timeoutMs: 60_000, until: "credential-saved" } as const;
     const wait = yield* spawn(() => waitForIpexExchange(results, deps, "Egrant", options));
-    yield* flush();
+    yield* settle();
     saved.add("Ecred");
     results.work.append({ kind: "credential", said: "Ecred" });
     return yield* wait;

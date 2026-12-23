@@ -8,7 +8,7 @@ import { WATCH_RULES } from "../../../../src/app/runtime/result-watches.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { consoleLogger } from "../../../../src/core/logger.ts";
 import type { Baser } from "../../../../src/db/basing.ts";
-import { elapse, failureOf, flush, temporaryHabery, watching } from "../../../support/packet-runtime.ts";
+import { elapse, failureOf, settle, temporaryHabery, watching } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** Key states held in memory, counting how often each identifier is looked at. */
@@ -47,7 +47,7 @@ function* waiting<T>(wait: () => Operation<T>): Operation<{ answers: T[]; task: 
   const task = yield* spawn(function*() {
     answers.push(yield* wait());
   });
-  yield* flush();
+  yield* settle();
   return { answers, task };
 }
 
@@ -59,17 +59,17 @@ Deno.test("a fact makes the watcher look only at the watches it names", async ()
     const before = { ...states.looks };
 
     states.accept(results, "EFirst", 0);
-    yield* flush();
+    yield* settle();
     assertEquals(states.looks, { EFirst: before.EFirst + 1, ESecond: before.ESecond });
     assertEquals([first.answers.length, results.pending], [0, 2], "not far enough yet");
 
     states.accept(results, "EFirst", 1);
-    yield* flush();
+    yield* settle();
     assertEquals(first.answers, [{ outcome: "settled", status: 1 }]);
     assertEquals([second.answers.length, results.pending], [0, 1]);
 
     results.work.append({ kind: "exn", said: "EFirst" });
-    yield* flush();
+    yield* settle();
     assertEquals(states.looks.ESecond, before.ESecond, "a kind the watch does not list is not a reason to look");
   });
 });
@@ -126,7 +126,7 @@ Deno.test("what reading the state throws reaches that waiter and leaves the othe
     const error = yield* refused;
     assert(error instanceof ValidationError);
     states.accept(results, "EOther", 0);
-    yield* flush();
+    yield* settle();
     assertEquals(other.answers, [{ outcome: "settled", status: 0 }]);
   });
 });
@@ -136,10 +136,10 @@ Deno.test("a watcher that starts late looks at every watch it finds, so a fact s
     const states = new KeyStates(), results = new ResultWatcher(new ManualRuntimeClock());
     const { answers } = yield* waiting(() => results.wait(states.watch("EPre", 0), 1_000));
     states.accept(results, "EPre", 0);
-    yield* flush();
+    yield* settle();
     assertEquals(answers, [], "no worker runs");
     yield* spawn(() => results.watchDo());
-    yield* flush();
+    yield* settle();
     assertEquals(answers, [{ outcome: "settled", status: 0 }]);
   });
 });
@@ -194,7 +194,7 @@ Deno.test("a wait that times out, or that a fact or a stored time ends, misses n
       results.wait({ kind: "unblinding", ops, grant: "EGrant", role: "requester" }, 1_000)
     );
     states.accept(results, "ETold", 0);
-    yield* flush();
+    yield* settle();
     yield* elapse(clock, 1_000);
     assertEquals([never, told, timed].map(({ answers }) => answers.map(({ outcome }) => outcome)), [
       ["timed-out"],

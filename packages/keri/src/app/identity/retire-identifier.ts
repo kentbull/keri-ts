@@ -13,7 +13,7 @@
  * `retireHab` drops the held signers of the identifier's current keys with its stored keys. After it commits,
  * this deletes the identifier's mailbox poll cursors (`Baser.tops`, keyed by subject and endpoint) and its KEL
  * publisher bookkeeping (`Baser.kpub`), and prompts the mailbox poller and the KEL publisher. The poller halts
- * the identifier's workers on its next tock; the publisher drops the identifier's budgets and derives nothing
+ * the identifier's workers on its next pass; the publisher drops the identifier's budgets and derives nothing
  * for it, since it is no longer local.
  *
  * Deleted, and why none of it is acceptance state: `tops.` is this consumer's own poll progress against a

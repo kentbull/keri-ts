@@ -269,7 +269,7 @@ Deno.test("background query sending propagates preparation faults even when they
  * @param done Condition the test waits for.
  */
 function* runDeliveryUntil(inquisitor: WitnessInquisitor, done: () => boolean): Operation<void> {
-  const worker = yield* spawn(() => inquisitor.deliverDo(5));
+  const worker = yield* spawn(() => inquisitor.deliverDo());
   let ended: unknown = null;
   const watch = yield* spawn(function*() {
     try {

@@ -12,7 +12,7 @@ import {
   keylessReply,
   type PacketRuntime,
   routeFacts,
-  tocks,
+  settle,
 } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient } from "../../../support/runtime-fakes.ts";
 
@@ -23,7 +23,7 @@ const HOUR_MS = 60 * 60 * 1000;
 function* polling(scene: PacketRuntime): Operation<void> {
   yield* routeFacts(scene.runtime);
   yield* spawn(() => scene.runtime.mailboxPoller.pollDo(() => {}));
-  yield* tocks(scene.clock);
+  yield* settle();
 }
 
 /** A mailbox `name` of `hab`: replies that move it and grant or cut its role, and the requests its URLs got. */
@@ -31,7 +31,7 @@ function mailboxOf({ hby, runtime, clock }: PacketRuntime, hab: Hab, name = "mai
   const host = hby.makeHab(name), http = runtime.http as FakeRuntimeHttpClient;
   function* accept(message: Uint8Array): Operation<void> {
     yield* runtime.reactor.processBytes(message);
-    yield* tocks(clock);
+    yield* settle();
   }
   return {
     at: (url: string) => accept(host.makeLocScheme(url, host.pre, Schemes.http)),
@@ -57,7 +57,7 @@ Deno.test("a poller with nothing to poll arms no timer", async () => {
     yield* polling(scene);
     const selections = counted(runtime.mailboxPoller, "wantedPolls");
     clock.advance(HOUR_MS);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals([clock.pendingTimers, selections()], [0, 0]);
     assertEquals((runtime.http as FakeRuntimeHttpClient).requests.length, 0);
   });
@@ -72,7 +72,7 @@ Deno.test("the first topic registered after the poller started starts its worker
     yield* polling(scene);
     assertEquals([mailbox.polls("http://mailbox.test/"), scene.clock.pendingTimers], [0, 0]);
     scene.runtime.mailboxPoller.registerTopic("/challenge");
-    yield* tocks(scene.clock);
+    yield* settle();
     assert(mailbox.polls("http://mailbox.test/") > 0);
   });
 });
@@ -130,7 +130,7 @@ Deno.test("retiring an identifier stops its worker; the other's goes on", async 
     const [before, others] = [polls(retired), polls(kept)];
     assert(before > 0 && others > 0);
     hby.retireHab(retired.pre);
-    yield* tocks(clock);
+    yield* settle();
     yield* elapse(clock, HOUR_MS);
     assertEquals(polls(retired), before);
     assert(polls(kept) > others);
@@ -157,7 +157,7 @@ for (const subject of ["its own", "its group's"]) {
       runtime.mailboxPoller.work.append({ kind: "habitat", pre: first.pre });
       hby.habs.set(second.pre, second);
       runtime.mailboxPoller.work.append({ kind: "habitat", pre: second.pre });
-      yield* tocks(clock);
+      yield* settle();
       yield* elapse(clock, HOUR_MS);
       assertEquals(byFirst(), before, "the removed habitat asks for nothing more");
       assert(bySecond() > 0, "the new one does");
@@ -181,7 +181,7 @@ Deno.test("a member's key event leaves the worker of its group in place, and a w
     assertEquals(polls(), 0, "the member cannot sign yet");
     isKnown = true;
     member.interact();
-    yield* tocks(clock);
+    yield* settle();
     assert(polls() > 0);
   });
 });
@@ -200,7 +200,7 @@ Deno.test("a mailbox that goes silent inside its refusal is polled again", async
     assertEquals(mailbox.polls(url), 1);
     yield* elapse(clock, scene.runtime.mailboxPoller.timeoutPolicy.requestOpenTimeoutMs);
     yield* elapse(clock, MailboxPoller.RefusalBackoff.initialMs);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(mailbox.polls(url), 2);
   });
 });

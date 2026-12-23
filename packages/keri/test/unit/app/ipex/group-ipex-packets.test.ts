@@ -13,7 +13,7 @@ import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protoco
 import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
 import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
-import { counted, routeFacts, tocks } from "../../../support/packet-runtime.ts";
+import { counted, routeFacts, settle } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import { carry, type GroupPartyWorld, type GroupWorld, openGroup } from "./group-ipex-fixtures.ts";
 
@@ -31,7 +31,7 @@ function* owning({ runtime, ops }: GroupPartyWorld, clock: ManualRuntimeClock) {
   yield* routeFacts(runtime);
   const operations = { ...runtime.operations!, groupIpex: ops };
   yield* spawn(() => operationOwnersDo({ operations, rootReplicator: null, work: runtime.ownerWork, clock }));
-  yield* tocks(clock);
+  yield* settle();
 }
 
 /** Take in what `proposer` published and approve it. */
@@ -47,18 +47,18 @@ Deno.test("a third member's signature completes the message long after the secon
     const said = apply.said!;
     yield* owning(one, clock);
     yield* proposeGroupIpex(one.ops, { hab: one.group, exn: apply });
-    yield* tocks(clock);
+    yield* settle();
     yield* approving(two, one, said);
     yield* approving(three, one, said);
     yield* carry(two, one);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(groupIpexStatus(one.ops, said).state, "active");
     // A partially signed exchange stays in the escrow ten seconds, and its signatures go with it.
     clock.advance(60_000);
     yield* one.runtime.protocol.processEscrowsOnce();
     assertEquals(one.hby.db.epse.get([said]), null, "the first copies are gone from the escrow");
     yield* carry(three, one);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(groupIpexStatus(one.ops, said).state, "done", "the stored copies were taken in again");
   });
 });
@@ -80,12 +80,12 @@ Deno.test("an operation waiting for a member costs an unrelated event one look: 
         opening: null as never,
       },
     });
-    yield* tocks(clock);
+    yield* settle();
     assertEquals([apply, offer].map(({ said }) => groupIpexStatus(ops, said!).state), ["active", "active"]);
     const passes = counted(ops, "processOnce");
     const taken = counted(runtime.protocol, "dispatch"), escrows = counted(runtime.protocol, "processEscrowsOnce");
     one.hby.makeHab("unrelated");
-    yield* tocks(clock);
+    yield* settle();
     assertEquals([passes(), taken(), escrows()], [1, 0, 0]);
   });
 });
@@ -122,15 +122,15 @@ Deno.test("a packet that arrives while another caller steps the operation is ans
     const clock = stillClock(), { parties: [one, two], apply } = yield* openGroup(clock), said = apply.said!;
     yield* owning(one, clock);
     yield* proposeGroupIpex(one.ops, { hab: one.group, exn: apply });
-    yield* tocks(clock);
+    yield* settle();
     yield* approving(two, one, said);
     const { turn } = one.ops.live.get(said)!;
     assert(turn.take(), "a command's own pass holds the operation");
     yield* carry(two, one);
-    yield* tocks(clock);
+    yield* settle();
     assert(one.ops.live.has(said), "the loop left it alone");
     turn.release();
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(groupIpexStatus(one.ops, said).state, "done");
   });
 });
@@ -158,10 +158,10 @@ Deno.test("a member who did not sign takes a completed answer when the message i
     yield* owning(one, clock);
     for (const { runtime } of [two, three]) yield* runtime.reactor.processBytes(asked);
     yield* signedByOthers(world, offer);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(one.runtime.exc.complete(offer.said!), false, "it answers an Apply this member does not hold");
     yield* one.runtime.reactor.processBytes(asked);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(groupIpexStatus(one.ops, offer.said!), { state: "done", phase: "accepted" });
     assertEquals(one.ops.live.size, 0, "nothing was signed or begun");
   });
@@ -184,13 +184,13 @@ Deno.test("a member who did not sign takes a completed message when the group's 
     const rotation = messagize(first.serder, { sigers: [...first.sigers, ...second.sigers], gvrsn: Vrsn_2_0 });
     for (const party of [two, three]) yield* learn(party, rotation, true);
     yield* signedByOthers(world, apply);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(one.runtime.exc.complete(said), false, "it is signed with keys this member does not know");
     // Long after a partially signed exchange leaves the escrow.
     clock.advance(60_000);
     yield* one.runtime.protocol.processEscrowsOnce();
     yield* learn(one, rotation, true);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(groupIpexStatus(one.ops, said), { state: "done", phase: "accepted" });
   });
 });

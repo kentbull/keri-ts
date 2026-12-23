@@ -16,7 +16,7 @@ import { withRuntimeWorkers } from "../../../../src/cli/common/runtime-workers.t
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { waitForServer, waitForTaskHalt } from "../../../effection-http.ts";
 import { reserveTcpPort } from "../../../http-test-support.ts";
-import { flush, watching } from "../../../support/packet-runtime.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 Deno.test("resolveOobi reports resolved, failed and timed-out states from the Oobiery records", async () => {
   const sourceDir = await Deno.makeTempDir({ prefix: "oobi-resolving-src-" });
@@ -138,7 +138,7 @@ Deno.test("waitForOobi only observes: it ends on the host-recorded terminal row 
   const result = await run(function*() {
     const results = yield* watching([]);
     const wait = yield* spawn(() => waitForOobi(results, deps, url, { timeoutMs: 60_000 }));
-    yield* flush();
+    yield* settle();
     rows.set(url, { state: "resolved" });
     results.work.append({ kind: "oobiEnded", url });
     return yield* wait;

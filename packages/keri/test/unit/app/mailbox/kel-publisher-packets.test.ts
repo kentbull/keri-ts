@@ -6,7 +6,7 @@ import { KEL_PUBLISH_BUDGET_MS, KelPublisher, kelPublisherDo } from "../../../..
 import { pinKelPublished } from "../../../../src/app/mailbox/kel-publishing.ts";
 import type { PacketPort } from "../../../../src/core/packets.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
-import { counted, routeStores, temporaryHabery, tocks } from "../../../support/packet-runtime.ts";
+import { counted, routeStores, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** A publisher loop over a fresh store whose committed facts all reach it, as in a runtime. */
@@ -41,21 +41,16 @@ function* publishing() {
     },
     *start(): Operation<void> {
       yield* spawn(() => kelPublisherDo(publisher, clock));
-      yield* settle(clock);
+      yield* settle();
     },
   };
-}
-
-/** Let the loop answer what is queued: three of its tocks, below every retry delay. */
-function* settle(clock: ManualRuntimeClock): Operation<void> {
-  yield* tocks(clock, 28);
 }
 
 /** Let `alpha` answer 500 until the publisher has given up. */
 function* giveUp(world: ReturnType<typeof publishing> extends Operation<infer W> ? W : never): Operation<void> {
   while (world.publisher.status().entries.some(({ state }) => state === "pending")) {
     world.clock.advance(60_000);
-    yield* settle(world.clock);
+    yield* settle();
   }
   assertEquals(world.publisher.status().entries.map(({ state }) => state), ["timed-out"]);
 }
@@ -71,16 +66,16 @@ Deno.test("a publication that was given up arms no timer and is not looked at ag
     assertEquals(clock.pendingTimers, 0);
     const [attempts, looks] = [posts.length, passes()];
     clock.advance(10 * KEL_PUBLISH_BUDGET_MS);
-    yield* settle(clock);
+    yield* settle();
     assertEquals([posts.length, passes()], [attempts, looks], "time alone moves nothing");
     // An unrelated identifier's event runs a pass and does not try this one.
     other.rotate();
-    yield* settle(clock);
+    yield* settle();
     assertEquals([posts.length, clock.pendingTimers], [attempts, 0]);
     // Its own next event starts a new budget.
     answers.alpha = 204;
     hab.rotate();
-    yield* settle(clock);
+    yield* settle();
     assertEquals(posts.length, attempts + 1);
     assertEquals(hby.db.kpub.get([hab.pre, "alpha"])?.d, hab.kever!.lastEst.d);
     yield* hby.close(true);
@@ -103,7 +98,7 @@ Deno.test("a group's publication that was given up is tried again when the membe
     answers.alpha = 204;
     const attempts = posts.length;
     alice.rotate();
-    yield* settle(clock);
+    yield* settle();
     assertEquals(posts.length, attempts + 1, "the group's own event is the same, its member's is not");
     assertEquals(hby.db.kpub.get([group.pre, "alpha"])?.m, alice.kever!.lastEst.d);
     yield* hby.close(true);
@@ -118,7 +113,7 @@ Deno.test("a mailbox that takes the KEL and goes on answering 403 is given up on
     /** What the poller reports after a poll of `alpha`. */
     function* polled(outcome: "served" | "unauthorized"): Operation<void> {
       publisher.work.append({ kind: "polled", outcome, pre: hab.pre, mailbox: "alpha" });
-      yield* tocks(clock, 9);
+      yield* settle();
     }
     /** Answer 403 every 30 s, as the poller's back-off has it, for a little over the budget; how many posts that caused. */
     function* refused(): Operation<number> {
@@ -129,7 +124,7 @@ Deno.test("a mailbox that takes the KEL and goes on answering 403 is given up on
       }
       return posts.length - before;
     }
-    // At 0 s, 30 s ... 270 s; the loop's own tocks put the eleventh 403 past the 300 s budget.
+    // At 0 s, 30 s ... 270 s; the eleventh 403 comes when the 300 s budget is over.
     assertEquals(yield* refused(), 10);
     const [entry] = publisher.statusOf(hab.pre);
     assertEquals([entry.state, entry.lastFailure], ["timed-out", "HTTP 403 to the owner's polls"]);
@@ -144,7 +139,7 @@ Deno.test("a mailbox that takes the KEL and goes on answering 403 is given up on
     assertEquals(yield* refused(), 10);
     // So is one about an event it was not refusing before.
     hab.rotate();
-    yield* settle(clock);
+    yield* settle();
     assertEquals(yield* refused(), 10);
     // And one after its role, its address or the identifier was announced again, or the owner asked.
     const reasons = [
@@ -155,7 +150,7 @@ Deno.test("a mailbox that takes the KEL and goes on answering 403 is given up on
     ];
     for (const announce of reasons) {
       announce();
-      yield* settle(clock);
+      yield* settle();
       assertEquals(yield* refused(), 10, `${announce}`);
     }
     yield* hby.close(true);
@@ -168,7 +163,7 @@ Deno.test("a witness that answers polls with 403 gets no posts and no record", a
     yield* world.start();
     for (let poll = 0; poll < 2; poll++) {
       publisher.work.append({ kind: "polled", outcome: "unauthorized", pre: hab.pre, mailbox: "witness" });
-      yield* settle(clock);
+      yield* settle();
       clock.advance(KEL_PUBLISH_BUDGET_MS);
     }
     assertEquals([posts, hby.db.kpub.get([hab.pre, "witness"])], [[], null]);
@@ -187,7 +182,7 @@ Deno.test("a mailbox that was away past the budget and comes back without the KE
     answers.alpha = 204;
     clock.advance(KEL_PUBLISH_BUDGET_MS);
     publisher.work.append({ kind: "polled", outcome: "unauthorized", pre: hab.pre, mailbox: "alpha" });
-    yield* settle(clock);
+    yield* settle();
     assertEquals([posts.length, publisher.statusOf(hab.pre)[0].state], [attempts + 1, "published"]);
     yield* hby.close(true);
   });
@@ -225,7 +220,7 @@ Deno.test("a mailbox role that is cut and granted again is told the KEL again", 
     for (const allowed of [false, true]) {
       hby.db.ends.pin([hab.pre, "mailbox", "alpha"], { allowed });
       hby.db.facts.send({ kind: "endRole", cid: hab.pre });
-      yield* settle(clock);
+      yield* settle();
       assertEquals(hby.db.kpub.get([hab.pre, "alpha"]) !== null, allowed, "a cut role keeps no record");
     }
     assertEquals(posts.length, 2);
@@ -241,7 +236,7 @@ Deno.test("a mailbox that was given the KEL by a mailbox request is not told it 
     world.mailbox(hab, "alpha");
     pinKelPublished(hby.db, hab.pre, "alpha", { d: hab.kever!.lastEst.d }, clock);
     hby.db.facts.send({ kind: "endRole", cid: hab.pre });
-    yield* settle(clock);
+    yield* settle();
     assertEquals(posts, []);
     yield* hby.close(true);
   });
@@ -254,7 +249,7 @@ Deno.test("a read-only store's publisher takes its packets and keeps none", asyn
     Object.defineProperty(hby, "readonly", { value: true });
     yield* world.start();
     for (let n = 0; n < 1_000; n++) publisher.work.append({ kind: "prompted", pre: `E${n}` });
-    yield* settle(clock);
+    yield* settle();
     assertEquals([posts.length, clock.pendingTimers], [0, 0]);
     assertEquals(publisher.work.append({ kind: "prompted", pre: "ELast" }), 1, "it is the only packet waiting");
     yield* hby.close(true);

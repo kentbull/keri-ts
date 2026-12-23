@@ -9,7 +9,7 @@ import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { httpClient } from "../../../support/http-client.ts";
-import { elapse, failureOf, flush, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { elapse, failureOf, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 Deno.test("a multi-frame wire is delivered to a mailbox-forwarded destination as one ordered stream", async () => {
@@ -67,7 +67,7 @@ Deno.test("a message repeated while it is still queued is not sent again, and it
       msg: sender.query(sender.pre, sender.pre, { route: "logs", q: {} }),
     };
     const first = yield* spawn(() => failureOf(() => delivery.deliver(message)));
-    yield* flush();
+    yield* settle();
     yield* elapse(clock, DELIVERY_WAIT_MS);
     assertStringIncludes((yield* first).message, "still queued");
     assertStringIncludes((yield* failureOf(() => delivery.deliver(message))).message, "still queued");

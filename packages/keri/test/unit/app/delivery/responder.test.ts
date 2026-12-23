@@ -15,8 +15,8 @@ import {
   keylessReply,
   reachable,
   sentBy,
+  settle,
   temporaryHabery,
-  tocks,
   withholdSigners,
 } from "../../../support/packet-runtime.ts";
 import { owedBy } from "../../../support/requests.ts";
@@ -46,11 +46,11 @@ Deno.test("an event is witnessed by the local habitat it lists, not only by the 
       reachable(runtime, controller);
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, controller.pre, 0).message, {
         local: true,
       });
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.wigs.get([controller.pre, controller.kever!.said]).length, 1, "the witness signed");
       assertEquals(sent.map(({ src, dest, topic }) => [src, dest, topic]), [
         [host.pre, controller.pre, "/receipt"],
@@ -64,7 +64,7 @@ Deno.test("an event is witnessed by the local habitat it lists, not only by the 
 
 Deno.test("the host's own habitat witnesses an event that lists it beside another local habitat", async () => {
   await run(function*() {
-    const { hby, runtime, clock, source, close } = yield* compose();
+    const { hby, runtime, source, close } = yield* compose();
     try {
       const other = hby.makeHab("other", undefined, { transferable: false, toad: 0, wits: [] });
       const host = hby.makeHab("host", undefined, { transferable: false, toad: 0, wits: [] });
@@ -72,11 +72,11 @@ Deno.test("the host's own habitat witnesses an event that lists it beside anothe
       reachable(runtime, controller);
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, controller.pre, 0).message, {
         local: true,
       });
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(sent.map(({ src }) => src), [host.pre, host.pre], "its receipt and its witness receipt");
     } finally {
       yield* close();
@@ -86,7 +86,7 @@ Deno.test("the host's own habitat witnesses an event that lists it beside anothe
 
 Deno.test("a connected requester gets the receipt that can be signed now, and the responder sends only the other", async () => {
   await run(function*() {
-    const { hby, runtime, clock, source, close } = yield* compose();
+    const { hby, runtime, source, close } = yield* compose();
     try {
       const host = hby.makeHab("host");
       const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
@@ -96,7 +96,7 @@ Deno.test("a connected requester gets the receipt that can be signed now, and th
       const sent = sentBy(runtime);
       const unlockHost = withholdSigners(host);
       yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
 
       const reply = new Deck<ReplyPacket>();
       const claim = runtime.replies.claim(eventKey(controller.pre, said), reply);
@@ -108,10 +108,10 @@ Deno.test("a connected requester gets the receipt that can be signed now, and th
       assertEquals(written.length, 1, "the witness receipt is written to the connection");
       assertEquals(hby.db.wigs.get([controller.pre, said]).length, 1, "the witness signed");
 
-      yield* tocks(clock);
+      yield* settle();
       assertEquals([sent.length, runtime.respondant.hasPending], [0, true], "the host's receipt waits for its signer");
       unlockHost();
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(sent.map(({ src, dest }) => [src, dest]), [[host.pre, controller.pre]], "each receipt went once");
       assertEquals(runtime.respondant.hasPending, false);
     } finally {
@@ -141,9 +141,9 @@ Deno.test("a query's answer is signed by the local habitat it asked, although th
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, asker.pre, 0).message);
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* runtime.reactor.processBytes(asker.query(asked.pre, asked.pre, { route: "ksn", q: {} }));
-      yield* tocks(clock);
+      yield* settle();
       const replies = sent.filter(({ topic }) => topic === "/reply");
       assertEquals(replies.map(({ src, dest }) => [src, dest]), [[asked.pre, asker.pre]]);
       const [frame] = parseBytes(replies[0].msg);
@@ -166,14 +166,14 @@ Deno.test("a replay that cannot be built costs only its own answer", async () =>
         throw new UnsupportedTelReplayError(String(pre), asker.pre, Vrsn_1_0, Vrsn_2_0);
       };
       yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* runtime.reactor.processBytes(
         concatBytes(
           asker.query(regk, host.pre, { route: "tels", q: { ri: regk, i: regk } }),
           asker.query(host.pre, host.pre, { route: "logs", q: {} }),
         ),
       );
-      yield* tocks(clock);
+      yield* settle();
       const replays = sent.filter(({ topic }) => topic === "/replay");
       assertEquals(replays.length, host.kever!.sn + 1, "the log replay behind it was sent");
     } finally {
@@ -193,7 +193,7 @@ Deno.test("an answer owed before the workers start is sent once they do, and cou
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, controller.pre, 0).message);
       assertEquals(runtimePendingState(runtime).responsesPending, true);
       yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(sent.map(({ src, dest }) => [src, dest]), [[host.pre, controller.pre]]);
       assertEquals(runtimePendingState(runtime).responsesPending, false);
     } finally {
@@ -212,16 +212,16 @@ Deno.test("a response waiting for its signer is pending work, and one no local h
       reachable(runtime, controller);
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, controller.pre, 0).message);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals([sent.length, runtime.respondant.hasPending], [0, false]);
 
       runtime.respondant.work.append(answer);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals([sent.length, runtimePendingState(runtime).responsesPending], [0, true]);
       hby.mgr.hold([signer]);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals([sent.length, runtimePendingState(runtime).responsesPending], [1, false]);
     } finally {
       yield* close();
@@ -239,7 +239,7 @@ Deno.test("a receipt request returns its event's receipt once and sends only the
       reachable(runtime, controller);
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       const saids = [0, 1].map((sn) => source.db.kels.getLast(controller.pre, sn)!);
       const wigs = () => saids.map((said) => hby.db.wigs.get([controller.pre, said]).length);
       const post = (sn: number) =>
@@ -247,11 +247,11 @@ Deno.test("a receipt request returns its event's receipt once and sends only the
 
       // The later event waits in escrow for its prior, which the next request brings.
       assertEquals((yield* post(1)).kind, "escrow");
-      yield* tocks(clock);
+      yield* settle();
       assertEquals([sent.length, runtime.replies.size], [0, 0]);
       const accepted = yield* post(0);
       assert(accepted.kind === "accepted");
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(wigs(), [1, 1], "one signature for each event");
       const receipted = sent.flatMap(({ msg }) => parseBytes(msg)).map(({ body }) => (body as SerderKERI).ked!.d);
       assertEquals(new Set(receipted), new Set([saids[1]]), "only the released event's receipt was sent");
@@ -320,7 +320,7 @@ for (const { name, end, pass } of UNFINISHED_RECEIPTS) {
           0,
         ]);
         yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-        yield* tocks(clock);
+        yield* settle();
         assertEquals(hby.db.wigs.get([controller.pre, said]).length, 1);
         assertEquals(sent.map(({ dest }) => dest), [controller.pre, controller.pre]);
       } finally {
@@ -339,14 +339,14 @@ Deno.test("a receipt a witness cannot sign yet is sent when its signer is held",
       reachable(runtime, controller);
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { hab: keyless, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       const inception = acceptedEventReplayMessage(source, controller.pre, 0).message;
       yield* failureOf(() => witnessReceiptPost(runtime, keyless, inception));
-      yield* tocks(clock);
+      yield* settle();
       const said = controller.kever!.said;
       assertEquals([sent.length, runtimePendingState(runtime).responsesPending], [0, true]);
       hby.mgr.hold([signer]);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.wigs.get([controller.pre, said]).length, 1);
       assertEquals([sent.length, runtimePendingState(runtime).responsesPending], [2, false]);
     } finally {

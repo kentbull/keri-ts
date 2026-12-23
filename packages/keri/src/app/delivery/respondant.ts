@@ -10,9 +10,9 @@ import type { AcknowledgeRequest, AnswerPart, AnswerRequest } from "../../core/r
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
 import type { ReplyPacket } from "../queries/query-replies.ts";
-import { packetOrDue, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import type { Poster } from "./forwarding.ts";
 
 /** How long a response waits for its signer: a later receipt or reply is stale, and the peer asks again. */
@@ -155,13 +155,13 @@ export class Respondant {
    * With nothing parked it arms no timer. A `started` packet of its own tries what an earlier run left parked: a signer
    * held while no worker ran sent its fact to nobody.
    */
-  *respondDo(hab: Hab | null = null, tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
+  *respondDo(hab: Hab | null = null): Operation<never> {
     this.work.append({ kind: "started" });
     let dueAt: number | null = null;
     while (true) {
       yield* packetOrDue(this.clock, [this.work], dueAt);
       dueAt = this.respondOnce(hab);
-      yield* waitOnClock(this.clock, tockMs);
+      yield* runtimeTurn();
     }
   }
 

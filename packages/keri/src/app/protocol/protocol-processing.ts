@@ -23,10 +23,10 @@ import { Exchanger } from "../exchanges/exchanging.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { eventKey, queryKey, QueryReplies } from "../queries/query-replies.ts";
 import { relayRefreshQuery } from "../queries/relay-refresh.ts";
-import { packetOrDue, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { HostReporter } from "../runtime/host-reporter.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import {
   type AuxiliaryQueryProcessor,
   dispatchEnvelope,
@@ -35,12 +35,6 @@ import {
   hasUnsupportedNests,
   queryEnvelopeFromDispatch,
 } from "./parsering.ts";
-
-/**
- * Wait after every escrow pass, as KERIpy's Doist cycle (`tock` 0.03125 s, app/directing.py) paces its `escrowDo`,
- * which runs one full pass per cycle. A pass is never skipped or shortened; this is the time others get between passes.
- */
-export const ESCROW_TOCK_MS = 31.25;
 
 /** Protocol choices any input may make for a frame; input owners separately own cancellation and parsing. */
 export interface IntakeOptions {
@@ -369,28 +363,29 @@ export class ProtocolProcessor {
    * KERIpy correspondence:
    * - mirrors the dedicated `escrowDo` loop rather than folding escrow
    *   processing into parser ingress
+   * - KERIpy runs one full pass per Doist cycle, whether or not anything changed; a pass here has a reason
    *
    * A pass runs on a packet, or at the earliest expiry or re-ask time the last pass reported; with neither it sleeps.
-   * Composition sends `started` so that rows already stored get a pass. At most one pass runs per `tockMs`.
+   * Composition sends `started` so that rows already stored get a pass.
    */
-  *escrowDo(clock: RuntimeClock = systemClock, tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
+  *escrowDo(clock: RuntimeClock = systemClock): Operation<never> {
     let dueAt: number | null = null;
     while (true) {
       yield* packetOrDue(clock, [this.work], dueAt);
       this.work.clear();
       dueAt = yield* this.processEscrowsOnce(clock.now());
-      yield* waitOnClock(clock, tockMs);
+      yield* runtimeTurn();
     }
   }
 
   /** {@link ProtocolProcessor.escrowDo} for KEL and reply escrows alone, for a finite introduction bootstrap. */
-  *kelReplyEscrowDo(clock: RuntimeClock = systemClock, tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
+  *kelReplyEscrowDo(clock: RuntimeClock = systemClock): Operation<never> {
     let dueAt: number | null = null;
     while (true) {
       yield* packetOrDue(clock, [this.work], dueAt);
       this.work.clear();
       dueAt = this.processKelReplyEscrowsOnce(clock.now());
-      yield* waitOnClock(clock, tockMs);
+      yield* runtimeTurn();
     }
   }
 }

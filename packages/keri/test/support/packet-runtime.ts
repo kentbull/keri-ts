@@ -1,5 +1,5 @@
 /** Scaffolding for tests of workers that sleep on packets: a manual clock that never reaches a deadline by itself. */
-import { ensure, type Operation, scoped, sleep, spawn } from "effection";
+import { ensure, type Operation, scoped, spawn } from "effection";
 import { MtrDex, type Siger, Signer, Vrsn_2_0 } from "../../../cesr/mod.ts";
 import type { Hab, Habery } from "../../src/app/identity/habbing.ts";
 import { createHabery } from "../../src/app/identity/lmdb-habery.ts";
@@ -9,10 +9,10 @@ import {
   createAgentRuntime,
   factWiring,
 } from "../../src/app/runtime/agent-runtime.ts";
-import { PROTOCOL_TOCK_MS } from "../../src/app/runtime/doing.ts";
 import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "../../src/app/runtime/fact-router.ts";
 import { ResultWatcher } from "../../src/app/runtime/result-watcher.ts";
 import { type RuntimeClock, systemClock } from "../../src/app/runtime/runtime-clock.ts";
+import { runtimeTurn } from "../../src/app/runtime/runtime-turn.ts";
 import { Deck } from "../../src/core/deck.ts";
 import type { Fact, FactPort } from "../../src/core/packets.ts";
 import { incept, reply } from "../../src/core/protocol-eventing.ts";
@@ -51,21 +51,22 @@ export function reachable(runtime: AgentRuntime, controller: Hab): void {
   runtime.hby.db.locs.pin([controller.pre, Schemes.http], { url: "http://controller.test/" });
 }
 
-/** Let every pending microtask and settled promise run. */
-export function* flush(): Operation<void> {
-  yield* sleep(5);
+/** Turns of the host that {@link settle} gives: more than the passes any test's packets start one after another. */
+const SETTLE_TURNS = 40;
+
+/**
+ * Let the workers answer everything already sent to them, with the runtime's clock held.
+ *
+ * A worker gives the host one turn after each pass, so this many turns are at least as many passes of every worker.
+ */
+export function* settle(turns: number = SETTLE_TURNS): Operation<void> {
+  for (let turn = 0; turn < turns; turn++) yield* runtimeTurn();
 }
 
-/** Advance the manual clock and let what it released run. */
-export function* elapse(clock: ManualRuntimeClock, ms: number = PROTOCOL_TOCK_MS): Operation<void> {
+/** Advance the manual clock to a time the test is about, and let what came due run. */
+export function* elapse(clock: ManualRuntimeClock, ms: number): Operation<void> {
   clock.advance(ms);
-  yield* flush();
-}
-
-/** Run `count` tock rests; a few seconds at most, far below every deadline. */
-export function* tocks(clock: ManualRuntimeClock, count: number = 8): Operation<void> {
-  yield* flush();
-  for (let tock = 0; tock < count; tock++) yield* elapse(clock);
+  yield* settle();
 }
 
 /** A temporary Habery that signs without stored configuration; a passcode encrypts its keeper. */

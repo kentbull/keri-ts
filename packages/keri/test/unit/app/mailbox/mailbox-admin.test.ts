@@ -16,7 +16,7 @@ import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
 import { httpClient } from "../../../support/http-client.ts";
-import { flush, watching } from "../../../support/packet-runtime.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 const MAILBOX = `E${"MailboxProvider".padEnd(43, "A")}`;
 const PROVIDER_URL = "http://mailbox.test:7723/base/";
@@ -162,7 +162,7 @@ Deno.test("waitForMailboxState returns a timed-out value without throwing and se
 
       const wanted = { want: "authorized", timeoutMs: 60_000 } as const;
       const wait = yield* spawn(() => waitForMailboxState(results, deps, hab.pre, MAILBOX, wanted));
-      yield* flush();
+      yield* settle();
       yield* addMailbox(deps, hab, MAILBOX);
       assertEquals(yield* wait, { outcome: "settled", status: { mailbox: MAILBOX, state: "authorized" } });
     });

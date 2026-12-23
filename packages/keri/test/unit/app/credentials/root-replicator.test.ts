@@ -20,7 +20,7 @@ import { rotate as rotateEvent } from "../../../../src/core/protocol-eventing.ts
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { httpClient } from "../../../support/http-client.ts";
-import { tocks } from "../../../support/packet-runtime.ts";
+import { settle } from "../../../support/packet-runtime.ts";
 import {
   held,
   issueRegistry,
@@ -284,7 +284,7 @@ Deno.test("root replicator: copies beyond one pass's allowance go in the next pa
     yield* spawn(() => runtime.postman.deliverDo());
     // The one packet is the loop's own `started`.
     yield* spawn(() => operationOwnersDo({ operations: runtime.operations!, rootReplicator, work, clock }));
-    yield* tocks(clock, 16);
+    yield* settle();
     assertEquals(posted.length, owed);
     assertEquals(rootReplicator.status().owed, []);
   });

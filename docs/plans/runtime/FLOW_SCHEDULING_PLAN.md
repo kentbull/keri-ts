@@ -9,7 +9,7 @@ Every background worker is a component with one input Deck of packets, wired at 
 
 1. sleep until the Deck holds a packet, or until the earliest deadline the worker holds;
 2. take the packets, run one pass that reads the store again;
-3. wait one tock on a real timer;
+3. give the host one turn;
 4. append to its own Deck if the pass made progress that may unblock more work.
 
 A packet says what happened; the store stays the source of truth. No worker waits on a store write counter.
@@ -69,7 +69,7 @@ Every wait on a result has a time limit. A wait on stored state hands a typed wa
 fact router ([ADR-0013](../../adr/adr-0013-simple-component-flows.md#a-wait-on-stored-state-goes-to-the-result-watcher)).
 CLI commands, the verifier, the boot service and the hosted watcher sleep on Decks and due times too.
 
-## PR 4: remove the tock API
+## PR 4: remove the tock API (done)
 
-Remove the pacing options and the tock constants from the public API, amend ADR-0013 and the guides, and
-release as 2.3.0.
+No loop rests on the clock and no option sets a pace. [ADR-0013](../../adr/adr-0013-simple-component-flows.md#how-a-worker-runs)
+describes the final model. What is left is the release, as 2.3.0.

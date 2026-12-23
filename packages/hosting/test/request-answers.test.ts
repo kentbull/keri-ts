@@ -18,13 +18,7 @@ import { type ChangeSink, MemoryChangeSink } from "../../keri/src/app/runtime/wo
 import { exchange } from "../../keri/src/core/protocol-eventing.ts";
 import { messagize } from "../../keri/src/core/protocol-serialization.ts";
 import { textOp } from "../../keri/test/effection-http.ts";
-import {
-  composeRuntime,
-  flush,
-  type PacketRuntime,
-  temporaryHabery,
-  tocks,
-} from "../../keri/test/support/packet-runtime.ts";
+import { composeRuntime, type PacketRuntime, settle, temporaryHabery } from "../../keri/test/support/packet-runtime.ts";
 import { owedBy, takeOwed } from "../../keri/test/support/requests.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../keri/test/support/runtime-fakes.ts";
 import { createProtocolHandler } from "../src/http/protocol-handler.ts";
@@ -139,14 +133,14 @@ Deno.test("a mailbox query keeps its stream while the workers and a receipt requ
       const controller = source.makeHab("controller", undefined, { toad: 1, wits: [witness.pre] });
       const handler = createProtocolHandler(runtime, { serviceHab: witness, witnessHab: witness });
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-      yield* flush();
+      yield* settle();
       const escrows = blockEscrowPass(scene);
       const polling = handler(post(poll(reader)));
-      yield* flush();
+      yield* settle();
       assert(escrows.entered(), "the poll's own escrow pass is suspended");
       const inception = acceptedEventReplayMessage(source, controller.pre, 0).message;
       const receipting = handler(post(inception, "http://host.test/receipts"));
-      yield* flush();
+      yield* settle();
       escrows.release();
       const receipt = yield* call(() => receipting);
       assertEquals(receipt.status, 200);
@@ -169,7 +163,7 @@ Deno.test("a mailbox query whose client goes away while it is processed leaves n
       const escrows = blockEscrowPass(scene);
       const client = new AbortController();
       const pending = handler(post(poll(reader), undefined, client.signal));
-      yield* flush();
+      yield* settle();
       assert(escrows.entered());
       client.abort();
       escrows.release();
@@ -239,7 +233,7 @@ Deno.test("a message refused as late is reported to the host although a witness 
       assertEquals((yield* call(() => refused)).status, 422);
       assertEquals((yield* call(() => receipted)).status, 200);
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-      yield* flush();
+      yield* settle();
       assertEquals(changes.changes.map(({ kind, id }) => [kind, id]), [["kramRefused", late.said]]);
     } finally {
       yield* runtime.close();
@@ -267,17 +261,17 @@ Deno.test("a host's change sink that throws loses its own report, and the worker
       const host = hby.makeHab("host"), sender = source.makeHab("sender"), other = source.makeHab("other");
       const handler = createProtocolHandler(runtime, { serviceHab: host });
       yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* textOp(yield* call(() => handler(post(acceptedEventReplayMessage(source, sender.pre, 0).message))));
       const refused = yield* call(() => handler(post(lateExchange(sender, clock))));
       assertEquals(refused.status, 422);
       yield* textOp(refused);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(seen, ["kramRefused"]);
       const accepted = yield* call(() => handler(post(acceptedEventReplayMessage(source, other.pre, 0).message)));
       assertEquals(accepted.status, 204);
       yield* textOp(accepted);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(runtime.results.isRunning, true, "the workers still run");
       assertEquals(reported.length, 1, "the failure is logged");
     } finally {

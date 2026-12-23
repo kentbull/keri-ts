@@ -17,13 +17,13 @@ import {
 } from "../../../../src/app/ipex/issuance.ts";
 import { envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { runAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
-import { operationOwnersDo, OWNER_TOCK_MS } from "../../../../src/app/runtime/operation-owners.ts";
+import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { DatabaseOperationError, ValidationError } from "../../../../src/core/errors.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { httpClient } from "../../../support/http-client.ts";
-import { composeRuntime, counted, routeFacts, tocks } from "../../../support/packet-runtime.ts";
+import { composeRuntime, counted, routeFacts, settle } from "../../../support/packet-runtime.ts";
 import { rotate, seed, type Side, storeGrant, type World, world } from "../../../support/registry-root-world.ts";
 import { scenario } from "../ipex/issuance-fixtures.ts";
 
@@ -106,7 +106,7 @@ Deno.test("runtime loop: an accepted rotation that adds a member re-seals the he
     const current = [w.alice, w.bob, w.outsider];
     yield* rotate(w, current, current, "2");
     yield* until(() => posted.length >= 3);
-    yield* sleep(3 * OWNER_TOCK_MS);
+    yield* settle();
     assertEquals(posted.length, 3, "one copy for the newcomer and one for the rekeyed member, once");
   });
 });
@@ -132,11 +132,11 @@ Deno.test("an idle owners loop sleeps: one pass, one scan of the pending escrow,
             clock,
           })
         );
-        yield* tocks(clock);
+        yield* settle();
         assertEquals([passes(), scans(), reads()], [1, 1, 0]);
         assertEquals(clock.pendingTimers, 0, "nothing is waiting, so nothing is timed");
         clock.advance(24 * 60 * 60 * 1000);
-        yield* tocks(clock);
+        yield* settle();
         assertEquals(passes(), 1, "a day passes without a look");
       });
     } finally {

@@ -48,7 +48,7 @@ import { type Fact, PacketBatch } from "../../../../src/core/packets.ts";
 import { exchange } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { MemStoreOpener } from "../../../../src/db/core/memstore.ts";
-import { elapse, flush, routeStores } from "../../../support/packet-runtime.ts";
+import { counted, elapse, routeStores, settle } from "../../../support/packet-runtime.ts";
 import { waitsAreSent } from "../../../support/poster-substitution.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
@@ -1256,6 +1256,7 @@ Deno.test("the elected member forwards a completed event to the other members, r
         return { outcomes, waiting: [] };
       },
       waitingOn: () => [],
+      takeAnswers: () => {},
     };
     const elected = counselor(sides[0], [], { t: 0 }, false, forwarding);
     const other = counselor(sides[1], [], { t: 0 }, false, forwarding);
@@ -1287,7 +1288,7 @@ Deno.test("a group event nobody completes is given up seven days after it was st
     const event = ref(incept(side, pres([side, peer]), { isith: "2", nsith: "2" }).serder);
     const clock = new ManualRuntimeClock(0), changes = new MemoryChangeSink();
     const c = new Counselor(side.hby, new FakeReceipting(side.hby, []), clock, changes);
-    yield* spawn(() => c.counselDo(clock, 1_000));
+    yield* spawn(() => c.counselDo(clock));
     c.start(event);
     yield* elapse(clock, 1_000);
     c.start(event); // idempotent: it does not start the time again
@@ -1400,7 +1401,7 @@ Deno.test("an unapproved delegated group event ends in the Counselor and the Anc
       yield* c.processOnce();
     }
     assertEquals(c.pending().length, 1, "the Counselor waits for the Anchorer to give up");
-    yield* spawn(() => c.counselDo(clock, 1_000));
+    yield* spawn(() => c.counselDo(clock));
     c.work.append({ kind: "started" });
     yield* elapse(clock, 1_000);
     yield* anchorer.processAllOnce();
@@ -1442,14 +1443,15 @@ Deno.test("a completed event is no longer owed after seven days without the loca
         throw new Error("a member without its signer forwards nothing");
       },
       waitingOn: () => [],
+      takeAnswers: () => {},
     };
     const clock = new ManualRuntimeClock(0);
     const receipting = new FakeReceipting(sides[0].hby, []);
     const c = new Counselor(sides[0].hby, receipting, clock, undefined, undefined, undefined, forwarding);
     sides[0].hby.habs.get(gid)!.canSign = () => false;
-    yield* spawn(() => c.counselDo(clock, 1_000));
+    yield* spawn(() => c.counselDo(clock));
     c.start(event);
-    yield* flush();
+    yield* settle();
     yield* elapse(clock, 1_000);
     yield* elapse(clock, HUMAN_WAIT_MS - 1_001);
     assertEquals([c.holdsForwards, c.forwardOutcomes(event)], [true, []]);
@@ -1472,17 +1474,45 @@ Deno.test("a forward that is still queued is neither failed nor sent again, and 
     const forwarding = groupEventForwarding(sides[0].hby, postman);
     const receipting = new FakeReceipting(sides[0].hby, []);
     const c = new Counselor(sides[0].hby, receipting, clock, undefined, undefined, undefined, forwarding);
-    yield* spawn(() => c.counselDo(clock, 1_000));
+    yield* spawn(() => c.counselDo(clock));
     c.start(event);
-    yield* flush();
+    yield* settle();
     for (let wait = 0; wait < 20; wait++) yield* elapse(clock, DELIVERY_WAIT_MS);
     assertEquals([postman.evts.length, c.forwardOutcomes(event), c.holdsForwards], [1, [], true]);
     assertEquals(clock.pendingTimers, 1, "it sleeps until the event is no longer owed");
     const [queued] = postman.evts.toArray();
     queued.outcomes!.append({ kin: "sent", evt: queued, deliveries: ["http://member.test/"] });
-    yield* flush();
+    yield* settle();
     assertEquals(c.forwardOutcomes(event).map(({ outcome }) => outcome), ["delivered"]);
     assertEquals(c.holdsForwards, false);
+  });
+});
+
+Deno.test("the outcome of a late forward wakes the Counselor once, and is read when its member can sign again", async () => {
+  await run(function*() {
+    const sides = yield* members(2);
+    const gid = pair(sides), { hby } = sides[0];
+    const event = ref(hby.db.getEvtSerder(gid, gid)!);
+    const clock = new ManualRuntimeClock(0);
+    const postman = new Poster(hby, null, null, new FakeRuntimeHttpClient(), clock, null);
+    const receipting = new FakeReceipting(hby, []), forwarding = groupEventForwarding(hby, postman);
+    const c = new Counselor(hby, receipting, clock, undefined, undefined, undefined, forwarding);
+    yield* spawn(() => c.counselDo(clock));
+    c.start(event);
+    yield* settle();
+    yield* elapse(clock, DELIVERY_WAIT_MS);
+    const group = hby.habs.get(gid)!, canSign = group.canSign.bind(group);
+    group.canSign = () => false;
+    const passes = counted(c, "processOnce");
+    const [queued] = postman.evts.toArray();
+    queued.outcomes!.append({ kin: "sent", evt: queued, deliveries: ["http://member.test/"] });
+    yield* settle();
+    assertEquals([passes(), c.holdsForwards], [1, true], "an outcome nobody can use yet starts no second pass");
+    group.canSign = canSign;
+    c.work.append({ kind: "signerHeld", pubs: [] });
+    yield* settle();
+    assertEquals(c.forwardOutcomes(event).map(({ outcome }) => outcome), ["delivered"]);
+    assertEquals(postman.evts.length, 1, "it was sent once");
   });
 });
 
@@ -1493,7 +1523,7 @@ Deno.test("a failed member forward does not end the Counselor loop and is retrie
     const event = ref(sides[0].hby.db.getEvtSerder(gid, gid)!);
     // The runtime's own forwarding over a real Poster; no member has an endpoint, so every send fails.
     const postman = new Poster(sides[0].hby, null, null, new FakeRuntimeHttpClient(), systemClock, null);
-    yield* spawn(() => postman.deliverDo(5));
+    yield* spawn(() => postman.deliverDo());
     const sent: string[] = [];
     const send = postman.send.bind(postman);
     postman.send = (evt, options) => {
@@ -1519,6 +1549,7 @@ Deno.test("a failed member forward does not end the Counselor loop and is retrie
         throw new DatabaseOperationError("accepted event body is unreadable");
       },
       waitingOn: () => [],
+      takeAnswers: () => {},
     });
     broken.c.start(ref(group[0].hby.db.getEvtSerder(brokenGid, brokenGid)!));
     yield* assertRejectsOperation(() => broken.c.processOnce(), DatabaseOperationError);
@@ -1625,6 +1656,7 @@ Deno.test("group messages go to the new member after a late-completing rotation"
         return { outcomes, waiting: [] };
       },
       waitingOn: () => [],
+      takeAnswers: () => {},
     };
     const { c } = counselor(p, [], { t: 0 }, false, forwarding);
     const replicator = storedMemberReplicator(p.hby);
