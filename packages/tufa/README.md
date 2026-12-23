@@ -166,8 +166,8 @@ Recipient `setup --input FILE` can ingest that evidence before explicit approval
 A command that runs out of time abandons its round; a round cut short by a crash goes on with the next runtime of the store.
 
 Group issuance uses the same fresh body and pending Grant. The member that proposes the Grant runs the key exchange for
-its group; the others name the Grant. Every member stays until the registry update is accepted: its one approval also
-signs the key exchange and the update, once it read in the update what it approved. Group/member mailbox routes or all
+its group; the others name the Grant. Every member stays until the registry update is accepted: its command also
+approves the key exchange and the update of that one Grant for the person who ran it. The library signs neither by itself. Group/member mailbox routes or all
 selected controller endpoints must deliver the peer query to every recipient member.
 
 ```sh
