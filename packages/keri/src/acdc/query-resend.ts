@@ -1,8 +1,8 @@
 /**
  * When a DH or Unblind query goes again.
  *
- * - a DH query ({@link QueryRepeats}), of an individual or a group: the same bytes, at a gap that doubles up to five
- *   minutes, until a reply is stored or the exchange ends. A round has one query body, so nothing dates it again
+ * - a DH query ({@link QueryRepeats}), of an individual or a group: the same bytes, at a gap that doubles up to one
+ *   hour, until a reply is stored or the exchange ends. A round has one query body, so nothing dates it again
  * - a group's Unblind query ({@link ThresholdQueryResend}): the same bytes, until the query is older than the multi-key
  *   acceptance window
  * - an individual's Unblind query is re-dated by its own workflow (`Unblind.requery`)
@@ -19,8 +19,11 @@ export const QUERY_RESEND_MS = 1000;
 /** The longest gap a group's Unblind backoff reaches, in milliseconds. */
 export const QUERY_RESEND_CAP_MS = 8000;
 
-/** The longest gap between two copies of a DH query, in milliseconds. */
-export const QUERY_REPEAT_CAP_MS = 300_000;
+/**
+ * The longest gap between two copies of a DH query, in milliseconds. A holder reads every copy that waits in its mailbox
+ * when it comes back, so an exchange of seven days makes about 180 of them.
+ */
+export const QUERY_REPEAT_CAP_MS = 3_600_000;
 
 /** When a DH query is due: at once, then after gaps that double. Its owner stops asking when the round needs no query. */
 export class QueryRepeats {

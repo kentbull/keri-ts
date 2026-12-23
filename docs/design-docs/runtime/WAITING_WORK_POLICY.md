@@ -148,10 +148,12 @@ Operations on IPEX exchanges end as follows. The Grant's own deadline is the pro
 ### The DH exchange
 
 - The issuer signs one query for a round, dated as it goes out for the first time. The same bytes go again until a reply is
-  stored or the exchange ends: after 1 s (`issuanceQueryResendMs`), then with a gap that doubles up to 300 s
-  (`QUERY_REPEAT_CAP_MS`). An exchange of seven days costs about 2000 sends when nobody answers. Groups do the same with
-  their threshold query. The query is never dated again. After an individual issuer rotated, the same body and date are
-  signed under the new keys and go at once, behind the KEL that proves them, and the gap begins at 1 s anew.
+  stored or the exchange ends: after 1 s (`issuanceQueryResendMs`), then with a gap that doubles up to 1 hour
+  (`QUERY_REPEAT_CAP_MS`): 1, 2, 4 ... 2048 s, then 3600 s. **Default taken, for Kent's review.** The copies wait in the
+  mailbox of a holder that is away, and it reads every one when it comes back; an unanswered exchange of seven days makes
+  about 180, where a ceiling of 300 s would make about 2000. Groups do the same with their threshold query.
+- The query is never dated again. After an individual issuer rotated, the same body and date are signed under the new keys
+  and go at once, behind the KEL that proves them, and the gap begins at 1 s anew.
 - The receiver keeps one query for each round. Only a later-dated query takes its place, three times at most
   (`MAX_QUERY_REPLACEMENTS`), before or after consent.
 - The holder takes a query whose date is inside the life of the live Grant it names: not before the Grant's own date, before
@@ -170,8 +172,8 @@ Operations on IPEX exchanges end as follows. The Grant's own deadline is the pro
 
 A query names the establishment event it is signed under. When this store lacks that event, checking the signature needs a
 fetch, and nothing is fetched for a person who has not consented. The query is kept as it came, if it was made
-in the life of its Grant. A later unread one takes its place; a proven one is never displaced. With the consent the issuer's KEL is asked for,
-and the query is checked and answered or dropped when the event is here.
+in the life of its Grant. A later unread one takes its place; a proven one is never displaced. With the consent the issuer's
+KEL is asked for, and the query is checked and answered or dropped when the event is here.
 
 ### Exchanges strangers leave waiting
 

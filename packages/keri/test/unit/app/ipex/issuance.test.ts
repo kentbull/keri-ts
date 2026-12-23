@@ -183,7 +183,7 @@ Deno.test("the proof support sent after proving carries only the anchoring event
   });
 });
 
-Deno.test("the query is repeated byte for byte with a gap that doubles to five minutes, until the exchange ends", async () => {
+Deno.test("the query is repeated byte for byte with a gap that doubles, until the exchange ends", async () => {
   await run(function*() {
     const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });

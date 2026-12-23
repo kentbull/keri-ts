@@ -31,16 +31,16 @@ function sends(resend: ThresholdQueryResend, start: number, seconds: number, win
   return at;
 }
 
-Deno.test("a DH query's gap doubles to five minutes and stays there; new keys send it at once", () => {
+Deno.test("a DH query's gap doubles to one hour and stays there; new keys send it at once", () => {
   const repeats = new QueryRepeats(QUERY_RESEND_MS), gaps: number[] = [];
   let now = 1_000_000;
-  for (let i = 0; i < 11; i++) {
+  for (let i = 0; i < 14; i++) {
     repeats.sent(now);
     gaps.push((repeats.nextAt - now) / 1000);
     now = repeats.nextAt;
   }
-  assertEquals(gaps, [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
-  assertEquals(QUERY_REPEAT_CAP_MS, 300_000);
+  assertEquals(gaps, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 3600, 3600]);
+  assertEquals(QUERY_REPEAT_CAP_MS, 3_600_000);
   repeats.restart();
   assert(repeats.nextAt <= now);
 });

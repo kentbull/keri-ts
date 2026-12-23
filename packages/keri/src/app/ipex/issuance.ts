@@ -146,7 +146,7 @@ import { concernsExchange } from "./ipexing.ts";
 
 /**
  * Milliseconds between the first sends of the issuer query, which the holder may have lost. Every send carries the same
- * bytes, and the gap doubles up to five minutes ({@link QueryRepeats}).
+ * bytes, and the gap doubles up to one hour ({@link QueryRepeats}).
  */
 export const ISSUANCE_QUERY_RESEND_MS = QUERY_RESEND_MS;
 

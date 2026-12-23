@@ -165,8 +165,8 @@ export interface AuxiliaryQueryProcessor {
   /** Whether an identical copy of a query that was accepted before reaches {@link processQuery} instead of being a replay. */
   takesRepeat?(serder: SerderKERI): boolean;
   /**
-   * Whether the date of a query or reply is inside a window its receiver keeps itself, such as the life of the exchange it names. KRAM
-   * then does not refuse it for its age.
+   * Whether the date of a query or reply is inside a window its receiver keeps itself, such as the life of the exchange
+   * it names. KRAM then does not refuse it for its age.
    */
   hasOwnWindow?(serder: SerderKERI): boolean;
   processQuery(envelope: KeriDispatchEnvelope): DispatchDecision;
