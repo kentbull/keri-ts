@@ -10,6 +10,14 @@ import { KramPruner, type KramPruneResult } from "./kram-pruning.ts";
 import { type KramStageRefusal, repeatedQuery, stageKram } from "./kram-staging.ts";
 import { isKramLateReason, kramExchangeId } from "./kram-time.ts";
 
+/** What the receiver of one query answers although KRAM alone would refuse it. */
+export interface KramAllowance {
+  /** An identical copy of a query it accepted, which is otherwise a replay. */
+  takesRepeat?: boolean;
+  /** A query older than its lag, because the receiver has judged its date against a window of its own. */
+  hasOwnWindow?: boolean;
+}
+
 /** Expected pending/refusal outcomes; cancellation, corruption and infrastructure failures throw. */
 export type KramRefusal = KramStageRefusal | { kind: "pending"; key: readonly string[] };
 /** A refusal that drops the message; only these are reported. */
@@ -53,11 +61,8 @@ export class Kramer {
 
   /**
    * Decide intake synchronously; protocol dispatch consumes the returned evidence.
-   *
-   * @param takesRepeat Whether the receiver of this query answers an identical copy of one it accepted, which is
-   *   otherwise a replay.
    */
-  intake(envelope: KeriDispatchEnvelope, takesRepeat = false): KramIntakeResult {
+  intake(envelope: KeriDispatchEnvelope, { takesRepeat, hasOwnWindow }: KramAllowance = {}): KramIntakeResult {
     this.policy.reconcile();
     if (this.exempts(envelope.serder)) return { kind: "ready", envelope };
     const clock = this.now();
@@ -65,7 +70,7 @@ export class Kramer {
     const receipt = makeNowIso8601(new Date(clock));
     if (timestampMicros(receipt) === null) throw new Error("Invalid KRAM receiver clock");
     const repeat = takesRepeat ? repeatedQuery(this.db, envelope, receipt) : null;
-    const result = repeat ?? stageKram(this.db, this.policy, envelope, receipt);
+    const result = repeat ?? stageKram(this.db, this.policy, envelope, receipt, hasOwnWindow);
     if (result.kind === "missing") {
       const q = result.sn === null ? {} : { s: result.sn.toString(16) };
       this.requests.append({

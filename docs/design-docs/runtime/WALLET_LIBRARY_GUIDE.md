@@ -393,7 +393,7 @@ flattened, `retryAt`); presentation status has no `attempts` or `blocked` fields
 The waits are injectable through the runtime options, with the production values as defaults: `RetryPolicy`
 (`baseMs`, `maxMs`, `boundMs`; `DEFAULT_RETRY_POLICY` is 1 s, 30 s, 10 minutes) for `operationRetry` (delivery retries),
 `counselorReceiptRetry` and `kelPublishRetry` (`DEFAULT_KEL_PUBLISH_RETRY`, 1 s doubling to 60 s with a 5 minute bound);
-`issuanceQueryResendMs` for the first repeat of the individual issuer's DH query (the gap then doubles, eight repeats); and `mailboxPolling` (request-open, poll-window,
+`issuanceQueryResendMs` for the first repeat of the individual issuer's DH query (the gap then doubles up to five minutes); and `mailboxPolling` (request-open, poll-window,
 read-idle and refusal back-off times). Group issuance keeps the production delays.
 
 Two requests are durable so a restart does not lose what KRAM would drop as a replay: a DH query that reached an Issuee

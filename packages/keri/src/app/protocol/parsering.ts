@@ -164,6 +164,11 @@ export interface AuxiliaryQueryProcessor {
   holdUnread?(envelope: KeriDispatchEnvelope): boolean;
   /** Whether an identical copy of a query that was accepted before reaches {@link processQuery} instead of being a replay. */
   takesRepeat?(serder: SerderKERI): boolean;
+  /**
+   * Whether a query's date is inside a window its receiver keeps itself, such as the life of the exchange it names. KRAM
+   * then does not refuse it for its age.
+   */
+  hasOwnWindow?(serder: SerderKERI): boolean;
   processQuery(envelope: KeriDispatchEnvelope): DispatchDecision;
 }
 
@@ -351,11 +356,14 @@ function* dispatchMessage(
     return { envelope, decision: { kind: "drop", reason: "missingProcessor" } };
   }
   if (isAuxiliary && qvy?.holdUnread?.(envelope)) return { envelope, decision: { kind: "accept" } };
-  const takesRepeat = isAuxiliary && qvy?.takesRepeat?.(serder) === true;
+  const allowance = {
+    takesRepeat: isAuxiliary && qvy?.takesRepeat?.(serder) === true,
+    hasOwnWindow: isAuxiliary && qvy?.hasOwnWindow?.(serder) === true,
+  };
   // Retained history was KRAM-admitted where it was first received; its window here has passed by design. Queries
   // and replies are never retained history and always pass KRAM.
   const history = retained && (serder.ilk === Ilks.exn || serder.ilk === Ilks.xip);
-  const result = history ? undefined : kevery.kramer?.intake(envelope, takesRepeat);
+  const result = history ? undefined : kevery.kramer?.intake(envelope, allowance);
   if (result && result.kind !== "ready") return { envelope, decision: result };
   const ready = result?.kind === "ready" ? result.envelope : envelope;
   const decision = yield* dispatchReadyMessage(

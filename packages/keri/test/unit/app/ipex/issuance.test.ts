@@ -183,7 +183,7 @@ Deno.test("the proof support sent after proving carries only the anchoring event
   });
 });
 
-Deno.test("the query is repeated byte for byte with a doubling gap, eight times at most", async () => {
+Deno.test("the query is repeated byte for byte with a gap that doubles to five minutes, until the exchange ends", async () => {
   await run(function*() {
     const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
@@ -200,14 +200,19 @@ Deno.test("the query is repeated byte for byte with a doubling gap, eight times 
     s.clock.skew += 1000;
     yield* ops.processOnce();
     assertEquals(queries().length, 3);
-    for (let i = 0; i < 12; i++) {
-      s.clock.skew += 20_000;
+    // Gaps of 4, 8, 16, 32, 64 and 128 s fit into the rest of the five minutes.
+    for (let i = 0; i < 270; i++) {
+      s.clock.skew += 1_000;
       yield* ops.processOnce();
     }
-    assert(queries().length <= 9);
+    assertEquals(queries().length, 9);
+    s.clock.skew = pastDeadline(s.issuer, grant);
+    yield* ops.processOnce();
+    s.clock.skew += 600_000;
+    yield* ops.processOnce();
+    assertEquals(queries().length, 9, "an ended exchange sends nothing more");
     const [first] = queries();
     for (const repeat of queries()) assert(bytesEqual(repeat.msg, first.msg), "one round has one query body");
-    assertEquals(issuanceStatus(ops, grant).state, "active");
   });
 });
 

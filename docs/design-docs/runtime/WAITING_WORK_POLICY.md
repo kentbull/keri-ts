@@ -142,32 +142,33 @@ Operations on IPEX exchanges end as follows. The Grant's own deadline is the pro
 | Presentation without a deadline                                                         | delivery                                   | 10 minutes of failures                                                                             | `failed`                                                             |
 | Blind-share Grant without consent (`epse`, `dhrd.`)                                     | consent, or a Spurn                        | the Grant's deadline                                                                               | the Grant, its round row and its held query leave the store together |
 | DH query before consent (`heldq`), proven or [unread](#a-query-that-cannot-be-read-yet) | consent                                    | the Grant's deadline                                                                               | removed with the Grant                                               |
-| DH query of an individual issuer                                                        | the DH reply                               | the Grant's deadline; the query is [repeated](#the-dh-exchange-between-individuals) eight times    | `expired` with phase `agree`                                         |
+| DH query of an issuer                                                                   | the DH reply                               | the Grant's deadline; the query is [repeated](#the-dh-exchange)                                    | `expired` with phase `agree`                                         |
 | Unread DH query after consent                                                           | the issuer's key state                     | the Grant's deadline; asked for again after 8 s, doubling to 60 s                                  | removed with the Grant                                               |
 
-### The DH exchange between individuals
+### The DH exchange
 
-- The issuer's query is made and dated as it goes out for the first time. While no reply is stored it is repeated, byte for
-  byte: after 1 s (`issuanceQueryResendMs`), then with a gap that doubles up to 300 s (`QUERY_REPEAT_CAP_MS`), eight times
-  at most (`MAX_QUERY_REPEATS`). It is never dated again. After the issuer rotated, the same body and date are signed under
-  the new keys and go at once, behind the KEL that proves them, and the schedule begins anew.
+- The issuer signs one query for a round, dated as it goes out for the first time. The same bytes go again until a reply is
+  stored or the exchange ends: after 1 s (`issuanceQueryResendMs`), then with a gap that doubles up to 300 s
+  (`QUERY_REPEAT_CAP_MS`). An exchange of seven days costs about 2000 sends when nobody answers. Groups do the same with
+  their threshold query. The query is never dated again. After an individual issuer rotated, the same body and date are
+  signed under the new keys and go at once, behind the KEL that proves them, and the gap begins at 1 s anew.
 - The receiver keeps one query for each round. Only a later-dated query takes its place, three times at most
-  (`MAX_QUERY_REPLACEMENTS`), before or after consent. KRAM judges the date of each query when it arrives; how long an
-  accepted one is kept is the Grant's matter.
-- Because no copy is dated again, a holder has to read the first one inside KRAM's window for its date: `d + sl`, 6 s with the
-  default rows, or `d + ll`, 61 s, when the issuer has several keys. A query read later is dropped with every copy, and both
-  sides end `expired`. The exchange lag `xl` does not apply, because a query opens no KRAM thread.
+  (`MAX_QUERY_REPLACEMENTS`), before or after consent.
+- The holder takes a query whose date is inside the life of the live Grant it names: not before the Grant's own date, before
+  its deadline, and not in the future by more than KRAM's drift `d`. The Grant has to be stored here, verified, addressed to
+  this holder, and sent by the query's sender. KRAM's lag for a query's date (`d + sl`, 6 s with the default rows, or
+  `d + ll`, 61 s, for an issuer with several keys) does not apply to it, because no copy is dated again: a holder that read
+  the first one later would lose them all. What the lag does against replays the round does: an identical copy changes
+  nothing, and a different one has to be later-dated. A KERIpy holder still has the lag.
 - The holder makes one reply. An identical copy of a query says the reply may be lost, so the same bytes go again, once for
   each copy and eight times at most. The first reply the issuer accepts fixes the round.
 - A round that ended leaves its outcome (`confirmed`, `abandoned`) in `dhrd.` for as long as its Grant is stored.
 
-Groups repeat their threshold query as [described](../exchange/IPEX.md) and are not changed by this.
-
 ### A query that cannot be read yet
 
 A query names the establishment event it is signed under. When this store lacks that event, checking the signature needs a
-fetch, and nothing is fetched for a person who has not consented. The query is kept as it came, if it is timely by its own
-date. A later unread one takes its place; a proven one is never displaced. With the consent the issuer's KEL is asked for,
+fetch, and nothing is fetched for a person who has not consented. The query is kept as it came, if it was made
+in the life of its Grant. A later unread one takes its place; a proven one is never displaced. With the consent the issuer's KEL is asked for,
 and the query is checked and answered or dropped when the event is here.
 
 ### Exchanges strangers leave waiting

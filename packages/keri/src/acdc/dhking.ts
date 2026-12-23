@@ -55,6 +55,7 @@ import { ValidationError } from "../core/errors.ts";
 import { verifyQueryAttachments } from "../core/exchange/exchange-proofing.ts";
 import { Kever } from "../core/kel/kever.ts";
 import { isTimelyQuery } from "../core/mailbox/kram-policy.ts";
+import { verifyKramSignatures } from "../core/mailbox/kram-signatures.ts";
 import type { Outlet } from "../core/packets.ts";
 import { query, reply } from "../core/protocol-eventing.ts";
 import { messagize } from "../core/protocol-serialization.ts";
@@ -63,7 +64,7 @@ import { type AskRequest, DISCARD_OUTPUT, QUERY_ANSWER_LIMIT_MS, type QueryReque
 import { fetchStoredTsgs, type ReplyProcessDecision, type Revery, unverifiedReplyDecision } from "../core/routing.ts";
 import { makeNowIso8601 } from "../time/mod.ts";
 import { DhkeRounds, grantTransactionId } from "./dhke-rounds.ts";
-import { MAX_QUERY_REPEATS, QUERY_RESEND_MS } from "./query-resend.ts";
+import { MAX_REPLY_REPEATS, QUERY_RESEND_MS } from "./query-resend.ts";
 import { validateUpdate, verifyRegistryAnchor } from "./regeventing.ts";
 import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
 
@@ -357,7 +358,15 @@ export class Dhke implements AuxiliaryQueryProcessor {
     }
     this.roots(op);
     const { issuer, issuee, xid, registries } = scope, due = this.exc.exchangeDeadline(scope.input.serder)!;
-    this.rounds.agree(this.hab.pre!, { said: grant, issuer, issuee, xid, registries, due });
+    this.rounds.agree(this.hab.pre!, {
+      said: grant,
+      issuer,
+      issuee,
+      xid,
+      registries,
+      opened: scope.input.serder.stamp!,
+      due,
+    });
     this.operations.set(op.xid, op);
     this.takeHeld(op.xid);
     return op.xid;
@@ -665,16 +674,17 @@ export class Dhke implements AuxiliaryQueryProcessor {
   /**
    * A copy of the accepted query: nothing is verified, derived or contributed again, so a member round that
    * already holds its `sign` contribution is not asked for another. The copy means that the issuer may lack the reply,
-   * so the stored one goes again: an individual's once for each copy, at most {@link MAX_QUERY_REPEATS} times, and a
+   * so the stored one goes again: an individual's once for each copy, at most {@link MAX_REPLY_REPEATS} times, and a
    * group's at most once per {@link QUERY_RESEND_MS}.
    */
   private duplicateQuery(op: DhkeOperation): { kind: "accept" } {
     if (!op.reply) return { kind: "accept" };
     if (this.group) {
-      if (this.now() - op.repliedAt >= QUERY_RESEND_MS) this.emitReply(op);
+      const isDue = this.now() - op.repliedAt >= QUERY_RESEND_MS;
+      if (this.custody(op) && isDue) this.emitReply(op);
       return { kind: "accept" };
     }
-    if (op.repliesRepeated >= MAX_QUERY_REPEATS) return { kind: "accept" };
+    if (op.repliesRepeated >= MAX_REPLY_REPEATS) return { kind: "accept" };
     op.repliesRepeated++;
     this.emitReply(op);
     return { kind: "accept" };
@@ -875,7 +885,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
    * Keep a query whose sender signed it under key state this store does not have yet. Nothing may be fetched before the
    * person consents, and the query is gone for good if it is dropped now, so its bytes wait unproven.
    *
-   * - only a query that is timely by its own date is kept
+   * - only a query made inside the life of its Grant is kept
    * - it takes the place of an earlier unproven one, never of a proven one, and is dropped then
    *
    * @returns False when the query needs nothing fetched or belongs to no open round; it then takes the ordinary way.
@@ -896,9 +906,24 @@ export class Dhke implements AuxiliaryQueryProcessor {
     // The proven one is what consent will answer, so nothing is fetched for this one either.
     if (isProvenHeld) return true;
     const isMultiKey = this.hab.db.getKever(serder.pre!)!.verfers.length > 1;
-    if (!isTimelyQuery(this.hab.db, { route: Dhke.Route, stamp: serder.stamp, isMultiKey }, this.now())) return false;
+    const isTimely = isTimelyQuery(this.hab.db, {
+      route: Dhke.Route,
+      stamp: serder.stamp,
+      isMultiKey,
+      hasOwnWindow: this.isInGrantLife(serder),
+    }, this.now());
+    if (!isTimely) return false;
     this.rounds.hold(this.hab.pre!, xid, "raw", auxiliaryQueryWire(envelope));
     return true;
+  }
+
+  /**
+   * Whether a query was made inside the life of the live Grant it names. Such a query is taken however late it is read:
+   * its issuer never dates it again, and the round, not the date, refuses what is not new.
+   */
+  isInGrantLife(query: SerderKERI): boolean {
+    const xid = (query.sad?.q as { x?: unknown } | undefined)?.x;
+    return typeof xid === "string" && this.rounds.covers(this.hab.pre!, xid, query, this.now());
   }
 
   /** The query for the key state a sender signed under and this store lacks, or null when it has all it needs. */
@@ -938,7 +963,19 @@ export class Dhke implements AuxiliaryQueryProcessor {
     }
     this.keyAsks.forget(xid);
     this.rounds.release(this.hab.pre!, xid);
-    this.processQuery(envelope);
+    const proven = held.kind === "raw" ? this.provenByCurrentKeys(envelope) : envelope;
+    if (proven) this.processQuery(proven);
+  }
+
+  /**
+   * What KRAM would have passed on of a query it never saw, now that the sender's key state is here: only the current
+   * establishment's signatures of the sender. Null when none of them verifies.
+   */
+  private provenByCurrentKeys(envelope: KeriDispatchEnvelope): KeriDispatchEnvelope | null {
+    const { db } = this.hab, kever = db.getKever(envelope.serder.pre!, { refresh: true });
+    if (!kever) return null;
+    const verified = verifyKramSignatures(db, envelope, kever);
+    return verified.kind === "verified" ? verified.envelope : null;
   }
 
   private operation(xid: string): DhkeOperation {

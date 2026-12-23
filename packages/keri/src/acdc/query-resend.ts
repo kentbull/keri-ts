@@ -1,13 +1,13 @@
 /**
  * When a DH or Unblind query goes again.
  *
- * - an individual issuer's DH query ({@link QueryRepeats}): the same bytes, backing off, a few times. A peer takes an
- *   identical copy as a repeat and refuses a second body for one round, so nothing re-dates it
- * - a group's threshold query ({@link ThresholdQueryResend}): the same bytes too, because re-dating needs the members'
- *   signatures. The schedule stops once the query is older than the multi-key acceptance window
+ * - a DH query ({@link QueryRepeats}), of an individual or a group: the same bytes, at a gap that doubles up to five
+ *   minutes, until a reply is stored or the exchange ends. A round has one query body, so nothing dates it again
+ * - a group's Unblind query ({@link ThresholdQueryResend}): the same bytes, until the query is older than the multi-key
+ *   acceptance window
  * - an individual's Unblind query is re-dated by its own workflow (`Unblind.requery`)
  *
- * Neither schedule ends the operation: the owner keeps waiting until its own deadline.
+ * No schedule ends the operation: the owner keeps waiting until its own deadline.
  */
 import { parseBytes, type SerderKERI } from "cesr-ts";
 import { ValidationError } from "../core/errors.ts";
@@ -16,16 +16,16 @@ import { timestampMicros } from "../time/mod.ts";
 /** Milliseconds between the first resends of a query, and the shortest gap a receiver re-sends a stored reply. */
 export const QUERY_RESEND_MS = 1000;
 
-/** The longest gap a group's backoff reaches, in milliseconds. */
+/** The longest gap a group's Unblind backoff reaches, in milliseconds. */
 export const QUERY_RESEND_CAP_MS = 8000;
 
-/** The longest gap between two copies of an individual issuer's query, in milliseconds. */
+/** The longest gap between two copies of a DH query, in milliseconds. */
 export const QUERY_REPEAT_CAP_MS = 300_000;
 
-/** How many copies of its query an issuer sends after the first, and how many copies an issuee answers. */
-export const MAX_QUERY_REPEATS = 8;
+/** How many copies of a query an individual issuee answers with its stored reply; anyone can replay a genuine query. */
+export const MAX_REPLY_REPEATS = 8;
 
-/** When an individual issuer's query is due: at once, then after gaps that double, for a limited number of copies. */
+/** When a DH query is due: at once, then after gaps that double. Its owner stops asking when the round needs no query. */
 export class QueryRepeats {
   private sends = 0;
   private next = 0;
@@ -33,9 +33,9 @@ export class QueryRepeats {
   /** @param baseMs The first gap. */
   constructor(private readonly baseMs: number) {}
 
-  /** When the query goes (epoch ms), or null once the last copy was sent. */
-  get nextAt(): number | null {
-    return this.sends > MAX_QUERY_REPEATS ? null : this.next;
+  /** When the query goes (epoch ms). */
+  get nextAt(): number {
+    return this.next;
   }
 
   /** Record a send at `now`. */
@@ -52,7 +52,7 @@ export class QueryRepeats {
   }
 }
 
-/** One group operation's frozen threshold query and when it may next be sent; memory only. */
+/** One group operation's frozen Unblind query and when it may next be sent; memory only. */
 export class ThresholdQueryResend {
   /** The frozen signed query, unchanged on every resend; absent until the members' contributions complete it. */
   query?: Uint8Array;

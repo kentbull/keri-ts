@@ -513,11 +513,9 @@ Deno.test("the group's support sent after proving carries only the anchoring eve
   });
 });
 
-// A group cannot re-date its threshold query, so the custodian resends the same bytes. The holder's KRAM drops
-// identical copies cheaply only while its replay row lives, and refuses them as untimely once the query is older than
-// the multi-key window (60 s here), so resending then is useless work. The schedule doubles from 1 s to 8 s and stops
-// at the window; the operation itself keeps waiting for the holder until its Grant deadline.
-Deno.test("a group issuer backs off its unchanged threshold query and stops resending once the holder cannot accept it", async () => {
+// A round has one query body, so the custodian resends the same bytes. A holder takes them for the life of the Grant,
+// however late it first reads them, so the copies go on past the multi-key window (60 s here), ever more slowly.
+Deno.test("a group issuer backs off its unchanged threshold query while the exchange lives", async () => {
   await run(function*() {
     const clock = new TestClock();
     const { lead, peer, holder, coordinator, credential } = yield* openGroupIssuers(clock);
@@ -548,8 +546,7 @@ Deno.test("a group issuer backs off its unchanged threshold query and stops rese
 
     // Advance the fake clock a second at a time, giving the custodian's host a few passes of its own (it passes
     // every 5 ms here) at each step, four minutes in all (inside the Grant's five-minute exchange deadline). Resends
-    // fall 1, 3, 7, 15, 23, 31, 39, 47 and 55 s after the first; the next would fall at 63 s, after the 60 s window
-    // closed, so ten queries in all.
+    // fall 1, 3, 7, 15, 31, 63 and 127 s after the first.
     let atSeventySeconds = 0;
     for (let second = 1; second <= 240; second++) {
       clock.skew += 1000;
@@ -557,8 +554,8 @@ Deno.test("a group issuer backs off its unchanged threshold query and stops rese
       if (second === 70) atSeventySeconds = queries;
     }
     yield* sleep(100);
-    assertEquals(atSeventySeconds, 10, "nine backed-off resends inside the window");
-    assertEquals(queries, 10, "no resend after the window closed");
+    assertEquals(atSeventySeconds, 7, "six resends in seventy seconds");
+    assertEquals(queries, 8, "and one more in the rest of four minutes");
     assertEquals(issuanceStatus(ops(lead), grant).state, "active", "the issuance keeps waiting for the holder");
     yield* peerHost.halt();
     yield* leadHost.halt();

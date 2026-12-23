@@ -91,7 +91,6 @@ import { QUERY_RESEND_MS, QueryRepeats } from "../../acdc/query-resend.ts";
 import type { Regery } from "../../acdc/registraring.ts";
 import { dueMs, HUMAN_WAIT_MS, nextAfter, timestampDueMs } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
-import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
@@ -147,8 +146,7 @@ import { concernsExchange } from "./ipexing.ts";
 
 /**
  * Milliseconds between the first sends of the issuer query, which the holder may have lost. Every send carries the same
- * bytes and the gap doubles: a single-signer issuer stops after a few copies ({@link QueryRepeats}), a group once the
- * query is older than the multi-key acceptance window.
+ * bytes, and the gap doubles up to five minutes ({@link QueryRepeats}).
  */
 export const ISSUANCE_QUERY_RESEND_MS = QUERY_RESEND_MS;
 
@@ -550,8 +548,7 @@ export class IssuanceOperations {
     const { issuer, group } = op;
     if (op.exchanged) return null;
     if (issuer) return issuer.repeats?.nextAt ?? null;
-    const window = multiKeyQueryWindow(this.deps.hby.db, Dhke.Route);
-    return group?.resend.nextAt(this.deps.clock.now(), window) ?? null;
+    return group?.outstanding?.repeats.nextAt ?? null;
   }
 
   /** Say that the operation on `grant` changed: to what waits in this runtime, then to the host's sink. */
@@ -959,8 +956,7 @@ export class IssuanceOperations {
     const now = this.deps.clock.now(), address = { src: op.hab.pre!, dest: op.peer };
     const hasRotated = op.dh.needsNewSignature(op.xid);
     if (hasRotated) repeats.restart();
-    const isDue = repeats.nextAt !== null && now >= repeats.nextAt;
-    if (!isDue) return;
+    if (now < repeats.nextAt) return;
     if (hasRotated) this.enqueue(op, { ...address, msg: this.discloser.kel(op.hab) });
     this.enqueue(op, { ...address, msg: () => op.dh.outstandingQuery(op.xid) });
     repeats.sent(now);

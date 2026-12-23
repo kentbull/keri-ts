@@ -710,6 +710,8 @@ export interface DhkeRoundRecordShape {
   phase?: DhkePhase;
   /** Registries the round agrees salts for. */
   registries?: string[];
+  /** The Grant's own date; no query of its round is older. */
+  opened?: string;
   /** The Grant's exchange deadline (ISO 8601); the round and its held query end with it. */
   due?: string;
   /** SAID and date of the newest query accepted for the round. */
@@ -736,6 +738,7 @@ export class DhkeRoundRecord extends RawRecord<DhkeRoundRecordShape> implements 
   declare role?: DhkeRole;
   declare phase?: DhkePhase;
   declare registries?: string[];
+  declare opened?: string;
   declare due?: string;
   declare querySaid?: string;
   declare queryDate?: string;

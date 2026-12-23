@@ -66,6 +66,15 @@ export function multiKeyQueryWindow(db: Baser, route: string): number | null {
   return storedCacheType(db, "qry", route)?.ll ?? null;
 }
 
+/** What decides whether a query is timely. */
+export interface QueryDate {
+  route: string;
+  stamp: string | null;
+  isMultiKey: boolean;
+  /** Whether the receiver judged the age of the query itself; see `KramAllowance`. */
+  hasOwnWindow: boolean;
+}
+
 /**
  * Whether a query dated `stamp` is timely at `now` (epoch ms) under the windows this store was configured with, for a
  * sender with one key or with several. The rule KRAM applies to a query it has not seen, for a caller that cannot let
@@ -73,7 +82,7 @@ export function multiKeyQueryWindow(db: Baser, route: string): number | null {
  */
 export function isTimelyQuery(
   db: Baser,
-  { route, stamp, isMultiKey }: { route: string; stamp: string | null; isMultiKey: boolean },
+  { route, stamp, isMultiKey, hasOwnWindow }: QueryDate,
   now: number,
 ): boolean {
   const type = storedCacheType(db, "qry", route), micros = timestampMicros(stamp ?? undefined);
@@ -81,7 +90,7 @@ export function isTimelyQuery(
   const lag = isMultiKey ? type.ll : type.sl, receipt = BigInt(now) * 1000n;
   const isTooEarly = micros > receipt + BigInt(type.d) * 1000n;
   const isTooLate = micros < receipt - BigInt(type.d + lag) * 1000n;
-  return !isTooEarly && !isTooLate;
+  return !isTooEarly && (hasOwnWindow || !isTooLate);
 }
 
 /**

@@ -912,7 +912,15 @@ export class Exchanger {
     if (missing.length === 0) return [];
     const registries = blindRegistries(serder, nests);
     if (registries.length === 0) return [];
-    const grant = { said: serder.said!, issuer, issuee, xid: grantTransactionId(serder), registries, due };
+    const grant = {
+      said: serder.said!,
+      issuer,
+      issuee,
+      xid: grantTransactionId(serder),
+      registries,
+      opened: serder.stamp!,
+      due,
+    };
     return missing.map((aid) => ({ aid, grant }));
   }
 

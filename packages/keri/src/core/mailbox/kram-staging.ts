@@ -77,6 +77,7 @@ function candidate(
   policy: KramPolicy,
   incoming: KeriDispatchEnvelope,
   receiverTime: string,
+  hasOwnWindow: boolean,
 ): Candidate | RotatedPartial | KramStageRefusal {
   const body = incoming.serder, sender = body.pre, said = body.said;
   if (!sender || !said) throw new Error("KRAM staging requires sender and message SAID");
@@ -128,6 +129,7 @@ function candidate(
     inspection,
     seal ? { kind: "seal" } : multi ? { kind: "multi", complete } : { kind: "single" },
     receiverTime,
+    hasOwnWindow,
   );
   if (plan.kind === "drop") return plan;
   return {
@@ -171,16 +173,19 @@ export function repeatedQuery(
  * Authenticate and publish cache/factors atomically, retiring partial state on
  * threshold completion. Persist scalar proofs only; nested frames and ESSR remain
  * borrowed from the current input and are never read or disposed by KRAM.
+ *
+ * @param hasOwnWindow Whether the receiver judged the age of the message itself; see `KramAllowance`.
  */
 export function stageKram(
   db: Baser,
   policy: KramPolicy,
   incoming: KeriDispatchEnvelope,
   receiverTime: string,
+  hasOwnWindow = false,
 ): KramStageResult {
   if (!db.opened) throw new Error("KRAM staging database is closed");
   return db.transaction(() => {
-    const fresh = candidate(db, policy, incoming, receiverTime);
+    const fresh = candidate(db, policy, incoming, receiverTime, hasOwnWindow);
     if (fresh.kind === "rotated") {
       removeKramFactors(db, fresh.key);
       return { kind: "drop", reason: "replay" } as const;

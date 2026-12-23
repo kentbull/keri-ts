@@ -7,7 +7,9 @@ answers.
 
 - The issuer's DH query is kept for as long as its Grant is pending, also across a restart, and also when it is signed under
   keys this store has not seen: nothing is fetched before the person consents.
-- An issuer repeats its query byte for byte while it has no reply, and never dates it again. A holder answers each copy with
+- A holder takes a DH query made at any time in the life of its Grant, however late it reads it.
+- An issuer, individual or group, signs one query for a round and repeats those bytes, ever more slowly, until it has the
+  reply or the exchange ends. It never dates the query again. A holder answers each copy with
   the one reply it made. `Dhke.requery` is removed; `Dhke.outstandingQuery` returns the bytes to send.
 - `spurnIssuance` declines a Grant that waits for its issuance. Both sides read the new end state `spurned`.
 - An `expired` issuance names the phase that did not finish.

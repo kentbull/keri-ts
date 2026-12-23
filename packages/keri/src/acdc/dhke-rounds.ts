@@ -27,6 +27,8 @@ export interface RoundGrant {
   issuee: string;
   xid: string;
   registries: readonly string[];
+  /** The Grant's own date. */
+  opened: string;
   /** The Grant's exchange deadline (ISO 8601). */
   due: string;
 }
@@ -77,6 +79,21 @@ export class DhkeRounds {
     return isOver || isEnded ? null : row;
   }
 
+  /**
+   * Whether `query`, naming transaction `xid`, was made inside the life of a live Grant its sender addressed to `aid`,
+   * at `now` (epoch ms). The row exists only while the Grant is stored and its sender's signatures were verified.
+   *
+   * The Grant and the query are dated by one issuer's clock, so their order needs no allowance for drift.
+   */
+  covers(aid: string, xid: string, query: SerderKERI, now: number): boolean {
+    const row = this.open(aid, xid, now);
+    const isAddressedHere = row?.role === "issuee" && row.sender === query.pre;
+    if (!isAddressedHere) return false;
+    const date = timestampMicros(query.stamp), opened = timestampMicros(row.opened), due = timestampMicros(row.due);
+    if (date === null || opened === null || due === null) return false;
+    return opened <= date && date < due;
+  }
+
   /** The round a party of `grant` has under it, or null when that party's round belongs to another Grant. */
   ofGrant(aid: string, grant: SerderKERI): DhkeRoundRecord | null {
     const row = this.get(aid, grantTransactionId(grant));
@@ -123,6 +140,7 @@ export class DhkeRounds {
       role: aid === grant.issuer ? "issuer" : "issuee",
       phase,
       registries: [...grant.registries],
+      opened: grant.opened,
       due: grant.due,
       replaced: 0,
     };

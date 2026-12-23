@@ -165,13 +165,20 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * A copy of an accepted DH query says that its issuer may lack the reply. Only an individual party answers it; a
-   * group's members would each send the reply again.
+   * A copy of an accepted DH query says that its issuer may lack the reply. A local group's own query is no such copy:
+   * each member's delivery of it would send it to the peer again.
    */
   takesRepeat(serder: SerderKERI): boolean {
     if (serder.route !== Dhke.Route) return false;
+    const isOwn = serder.pre !== null && this.exc.hby.habs.has(serder.pre);
+    return !isOwn && this.claims(serder);
+  }
+
+  /** A DH query is timely for the life of the Grant it names; see {@link Dhke.isInGrantLife}. */
+  hasOwnWindow(serder: SerderKERI): boolean {
+    if (serder.route !== Dhke.Route) return false;
     const owners = this.select(serder);
-    return owners.length > 0 && owners.every((owner) => !owner.group);
+    return owners.some((owner) => owner instanceof Dhke && owner.isInGrantLife(serder));
   }
 
   /**

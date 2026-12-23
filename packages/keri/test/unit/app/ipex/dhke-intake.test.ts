@@ -26,6 +26,7 @@ import {
   proposeIssuance,
   spurnIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
+import { envelopeFromFrame, restoreAuxiliaryQuery } from "../../../../src/app/protocol/parsering.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { query, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
@@ -80,8 +81,8 @@ interface QueryShape {
   kind?: Kind;
 }
 
-/** A DH query of `hab` with a key of its own. */
-function* sendQuery(s: Scenario, hab: Hab, { xid, regid, offset = 0, kind = Kinds.json }: QueryShape) {
+/** A DH query of `hab` with a key of its own, signed at its current establishment event. */
+function signedQuery(s: Scenario, hab: Hab, { xid, regid, offset = 0, kind = Kinds.json }: QueryShape) {
   const pk = { [regid]: generateKeyPair().publicKey };
   const stamp = makeNowIso8601(new Date(s.clock.now() + offset));
   const body = query(Dhke.Route, { x: xid, pk }, {
@@ -95,8 +96,20 @@ function* sendQuery(s: Scenario, hab: Hab, { xid, regid, offset = 0, kind = Kind
   // Names its establishment event, as an upstream sender does, so the receiver sees which key state it lacks.
   const seal = { i: prefixer, s: hab.db.getEvtSerder(hab.pre!, lastEst.d)!.sner!, d: new Diger({ qb64: lastEst.d }) };
   const wire = messagize(body, { sigers: hab.sign(body.raw, true) as Siger[], seal, gvrsn: Vrsn_2_0 });
-  yield* s.holder.runtime.reactor.processBytes(wire);
-  return { said: body.said!, wire };
+  return { said: body.said!, body, wire };
+}
+
+/** {@link signedQuery}, delivered to the holder. */
+function* sendQuery(s: Scenario, hab: Hab, shape: QueryShape) {
+  const signed = signedQuery(s, hab, shape);
+  yield* s.holder.runtime.reactor.processBytes(signed.wire);
+  return signed;
+}
+
+/** An unsigned query body dated `offset` milliseconds from the clock's present. */
+function dated(s: Scenario, hab: Hab, offset: number) {
+  const stamp = makeNowIso8601(new Date(s.clock.now() + offset));
+  return query(Dhke.Route, {}, { pre: hab.pre!, replyRoute: Dhke.Route, pvrsn: Vrsn_2_0, stamp });
 }
 
 const rowOf = (s: Scenario, hab: Hab, xid: string) => s.holder.hby.db.dhrd.get([hab.pre!, xid]);
@@ -117,7 +130,7 @@ Deno.test("a query taken before consent is answered when consent comes just befo
   });
 });
 
-Deno.test("a query first read after the window is dropped with its repeats, both sides expire, and a new Grant completes", async () => {
+Deno.test("a round whose query never arrives expires on both sides, and a new Grant on its registry completes", async () => {
   await run(function*() {
     let isLosing = true;
     const s = yield* scenario();
@@ -126,16 +139,11 @@ Deno.test("a query first read after the window is dropped with its repeats, both
       (sent) => isLosing && isDh(sent, "qry"),
     );
     approveIssuanceExchange(holderOps, grant);
-    s.clock.skew += 7_000;
-    isLosing = false;
     for (let i = 0; i < 5; i++) {
       yield* issuerOps.processOnce();
       yield* holderOps.processOnce();
       s.clock.skew += 30_000;
     }
-    const delivered = s.log.filter((sent) => isDh(sent, "qry"));
-    assert(delivered.length >= 2, "repeats arrived");
-    assertEquals(new Set(delivered.map(bodyOf)).size, 1, "with one body");
     assertEquals(s.log.filter((sent) => isDh(sent, "rpy")).length, 0);
     assertEquals(rowOf(s, holder, grant)!.querySaid, undefined);
     s.clock.skew = pastDeadline(s.issuer, grant) + 1_000;
@@ -146,6 +154,7 @@ Deno.test("a query first read after the window is dropped with its repeats, both
       assert(status.state === "expired");
       assertEquals([status.role, status.phase], [role, "agree"]);
     }
+    isLosing = false;
     const second = yield* proposeIssuance(issuerOps, {
       credential: reg.credential(),
       options: { recipient: holder.pre!, message: "Again", date: makeNowIso8601(new Date(s.clock.now())) },
@@ -154,6 +163,144 @@ Deno.test("a query first read after the window is dropped with its repeats, both
     approveIssuanceExchange(holderOps, second.grant);
     yield* complete(s, issuerOps, holderOps, second.grant);
     assertExists(issuer.mgr.getRegistryRoot(issuer.pre!, reg.regid));
+  });
+});
+
+Deno.test("a query first read minutes after its date is taken, held and answered, with one unchanged body", async () => {
+  await run(function*() {
+    let isLosing = true;
+    const s = yield* scenario(), queries: Sent[] = [];
+    const { issuerOps, holderOps, grant, holder } = yield* opened(s, (sent) => {
+      if (isDh(sent, "qry")) queries.push(sent);
+      return isLosing && isDh(sent, "qry");
+    });
+    s.clock.skew += 120_000;
+    isLosing = false;
+    yield* issuerOps.processOnce();
+    assertExists(heldOf(s, holder, grant), "taken two minutes after its date");
+    s.clock.skew += 60_000;
+    approveIssuanceExchange(holderOps, grant);
+    yield* complete(s, issuerOps, holderOps, grant);
+    assert(queries.length >= 2);
+    assertEquals(new Set(queries.map(bodyOf)).size, 1);
+  });
+});
+
+Deno.test("a late query is refused when its date is outside the life of its Grant", async () => {
+  await run(function*() {
+    const s = yield* scenario();
+    const { reg, grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const isTaken = () => rowOf(s, holder, grant)?.querySaid !== undefined;
+    s.clock.skew += 60_000;
+    const beforeGrant = -70_000, inTheFuture = 2_000;
+    for (const offset of [beforeGrant, inTheFuture]) {
+      yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset });
+      assertEquals(isTaken(), false);
+    }
+    // Inside KRAM's drift, but dated after the Grant's end.
+    s.clock.skew = pastDeadline(s.holder, grant) - 500;
+    yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset: 900 });
+    assertEquals(
+      new DhkeRounds(s.holder.hby.db).covers(holder.pre!, grant, dated(s, issuer, 900), s.clock.now()),
+      false,
+    );
+    assertEquals(
+      new DhkeRounds(s.holder.hby.db).covers(holder.pre!, grant, dated(s, issuer, -900), s.clock.now()),
+      true,
+    );
+  });
+});
+
+Deno.test("a query inside its Grant's life loses a signature group of a superseded establishment event", async () => {
+  await run(function*() {
+    const s = yield* scenario();
+    const { reg, grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const [past, both] = [100, 200].map((offset) => signedQuery(s, issuer, { xid: grant, regid: reg.regid, offset }));
+    yield* s.holder.runtime.reactor.processBytes(issuer.rotate());
+    s.clock.skew += 60_000;
+    yield* s.holder.runtime.reactor.processBytes(past.wire);
+    assertEquals([rowOf(s, holder, grant)!.querySaid, heldOf(s, holder, grant)], [undefined, null]);
+    // The same body with the superseded group and one of the current establishment: only the current one stays.
+    const seal = {
+      i: issuer.kever!.prefixer,
+      s: issuer.db.getEvtSerder(issuer.pre!, issuer.kever!.lastEst.d)!.sner!,
+      d: new Diger({ qb64: issuer.kever!.lastEst.d }),
+    };
+    const current = messagize(both.body, {
+      sigers: issuer.sign(both.body.raw, true) as Siger[],
+      seal,
+      gvrsn: Vrsn_2_0,
+    });
+    const tsgs = [both.wire, current].flatMap((wire) => envelopeFromFrame(parseBytes(wire)[0]).tsgs);
+    assertEquals(tsgs.map((group) => group.sn), [0n, 2n]);
+    yield* s.holder.runtime.reactor.processBytes(messagize(both.body, { tsgs, gvrsn: Vrsn_2_0 }));
+    assertEquals(rowOf(s, holder, grant)!.querySaid, both.said);
+    const held = restoreAuxiliaryQuery(heldOf(s, holder, grant)!);
+    assertEquals(held.tsgs.map((group) => group.sn), [2n]);
+  });
+});
+
+Deno.test("a query that names an ended Grant is refused, whatever its date", async () => {
+  await run(function*() {
+    const s = yield* scenario();
+    const { reg, grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    s.clock.skew = pastDeadline(s.holder, grant);
+    for (const offset of [-60_000, 0]) yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset });
+    assertEquals([rowOf(s, holder, grant)!.querySaid, heldOf(s, holder, grant)], [undefined, null]);
+  });
+});
+
+for (const isConsented of [false, true]) {
+  const when = isConsented ? "after" : "before";
+  Deno.test(`a query from another sender than the Grant's is refused ${when} consent, late or not`, async () => {
+    await run(function*() {
+      const s = yield* scenario(2);
+      const { reg, grant, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+      const other = s.issuer.habs[1], dh = s.holder.runtime.ipex!.dhke(holder);
+      if (isConsented) dh.approve(grant);
+      yield* sendQuery(s, other, { xid: grant, regid: reg.regid });
+      s.clock.skew += 60_000;
+      yield* sendQuery(s, other, { xid: grant, regid: reg.regid, offset: -30_000 });
+      assertEquals([rowOf(s, holder, grant)!.querySaid, heldOf(s, holder, grant)], [undefined, null]);
+      assertEquals(dh.outgoing.length, 0);
+    });
+  });
+}
+
+Deno.test("a query for a Grant this store does not hold is refused and leaves nothing", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { reg, grant, issuer } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const unknown = `${grant.slice(0, -4)}AAAA`, { db } = s.holder.hby;
+    const before = [db.msgc.cnt(), db.dhrd.cnt(), db.heldq.cnt()];
+    yield* sendQuery(s, issuer, { xid: unknown, regid: reg.regid });
+    assertEquals([db.msgc.cnt(), db.dhrd.cnt(), db.heldq.cnt()], before);
+  });
+});
+
+Deno.test("an identical query replayed minutes after the reply brings the same reply and changes nothing", async () => {
+  await run(function*() {
+    const s = yield* scenario(), queries: Sent[] = [];
+    const { reg, grant, holder } = yield* opened(s, (sent) => {
+      if (isDh(sent, "qry")) queries.push(sent);
+      return false;
+    });
+    const dh = s.holder.runtime.ipex!.dhke(holder);
+    dh.approve(grant);
+    const first = dh.outgoing.pull()!;
+    const state = () => [
+      JSON.stringify(rowOf(s, holder, grant)),
+      heldOf(s, holder, grant),
+      holder.mgr.getRegistryRoot(holder.pre!, reg.regid)!.qb64,
+    ];
+    const before = state();
+    for (const elapsed of [100, 120_000]) {
+      s.clock.skew += elapsed;
+      yield* s.holder.runtime.protocol.processEscrowsOnce();
+      yield* s.holder.runtime.reactor.processBytes(queries[0].msg);
+      assertEquals(dh.outgoing.length, 1);
+      assertEquals(dh.outgoing.pull()!.msg, first.msg);
+      assertEquals(state(), before);
+    }
   });
 });
 
@@ -301,12 +448,12 @@ Deno.test("a query under unknown keys is held unread, fetches nothing before con
   });
 });
 
-Deno.test("an unread query that is too old or whose signature proves false is not answered", async () => {
+Deno.test("an unread query that is older than its Grant or whose signature proves false is not answered", async () => {
   await run(function*() {
     const s = yield* scenario(), { reg, grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
     const rotation = issuer.rotate();
     yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset: -10_000 });
-    assertEquals(rowOf(s, holder, grant)!.held, undefined, "older than the window by its own date");
+    assertEquals(rowOf(s, holder, grant)!.held, undefined, "older than its Grant");
     const { wire } = yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid });
     // Flip a character inside the last signature.
     const forged = wire.slice(), at = forged.length - 20;
