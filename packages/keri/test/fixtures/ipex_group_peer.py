@@ -160,7 +160,10 @@ class GroupIpexPeer(IpexPeer):
             wits=[w['pre'] for w in witnesses], toad=2, version=V2, kind=Kinds.json)
         old = (self.dh, self.unblind)
         self.hby.rtr.routes[:] = [route for route in self.hby.rtr.routes if route.resource not in old]
+        self.doist.remove([self.resender])  # It serves the member's own Dhke, which the group's replaces.
         self.dh = Dhke(self.hab, self.exc)
+        self.resender = doing.doify(self.dh.resendDo)
+        self.doist.extend([self.resender])
         self.unblind = Unblind(self.hab, self.exc, self.rgy, states=('issued', 'revoked', ''))
         self.hby.rtr.addRoute(Dhke.Route, self.dh, attachments=True)
         self.hby.rtr.addRoute(Unblind.Route, self.unblind, blinders=True, attachments=True)
