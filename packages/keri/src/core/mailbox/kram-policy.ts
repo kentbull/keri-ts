@@ -213,12 +213,17 @@ function policyState(stored: string, db: Baser): PolicyState {
 const OOBI_EXEMPTIONS: readonly KramExemption[] = [[[2, 0], "rpy", "/end/role"], [[2, 0], "rpy", "/loc/scheme"]];
 
 /**
- * A witness, or another attester, answers a `ksn` query about a subject with a reply that names the subject in `i` and that
- * the attester signs. KRAM authenticates `i`, so it would refuse every such answer. `Kevery` verifies the attester's
- * signature and refuses a notice behind the accepted KEL, but not one it had before: a reader for whom an old notice is
- * dangerous checks its date, as `PeerKeyState` does.
+ * Whether `serder` is a key state notice (`/ksn/{attester}`) that another identifier than its sender signs.
+ *
+ * A witness, or another attester, answers a `ksn` query about a subject with a reply that names the subject in `i`. KRAM
+ * authenticates `i`, so it would refuse every such answer. `Kevery` verifies the attester's signature and refuses a notice
+ * behind the accepted KEL, but not one it had before: a reader for whom an old notice is dangerous checks its date, as
+ * `PeerKeyState` does. A subject's notice about itself is authenticated here like any reply.
  */
-const ATTESTED_EXEMPTIONS: readonly KramExemption[] = [[[2, 0], "rpy", "/ksn/"]];
+function isAttestedByOther(serder: SerderKERI): boolean {
+  const [, route, attester] = (serder.route ?? "").split("/");
+  return serder.ilk === "rpy" && route === "ksn" && attester !== serder.pre;
+}
 
 /**
  * Store-and-forward routes whose copy is correct whenever it arrives, so a late
@@ -250,7 +255,7 @@ export class KramPolicy {
     this.enabled = config.enabled ?? false;
     const denials: readonly KramExemption[] = [
       ...(config.denials ?? []),
-      ...(this.enabled ? [...OOBI_EXEMPTIONS, ...ATTESTED_EXEMPTIONS, ...STORE_FORWARD_EXEMPTIONS] : []),
+      ...(this.enabled ? [...OOBI_EXEMPTIONS, ...STORE_FORWARD_EXEMPTIONS] : []),
     ];
     this.exemptions = denials.map(([version, type, route]) => {
       if (
@@ -286,8 +291,9 @@ export class KramPolicy {
 
   /** Exemptions bypass only KRAM; sender policy and downstream verification still apply. */
   exempts(serder: SerderKERI): boolean {
+    if (!this.enabled || isAttestedByOther(serder)) return true;
     const vector = `${intToB64(serder.pvrsn.major, 1)}${intToB64(serder.pvrsn.minor, 2)}.${serder.ilk}.${serder.route}`;
-    return !this.enabled || this.exemptions.some((denial) => vector.startsWith(denial));
+    return this.exemptions.some((denial) => vector.startsWith(denial));
   }
 
   /** Select exact route, message type, then catchall; absence is a configuration failure. */

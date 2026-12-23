@@ -125,8 +125,9 @@ The operation owners get it too, for an issuer that asks whether the keys of a D
 can send an old notice again, so that reader also checks `stamp`, the attester's own date: a confirmation counts when it was
 dated after the question, give or take 6 s (`NOTICE_CLOCK_TOLERANCE_MS`).
 
-KRAM does not see `/ksn/` replies. The answer to a `ksn` query names the subject in `i` and the attester signs it, here and
-in KERIpy, and KRAM authenticates `i`, so it would refuse every answer.
+KRAM does not see a `/ksn/{attester}` reply whose attester is not its sender. The answer to a `ksn` query names the subject
+in `i` and the attester signs it, here and in KERIpy. KRAM authenticates `i`, so it would refuse every such answer. A
+subject's notice about itself passes KRAM like any reply.
 
 ## Reports to the host
 
