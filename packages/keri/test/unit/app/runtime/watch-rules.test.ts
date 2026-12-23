@@ -92,9 +92,9 @@ interface FactScene {
 /** Passcode that encrypts the world's keeper, which registry roots require. */
 const BRAN = "0123456789abcdefghijk";
 
-/** Scenarios with KRAM need a receiver's clock that runs a little ahead of the messages' own. */
+/** Scenarios with KRAM need a receiver's clock that runs a little ahead of the messages' own, which is real time. */
 function aheadOf(clock: ManualRuntimeClock): ManualRuntimeClock {
-  clock.advance(1_000);
+  clock.advance(Date.now() + 1_000 - clock.now());
   return clock;
 }
 
@@ -630,7 +630,10 @@ const scenes: Readonly<Record<WatchKind, readonly FactScene[]>> = {
       return {
         // The operation is over; the stored Admit is what completes the Grant.
         watch: { kind: "issuance", ops: s.holderOwner(), grant, want: "ended" },
-        act: () => progressed(admitIssuance(ops.deps, grant)),
+        *act() {
+          aheadOf(world.clock); // a slow machine has used up the lead by now
+          yield* admitIssuance(ops.deps, grant);
+        },
         runtime: s.holder.runtime,
       };
     },
