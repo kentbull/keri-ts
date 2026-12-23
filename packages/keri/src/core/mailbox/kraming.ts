@@ -7,8 +7,16 @@ import { consoleLogger, type Logger } from "../logger.ts";
 import { DISCARD_OUTPUT, type KramRefused, type ProtocolOutlet, QUERY_ANSWER_LIMIT_MS } from "../requests.ts";
 import { type KramConfig, KramPolicy } from "./kram-policy.ts";
 import { KramPruner, type KramPruneResult } from "./kram-pruning.ts";
-import { type KramStageRefusal, stageKram } from "./kram-staging.ts";
+import { type KramStageRefusal, repeatedQuery, stageKram } from "./kram-staging.ts";
 import { isKramLateReason, kramExchangeId } from "./kram-time.ts";
+
+/** What the receiver of one query or reply takes although KRAM alone would refuse it. */
+export interface KramAllowance {
+  /** An identical copy of a query it accepted, which is otherwise a replay. */
+  takesRepeat?: boolean;
+  /** A message older than its lag, because the receiver has judged its date against a window of its own. */
+  hasOwnWindow?: boolean;
+}
 
 /** Expected pending/refusal outcomes; cancellation, corruption and infrastructure failures throw. */
 export type KramRefusal = KramStageRefusal | { kind: "pending"; key: readonly string[] };
@@ -51,15 +59,18 @@ export class Kramer {
     return this.policy.exempts(serder);
   }
 
-  /** Decide intake synchronously; protocol dispatch consumes the returned evidence. */
-  intake(envelope: KeriDispatchEnvelope): KramIntakeResult {
+  /**
+   * Decide intake synchronously; protocol dispatch consumes the returned evidence.
+   */
+  intake(envelope: KeriDispatchEnvelope, { takesRepeat, hasOwnWindow }: KramAllowance = {}): KramIntakeResult {
     this.policy.reconcile();
     if (this.exempts(envelope.serder)) return { kind: "ready", envelope };
     const clock = this.now();
     if (!Number.isSafeInteger(clock)) throw new Error("Invalid KRAM receiver clock");
     const receipt = makeNowIso8601(new Date(clock));
     if (timestampMicros(receipt) === null) throw new Error("Invalid KRAM receiver clock");
-    const result = stageKram(this.db, this.policy, envelope, receipt);
+    const repeat = takesRepeat ? repeatedQuery(this.db, envelope, receipt) : null;
+    const result = repeat ?? stageKram(this.db, this.policy, envelope, receipt, hasOwnWindow);
     if (result.kind === "missing") {
       const q = result.sn === null ? {} : { s: result.sn.toString(16) };
       this.requests.append({

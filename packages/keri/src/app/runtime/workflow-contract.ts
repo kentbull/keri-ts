@@ -13,7 +13,7 @@
  */
 import { action, type Operation } from "npm:effection@^3.6.0";
 import { consoleLogger } from "../../core/logger.ts";
-import type { KramRefused } from "../../core/requests.ts";
+import type { KramRefused, ParkedRefusal } from "../../core/requests.ts";
 import type { Signaler } from "../notifications/signaling.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
 
@@ -48,13 +48,26 @@ export interface KramRefusedChange {
   refusal: KramRefused;
 }
 
+/** An exchange this store had no room for. Like a {@link KramRefusedChange} it has no status and carries its facts. */
+export interface ParkedLimitChange {
+  kind: "parkedLimit";
+  /** SAID of the refused exchange. */
+  id: string;
+  refusal: ParkedRefusal;
+}
+
 /** Everything a {@link ChangeSink} receives. */
-export type RuntimeChange = WorkflowChange | KramRefusedChange;
+export type RuntimeChange = WorkflowChange | KramRefusedChange | ParkedLimitChange;
+
+/** Whether a change carries facts instead of naming a status to read. */
+function carriesFacts(change: RuntimeChange): change is KramRefusedChange | ParkedLimitChange {
+  return change.kind === "kramRefused" || change.kind === "parkedLimit";
+}
 
 /**
  * Receiver of changes. Owners publish after their commit and never depend on what the sink does with it. A sink
  * must not throw into a workflow; a runtime wraps its host's sink in {@link GuardedSink}. A workflow change is an
- * identity to re-read; the one exception is {@link KramRefusedChange}, which carries its facts.
+ * identity to re-read; {@link KramRefusedChange} and {@link ParkedLimitChange} carry their facts instead.
  */
 export interface ChangeSink {
   push(change: RuntimeChange): void;
@@ -91,14 +104,14 @@ export class GuardedSink implements ChangeSink {
 export class MemoryChangeSink implements ChangeSink {
   readonly changes: RuntimeChange[] = [];
   push(change: RuntimeChange): void {
-    this.changes.push(change.kind === "kramRefused" ? change : { kind: change.kind, id: change.id });
+    this.changes.push(carriesFacts(change) ? change : { kind: change.kind, id: change.id });
   }
 }
 
 /**
  * Back a sink with the host's transient `Signaler`. Publishing needs no polling:
  * `push` is a synchronous append that collapses repeats of one workflow into a
- * single signal (collapse key `kind:id`). A {@link KramRefusedChange} adds its refusal fields to the signal
+ * single signal (collapse key `kind:id`). A change that carries facts adds its refusal fields to the signal
  * attributes, so a resent message collapses by SAID. Delivery is pull-based, though: the
  * Signaler has no subscriber hook, so the consumer must read `signaler.list()`.
  * A closed or failing Signaler drops the change instead of throwing: a hint must
@@ -109,7 +122,7 @@ export function signalerChangeSink(signaler: Pick<Signaler, "push">): ChangeSink
     push: (change) => {
       const { kind, id } = change;
       try {
-        const attrs = change.kind === "kramRefused" ? { id, ...change.refusal } : { id };
+        const attrs = carriesFacts(change) ? { id, ...change.refusal } : { id };
         signaler.push(attrs, `/workflow/${kind}`, { ckey: `${kind}:${id}` });
       } catch {
         // Dropped on purpose; consumers re-read status and tolerate a missed hint.

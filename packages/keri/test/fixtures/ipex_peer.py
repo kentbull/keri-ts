@@ -43,6 +43,24 @@ class Recorder:
         self.items.append(attrs)
 
 
+class WatchedParser(Parser):
+    """Keep a code error of a message handler: Parser drops whatever a handler raises, and the test would only time out.
+
+    Other exceptions are how KERIpy and its libraries refuse a message, which the scenarios provoke on purpose.
+    """
+    def __init__(self, *pa, **kwa):
+        super().__init__(*pa, **kwa)
+        self.failure = None
+
+    def msgProcess(self, *pa, **kwa):
+        try:
+            return super().msgProcess(*pa, **kwa)
+        except (AttributeError, NameError, TypeError):
+            self.failure = self.failure or traceback.format_exc()
+            traceback.print_exc()
+            raise
+
+
 class IpexPeer:
     """Own one key store, protocol receiver and listener, independent of scenario order."""
     def __init__(self, hby, cf, graph_case, port, version, *, derived=False, grant_walk=None):
@@ -69,8 +87,8 @@ class IpexPeer:
                           enableKram=True, exc=self.exc, rvy=self.hab.rvy)
         # Only the candidate's Parser routes v2 registry events (rip/bup) to a Regery; upstream main has no such route.
         routes = dict(rgy=self.rgy) if "rgy" in inspect.signature(Parser).parameters else {}
-        self.parser = Parser(version=Vrsn_2_0, kvy=self.kvy, exc=self.exc,
-                             rvy=self.hab.rvy, framed=False, **routes)
+        self.parser = WatchedParser(version=Vrsn_2_0, kvy=self.kvy, exc=self.exc,
+                                    rvy=self.hab.rvy, framed=False, **routes)
         self.dh = self.unblind = None
         self.operation = None
         if derived:
@@ -79,7 +97,7 @@ class IpexPeer:
             assert self.hab.mgr.aeid and self.hab.mgr.encrypter and self.hab.mgr.decrypter
             self.dh = Dhke(self.hab, self.exc)
             self.unblind = Unblind(self.hab, self.exc, self.rgy, states=("issued", "revoked", ""))
-            hby.rtr.addRoute(Dhke.Route, self.dh)
+            hby.rtr.addRoute(Dhke.Route, self.dh, attachments=True)
             hby.rtr.addRoute(Unblind.Route, self.unblind, blinders=True, attachments=True)
             self.kvy.qvy = self.dh
         self.received = []
@@ -630,6 +648,8 @@ class PeerControl:
     def on_post(self, req, rep):
         try:
             self.peer.receive()
+            if self.peer.parser.failure:
+                raise RuntimeError(f"A message handler of this peer failed:\n{self.peer.parser.failure}")
             command = req.media
             action = command.pop("action")
             if action == "connect":

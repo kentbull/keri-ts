@@ -3,6 +3,7 @@
  * wait, admit, the host's step, deliver), a wait that times out and is resumed by calling again, an exchange
  * that ended, and a Grant admitted before.
  */
+import { parseBytes } from "cesr-ts";
 import { run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { type Operation } from "npm:effection@^3.6.0";
@@ -76,6 +77,8 @@ Deno.test("with the default windows a consent given days after the Grant complet
       const { issuerOps, holderOps, grant } = yield* begun(s, makeNowIso8601(new Date(s.clock.now())));
       s.clock.skew = 0;
       yield* s.holder.runtime.protocol.processEscrowsOnce();
+      const held = s.holder.hby.db.heldq.get([s.holder.habs[0].pre!, grant]);
+      assert(held, "the query read with the Grant still waits for the consent");
       const task = yield* spawn(() => receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 5000 }));
       yield* drive(issuerOps, holderOps, () => issuanceStatus(holderOps, grant).state !== "active", 60);
       const received = yield* task;
@@ -83,6 +86,48 @@ Deno.test("with the default windows a consent given days after the Grant complet
       assertEquals(received.delivery.state, "delivered");
       assertEquals(s.issuer.hby.db.erpy.get([grant])!.qb64, received.admit, "the issuer took the late Admit");
     }
+  });
+});
+
+Deno.test("a holder that first reads the query days after the Grant completes with one unchanged query body", async () => {
+  await run(function*() {
+    const day = 24 * 60 * 60 * 1000, week = 7 * day;
+    const s = yield* scenario(1, undefined, true, {
+      enabled: true,
+      caches: { "~": [1000, 5000, 60000, week, 5000, 60000, week] },
+    });
+    // Habitats date messages with real time, so the Grant is sent in the past and first read now.
+    s.clock.skew = -6 * day;
+    let isAway = true;
+    const queries: string[] = [];
+    const issuerOps = s.owner({
+      delivery: {
+        *deliver(sent) {
+          const { body } = parseBytes(sent.msg)[0];
+          if (body.ilk === "qry") queries.push(new TextDecoder().decode(body.raw));
+          return body.ilk === "qry" && isAway ? [sent.dest] : yield* s.delivery(sent);
+        },
+      },
+    });
+    const holderOps = s.holderOwner(), reg = yield* s.registry(0);
+    yield* watchingRuntime(s.holder.runtime);
+    const { grant } = yield* proposeIssuance(issuerOps, {
+      credential: reg.credential(),
+      options: {
+        recipient: s.holder.habs[0].pre!,
+        message: "Issue",
+        stamp: makeNowIso8601(new Date(s.clock.now())),
+      },
+    });
+    yield* issuerOps.processOnce();
+    s.clock.skew = 0;
+    isAway = false;
+    const task = yield* spawn(() => receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 5000 }));
+    yield* drive(issuerOps, holderOps, () => issuanceStatus(holderOps, grant).state !== "active", 60);
+    const received = yield* task;
+    assert(received.outcome === "admitted", received.outcome);
+    assert(queries.length >= 2);
+    assertEquals(new Set(queries).size, 1);
   });
 });
 

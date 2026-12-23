@@ -537,7 +537,9 @@ Deno.test("app/reactor - malformed and unsupported queries do not throw, and uns
       const info = consoleLogger.info, logged: unknown[] = [];
       consoleLogger.info = (_message, fields) => logged.push((fields as { reason?: unknown }).reason);
       try {
-        yield* reactor.processBytes(hab.endorse(makeQuerySerder("bogus", { i: hab.pre, src: hab.pre })));
+        // Signed in the form that names a requester here, so the route is the only thing wrong with it.
+        const bogus = makeQuerySerder("bogus", { i: hab.pre, src: hab.pre });
+        yield* reactor.processBytes(hab.endorse(bogus, { last: true }));
       } finally {
         consoleLogger.info = info;
       }

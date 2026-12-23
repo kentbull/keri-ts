@@ -37,6 +37,7 @@ import {
   waitForUnblindingBegun,
 } from "../../../src/app/ipex/unblinding-workflow.ts";
 import { isLocalGroupHab, localGroupMember } from "../../../src/app/multisig/group-members.ts";
+import { MULTISIG_QRY_ROUTE } from "../../../src/app/multisig/grouping.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
 import type { ProtocolProcessor } from "../../../src/app/protocol/protocol-processing.ts";
 import type { Reactor } from "../../../src/app/protocol/reactor.ts";
@@ -51,6 +52,7 @@ import { interact as interactEvent, reply } from "../../../src/core/protocol-eve
 import { messageAttachmentGroups, messagize } from "../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../src/core/roles.ts";
 import { makeNowIso8601 } from "../../../src/time/mod.ts";
+import { assertEstablishmentSignatures } from "./aux-query-form.ts";
 
 const ST = ["issued", "revoked", ""];
 
@@ -290,6 +292,7 @@ Deno.test("Unblind repairs pending and live exact presentations without changing
     // A send-time renewal (KERIpy requery) re-signs only the query's own time, SAID and signatures.
     yield* sleep(2);
     const query = observer.route.requery(xid), requested = parseBytes(query)[0];
+    for (const wire of [started, query]) assertEstablishmentSignatures(parseBytes(wire)[0], [verifier]);
     const before = envelopeFromFrame(parseBytes(started)[0]).serder, after = envelopeFromFrame(requested).serder;
     assertNotEquals(after.said, before.said);
     assertEquals(after.sad!.q, before.sad!.q);
@@ -681,7 +684,18 @@ Deno.test("v2 KERI/ACDC group Unblind elects a rootless sender after exact proof
       [rip.said!]: events.map(event => event.said!),
     });
     assertEquals(query.nests!.map(nest => nest.body.raw), events.map(event => event.raw));
-    assertEquals(queryEvidence.tsgs.flatMap(group => group.sigers.map(siger => siger.index)).sort(), [0, 1]);
+    assertEstablishmentSignatures(query, verifiers.map(side => side.hab));
+    // Each member signs in that same form, so its contributions combine into one group that meets the threshold.
+    const contributors = verifiers.flatMap(side =>
+      [...side.hby.db.exns.getTopItemIter()].map(([, body]) => body)
+        .filter(body => body.route === MULTISIG_QRY_ROUTE)
+        .map(body => {
+          const signer = verifiers.find(peer => peer.member.pre === body.pre)!;
+          assertEstablishmentSignatures(loadNests(side.hby.db, body.said!)[0], [signer.hab]);
+          return body.pre;
+        })
+    );
+    assertEquals(new Set(contributors), new Set(verifiers.map(side => side.member.pre)));
     // A group discloser needs member contributions before any reply exists; none has been authored yet.
     assertEquals(replies, []);
 

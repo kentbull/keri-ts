@@ -77,6 +77,7 @@ function candidate(
   policy: KramPolicy,
   incoming: KeriDispatchEnvelope,
   receiverTime: string,
+  hasOwnWindow: boolean,
 ): Candidate | RotatedPartial | KramStageRefusal {
   const body = incoming.serder, sender = body.pre, said = body.said;
   if (!sender || !said) throw new Error("KRAM staging requires sender and message SAID");
@@ -128,6 +129,7 @@ function candidate(
     inspection,
     seal ? { kind: "seal" } : multi ? { kind: "multi", complete } : { kind: "single" },
     receiverTime,
+    hasOwnWindow,
   );
   if (plan.kind === "drop") return plan;
   return {
@@ -140,20 +142,50 @@ function candidate(
     multi,
   };
 }
+
+/**
+ * A copy of a query KRAM accepted before and still remembers, authenticated again; null when it is not one, and then
+ * {@link stageKram} decides. Nothing is written: the copy renews no window. Once the cache row is pruned a copy is a new
+ * message, judged by its own date; its receiver recognizes it then.
+ */
+export function repeatedQuery(
+  db: Baser,
+  incoming: KeriDispatchEnvelope,
+  receiverTime: string,
+): Extract<KramStageResult, { kind: "ready" }> | null {
+  const { serder } = incoming, key = [serder.pre!, serder.said!];
+  const isAccepted = db.msgc.get(key) !== null && db.pmkm.get(key) === null;
+  if (!isAccepted) return null;
+  const kever = db.getKever(serder.pre!, { refresh: true });
+  if (!kever) return null;
+  const verified = verifyKramSignatures(db, incoming, kever), { envelope, sigers } = verified;
+  if (verified.kind !== "verified") return null;
+  if (kever.verfers.length > 1) {
+    const isComplete = kever.tholder?.satisfy([...new Set(sigers.map((siger) => siger.index))]) ?? false;
+    if (!isComplete) return null;
+    const foreign = envelope.tsgs.filter((group) => group.pre !== serder.pre);
+    envelope.tsgs.splice(0, envelope.tsgs.length, establishmentGroup(kever, sigers), ...foreign);
+  }
+  return { kind: "ready", key, receiverTime, envelope };
+}
+
 /**
  * Authenticate and publish cache/factors atomically, retiring partial state on
  * threshold completion. Persist scalar proofs only; nested frames and ESSR remain
  * borrowed from the current input and are never read or disposed by KRAM.
+ *
+ * @param hasOwnWindow Whether the receiver judged the age of the message itself; see `KramAllowance`.
  */
 export function stageKram(
   db: Baser,
   policy: KramPolicy,
   incoming: KeriDispatchEnvelope,
   receiverTime: string,
+  hasOwnWindow = false,
 ): KramStageResult {
   if (!db.opened) throw new Error("KRAM staging database is closed");
   return db.transaction(() => {
-    const fresh = candidate(db, policy, incoming, receiverTime);
+    const fresh = candidate(db, policy, incoming, receiverTime, hasOwnWindow);
     if (fresh.kind === "rotated") {
       removeKramFactors(db, fresh.key);
       return { kind: "drop", reason: "replay" } as const;

@@ -162,7 +162,7 @@ class GroupIpexPeer(IpexPeer):
         self.hby.rtr.routes[:] = [route for route in self.hby.rtr.routes if route.resource not in old]
         self.dh = Dhke(self.hab, self.exc)
         self.unblind = Unblind(self.hab, self.exc, self.rgy, states=('issued', 'revoked', ''))
-        self.hby.rtr.addRoute(Dhke.Route, self.dh)
+        self.hby.rtr.addRoute(Dhke.Route, self.dh, attachments=True)
         self.hby.rtr.addRoute(Unblind.Route, self.unblind, blinders=True, attachments=True)
         self.kvy.qvy = self.dh
         self.kvy.lax = True  # Match the live group CLI: ordinary own-group contributions enter KRAM.

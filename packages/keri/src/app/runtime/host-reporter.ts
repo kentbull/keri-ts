@@ -6,8 +6,8 @@ import {
 } from "../identity/delegation-approval.ts";
 
 /**
- * Tells the host what a protocol processor reports: a refused message, and a delegated event that began or stopped waiting
- * for a local delegator.
+ * Tells the host what a protocol processor reports: a refused message, an exchange there was no room for, and a delegated
+ * event that began or stopped waiting for a local delegator.
  *
  * It is called where the processor publishes, after the commit, so a report is never held for a worker and none is lost
  * while no worker runs. These are reports and not facts because nobody else depends on them, and because one that found no
@@ -21,6 +21,11 @@ export class HostReporter {
     if (report.kind === "refused") {
       const { refusal } = report;
       this.deps.changes?.push({ kind: "kramRefused", id: refusal.said, refusal });
+      return;
+    }
+    if (report.kind === "parkedLimit") {
+      const { refusal } = report;
+      this.deps.changes?.push({ kind: "parkedLimit", id: refusal.said, refusal });
       return;
     }
     if (report.state === "waiting") announceDelegationRequest(this.deps.changes, report.serder);

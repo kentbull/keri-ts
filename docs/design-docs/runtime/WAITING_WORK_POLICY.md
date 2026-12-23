@@ -127,20 +127,20 @@ What the rows change, and what they do not:
 
 - Only `xl` and `pxl` are seven days. `d`, `sl`, `ll`, `psl` and `pll` are those of the catchall. A message must still
   arrive within `sl` or `ll` of its own date, so replay protection is the same.
-- The queries and replies of `/ipex/dhke` and `/ipex/unblind` keep the catchall. They join no KRAM exchange: only their
-  own date is judged.
+- The queries and replies of `/ipex/dhke` and `/ipex/unblind` keep the catchall. They join no KRAM exchange, so `xl` is not
+  applied to them. A DH query or reply is taken [during the life of its Grant](#the-dh-exchange), which is now seven days.
 - The time runs from the date of the message that opened the exchange, and each side judges by its own rows. The shorter
   of the two windows ends the exchange. A peer with five minutes still ends it after five minutes.
 - `pxl` is as long as `xl`, because the pending Grant takes its deadline from the cache row that `pxl` prunes.
 - What takes its end from these rows now also waits seven days: a pending Grant (`epsd`, `xl`), a Grant that misses its
-  schema (`emsd`, `pxl`), a held DH query at most, and an IPEX message of a group whose signatures are incomplete (`pxl`).
+  schema (`emsd`, `pxl`), the DH round of a Grant with its held query, and an IPEX message of a group whose signatures are incomplete (`pxl`).
 - No shorter limit cuts a Grant that KRAM accepted: the 10 s and 20 s of the exchange escrow apply only without its cache
   row. The 3600 s limits are for KEL receipts, replies and credentials, and none of them reads or removes a KRAM row.
 - Caches that a host configures replace all rows. `withIpexExchangeWindows(windows)` adds the IPEX rows to a host's own
   catchall. A store opened before without configured caches keeps the windows it has stored.
 
-The cache row of an Apply, an Offer or a Grant from a stranger is kept for the seven days as well, and so is a Grant that
-waits. Their number has no cap yet.
+What a stranger leaves waiting is kept for the seven days as well, so its number is
+[limited](#exchanges-strangers-leave-waiting).
 
 ## Values that were already in use
 
@@ -161,15 +161,65 @@ waits. Their number has no cap yet.
 
 Operations on IPEX exchanges end as follows. The Grant's own deadline is the protocol's; the other values are ours.
 
-| Work                                             | Waits to receive                           | Deadline                                                                                           | At the deadline                                    |
-| ------------------------------------------------ | ------------------------------------------ | -------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| Group IPEX message                               | the members' signatures, a registry update | 7 days from its begin (`GROUP_IPEX_ABANDON_MS`); 10 minutes of failed deliveries                   | `abandoned` or `failed`, `ipex` change             |
-| Group IPEX message nobody here approved          | this side's approval                       | 7 days from first sight                                                                            | no longer looked at; the stored message stays      |
-| Group issuance whose Grant is not signed yet     | the members' signatures                    | 7 days from its begin, or from when a restarted process finds the Grant; then the Grant's deadline | `expired`, `issuance` change                       |
-| Issuance, Unblind and presentation under a Grant | the peer, an issuer's event                | the Grant's deadline, also while the signer is not held                                            | `expired`, change notice                           |
-| Unblind reply owed after its Grant ended         | nothing                                    | at once                                                                                            | `expired`                                          |
-| Presentation without a deadline                  | delivery                                   | 10 minutes of failures                                                                             | `failed`                                           |
-| DH query without consent (`heldq`)               | consent                                    | the end of its Grant                                                                               | the stored row is removed, also by a later process |
+| Work                                                                                    | Waits to receive                           | Deadline                                                                                           | At the deadline                                                      |
+| --------------------------------------------------------------------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Group IPEX message                                                                      | the members' signatures, a registry update | 7 days from its begin (`GROUP_IPEX_ABANDON_MS`); 10 minutes of failed deliveries                   | `abandoned` or `failed`, `ipex` change                               |
+| Group IPEX message nobody here approved                                                 | this side's approval                       | 7 days from first sight                                                                            | no longer looked at; the stored message stays                        |
+| Group issuance whose Grant is not signed yet                                            | the members' signatures                    | 7 days from its begin, or from when a restarted process finds the Grant; then the Grant's deadline | `expired`, `issuance` change                                         |
+| Issuance, Unblind and presentation under a Grant                                        | the peer, an issuer's event                | the Grant's deadline, also while the signer is not held                                            | `expired`, change notice                                             |
+| Unblind reply owed after its Grant ended                                                | nothing                                    | at once                                                                                            | `expired`                                                            |
+| Presentation without a deadline                                                         | delivery                                   | 10 minutes of failures                                                                             | `failed`                                                             |
+| Blind-share Grant without consent (`epse`, `dhrd.`)                                     | consent, or a Spurn                        | the Grant's deadline                                                                               | the Grant, its round row and its held query leave the store together |
+| DH query before consent (`heldq`), proven or [unread](#a-query-that-cannot-be-read-yet) | consent                                    | the Grant's deadline                                                                               | removed with the Grant                                               |
+| DH query of an issuer                                                                   | the DH reply                               | the Grant's deadline; the query is [repeated](#the-dh-exchange)                                    | `expired` with phase `agree`                                         |
+| Unread DH query after consent                                                           | the issuer's key state                     | the Grant's deadline; asked for again after 8 s, doubling to 60 s                                  | removed with the Grant                                               |
+
+### The DH exchange
+
+- The issuer signs one query for a round, dated as it goes out for the first time. The same bytes go again until a reply is
+  stored or the exchange ends: after 1 s (`issuanceQueryResendMs`), then with a gap that doubles up to 1 hour
+  (`QUERY_REPEAT_CAP_MS`): 1, 2, 4 ... 2048 s, then 3600 s. **Default taken, for Kent's review.** The copies wait in the
+  mailbox of a holder that is away, and it reads every one when it comes back; an unanswered exchange of seven days makes
+  about 180, where a ceiling of 300 s would make about 2000. Groups do the same with their threshold query.
+- The query is never dated again. After an individual issuer rotated, the same body and date are signed under the new keys
+  and go at once, behind the KEL that proves them, and the gap begins at 1 s anew.
+- The receiver keeps one query for each round. Only a later-dated query takes its place, three times at most
+  (`MAX_QUERY_REPLACEMENTS`), before or after consent.
+- The holder takes a query whose date is inside the life of the live Grant it names: not before the Grant's own date, before
+  its deadline, and not in the future by more than KRAM's drift `d`. The Grant has to be stored here, verified, addressed to
+  this holder, and sent by the query's sender. KRAM's lag for a query's date (`d + sl`, 6 s with the default rows, or
+  `d + ll`, 61 s, for an issuer with several keys) does not apply to it, because no copy is dated again: a holder that read
+  the first one later would lose them all. What the lag does against replays the round does: an identical copy changes
+  nothing, and a different one has to be later-dated. A KERIpy holder still has the lag.
+- The holder makes one reply. An identical copy of a query says the reply may be lost, so the same bytes go again, once for
+  each copy, until the Grant ends. For a group the custodian sends them. The first reply the issuer accepts fixes the round.
+- The issuer takes a reply by the same rule: dated inside the life of the live Grant, and sent by its recipient. The reply is
+  never dated again either, so an issuer that reads it late would otherwise lose it and every copy.
+- A round that ended leaves its outcome (`confirmed`, `abandoned`) in `dhrd.` for as long as its Grant is stored.
+
+### A query that cannot be read yet
+
+A query names the establishment event it is signed under. When this store lacks that event, checking the signature needs a
+fetch, and nothing is fetched for a person who has not consented. The query is kept as it came, if it was made
+in the life of its Grant. A later unread one takes its place; a proven one is never displaced. With the consent the issuer's
+KEL is asked for, and the query is checked and answered or dropped when the event is here.
+
+### Exchanges strangers leave waiting
+
+AIDs cost nothing, so only a cap bounds what strangers store here. A refused exchange sends nothing, is reported to the host
+as a `parkedLimit` change, and leaves no KRAM row, so the same message is taken once there is room. All are options of the
+runtime (`parkedLimits`), and none is a protocol limit.
+
+| What waits                                                                               | Cap                         | When full                                                                                                  |
+| ---------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Blind-share Grants of one sender without consent (`grantsPerSender`)                     | 4                           | the newcomer is refused                                                                                    |
+| Blind-share Grants without consent (`grants`)                                            | 64                          | the newcomer is refused, unless its sender is known: then the newest Grant of an unknown sender makes room |
+| Registries one Grant leaves to its DH round (`registriesPerGrant`)                       | 8                           | the Grant is refused                                                                                       |
+| Unanswered Applies and Offers of one sender that opened an exchange (`openersPerSender`) | 8. **For Kent's review**    | the newcomer is refused                                                                                    |
+| Unanswered Applies and Offers that opened an exchange (`openers`)                        | 1024. **For Kent's review** | the newcomer is refused                                                                                    |
+
+A sender is known when its OOBI was resolved here or a credential from an earlier DH round is held from it. An Apply or
+Offer stops counting when it is answered or when KRAM prunes its thread row; the accepted message stays stored.
 
 TEL publication, received roots and owed root copies have no deadline because dropping them loses something nobody would
 send again. Each retry has a stored due time, so waiting costs almost nothing.

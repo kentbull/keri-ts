@@ -300,6 +300,7 @@ export class ProtocolProcessor {
     for (let packet = this.output.pull(); packet !== undefined; packet = this.output.pull()) {
       switch (packet.kind) {
         case "refused":
+        case "parkedLimit":
         case "delegationRequest":
           this.outlets?.reports.report(packet);
           break;

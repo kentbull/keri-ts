@@ -429,6 +429,33 @@ export function acceptedEventReplayMessage(
  * - keeps SAID code resolution centralized for prefix derivation consistency
  */
 
+/**
+ * Query routes whose receivers identify the sender by its last establishment event: a query on one is signed with a
+ * group that names only the sender's prefix. An agent answers the first five; the registrar and observer services
+ * answer the rest, and `tels`.
+ *
+ * Two forms exist because two kinds of receiver read them. The key-state and registry receivers take a query's
+ * requester from a group that names only the prefix, and drop a query without one as `missingAuthentication`.
+ * Upstream KERIpy's receiver of auxiliary queries, such as `/ipex/dhke`, reads only a group that names the signer's
+ * establishment event.
+ */
+const LAST_ESTABLISHMENT_QUERY_ROUTES: readonly string[] = [
+  "logs",
+  "ksn",
+  "mbx",
+  "tels",
+  "tsn",
+  "tels/publish",
+  "tels/bulk",
+  "tels/head",
+  "regs",
+];
+
+/** Whether `serder` is a query on one of the {@link LAST_ESTABLISHMENT_QUERY_ROUTES}. */
+function isLastEstablishmentQuery(serder: SerderKERI): boolean {
+  return serder.ilk === Ilks.qry && LAST_ESTABLISHMENT_QUERY_ROUTES.includes(serder.route ?? "");
+}
+
 /** Represents a local identifier habitat and its current key state. */
 export class Hab {
   readonly name: string;
@@ -1014,6 +1041,9 @@ export class Hab {
    * Current supported endorsement shapes:
    * - transferable indexed signature groups anchored to the latest accepted
    *   establishment event
+   * - transferable last-establishment groups, which name only the prefix, for a
+   *   query on one of the {@link LAST_ESTABLISHMENT_QUERY_ROUTES}. `last` (KERIpy
+   *   `endorse(last=)`) overrides the choice for any message
    * - non-transferable detached signature cigars with attached verifier
    *   context for local replay/reload flows
    */
@@ -1024,6 +1054,7 @@ export class Hab {
       gvrsn?: Versionage;
       nested?: boolean;
       genusify?: boolean;
+      last?: boolean;
     } = {},
   ): Uint8Array {
     if (!this.pre) {
@@ -1047,7 +1078,7 @@ export class Hab {
     }
 
     const sigers = this.sign(serder.raw, true) as Siger[];
-    if (serder.ilk === Ilks.qry) {
+    if (options.last ?? isLastEstablishmentQuery(serder)) {
       return messagize(serder, {
         sigers,
         seal: SealLast.fromTuple([prefixer]),

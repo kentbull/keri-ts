@@ -110,6 +110,7 @@ export {
   RegistryCustody,
   type RegistryCustodyOptions,
 } from "../acdc/custody.ts";
+export { grantTransactionId } from "../acdc/dhke-rounds.ts";
 export {
   decodePublicKey,
   deriveRoot,
@@ -118,7 +119,6 @@ export {
   type DhkeContext,
   type DhkeOutgoing,
   generateKeyPair,
-  grantTransactionId,
 } from "../acdc/dhking.ts";
 export { type RegistryRootWaitOptions, waitForRegistryRoot } from "../acdc/salting.ts";
 export {
@@ -209,6 +209,7 @@ export {
   type ExchangeRouteVerification,
   RouteRefuser,
 } from "../app/exchanges/exchanging.ts";
+export { DEFAULT_PARKED_LIMITS, type ParkedLimits } from "../app/exchanges/parked-limits.ts";
 export {
   type ChallengeResponsePayload,
   findVerifiedChallengeResponse,
@@ -767,6 +768,8 @@ export {
   type HostReport,
   type KelQueryFields,
   type KramRefused,
+  type ParkedLimitKind,
+  type ParkedRefusal,
   type ProtocolOutlet,
   type ProtocolOutput,
   type ProtocolRequest,
@@ -924,6 +927,7 @@ export {
   type ChangeSink,
   type KramRefusedChange,
   MemoryChangeSink,
+  type ParkedLimitChange,
   type RuntimeChange,
   signalerChangeSink,
   type WaitResult,
@@ -1003,6 +1007,8 @@ export {
   approveIssuanceExchange,
   beginIssuance,
   deliverIssuanceAdmit,
+  deliverIssuanceSpurn,
+  type ExpiredPhase,
   type GrantDraft,
   ISSUANCE_RETRY_BOUND_MS,
   type IssuanceAdmit,
@@ -1015,6 +1021,7 @@ export {
   type IssuanceParty,
   type IssuancePhase,
   type IssuanceRole,
+  type IssuanceSpurn,
   type IssuanceStatus,
   issuanceStatus,
   type IssuanceWaitOptions,
@@ -1029,6 +1036,7 @@ export {
   prepareIssuanceGrant,
   proposeIssuance,
   rebuildIssuanceAdmit,
+  spurnIssuance,
   waitForIssuance,
 } from "../app/ipex/issuance.ts";
 

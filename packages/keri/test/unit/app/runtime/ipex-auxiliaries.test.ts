@@ -19,7 +19,7 @@ import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { query, reply } from "../../../../src/core/protocol-eventing.ts";
-import { TxnMsgCacheRecord } from "../../../../src/core/records.ts";
+import { DhkeRoundRecord, TxnMsgCacheRecord } from "../../../../src/core/records.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { world } from "../../../support/registry-root-world.ts";
@@ -184,7 +184,14 @@ function stored(hby: Habery, from: Hab, to: Hab, { pending }: { pending: boolean
     [from.pre!, grant.said!, grant.said!],
     new TxnMsgCacheRecord({ mdt: now, d: 1000, ml: 5000, pml: 5000, xl: 300000, pxl: 300000, xdt: now, rdt: now }),
   );
+  if (pending) hby.db.dhrd.pin([to.pre!, grant.said!], openRound(from, grant.said!));
   return grant.said!;
+}
+
+/** The open DH round a stored Grant of `from` leaves its recipient. */
+function openRound(from: Hab, grant: string): DhkeRoundRecord {
+  const due = makeNowIso8601(new Date(Date.now() + 300000));
+  return new DhkeRoundRecord({ grant, sender: from.pre!, role: "issuee", phase: "declare", registries: [], due });
 }
 
 const owned = (runtime: { ipex: IpexAuxiliaries | null }) => [...runtime.ipex!.dhkeOwners()].map((o) => o.hab.pre);
@@ -250,6 +257,7 @@ Deno.test("without DH traffic no owner is allocated, and an unclaimed or ambiguo
     });
     for (const serder of [grant, other]) {
       hby.db.epse.pin([serder.said!], serder);
+      hby.db.dhrd.pin([serder.sad!.ri as string, "shared"], openRound(remote, serder.said!));
       const now = makeNowIso8601();
       hby.db.tmsc.pin(
         [remote.pre!, "shared", serder.said!],

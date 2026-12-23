@@ -187,8 +187,31 @@ export interface DelegationReport {
   serder: SerderKERI;
 }
 
+/** The cap that left no room for a waiting exchange; see `ParkedLimits`. */
+export type ParkedLimitKind =
+  | "grantsPerSender"
+  | "grants"
+  | "registriesPerGrant"
+  | "openersPerSender"
+  | "openers";
+
+/** An exchange this store refused because too many like it already wait. The sender is told nothing. */
+export interface ParkedRefusal {
+  /** SAID of the refused exchange. */
+  said: string;
+  sender: string;
+  route: string;
+  limit: ParkedLimitKind;
+}
+
+/** Tell the host that an exchange was refused for want of room. */
+export interface ParkedLimitReport {
+  kind: "parkedLimit";
+  refusal: ParkedRefusal;
+}
+
 /** What the host is told. Nobody has to act on it, and no worker reads it. */
-export type HostReport = RefusedReport | DelegationReport;
+export type HostReport = RefusedReport | DelegationReport | ParkedLimitReport;
 
 /** Everything a protocol processor puts on its output. */
 export type ProtocolOutput = ProtocolRequest | HostReport;

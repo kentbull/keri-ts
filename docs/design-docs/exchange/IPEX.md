@@ -169,7 +169,7 @@ are unchanged at `63a33e88`).
 
 `Dhke` implements individual and group issuer/issuee flows for an explicitly selected
 fresh pending Grant. For individuals, `start(grant)` is the issuer's explicit approval and returns
-stable signed query bytes; the issuee must call `approve(grant)` before query
+stable signed query bytes, which `outstandingQuery(xid)` repeats and signs again only after a rotation; the issuee must call `approve(grant)` before query
 intake. Composition injects the owner as `ProtocolProcessor.qvy`, registers
 `/ipex/dhke` on the same habitat Revery's Router, and delivers its `outgoing`
 Deck. Constructor or wire intake never supplies consent.
@@ -198,7 +198,9 @@ ordinary IPEX operation.
 
 The derivation ports Python's local profile
 `KERI/ipex/dhke/X25519-HKDF-SHA256-Salt128/v1`, carried in KERI/CESR v2 JSON
-query/reply bodies. It is not a standardized KERI key derivation. Each registry
+query/reply bodies. It is not a standardized KERI key derivation. cesr-ts names
+it `SALT_SUITE_S1`. Its sibling `SALT_SUITE_S0` is the derivation in upstream
+KERIpy's `/ipex/dhke` example; no exchange selects it yet. Each registry
 uses fresh X25519 keys, never converted signing keys. HKDF-SHA256 binds the exact
 XID, Grant SAID, registry, issuer, issuee and both public keys with length-prefixed
 fields and the existing profile domain. Every root is derived, including
@@ -207,6 +209,17 @@ Approval requires current encrypted/unlocked Keeper access and refuses existing
 roots. Consent, private keys and stable retry bytes are process-local; restarting
 does not restore authorization or unfinished ephemeral keys. `abandon` drops
 private-key references and refuses further operation use without deleting roots.
+
+Every `/ipex/dhke` and `/ipex/unblind` query is signed with a transferable indexed
+signature group naming the sender's prefix and its latest establishment event
+(sequence number and SAID). An individual and each group member sign alike, so a
+group's contributions combine into one group with nothing re-wrapped. Upstream
+KERIpy authenticates only that form on these queries. `Hab.endorse` chooses it by
+route: the key-state, mailbox and registry query routes (`logs`, `ksn`, `mbx`,
+`tels`, `tsn`, `tels/publish`, `tels/bulk`, `tels/head` and `regs`) keep the
+last-establishment group that KERIpy uses for them, and its `last` option
+overrides the choice. Receivers accept both forms, because KERIpy's
+v2-spec branch still sends the last-establishment one here.
 
 Query verification independently requires the sender threshold even without
 KRAM. Named sender TSGs take precedence over raw/last factors; the latter resolve
