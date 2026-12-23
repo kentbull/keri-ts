@@ -198,7 +198,9 @@ ordinary IPEX operation.
 
 The derivation ports Python's local profile
 `KERI/ipex/dhke/X25519-HKDF-SHA256-Salt128/v1`, carried in KERI/CESR v2 JSON
-query/reply bodies. It is not a standardized KERI key derivation. Each registry
+query/reply bodies. It is not a standardized KERI key derivation. cesr-ts names
+it `SALT_SUITE_S1`. Its sibling `SALT_SUITE_S0` is the derivation in upstream
+KERIpy's `/ipex/dhke` example; no exchange selects it yet. Each registry
 uses fresh X25519 keys, never converted signing keys. HKDF-SHA256 binds the exact
 XID, Grant SAID, registry, issuer, issuee and both public keys with length-prefixed
 fields and the existing profile domain. Every root is derived, including

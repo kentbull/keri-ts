@@ -1,7 +1,9 @@
 /**
- * Python's local IPEX DHKE profile, carried by KERI/CESR v2. The HKDF profile
- * itself is not a KERI standard. Consent and ephemeral keys are process-local;
- * only completed Salt128 roots enter the encrypted Keeper.
+ * The IPEX DHKE exchange, carried by KERI/CESR v2. cesr-ts owns the derivations
+ * as salt suites; this owner validates the wire material and derives with the
+ * HKDF suite `S1`, which is a local profile and not a KERI standard. Consent and
+ * ephemeral keys are process-local; only completed Salt128 roots enter the
+ * encrypted Keeper.
  */
 import {
   bytesEqual,
@@ -9,6 +11,8 @@ import {
   type Cigar,
   concatBytes,
   Counter,
+  DhkeKeyPair,
+  type DhkeTranscript,
   type Diger,
   Kinds,
   makeBlindUuid,
@@ -19,17 +23,15 @@ import {
   ParserError,
   Prefixer,
   Saider,
+  SALT_SUITE_S1,
   Salter,
   SealLast,
   type SerderKERI,
   unblindBlindState,
   Vrsn_2_0,
   x25519PublicKey,
-  x25519SharedSecret,
 } from "cesr-ts";
 import type { Operation } from "effection";
-import { hkdf } from "npm:@noble/hashes@1.8.0/hkdf";
-import { sha256 } from "npm:@noble/hashes@1.8.0/sha2";
 import type { ExchangeDecision, ExchangeInput, Exchanger } from "../app/exchanges/exchanging.ts";
 import { Hab } from "../app/identity/habbing.ts";
 import {
@@ -61,18 +63,9 @@ import { QUERY_RESEND_MS } from "./query-resend.ts";
 import { validateUpdate, verifyRegistryAnchor } from "./regeventing.ts";
 import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
 
-const domain = new TextEncoder().encode("KERI/ipex/dhke/X25519-HKDF-SHA256-Salt128/v1");
-
-/** Exact context bound by the Python HKDF profile. XID can differ from Grant SAID. */
-export interface DhkeContext {
+/** Exact context bound by the HKDF suite, and which side of it the local key is on. */
+export interface DhkeContext extends DhkeTranscript {
   role: "issuer" | "issuee";
-  xid: string;
-  grant: string;
-  registry: string;
-  issuer: string;
-  issuee: string;
-  issuerPublicKey: string;
-  issueePublicKey: string;
 }
 
 /** Parse exactly one qualified primitive; decoder failures are caller-input refusals here. */
@@ -113,26 +106,11 @@ export function deriveRoot(privateKey: Uint8Array, context: DhkeContext): Salter
   for (const value of [issuer, issuee]) canonical(value, Prefixer);
   const issuerKey = decodePublicKey(issuerPublicKey), issueeKey = decodePublicKey(issueePublicKey);
   const own = role === "issuer" ? issuerKey : issueeKey, peer = role === "issuer" ? issueeKey : issuerKey;
-  if (!bytesEqual(x25519PublicKey(privateKey), own)) throw new ValidationError("Local ephemeral key mismatch");
-  const shared = x25519SharedSecret(privateKey, peer);
-  if (!shared) throw new ValidationError("Noncontributory X25519 public key");
-  const parts = [
-    domain,
-    ...[xid, grant, registry, issuer, issuee, issuerPublicKey, issueePublicKey]
-      .map((value) => new TextEncoder().encode(value)),
-  ];
-  const info = new Uint8Array(parts.reduce((size, part) => size + 4 + part.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    new DataView(info.buffer).setUint32(offset, part.length, false);
-    info.set(part, offset + 4);
-    offset += 4 + part.length;
-  }
-  try {
-    return new Salter({ raw: hkdf(sha256, shared, sha256(domain), info, 16), code: MtrDex.Salt_128 });
-  } finally {
-    shared.fill(0);
-  }
+  const pair = new DhkeKeyPair(privateKey);
+  if (!bytesEqual(pair.publicKey, own)) throw new ValidationError("Local ephemeral key mismatch");
+  const secret = SALT_SUITE_S1.agree(pair, peer, context);
+  if (secret === null) throw new ValidationError("Noncontributory X25519 public key");
+  return new Salter({ raw: secret, code: MtrDex.Salt_128 });
 }
 
 /** The Grant `hab` takes part in, with its parties, transaction and registry scope. */

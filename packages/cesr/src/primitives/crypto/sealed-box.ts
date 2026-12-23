@@ -42,18 +42,30 @@ function toWords(bytes: Uint8Array): Uint32Array {
   return new Uint32Array(bytes.slice().buffer);
 }
 
-/** `crypto_box_beforenm`: HSalsa20 over the raw X25519 point with a zero input block. */
-function boxSharedKey(publicKey: Uint8Array, privateKey: Uint8Array): Uint8Array {
-  const shared = x25519.getSharedSecret(privateKey, publicKey);
+/**
+ * The key step of `crypto_box_beforenm`: HSalsa20 over a raw X25519 output with a zero input block.
+ *
+ * The caller owns `shared` and wipes it. Use this, and not a second HSalsa20 call, wherever KERIpy uses `beforenm`.
+ */
+export function boxKeyFromSharedSecret(shared: Uint8Array): Uint8Array {
   const sharedWords = toWords(shared);
   const keyWords = new Uint32Array(8);
   try {
     hsalsa(SIGMA, sharedWords, ZERO_INPUT, keyWords);
     return new Uint8Array(keyWords.buffer).slice();
   } finally {
-    shared.fill(0);
     sharedWords.fill(0);
     keyWords.fill(0);
+  }
+}
+
+/** `crypto_box_beforenm`: the box key two parties share. */
+function boxSharedKey(publicKey: Uint8Array, privateKey: Uint8Array): Uint8Array {
+  const shared = x25519.getSharedSecret(privateKey, publicKey);
+  try {
+    return boxKeyFromSharedSecret(shared);
+  } finally {
+    shared.fill(0);
   }
 }
 

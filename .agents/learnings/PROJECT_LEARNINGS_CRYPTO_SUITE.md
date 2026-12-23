@@ -32,9 +32,12 @@ the tag first. Only noble's `invalid private or public key received` (low-order 
 `sodium-parity-vectors.json` holds pysodium vectors for every former libsodium call, including
 fixed-ephemeral constructions that must match byte for byte; regenerate with
 `scripts/reference-sodium-parity-vectors.py` when KERIpy or a seam changes.
-The IPEX DHKE owner supplies fresh independent keys and Python's local `/v1` HKDF-SHA256
-context; carrying it in v2 messages does not standardize the KDF. Owned ephemeral/shared
-arrays are cleared best effort, without an erasure claim.
+The IPEX DHKE derivations are the salt suites in cesr-ts `salt-suites.ts`. `S1` is Python's local
+`/v1` HKDF-SHA256 context and the one the DHKE owner derives with; carrying it in v2 messages does
+not standardize the KDF. `S0` is upstream KERIpy's first half of `beforenm`; it binds no transcript,
+so it needs a fresh key pair per transaction, role and registry, used for nothing else. Agreement
+takes a `DhkeKeyPair`, never a sealed-box pair. Owned ephemeral/shared arrays are cleared best
+effort, without an erasure claim.
 
 Argon2id runs on the published `@keri-ts/hash-wasm` fork through one shared hasher, preloaded by
 `pwhash.ts`'s top-level await, so derivation stays synchronous. A reused Argon2 instance must
