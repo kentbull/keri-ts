@@ -89,7 +89,7 @@ class IpexPeer:
         routes = dict(rgy=self.rgy) if "rgy" in inspect.signature(Parser).parameters else {}
         self.parser = WatchedParser(version=Vrsn_2_0, kvy=self.kvy, exc=self.exc,
                                     rvy=self.hab.rvy, framed=False, **routes)
-        self.dh = self.unblind = None
+        self.dh = self.unblind = self.resender = None
         self.operation = None
         if derived:
             from keri.acdc.dhking import Dhke
@@ -107,9 +107,11 @@ class IpexPeer:
         app.add_route("/", HttpEnd(rxbs=self.parser.ims))
         app.add_route("/_fixture", PeerControl(self))
         self.server = createHttpServer("127.0.0.1", port, app)
-        self.doist = doing.Doist(tock=.005, real=True,
-                                doers=[http.ServerDoer(server=self.server),
-                                       Pruner(self.kvy.kramer, tock=.005)])
+        doers = [http.ServerDoer(server=self.server), Pruner(self.kvy.kramer, tock=.005)]
+        if self.dh is not None:
+            self.resender = doing.doify(self.dh.resendDo)
+            doers.append(self.resender)
+        self.doist = doing.Doist(tock=.005, real=True, doers=doers)
 
     def info(self):
         return dict(pre=self.hab.pre, url=f"http://127.0.0.1:{self.server.servant.ha[1]}/",
@@ -546,7 +548,9 @@ class IpexPeer:
         owner = self.kvy.qvy
         while owner.cues:
             cue = owner.cues.popleft()
-            assert cue["kin"] in ("query", "reply") and cue["dest"] == self.remote["pre"]
+            # Like KERIpy's issuance command, send every kind as it is. `kel` is our own KEL, which goes before a
+            # query signed again after a rotation; `logs` asks for the key events that a held query needs.
+            assert cue["kin"] in ("query", "reply", "kel", "logs") and cue["dest"] == self.remote["pre"]
             self.post(cue["msg"])
             if cue["kin"] == "reply" and self.operation is not None:
                 self.operation["replySent"] = True
