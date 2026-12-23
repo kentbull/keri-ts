@@ -990,6 +990,33 @@ function withAcdcSectionPlaceholder(
 }
 
 /**
+ * Fill each SAID a received section leaves empty with the one computed from its content.
+ *
+ * WebOfTrust KERIpy's `acdcmap` (81712fba) sends a section given with `d: ""` as it is, wallets issue credentials so,
+ * and its IPEX verifier accepts them: an empty SAID claims nothing, and the credential's own SAID still commits to the
+ * content. Only the empty string counts as empty. A SAID that is present must be the computed one.
+ */
+function fillEmptySaids(received: unknown, computed: unknown): unknown {
+  if (Array.isArray(received) && Array.isArray(computed)) {
+    return received.map((item, index) => fillEmptySaids(item, computed[index]));
+  }
+  if (!isPlainSadObject(received) || !isPlainSadObject(computed)) return received;
+  return Object.fromEntries(
+    Object.entries(received).map(([label, value]) => {
+      const isEmptySaid = label === "d" && value === "";
+      return [label, isEmptySaid ? computed[label] : fillEmptySaids(value, computed[label])];
+    }),
+  );
+}
+
+/** Fill an aggregate section, whose own SAID (the AGID) is the first item of the list. */
+function fillEmptyAggregateSaids(received: readonly unknown[], computed: readonly unknown[]): unknown {
+  const filled = received.map((item, index) => fillEmptySaids(item, computed[index]));
+  if (received[0] === "") filled[0] = computed[0];
+  return filled;
+}
+
+/**
  * Build the "display" and "compact" variants of one ACDC section field.
  *
  * Maintainer model:
@@ -1050,7 +1077,9 @@ function computeAcdcFieldVariants(
     const display = label === "s"
       ? section.mad
       : Object.values(section.partials ?? {}).at(-1)?.mad ?? section.mad;
-    if (verifySections && JSON.stringify(display) !== JSON.stringify(value)) {
+    const mayLeaveSaidsEmpty = topLevelCompactable && label !== "s";
+    const claimed = mayLeaveSaidsEmpty ? fillEmptySaids(value, display) : value;
+    if (verifySections && JSON.stringify(display) !== JSON.stringify(claimed)) {
       throw new DeserializeError(
         label === "s" ? "Invalid schema section commitment." : `Invalid disclosed ${label} section commitment.`,
       );
@@ -1075,7 +1104,8 @@ function computeAcdcFieldVariants(
       makify: true,
       verify: false,
     });
-    if (verifySections && JSON.stringify(aggor.ael) !== JSON.stringify(value)) {
+    const claimed = topLevelCompactable ? fillEmptyAggregateSaids(value, aggor.ael) : value;
+    if (verifySections && JSON.stringify(aggor.ael) !== JSON.stringify(claimed)) {
       throw new DeserializeError("Invalid disclosed A section commitment.");
     }
     if (!topLevelCompactable || partialSection) {

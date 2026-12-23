@@ -128,7 +128,7 @@ Deno.test("IPEX node authentication keeps missing KEL evidence distinct from ref
     }
   });
 });
-Deno.test("v2 IPEX historical wire vectors retain the recorded section difference", async () => {
+Deno.test("v2 IPEX decides KERIpy's wire vectors as its IPEX does", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: `ipex-vectors-${crypto.randomUUID()}`, temp: true, skipConfig: true });
     const noter = yield* openNoterForHabery(hby);
@@ -138,7 +138,6 @@ Deno.test("v2 IPEX historical wire vectors retain the recorded section differenc
     loadIpexHandlers(hby, exchanger, { notifier });
     try {
       assertEquals(fixture.reference, "ae8284995486855809e7f4988fa1579b63e1ff91");
-      const deferredSectionClaims = new Set(["issuer proof under a different outer sender"]);
       let through = 0;
       let notifications = 0;
       const vry = runtime.vdr!.vry;
@@ -168,26 +167,15 @@ Deno.test("v2 IPEX historical wire vectors retain the recorded section differenc
             undefined,
             vry,
           );
-          const deferredSectionRefusal = deferredSectionClaims.has(row.name);
-          const currentOutcome = deferredSectionRefusal ? "reject" : row.outcome;
-          assertEquals(decision?.kind, currentOutcome, `${row.name}: ${JSON.stringify(decision)}`);
+          assertEquals(decision?.kind, row.outcome, `${row.name}: ${JSON.stringify(decision)}`);
           assertEquals(childDispatches, 0, "nested nodes are not independent credential intake");
-          if (deferredSectionRefusal || row.name === "stale exposed section claim") {
-            assertEquals(
-              row.outcome,
-              deferredSectionRefusal ? "accept" : "reject",
-              "record the actual IPEX outcome independently of Serder verification",
-            );
-            assertEquals(
-              row.pythonSectionVerifies,
-              true,
-              "selected Python Serder accepts the exposed claim; R05/R13d remains open",
-            );
+          if (row.name === "stale exposed section claim") {
+            assertEquals(row.pythonSectionVerifies, true, "KERIpy's IPEX, not its Serder, refuses a false claim");
             const child = frames[0].nests![0].body;
             assert(child instanceof SerderACDC);
-            assertEquals(child.verify(), false, "TS retains its exposed-section commitment check");
+            assertEquals(child.verify(), false, "keri-ts already refuses it in the Serder");
           }
-          if (currentOutcome === "accept") {
+          if (row.outcome === "accept") {
             notifications++;
             assertExists(hby.db.exns.get(row.said), row.name);
             const replayed: Uint8Array[] = [];
@@ -1667,21 +1655,30 @@ Deno.test("IPEX schema gates precede issuer reduction and validate every edge pi
         });
       };
       const aggregate = acdcagg(issuer.pre, { schema: schema.said, aggregate: ["", { d: "", name: "Ada" }] });
+      /** The same body as WebOfTrust KERIpy's `acdcmap` sends it, with the attribute section's SAID left empty. */
+      const withEmptySaid = (body: SerderACDC) =>
+        new SerderACDC({ sad: { ...body.sad!, a: { ...(body.sad!.a as MapperMap), d: "" } } });
+      const validWithEmptySaid = withEmptySaid(valid);
+      assertEquals(validWithEmptySaid.said, valid.said);
+      assertEquals((validWithEmptySaid.sad!.a as MapperMap).d, "");
       for (
         const [carry, name, credential, outcome] of [
           [false, "Ada", valid, "escrow"],
           [true, "Grace", valid, "reject"],
           [true, "Ada", valid, "accept"],
           [true, "Ada", aggregate, "accept"],
+          [true, "Grace", validWithEmptySaid, "reject"],
+          [true, "Ada", validWithEmptySaid, "accept"],
         ] as const
       ) {
-        const metadata = acdcmap(issuer.pre, {
+        const filled = acdcmap(issuer.pre, {
           uuid: "",
           schema: schema.sed as MapperMap,
           ...(credential === aggregate
             ? { aggregate: (aggregate.sad!.A as string[])[0] }
             : { attribute: { d: "", name } }),
         });
+        const metadata = credential === validWithEmptySaid ? withEmptySaid(filled) : filled;
         assert(metadata.said !== credential.said, "metadata and credential roots differ");
         const apply = ipexExnBody(recipient.pre, "/ipex/apply", [], {
           message: "request",

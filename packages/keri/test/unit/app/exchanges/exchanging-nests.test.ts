@@ -588,18 +588,20 @@ Deno.test("imported nested rows retain Python insertion order and dedup", async 
   });
 });
 
-Deno.test("stored placeholder nodes converge on KERIpy's canonical nested node bytes", async () => {
-  // KERIpy 2b19fa87 Grant with a signed, a proof-bearing and a proofless node.
+Deno.test("nested nodes of KERIpy's two encoders converge on one form", async () => {
+  // A `v2-spec` Grant with a signed, a proof-bearing and a proofless node, which `v2-spec` ends after its body.
   const row = keripy.cases.find((row) => row.name === "fresh issuance refuses unauthenticated other node")!;
   const [grant] = parseBytes(b(row.wire));
   const node = (inner: Uint8Array) =>
     Counter.enclose({ qb64: inner, code: "BodyWithAttachmentGroup", version: Vrsn_2_0 });
   for (const nest of grant.nests!) {
     const [canonical] = await prepareNests([nest]);
-    assert(row.wire.includes(t(canonical)), "keri-ts re-serializes KERIpy's exact node bytes");
-    const [bodyOnly] = await prepareNests([{ ...nest, attachments: [] }]);
-    const body = bodyOnly.subarray(4), groups = canonical.subarray(bodyOnly.length);
-    // E5 legacy forms: KERIpy's wire placeholder -C(-KAA ...) and keri-ts's retained bare -KAA.
+    const groups = concatBytes(...nest.attachments.map((group) => group.raw));
+    const ending = nest.attachments.length > 0 ? groups : b("-CAB-KAA");
+    const body = canonical.subarray(4, canonical.length - ending.length);
+    assert(row.wire.includes(t(node(concatBytes(body, groups)))), "KERIpy's own node bytes, apart from the ending");
+    assertEquals(t(canonical), t(node(concatBytes(body, ending))));
+    // WebOfTrust KERIpy's -C(-KAA) and the bare -KAA of older keri-ts rows read as the same node.
     for (
       const legacy of [
         concatBytes(body, Counter.enclose({ qb64: concatBytes(b("-KAA"), groups), version: Vrsn_2_0 })),
