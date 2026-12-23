@@ -19,13 +19,12 @@ import {
   type Versionage,
   Vrsn_2_0,
 } from "../../../../cesr/mod.ts";
-import type { AgentCue } from "../../../src/core/cues.ts";
-import { Deck } from "../../../src/core/deck.ts";
 import { incept as inceptRegistry } from "../../../src/core/protocol-vdr-eventing.ts";
 import { dgKey } from "../../../src/db/core/keys.ts";
 import { createReger } from "../../../src/db/lmdb-stores.ts";
 import { Reger } from "../../../src/db/reger.ts";
 import { CapturedTelReplay, UnsupportedTelReplayError } from "../../../src/db/replay/tel-replay.ts";
+import { outputDeck, replayOf, takeAnswer } from "../../support/requests.ts";
 
 const KERI_V1 = Object.freeze({ major: 1, minor: 0 } as const);
 const SCHEMA_SAID = "Eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -294,7 +293,7 @@ Deno.test("db/reger - cloneTvt rebuilds KERIpy TEL replay attachments", async ()
         const normalized = new CapturedTelReplay(reger, input, selected.settings);
         assertEquals(normalized.ranges === input, false);
         assertEquals(normalized.ranges[0] === input[0], false);
-        const deck = new Deck<AgentCue>();
+        const output = outputDeck();
         const iterate = CapturedTelReplay.prototype[Symbol.iterator];
         let opened = 0;
         try {
@@ -303,8 +302,8 @@ Deno.test("db/reger - cloneTvt rebuilds KERIpy TEL replay attachments", async ()
             return iterate.call(this);
           };
           yield* reger.close();
-          deck.push({ kin: "replay", msgs: selected });
-          assertEquals(deck.pull(), { kin: "replay", msgs: selected });
+          output.append(replayOf(selected));
+          assertEquals(takeAnswer(output)?.parts[0].form, "messages");
           assertEquals([opened, reading], [0, 0], "Queue transfer opens no iterator or store reader even while closed");
           yield* reger.reopen();
           assertEquals([...selected], [

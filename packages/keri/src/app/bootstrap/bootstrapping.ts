@@ -62,7 +62,7 @@ export function resolveBootstrap(
     if (selected.oobis.size === 0 && selected.woobi.size === 0) return { kind: "complete" };
 
     const protocol = createProtocolProcessor(hby);
-    const oobiery = new Oobiery(hby, protocol, protocol.rvy, http, systemClock, protocol.cues);
+    const oobiery = new Oobiery(hby, protocol, protocol.rvy, http, systemClock);
     oobiery.registerReplyRoutes();
     const authenticator = new Authenticator(hby, http, systemClock);
     const escrows = protocol.work, oobis = oobiery.work, auth = authenticator.work;

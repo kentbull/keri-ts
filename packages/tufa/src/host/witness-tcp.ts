@@ -299,8 +299,8 @@ function* processWitnessSocket(
            * Write one whole answer on this socket; every message is built before the first byte is written.
            * @param answer The claimed answer, already authorized by the request's own dispatch decision.
            */
-          const sendAnswer = function*({ cues }: ReplyPacket): Operation<void> {
-            const msgs = runtime.respondant.answer(cues, serviceHab);
+          const sendAnswer = function*(answer: ReplyPacket): Operation<void> {
+            const msgs = runtime.respondant.answer(answer, serviceHab);
             if (!msgs.length) return;
             const chunks = async function*(signal: AbortSignal) {
               for (const msg of msgs) {

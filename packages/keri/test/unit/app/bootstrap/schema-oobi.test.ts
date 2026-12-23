@@ -6,8 +6,6 @@ import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
@@ -125,13 +123,12 @@ Deno.test("Oobiery rejects schema data OOBIs with mismatched SAIDs", async () =>
   });
 });
 
-Deno.test("OOBI response publishes schema or failure state with its result cue", async () => {
+Deno.test("OOBI response stores its schema or its failure", async () => {
   for (const mode of ["schema", "invalid-json", "http-failure"] as const) {
     await run(function*() {
       const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-      const cues = new Deck<AgentCue>();
       const reactor = new Reactor(protocolFixture(hby)), http = new FakeRuntimeHttpClient();
-      const oobi = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, systemClock, cues);
+      const oobi = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, systemClock);
       const schemer = new Schemer({ sed: schemaSed() }), url = `http://schema.test/oobi/${schemer.said}`;
       http.registerOrigin("http://schema.test", () =>
         new Response(
@@ -148,7 +145,6 @@ Deno.test("OOBI response publishes schema or failure state with its result cue",
         ));
       try {
         oobi.resolve(url);
-        cues.clear();
         yield* oobi.processOnce();
         assertEquals(hby.db.oobis.get(url), null);
         if (mode === "schema") {
@@ -158,10 +154,7 @@ Deno.test("OOBI response publishes schema or failure state with its result cue",
           assertEquals(hby.db.eoobi.get(url)?.state, mode === "http-failure" ? "http-404" : "invalid-json-oobi");
           assertEquals(hby.db.schema.get(schemer.said), null);
         }
-        assertEquals(cues.pull()?.kin, mode === "schema" ? "oobiResolved" : "oobiFailed");
-        assertEquals(cues.length, 0);
       } finally {
-        cues.clear();
         yield* hby.close(true);
       }
     });

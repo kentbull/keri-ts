@@ -9,17 +9,15 @@ Describe the current query/reply correspondence contract and its KERIpy model.
 This document describes query/reply ownership. It focuses
 on:
 
-- runtime correspondence for incomplete `query` cues
+- runtime correspondence for queries that name no signer or attester yet
 - `KeyStateNoticer` / `LogQuerier` / `SeqNoQuerier` / `AnchorQuerier`
 - `/ksn/{aid}` reply handling
 - `/watcher/{aid}/{action}` reply handling
 - ownership boundaries across `WitnessInquisitor`, `Kevery`, `Revery`,
-  `Hab.processCuesIter()`, and `AgentRuntime`
+  `Respondant`, and `AgentRuntime`
 
-It does not try to re-explain the whole cue system. For the broader cue
-architecture, including runtime cue decks, `stream` transport cues, mailbox
-query routing, and KERIpy-to-`keri-ts` host correspondence, read
-`docs/design-docs/runtime/CUES.md`.
+Facts, requests and request answers are explained in
+[facts and requests](FACTS_AND_REQUESTS.md).
 
 ## Ownership Model
 
@@ -31,39 +29,32 @@ GLEIF-IT `b8626e1d`, recorded in the [runtime contract](INGRESS_AND_EGRESS.md).
   - reply-envelope verification
   - BADA acceptance
   - reply escrow and replay
-  - missing-signer `query` cue emission
+  - the `ask` for a missing signer's key state
 - `Kevery` owns:
   - KEL query routes such as `logs`, `ksn`, and `mbx`
   - KEL-owned reply families such as `/ksn/{aid}` and `/watcher/{aid}/{action}`
-  - `keyStateSaved` cues and query-not-found escrow
+  - the `keyState` fact and query-not-found escrow
 - `WitnessInquisitor` owns:
-  - the runtime correspondence step between incomplete `query` cues and honest
+  - the correspondence step between a query request and an honest
     outbound `qry` messages
   - local habitat and remote-attester resolution for runtime-generated queries
 - Concrete query workflows own:
-  - their initial request, accepted-state/cue observation and scoped completion
+  - their initial request, accepted-state observation and scoped completion
   - KSN-to-logs follow-on work; the sender has no workflow registry
-- `Hab.processCuesIter()` owns:
-  - cue-to-wire interpretation for already-complete cues
-  - message materialization once a cue already has the source and destination
-    information it needs
+- `Respondant` owns:
+  - signing receipts, replies and replays, and admitting them to Poster
 - `QueryReplies` owns:
   - the claims of requests in flight: a request key and the reply Deck its requester made
   - one Deck for each of several identical requests; correlation does not authorize access
 - `ProtocolProcessor` owns:
   - semantic dispatch and escrow advancement over synchronous domain commits
-  - answering claims before application cue publication, as the one producer of every reply Deck
+  - answering claims before any worker gets the answer, as the one producer of every reply Deck
 - `Reactor` and receiving messengers own:
   - input-specific parsers and Kevery instances over shared accepted state
   - source cancellation and cleanup; they borrow the shared ProtocolProcessor
 - `AgentRuntime` owns:
   - composition, hosting and convergence
   - not query policy itself
-
-The most important boundary is this:
-
-- incomplete `query` cues are correspondence requests
-- complete `query` cues are wire-ready cue interpretations
 
 ## Why `WitnessInquisitor` Exists
 
@@ -76,14 +67,13 @@ That Python model works because:
 - doer loops can hold onto partially specified work
 - cue consumers often sit close to transport code
 
-In `keri-ts`, leaving incomplete `query` cues to `Hab.processCuesIter()` would
-teach the wrong mental model. Habitat cue interpretation should not guess:
+A processor that asks for state does not know, and must not guess:
 
 - which local habitat should sign
 - which role endpoint should be queried
 - whether a watcher override should be used
 
-`WitnessInquisitor` exists to keep that policy above the cue-to-wire seam.
+`WitnessInquisitor` exists to keep that policy in one place.
 
 ## KERIpy To `keri-ts` Correspondence
 
@@ -113,10 +103,10 @@ teach the wrong mental model. Habitat cue interpretation should not guess:
 - `keri-ts` role: `WitnessInquisitor` resolves signer/attester and prepares exact
   one attempt in `deliverOnce()`; `deliverDo()` runs background transmission
 
-**`core/routing.py` missing-signer cue**
+**`core/routing.py` missing signer**
 
 - KERIpy role: ask for signer establishment state when reply verification is blocked
-- `keri-ts` role: `Revery` emits incomplete `query` cue, then `WitnessInquisitor` resolves and sends it
+- `keri-ts` role: `Revery` makes an `ask`, and `WitnessInquisitor` resolves and sends it
 
 **`core/eventing.py::processReplyKeyStateNotice`**
 
@@ -131,15 +121,13 @@ teach the wrong mental model. Habitat cue interpretation should not guess:
 ## Reply payload contracts
 
 Current KSN production prepares a reply serder. That serder carries the route;
-a second cue-level route or data body is prohibited. Arbitrary already-formed
-reply bodies can use this form without an untyped cue payload slot.
+there is no second route or data body beside it (`ReplyPart`).
 
 TSN production carries the existing required registry or credential state record
 with its matching /tsn/registry or /tsn/credential route and requester destination.
-It waits for the interpreting Hab to supply the local attester suffix and signing.
-The fresh owned record stays typed through the cue; Hab serializes it only while
-constructing the wire reply. Missing credentials retain the registry-only reply;
-the producer's tuple type preserves registry-before-credential ordering.
+It waits for the responder to supply the local attester suffix and signature.
+The fresh owned record stays typed until then (`StatePart`). Missing credentials retain the registry-only reply;
+the parts of the one `answer` keep registry before credential.
 
 Both forms have actual producers. They are disjoint; absent payloads, contradictory
 route/data/serder combinations, mismatched TSN state and missing TSN destinations
@@ -147,21 +135,16 @@ are invalid contracts. A successful serialized response still does not replace
 independent receiver proof/trust/TEL checks. Raw partial registry seals retain
 their existing producer behavior and remain distinct from accepted TSN validation.
 
-## Incomplete Versus Complete `query` Cues
+## Query requests
 
-`keri-ts` intentionally keeps two states under one `QueryCue` contract. Both use
-one required `q` body, as KERIpy does; there is no `query` alias or precedence rule.
-Routed work requires `pre` and a concrete `route`: logs accepts sequence/FEL/anchor
+A `QueryRequest` has one required `q` body, as KERIpy does; there is no `query` alias or precedence rule.
+It requires `pre` and a concrete `route`: logs accepts sequence/FEL/anchor
 filters, ksn accepts sequence/FEL filters, and tels/tsn require registry and credential
-identifiers. The target appears once in the envelope. QueryRequest shares this
-routed record with QueryCue; signer is the local AID, while src is the remote
-attester. Continuations and pending work carry identifiers, not Hab references.
+identifiers. The target appears once in the envelope. `signer` is the local AID, while `src` is the remote
+attester. `answerWithinMs` is how long the asker waits over TCP for the first message of the answer; it is required, and the
+sender has no value of its own. Pending work carries identifiers, not Hab references.
 The sender resolves an explicit selection through Habery at signing;
 an unavailable selection remains unresolved and never falls back to another Hab.
-A Hab interpreting a cue selected for another signer leaves it to correspondence.
-The runtime router sends all query cues to WitnessInquisitor; its resolved requests
-use Hab.query. Direct component callers can still interpret already-resolved cues
-through Hab.processCuesIter.
 Anchorer's query dependency is only a QueryRequest enqueue port; composition owns the consuming
 coordinator and its lifetime. KERIpy 714 normally resolves its queued src through
 Habery, but also permits a Hab override. This queue uses an identifier in both
@@ -177,51 +160,23 @@ Continuation-owned pending requests use the same field. Copy the top level at th
 existing ownership boundaries before signing; preserve nested
 immutable borrows and joined retry/cancellation lifetimes.
 
-TEL recovery notifications carry concrete `q.ri` and `q.i` fields, with `q.issr`
-when the registry itself is unknown. This does not add a transport consumer for
-TEL/schema notifications. Schema and credential-recovery `query` notices retain
-their concrete KERIpy-shaped q.r hints; they are separate from routed work.
-Notices remain notify-only even if a hint happens to name a known KEL. They must
-not fall through to a logs request. Producers use canonical s filters directly;
-there is no sn/anchor alias normalization or redundant r/dig wire hint.
+A processor asks only what an attester can answer: a KEL. KERIpy also emits `query` cues with hints for a missing schema,
+registry or credential, which no doer sends. keri-ts does not make them. The escrow is stored, and the fact that brings the
+evidence wakes it. Producers use canonical s filters directly; there is no sn/anchor alias normalization.
 
-Incomplete cue:
+## Query source ownership
 
-- usually produced by `Revery` or `Kevery`
-- carries a concrete route/body and target; `wits` may still be unresolved
-- does not yet know the honest `src`
-- does not yet know whether runtime can honestly choose a local habitat
-
-Complete cue:
-
-- includes both the queried prefix and a resolved attester source
-- is ready for `Hab.processCuesIter()` to materialize into bytes
-
-Maintainer rule:
-
-- if a `query` cue still needs policy, it belongs to `WitnessInquisitor`
-- if it only needs message construction, it belongs to `Hab.processCuesIter()`
-
-## Query and cue source ownership
-
-Composition routes the actual source queue directly to query, mailbox and reply
-owners. CueSink, its optional preparation/admission hooks and root adapters are
-deleted. Respondant and WitnessInquisitor do not receive the parent runtime or
-discover its siblings.
-WitnessInquisitor's delivery operation owns ordinary pending
-send work. Concrete workflows borrow accepted state and a sender. The command
-wires one queryCues Deck to its noticer and runAgentRuntime before I/O. The
-application cue worker transfers saved notices there once, leaving the noticer
-as its sole consumer. Each operation owns its wait and follow-on work without a
-runtime registry or callbacks. Future Channels require an independently justified
-production use, not a simultaneous-observer test.
+Composition wires every `ask` to `WitnessInquisitor`'s input Deck; workflows add theirs with `enqueue`.
+Respondant and WitnessInquisitor do not receive the parent runtime or discover its siblings.
+WitnessInquisitor's delivery operation owns ordinary pending send work. Concrete workflows borrow accepted state, a
+sender and the result watcher. Each operation owns its wait and follow-on work without a runtime registry or callbacks.
 
 Query preparation, signing and admission are synchronous operations over accepted
 state published by its processing owner after commit. They do not suspend between
 state lookup and signing. Network waits happen after preparation; failed delivery,
 refusal and cancellation consume the attempt and join cleanup. Unresolved
 instructions remain pending; there is no signed-packet retry backlog. ProtocolProcessor owns protocol dispatch and appends claimed answers to their
-requesters' Decks before publishing ordinary cues to the application Deck; exact
+requesters' Decks before any worker gets them; exact
 dispatch authorization still controls whether a request may use its answer. TCP
 connections take their answers this way. Ordinary HTTP queries return 204 and replies use
 Respondant/Poster and independent receiving owners. Authorized mailbox requests
@@ -229,7 +184,7 @@ retain SSE; HTTP does not claim ordinary query output.
 CLI and hosts run the same component workers; final composed qualification remains
 separate from these ownership contracts.
 
-Respondant owns eager reply construction and atomic publication; Poster owns
+Respondant owns eager reply construction and admission; Poster owns
 queued FIFO execution and cleanup. Complete local replay sequences are materialized in the production
 pass; no reply cursor survives delivery passes. Failed outcomes preserve original
 causes and partial success for actual observers. Poster reports unobserved or
@@ -296,8 +251,8 @@ Why:
 - trust-source policy depends on KEL state and configured watchers
 - acceptance depends on consistency with accepted event state at the reported
   sequence number
-- successful acceptance emits `keyStateSaved`, which drives further
-  correspondence work; ordinary KEL acceptance does not emit this remote-notice cue
+- successful acceptance sends the `keyState` fact, which a key-state query waits
+  for; ordinary KEL acceptance sends `kel` instead
 
 `Revery` still verifies the reply envelope and applies BADA, but `Kevery`
 decides whether the reply is meaningful for KEL state.
@@ -335,16 +290,14 @@ Why this is not generic `Revery` ownership:
 
 Concrete operations mirror KERIpy's query doers. Their invoking scopes own
 progress and cleanup; the sender does not register, tick or count workflows.
-The query command owns one cue Deck before sending. Its noticer is the only reader
-of that Deck, sleeps on it, and drops notices about other identifiers. There is no
-broadcast or request freshness promise. Sequence and anchor operations wait through
-`runtime.results` until accepted state satisfies them, woken by `kel` and `receipt` facts.
+They wait through `runtime.results`: the noticer for an accepted notice (`keyState`), the others until accepted state
+satisfies them (`kel`, `receipt`). A notice is not correlated with the request that asked for it.
 
 `KeyStateNoticer`
 
 - starts by requesting `ksn`
-- selects the first usable matching notice, and holds it until the subject has
-  local key state to compare with
+- takes the first notice about the subject accepted after it began, and waits until
+  the subject has local key state to compare with
 - completes if local accepted state matches or exceeds that notice's sequence
 - directly awaits `LogQuerier` if the notice reports a higher sequence; later
   notices do not replace a running catch-up task
@@ -397,7 +350,7 @@ resolution is a separate command, without an implicit query fallback.
 When changing this area, confirm:
 
 - does the branch belong to `Revery`, `Kevery`, or `WitnessInquisitor`?
-- is the cue incomplete or complete?
+- is it a fact, a request with one consumer, or a report to the host?
 - does the runtime have enough information to choose a habitat honestly?
 - is endpoint selection deterministic and documented?
 - if a watcher or `/ksn` route changes, are the durable stores and trust rules
@@ -406,7 +359,7 @@ When changing this area, confirm:
 
 ## Related Docs
 
-- `docs/design-docs/runtime/CUES.md`
+- `docs/design-docs/runtime/FACTS_AND_REQUESTS.md`
 - `docs/adr/adr-0003-agent-runtime-composition-root.md`
 - `docs/adr/adr-0004-cue-runtime-portability.md`
 - `docs/adr/adr-0005-kel-decision-control-flow.md`

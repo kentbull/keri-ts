@@ -6,6 +6,7 @@ import { assertEquals } from "jsr:@std/assert";
 import { acceptedEventReplayMessage } from "keri-ts/runtime";
 import { textOp } from "../../keri/test/effection-http.ts";
 import { composeRuntime, temporaryHabery } from "../../keri/test/support/packet-runtime.ts";
+import { owedBy, takeOwed, undelivered } from "../../keri/test/support/requests.ts";
 import { createProtocolHandler } from "../src/http/protocol-handler.ts";
 
 Deno.test("a read-only host refuses every message before it is processed", async () => {
@@ -15,7 +16,7 @@ Deno.test("a read-only host refuses every message before it is processed", async
     const { hby, runtime } = scene;
     try {
       const host = hby.makeHab("host");
-      runtime.cues.clear();
+      takeOwed(runtime);
       const handler = createProtocolHandler(runtime, { serviceHab: host, readOnly: true });
       const peer = source.makeHab("peer");
       const event = acceptedEventReplayMessage(source, peer.pre, 0).message;
@@ -32,7 +33,7 @@ Deno.test("a read-only host refuses every message before it is processed", async
         yield* textOp(response);
         assertEquals([response.status, response.headers.get("allow")], [405, "GET, HEAD"], url);
       }
-      assertEquals([hby.db.getKever(peer.pre), runtime.cues.empty], [null, true]);
+      assertEquals([hby.db.getKever(peer.pre), undelivered(runtime).length, owedBy(runtime).length], [null, 0, 0]);
       const health = yield* call(() => handler(new Request("http://host.test/health")));
       yield* textOp(health);
       assertEquals(health.status, 200, "reads are still answered");

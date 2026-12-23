@@ -1,7 +1,7 @@
 import type { Dater, Diger, FirstSeen, SealEvent, SealSource, SerderKERI, Siger } from "cesr-ts";
-import type { AgentCue } from "../cues.ts";
 import { consoleLogger, type Logger } from "../logger.ts";
 import type { KeyStateRecord } from "../records.ts";
+import type { AnswerRequest, QueryRequest, StreamRequest } from "../requests.ts";
 
 /** Escrow bucket names used by typed KEL validation decisions. */
 export type EscrowKind =
@@ -55,7 +55,6 @@ export interface VerifiedAttachments {
   wits: readonly string[];
   delpre?: string | null;
   sourceSeal?: SealSource | SealEvent | null;
-  cues?: readonly AgentCue[];
 }
 
 /** Accepted-state transition assembled during non-mutating event evaluation. */
@@ -94,7 +93,8 @@ export interface AttachmentEscrow {
   reason: EscrowKind;
   message: string;
   instruction: EscrowInstruction;
-  cues?: readonly AgentCue[];
+  /** Whom to ask for the missing evidence. */
+  queries?: readonly QueryRequest[];
 }
 
 /** Attachment validation variant for terminal rejection outcomes. */
@@ -112,16 +112,21 @@ export interface DelegationSourceRepair {
   sourceSeal: SealSource | null;
 }
 
-/** Result of attachment validation prior to full event-state acceptance. */
-export type AttachmentDecision = (AttachmentVerified | AttachmentEscrow | AttachmentReject) & {
+/** What validation found beside its verdict. */
+export interface ValidationFindings {
+  /** Delegation hints to repair. */
   sourceSealRepairs?: readonly DelegationSourceRepair[];
-};
+  /** Key indices whose remotely sent signatures belong to local members of the group, and were not counted. */
+  remoteMembered?: readonly number[];
+}
+
+/** Result of attachment validation prior to full event-state acceptance. */
+export type AttachmentDecision = (AttachmentVerified | AttachmentEscrow | AttachmentReject) & ValidationFindings;
 
 /** Top-level kever decision variant for accepted transitions. */
 export interface KeverAccept {
   kind: "accept";
   transition: KeverTransition;
-  cues?: readonly AgentCue[];
 }
 
 /** Top-level kever decision variant for duplicate events. */
@@ -129,7 +134,6 @@ export interface KeverDuplicate {
   kind: "duplicate";
   duplicate: DuplicateKind;
   log?: DuplicateLogPlan;
-  cues?: readonly AgentCue[];
 }
 
 /** Top-level kever decision variant for escrow outcomes. */
@@ -138,7 +142,8 @@ export interface KeverEscrow {
   reason: EscrowKind;
   message: string;
   instruction: EscrowInstruction;
-  cues?: readonly AgentCue[];
+  /** Whom to ask for the missing evidence. */
+  queries?: readonly QueryRequest[];
 }
 
 /** Top-level kever decision variant for terminal rejection outcomes. */
@@ -149,9 +154,7 @@ export interface KeverReject {
 }
 
 /** Top-level typed outcome returned by `Kevery.processEvent()`. */
-export type KeverDecision = (KeverAccept | KeverDuplicate | KeverEscrow | KeverReject) & {
-  sourceSealRepairs?: readonly DelegationSourceRepair[];
-};
+export type KeverDecision = (KeverAccept | KeverDuplicate | KeverEscrow | KeverReject) & ValidationFindings;
 
 /**
  * Recoverable escrow-processing reasons that keep one escrow row in place for a
@@ -376,15 +379,14 @@ export type QueryDropReason =
 /** Live-query outcome for successfully handled query material. */
 export interface QueryAccept {
   kind: "accept";
-  cues?: readonly AgentCue[];
+  /** What the requester gets; absent for a replay with nothing in it. */
+  answer?: AnswerRequest | StreamRequest;
 }
 
 /** Live-query outcome for material that should be escrowed for a later pass. */
 export interface QueryEscrow {
   kind: "escrow";
   reason: QueryEscrowReason;
-  /** The same query of the same requester was already waiting, so this copy shares its stored row and its answer. */
-  isRepeat?: true;
 }
 
 /** Live-query outcome for terminal invalid query material. */
@@ -406,10 +408,8 @@ export type QueryProcessDecision =
   | QueryDrop;
 
 /** Builder for one successfully handled live query. */
-export function acceptQuery(cues?: readonly AgentCue[]): QueryAccept {
-  return cues && cues.length > 0
-    ? { kind: "accept", cues }
-    : { kind: "accept" };
+export function acceptQuery(answer?: AnswerRequest | StreamRequest): QueryAccept {
+  return answer ? { kind: "accept", answer } : { kind: "accept" };
 }
 
 /** Builder for one live query that should be escrowed. */

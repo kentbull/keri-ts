@@ -10,6 +10,7 @@ import { ProtocolProcessor } from "../../../../src/app/protocol/protocol-process
 import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { LMDBer } from "../../../../src/db/core/lmdber.ts";
 import { PathManager } from "../../../../src/db/core/path-manager.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
@@ -394,7 +395,14 @@ Deno.test("runtime stores - cancelling a live runtime joins output before scope-
     reader.releaseLock();
     const hab = hby.makeHab("sender");
     hby.db.locs.pin([hab.pre, "https"], { url: "https://query.test/" });
-    runtime.querying.enqueue({ pre: hab.pre, src: hab.pre, route: "logs", q: {}, wits: [hab.pre] });
+    runtime.querying.enqueue({
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      pre: hab.pre,
+      src: hab.pre,
+      route: "logs",
+      q: {},
+      wits: [hab.pre],
+    });
 
     ready.resolve();
     yield* action<void>(() => () => {});

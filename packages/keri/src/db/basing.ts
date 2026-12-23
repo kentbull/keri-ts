@@ -1264,7 +1264,7 @@ export class Baser extends StoreOwner {
   /**
    * Persist verified accepted/duplicate event material under the caller's synchronous writer.
    * The processing owner supplies the validated delegated fact, admits follow-up
-   * work before this call, and publishes live state/cues after native commit.
+   * work before this call, and publishes live state, facts and requests after native commit.
    * This owns row layout and first-seen checks, not decisions, queues or transport.
    */
   writeKelEventLog(

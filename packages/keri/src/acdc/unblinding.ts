@@ -41,15 +41,16 @@ import {
   restoreAuxiliaryQuery,
 } from "../app/protocol/parsering.ts";
 import { abortable } from "../app/runtime/abortable.ts";
-import type { AgentCue } from "../core/cues.ts";
 import { Deck } from "../core/deck.ts";
 import { type KeriDispatchEnvelope, TransIdxSigGroup } from "../core/dispatch.ts";
 import { dueMs, earliest } from "../core/due.ts";
 import { PresentationClosedError, ValidationError } from "../core/errors.ts";
 import { verifyExchangeProofs, verifyQueryAttachments } from "../core/exchange/exchange-proofing.ts";
 import { Kever } from "../core/kel/kever.ts";
+import type { PacketPort } from "../core/packets.ts";
 import { query, reply } from "../core/protocol-eventing.ts";
 import { messagize } from "../core/protocol-serialization.ts";
+import { type AskRequest, QUERY_ANSWER_LIMIT_MS } from "../core/requests.ts";
 import { fetchStoredTsgs, type ReplyProcessDecision, type Revery, unverifiedReplyDecision } from "../core/routing.ts";
 import type { Baser } from "../db/basing.ts";
 import { prepareNests, publishNests } from "../db/exchange/exchange-nests.ts";
@@ -189,23 +190,23 @@ export class Unblind implements AuxiliaryQueryProcessor {
   readonly hab: Hab;
   readonly exc: Exchanger;
   readonly rvy: Revery;
-  private readonly asks: Deck<AgentCue>;
+  private readonly asks: PacketPort<AskRequest>;
   readonly registry: RegistryObserver;
   readonly group: boolean;
   private readonly kram: boolean;
   private readonly now: () => number;
 
   /** Bind the exact Grant verifier's store; the state vocabulary is chosen per approved operation. */
-  constructor({ hab, exc, registry, rvy = hab.rvy, asks = rvy.cues, now = Date.now, kram = true }: {
+  constructor({ hab, exc, registry, rvy = hab.rvy, asks = rvy.requests, now = Date.now, kram = true }: {
     hab: Hab;
     exc: Exchanger;
     registry: RegistryObserver;
     rvy?: Revery;
     /**
      * Where this owner puts its questions for an issuer's KEL. One is due by time, with no message being processed, so
-     * a runtime passes the Deck its cue worker reads and not the protocol's own, which only processing empties.
+     * a runtime passes the query sender's own input and not the protocol's output, which only processing empties.
      */
-    asks?: Deck<AgentCue>;
+    asks?: PacketPort<AskRequest>;
     /** Epoch-millisecond clock of every deadline and repeat of this owner. */
     now?: () => number;
     /** False when the runtime has KRAM off: its `tmsc`/`msgc` rows never exist, so `approve` refuses. */
@@ -535,12 +536,16 @@ export class Unblind implements AuxiliaryQueryProcessor {
     this.askForKel(xid);
   }
 
-  /** Ask, through the ordinary missing-state query cue, for the issuer's events up to the anchoring one; at most every few seconds. */
+  /** Ask for the issuer's events up to the anchoring one; at most every few seconds. */
   private askForKel(xid: string): void {
     const held = this.waiting.get(xid), now = this.now();
     if (!held || now < held.nextAskAt) return;
     held.nextAskAt = now + KEL_ASK_MS;
-    this.asks.push({ kin: "query", pre: held.issuer, route: "logs", q: { s: held.sn.toString(16) } });
+    const q = { s: held.sn.toString(16) };
+    this.asks.append({
+      kind: "ask",
+      request: { pre: held.issuer, route: "logs", q, answerWithinMs: QUERY_ANSWER_LIMIT_MS },
+    });
   }
 
   /** Take up the held queries whose anchoring event has since arrived; the rest ask for it again in due time. */

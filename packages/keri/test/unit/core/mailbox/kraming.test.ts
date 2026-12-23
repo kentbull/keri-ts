@@ -3,10 +3,11 @@ import { Dater, type SerderKERI } from "cesr-ts";
 import { type Operation, run } from "effection";
 import { assertEquals } from "jsr:@std/assert";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import type { KramRefusedCue } from "../../../../src/core/cues.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { KeriDispatchEnvelope } from "../../../../src/core/dispatch.ts";
 import { Kramer } from "../../../../src/core/mailbox/kraming.ts";
 import { exchange } from "../../../../src/core/protocol-eventing.ts";
+import type { KramRefused, ProtocolOutput, RefusedReport } from "../../../../src/core/requests.ts";
 import { encodeDateTimeToDater, makeNowIso8601 } from "../../../../src/time/mod.ts";
 
 /** Single-signature windows: 1s drift, 5s lag, 5min exchange lifetime. */
@@ -21,6 +22,7 @@ const PRIOR = "EGjrMvCJ2rTCbfHbVB7i5Xq5_0kBU2h7cLm0GZ1JpQ3k";
 function* receiver(
   then: (h: {
     kramer: Kramer;
+    output: Deck<ProtocolOutput>;
     db: Kramer["db"];
     exn: (stamp: string, options?: { signed?: boolean; local?: boolean; xid?: string; prior?: string }) => {
       body: SerderKERI;
@@ -31,7 +33,8 @@ function* receiver(
   const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
   try {
     const sender = hby.makeHab("sender");
-    const kramer = new Kramer(hby.db, { config: { enabled: true, caches }, now: () => clock });
+    const output = new Deck<ProtocolOutput>();
+    const kramer = new Kramer(hby.db, { config: { enabled: true, caches }, requests: output, now: () => clock });
     const exn = (
       stamp: string,
       { signed = true, local = false, xid = "", prior = "" }: {
@@ -46,16 +49,15 @@ function* receiver(
       const sigers = signed ? sender.sign(body.raw, true) : [];
       return { body, envelope: new KeriDispatchEnvelope({ serder: body, sigers, attachmentGroups: [], local }) };
     };
-    yield* then({ kramer, db: hby.db, exn });
+    yield* then({ kramer, output, db: hby.db, exn });
   } finally {
     yield* hby.close(true);
   }
 }
 
-/** The cue Kramer is expected to publish for one refused message. */
-function expected(body: SerderKERI, fields: Pick<KramRefusedCue, "reason"> & Partial<KramRefusedCue>): KramRefusedCue {
-  return {
-    kin: "kramRefused",
+/** The report Kramer is expected to make of one refused message. */
+function expected(body: SerderKERI, fields: Pick<KramRefused, "reason"> & Partial<KramRefused>): RefusedReport {
+  const refusal = {
     said: body.said!,
     sender: body.pre!,
     ilk: "exn",
@@ -63,43 +65,44 @@ function expected(body: SerderKERI, fields: Pick<KramRefusedCue, "reason"> & Par
     stamp: body.stamp!,
     ...fields,
   };
+  return { kind: "refused", refusal };
 }
 
-Deno.test("intake cues kramRefused with deadline for a late authenticated message", async () => {
+Deno.test("intake reports a refusal with deadline for a late authenticated message", async () => {
   await run(function*() {
-    yield* receiver(function*({ kramer, exn }) {
+    yield* receiver(function*({ kramer, output, exn }) {
       const { body, envelope } = exn(at(-HOUR));
       assertEquals(kramer.intake(envelope).kind, "drop");
       // Stamp plus one second drift plus five seconds single-signature lag.
-      assertEquals(kramer.cues.pull(), expected(body, { reason: "timeliness", deadline: at(-HOUR + 6000) }));
-      assertEquals(kramer.cues.length, 0);
+      assertEquals(output.pull(), expected(body, { reason: "timeliness", deadline: at(-HOUR + 6000) }));
+      assertEquals(output.length, 0);
     });
   });
 });
 
-Deno.test("intake cues kramRefused with xid for lifetime and unknownThread", async () => {
+Deno.test("intake reports a refusal with xid for lifetime and unknownThread", async () => {
   await run(function*() {
-    yield* receiver(function*({ kramer, db, exn }) {
+    yield* receiver(function*({ kramer, output, db, exn }) {
       const stray = exn(at(0), { xid: XID, prior: PRIOR });
       assertEquals(kramer.intake(stray.envelope), { kind: "drop", reason: "unknownThread" });
-      assertEquals(kramer.cues.pull(), expected(stray.body, { reason: "unknownThread", xid: XID }));
+      assertEquals(output.pull(), expected(stray.body, { reason: "unknownThread", xid: XID }));
 
       const opener = at(-HOUR);
       db.xdt.pin(XID, new Dater({ qb64: encodeDateTimeToDater(opener) }));
       const late = exn(at(0), { xid: XID, prior: PRIOR });
       assertEquals(kramer.intake(late.envelope).kind, "drop");
       assertEquals(
-        kramer.cues.pull(),
+        output.pull(),
         expected(late.body, { reason: "lifetime", xid: XID, deadline: at(-HOUR + 300000) }),
       );
-      assertEquals(kramer.cues.length, 0);
+      assertEquals(output.length, 0);
     });
   });
 });
 
-Deno.test("intake cues nothing for timestamp, replay or authentication refusals", async () => {
+Deno.test("intake reports nothing for timestamp, replay or authentication refusals", async () => {
   await run(function*() {
-    yield* receiver(function*({ kramer, exn }) {
+    yield* receiver(function*({ kramer, output, exn }) {
       assertEquals(kramer.intake(exn(at(-HOUR), { signed: false }).envelope), {
         kind: "drop",
         reason: "authentication",
@@ -109,24 +112,24 @@ Deno.test("intake cues nothing for timestamp, replay or authentication refusals"
       const fresh = exn(at(0));
       assertEquals(kramer.intake(fresh.envelope).kind, "ready");
       assertEquals(kramer.intake(fresh.envelope), { kind: "drop", reason: "replay" });
-      assertEquals(kramer.cues.length, 0, "the unauthenticated reasons keep only the log line");
+      assertEquals(output.length, 0, "the unauthenticated reasons keep only the log line");
     });
   });
 });
 
-Deno.test("intake cues nothing for a local envelope", async () => {
+Deno.test("intake reports nothing for a local envelope", async () => {
   await run(function*() {
-    yield* receiver(function*({ kramer, exn }) {
+    yield* receiver(function*({ kramer, output, exn }) {
       const { envelope } = exn(at(-HOUR), { local: true });
       assertEquals(kramer.intake(envelope).kind, "drop", "the local caller still sees the refusal");
-      assertEquals(kramer.cues.length, 0);
+      assertEquals(output.length, 0);
     });
   });
 });
 
 Deno.test("an exchange message with a stamp Dater cannot encode or a malformed exchange id is dropped before any write", async () => {
   await run(function*() {
-    yield* receiver(function*({ kramer, db, exn }) {
+    yield* receiver(function*({ kramer, output, db, exn }) {
       // A valid RFC3339 stamp without the fixed-width fraction would become this thread's stored opener Dater.
       const short = exn("2026-10-13T12:00:00Z", { xid: XID });
       assertEquals(kramer.intake(short.envelope), { kind: "drop", reason: "timestamp" });
@@ -135,7 +138,7 @@ Deno.test("an exchange message with a stamp Dater cannot encode or a malformed e
       assertEquals(kramer.intake(dotted.envelope), { kind: "drop", reason: "exchangeId" });
       assertEquals([...db.tmsc.getTopItemIter()].length, 0, "a refused message leaves no cache row");
       kramer.prune();
-      assertEquals(kramer.cues.length, 0, "both are reachable without authentication and keep only the log line");
+      assertEquals(output.length, 0, "both are reachable without authentication and keep only the log line");
     });
   });
 });

@@ -1,6 +1,5 @@
 import { type Cigar, Diger, Ilks, ParserError, Prefixer, SerderKERI, WireParseError } from "cesr-ts";
 import { call, type Operation, resource } from "npm:effection@^3.6.0";
-import type { AgentCue, OobiResolvedCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import { type TransIdxSigGroup } from "../../core/dispatch.ts";
 import { earliest } from "../../core/due.ts";
@@ -154,7 +153,7 @@ type OobiQueueKind = "oobis" | "woobi";
 
 /**
  * Why one OOBI or well-known authentication job failed because of its URL or what its remote party answered. It is
- * the failed row's `state` (`eoobi.` or `rmfa.`) and the `oobiFailed` cue's `reason`.
+ * the failed row's `state` (`eoobi.` or `rmfa.`).
  * - `url-refused`: the URL is one the HTTP client refuses by construction ({@link isRequestableHttpUrl}), so it is
  *   failed before any request;
  * - `egress-refused`: an edge's relay-only guard refused the origin (`RelayOnlyError`);
@@ -222,8 +221,6 @@ export class Oobiery {
   readonly hby: Habery;
   /** Input-specific KEL policy sharing accepted state and the composed reply verifier. */
   readonly kvy: Kevery;
-  /** OOBI completion/query observations consumed by the composed application flow. */
-  readonly cues: Deck<AgentCue>;
   /** Borrowed HTTP client; no network service is discovered through ingress. */
   readonly http: HttpClient;
   /** Relay collaborators of an edge; null resolves every OOBI directly. */
@@ -244,7 +241,6 @@ export class Oobiery {
    * @param rvy Actual shared reply verifier used for OOBI reply proof persistence.
    * @param http Borrowed HTTP implementation selected by composition.
    * @param clock Borrowed runtime clock that limits each fetch, dates a relay wait and decides {@link RELAY_OOBI_TIMEOUT_MS}.
-   * @param cues Required application result Deck supplied by composition.
    * @param relaying Relay collaborators of an edge runtime; null (a forwarder) resolves every OOBI directly.
    */
   constructor(
@@ -254,7 +250,6 @@ export class Oobiery {
     private readonly rvy: Revery,
     http: HttpClient,
     private readonly clock: RuntimeClock,
-    cues: Deck<AgentCue>,
     relaying: OobiRelaying | null = null,
   ) {
     this.hby = hby;
@@ -262,7 +257,6 @@ export class Oobiery {
     if (this.kvy.db !== hby.db || this.kvy.rvy !== rvy) {
       throw new TypeError("Oobiery requires the same accepted-state store and reply verifier");
     }
-    this.cues = cues;
     this.http = http;
     this.relaying = relaying;
   }
@@ -286,11 +280,9 @@ export class Oobiery {
   resolve(url: string, alias?: string): void {
     const meta = parseOobiUrl(url, alias);
     const kind = queueKindFor(url), record = this.queuedRecord(meta);
-    const cues: AgentCue[] = [{ kin: "oobiQueued", url, alias: meta.alias }];
 
     this.pinQueueStore(kind, url, record);
     this.sendQueued(kind, url);
-    this.cues.extend(cues);
   }
 
   /**
@@ -479,7 +471,6 @@ export class Oobiery {
         const result = { ...queuedRecord, date: new Date().toISOString(), state: `http-${refused}` };
         this.remQueueStore(kind, url);
         this.hby.db.eoobi.pin(url, result);
-        this.cues.push({ kin: "oobiFailed", url, reason: `HTTP ${refused}` });
       }
     } catch (error) {
       // What the remote party caused ends this job only; the response scope has closed.
@@ -557,17 +548,9 @@ export class Oobiery {
     meta: { cid?: string | null; role?: string | null; eid?: string | null },
     response: HttpStreamResponse,
   ): Operation<void> {
-    const cue: OobiResolvedCue = {
-      kin: "oobiResolved",
-      url,
-      cid: meta.cid ?? undefined,
-      role: meta.role ?? undefined,
-      eid: meta.eid ?? undefined,
-    };
     yield* this.ingestCesrOobiResponse(kind, url, queuedRecord, response);
     this.hby.db.roobi.pin(url, { ...queuedRecord, date: new Date().toISOString(), state: "resolved" });
     persistResolvedContact(this.hby, meta.cid, { alias: queuedRecord.oobialias, oobi: url });
-    this.cues.push(cue);
   }
 
   /**
@@ -667,7 +650,6 @@ export class Oobiery {
       if (typeof refused === "number") {
         this.remQueueStore(kind, url);
         this.hby.db.eoobi.pin(url, { ...waiting, date: new Date().toISOString(), state: `http-${refused}` });
-        this.cues.push({ kin: "oobiFailed", url, reason: `HTTP ${refused}` });
         return;
       }
       if (refused !== "waiting") {
@@ -725,13 +707,6 @@ export class Oobiery {
         self.remQueueStore(kind, url);
         self.hby.db.roobi.pin(url, { ...record, date: new Date().toISOString(), state: "resolved" });
         persistResolvedContact(self.hby, meta.cid, { alias: record.oobialias, oobi: url });
-        self.cues.push({
-          kin: "oobiResolved",
-          url,
-          cid: meta.cid ?? undefined,
-          role: meta.role ?? undefined,
-          eid: meta.eid ?? undefined,
-        });
         return "resolved";
       });
     } catch (error) {
@@ -788,12 +763,10 @@ export class Oobiery {
     }
 
     const result = { ...record, date: new Date().toISOString(), state: "resolved" };
-    const cues: AgentCue[] = [{ kin: "oobiResolved", url }];
 
     this.hby.db.pinSchema(schemer);
     this.hby.db.coobi.rem(url);
     this.hby.db.roobi.pin(url, result);
-    this.cues.extend(cues);
 
     return true;
   }
@@ -855,7 +828,6 @@ export class Oobiery {
       const meta = parseOobiUrl(childUrl, record.oobialias ?? undefined);
       return { url: childUrl, kind: queueKindFor(childUrl), meta, record: this.queuedRecord(meta) };
     });
-    const cues: AgentCue[] = children.map(({ url, meta }) => ({ kin: "oobiQueued", url, alias: meta.alias }));
     const parent = { ...record, cid, date: new Date().toISOString(), state: "pending-multi-oobi", urls };
 
     for (const child of children) {
@@ -864,7 +836,6 @@ export class Oobiery {
     }
     this.hby.db.coobi.rem(url);
     this.hby.db.moobi.pin(url, parent);
-    this.cues.extend(cues);
   }
 
   /** Finalize one parent multi-OOBI after its child URLs all reach terminal state. */
@@ -876,27 +847,12 @@ export class Oobiery {
 
     const state = failed ? (urls.length === 0 ? "invalid-multi-oobi" : "child-failed") : "resolved";
     const result = { ...record, date, state };
-    const cues: AgentCue[] = failed
-      ? [{
-        kin: "oobiFailed",
-        url,
-        reason: urls.length === 0 ? "invalid multi-oobi" : "child failed",
-      }]
-      : [{
-        kin: "oobiResolved",
-        url,
-        cid: record.cid ?? undefined,
-        role: record.role ?? undefined,
-        eid: record.eid ?? undefined,
-      }];
-
     this.hby.db.moobi.rem(url);
     if (failed) this.hby.db.eoobi.pin(url, result);
     else {
       this.hby.db.roobi.pin(url, result);
       persistResolvedContact(this.hby, record.cid ?? null, { alias: record.oobialias, oobi: url });
     }
-    this.cues.extend(cues);
     this.sendEnded(url);
   }
 
@@ -907,11 +863,9 @@ export class Oobiery {
     state: string,
   ): void {
     const result = { ...record, date: new Date().toISOString(), state };
-    const cues: AgentCue[] = [{ kin: "oobiFailed", url, reason: state }];
 
     this.hby.db.coobi.rem(url);
     this.hby.db.eoobi.pin(url, result);
-    this.cues.extend(cues);
   }
 
   /** Persist one queued record into the selected durable queue. */
@@ -997,7 +951,7 @@ export class Oobiery {
     });
     if (proof.kind === "unverified") {
       this.rvy.writeReply(proof);
-      this.rvy.ask(args.diger.qb64, proof.cues);
+      this.rvy.ask(args.diger.qb64, proof.queries);
       return unverifiedReplyDecision(`Unverified introduction reply ${args.serder.said ?? "<unknown>"}.`);
     }
     const meta = parseOobiUrl(oobi), kind = queueKindFor(oobi);
@@ -1010,13 +964,11 @@ export class Oobiery {
       oobialias: meta.alias ?? null,
       said: meta.said ?? null,
     };
-    const cues: AgentCue[] = [{ kin: "oobiQueued", url: oobi }];
 
     this.rvy.writeReply(proof);
     this.pinQueueStore(kind, oobi, record);
     this.sendQueued(kind, oobi);
-    this.rvy.ask(args.diger.qb64, proof.cues);
-    this.cues.extend(cues);
+    this.rvy.ask(args.diger.qb64, proof.queries);
     return acceptReplyDecision();
   }
 }

@@ -52,8 +52,8 @@ import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.
 import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { type RuntimeClock, systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
 import { isKramLateReason } from "../../../../src/core/mailbox/kram-time.ts";
 import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
@@ -445,6 +445,8 @@ const LATE_MS = 3_600_000;
 interface LateReceiver {
   hby: Habery;
   runtime: AgentRuntime;
+  /** What the host was told. */
+  changes: MemoryChangeSink;
 }
 
 /** One disclosure exported from the edge member's store and imported into a late receiver. */
@@ -469,9 +471,11 @@ function* lateReceiver(): Operation<LateReceiver> {
     setTimeout: systemClock.setTimeout,
     clearTimeout: systemClock.clearTimeout,
   };
+  const changes = new MemoryChangeSink();
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
     acdc: new Regery(hby, baser),
     kram: KRAM,
+    operationStores: { changes },
   });
   yield* ensure(function*() {
     yield* runtime.close();
@@ -479,7 +483,7 @@ function* lateReceiver(): Operation<LateReceiver> {
     yield* baser.close(true);
   });
   assertExists(runtime.notifier, "the receiver keeps notices");
-  return { hby, runtime };
+  return { hby, runtime, changes };
 }
 
 /** A retained import that accepted everything and saved no credential. */
@@ -541,17 +545,16 @@ Deno.test("network intake still refuses the same stale Grant", async () => {
     const g = yield* weightZeroGroup(false);
     const { grant, admit, regk } = yield* grantToGroup(g);
     const stream = yield* exported(g.edge, g.edge.hab, grant);
-    const { runtime } = yield* lateReceiver();
+    const { runtime, changes } = yield* lateReceiver();
     yield* runtime.reactor.processBytes(stream);
     // The KELs and the TEL are not KRAM's concern and are accepted; the exchanges are refused as late.
     assertEquals(runtime.acdc!.store.headEvent(regk)?.said, g.edge.runtime.acdc!.store.headEvent(regk)?.said);
     assertFalse(runtime.exc.complete(grant), "ordinary intake refuses the stale Grant");
     assertFalse(runtime.exc.complete(admit), "and its Admit");
     assertEquals(runtime.hby.db.epse.get([grant]), null, "nothing is escrowed for it");
-    const cues: AgentCue[] = [];
-    while (!runtime.cues.empty) cues.push(runtime.cues.pull()!);
-    const refused = cues.find((cue) => cue.kin === "kramRefused" && cue.said === grant);
-    assert(refused?.kin === "kramRefused" && isKramLateReason(refused.reason), "KRAM refuses the Grant as late");
+    const refusals = changes.changes.flatMap((change) => change.kind === "kramRefused" ? [change.refusal] : []);
+    const refused = refusals.find(({ said }) => said === grant);
+    assert(refused && isKramLateReason(refused.reason), "KRAM refuses the Grant as late");
     for (const task of g.hosts) yield* task.halt();
   });
 });

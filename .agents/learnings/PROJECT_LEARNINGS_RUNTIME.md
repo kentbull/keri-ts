@@ -40,7 +40,7 @@ A finite command runs the same workers as a long-lived host, around one `waitFor
 call, then joins them before store close.
 A blocked mailbox/OOBI request cannot serialize ingress or other endpoints. No
 serial runtime pump, finite mailbox turn, polling budget/resume index or test alias
-remains. Phase-specific tests call actual operations; preserve later-operation cues
+remains. Phase-specific tests call actual operations; preserve later-operation requests
 when separating fixture setup. Protocol-only local endpoint/startup intake uses
 settleRuntimeIngress and verifies accepted records, without unrelated host work.
 
@@ -121,11 +121,12 @@ an observing wait plus a CLI-only runtime helper; `mailbox update` only writes a
 ## Protocol and output owners
 
 Kever returns decision/follow-up data; Kevery applies KEL policy, Revery owns BADA
-and reply escrows, Oobiery owns introduction jobs. Three cue scopes remain distinct:
-Habery-local, runtime protocol output before reply capture, and application routing.
-Composition routes query to WitnessInquisitor, stream to MailboxDirector, and reply/
-receipt/replay work to Respondant/Hab interpretation. A Deck is not broadcast.
-See the [cue graph](../../docs/design-docs/runtime/CUES.md).
+and reply escrows, Oobiery owns introduction jobs. keri-ts has no
+cues. A committed change is a fact (copied by the fact router), work for somebody is a request (`core/requests.ts`, one
+consumer, held from birth), and news for the host only is a report (`HostReporter`, called directly after commit).
+`ProtocolProcessor.publish` is the one reader of its processors' output. Never derive a receipt from `kel`: that fact is
+also sent for replayed and local events. An output nobody reads is not made.
+See [facts and requests](../../docs/design-docs/runtime/FACTS_AND_REQUESTS.md).
 
 Composition shares one Revery between Tevery and ProtocolProcessor. Tevery registers its
 own TSN routes and advances their retries; ProtocolProcessor knows only its protocol
@@ -134,16 +135,13 @@ operations, not separate registry/credential receivers.
 ProtocolProcessor dispatches without a global lock. Synchronous domain writers
 revalidate prepared evidence against current state at commit. It returns the exact
 envelope/decision and mailbox authorization captured before optional escrow I/O.
-KRAM may accumulate threshold proofs. Publication owns its committed cue batch
-before notifying request observers; reentrant dispatch cannot steal that batch.
-New correlations also capture already-published output. Each input/escrow operation
+KRAM may accumulate threshold proofs. Each input/escrow operation
 joins its actual input and handler cleanup. Reactor owns byte ingress
 and its parser; Oobiery independently owns fetched parsing and its Kevery over the
 same store/reply verifier. Endpoint-role proposals receive concrete Habery/protocol/
 Poster dependencies; commands own delivery workers. Actual callers await input cleanup;
 there is no duplicate queued-ingress API or idle msgDo worker. Runtime pending
-state describes its real owners, not a dormant input queue. Explicit close and
-scope exit clear cues after dependent work joins.
+state describes its real owners, not a dormant input queue.
 
 `ProtocolProcessor.qvy` optionally borrows an auxiliary query receiver. Unknown
 v2 query routes reach it with the full post-KRAM envelope, after normal sender
@@ -181,7 +179,7 @@ Organizer resolves aliases at the producer boundary; Poster receives destination
 Poster constructor dependencies are explicit; its provider store is `mbx`, with
 null representing absence. `ensureOpen` guards admission/waiting and production
 preflights; already-built message admission needs no redundant producer guard.
-Poster is the single execution owner for admitted messages and cue output. Its
+Poster is the single execution owner for admitted messages. Its
 independent deliverDo worker is composed beside query delivery; ingress publishes
 without running Poster. send accepts src/dest/topic/msg and copies the source
 bytes. A caller that needs the outcome passes its own `Deck<PosterOutcome>` and reads
@@ -192,8 +190,7 @@ construct/sign with createExchangeMessage in exchange-messaging; the standalone
 sendExchangeMessage helper accepts dest and uses the same queue/worker path.
 
 Respondant eagerly materializes local KEL/TEL replay and correlated TSN pairs
-before atomic publication and source removal. Hab.processCuesIter yields raw wire;
-typed cues route queries, streams and observations directly. ReplayCue uses msgs.
+before admitting them to Poster. One `answer` carries every part of a query's answer in order.
 Poster evts carry src/dest/topic/msg and execute FIFO with sequential targets.
 Observed refusal attempts remaining targets and reports partial success in the
 concrete outcome. A failure sent without a Deck is reported at Poster with routing
@@ -244,18 +241,17 @@ Every wait has a due time and an end, listed in `docs/design-docs/runtime/WAITIN
 
 Waits on stored state are watches of one worker, `runtime.results` (`app/runtime/result-watcher.ts`). A wait names a typed condition; its rule (`wakes`, `read`) stands beside the status function and is listed in `WATCH_RULES`. The usual defect is a fact missing from `wakes` or sent before the last write the status reads: the wait then still ends, at its deadline, and the watcher logs "A wait slept to its deadline although its condition was true" and counts it in `missedPackets`, which must stay 0. Give every new rule one scene per fact in `watch-rules.test.ts`, which holds the clock still. Give a wait in a test a limit it could not survive (60 s), never one it can reach. Send a fact after everything its waiters read is committed. Every fact kind a rule names must be wired to `results` and the reverse; `result-watcher.test.ts` checks both. A test that needs any other state uses `test/support/converging.ts`, which polls; the library has no such helper.
 
-Background loops (`app/runtime/doing.ts`) are packet workers (`workerDo`); there is no fixed-tock loop and no sweep. A worker sleeps on one input Deck or its earliest retry or expiry time, runs a pass and rests one tock; with nothing waiting it arms no timer. Store objects send typed facts where state is committed, on a change only; `fact-router.ts` is their one reader and `factWiring` in `agent-runtime.ts` is the list of who depends on what; `started` covers stored rows. A retry never goes through a public arrival method (it would announce its own row and wake itself). A missing fact is a bug a test must catch: tests of these workers never advance a clock past a deadline to make work run. Never hand a helper a readiness check. A component a CLI may leave unstarted takes packets through a `WorkPort`, which discards them until its loop connects. Apply an expiry before the `canSign` check that parks an item. A timed repeat of a question must go onto the application's cue Deck, not the protocol's private `rvy.cues`, which only message intake empties. `cueDo` is the only reader of `runtime.cues`: ingress never reads it. A request that returns its own answer makes a `Deck<ReplyPacket>`, claims it (`runtime.replies.claim(runtime.protocol.requestKey(frame), deck)`) before it dispatches, uses the packet only when its own decision authorizes it, and in `finally` closes the claim and calls `respondant.oweUnused(deck)`, because a claim takes the answer from the workers and dropping it loses a receipt or another asker's replay; copies of one query share one `qnfs` row and one answer, so the claims count waiting copies (`recordWaiting`) and the answer also goes to the responder when more wait than claim; `ProtocolProcessor.publishCues` is the one producer. An HTTP `mbx` answer is on the Deck when dispatch returns, so only a TCP `logs`/`ksn` query in escrow waits (30 s). `Respondant` is a worker (`owe`, `respondDo`) that signs as the answer's local `src`, or as a local listed witness, and parks what it cannot sign for an hour; a test that runs no workers uses `settleCues` (`test/support/cues.ts`). The query release after a witnessed event needs the witness's own receipt stored first, so it comes one escrow pass after the receipt. Queries for missing evidence (replies, transaction-state notices, pending exchanges, introductions) are asked on arrival, then after 8 s doubling to 60 s (`core/ask-schedule.ts`); an item with nothing to ask holds no time. `packetOrDue` sleeps past `MAX_TIMER_MS` (2,147,483,647 ms) in pieces, and `runAgentRuntime` releases its fact ports even when a worker fails at startup. Rest after a pass: owners 50 ms (`ownerPacing`), KEL publisher 250 ms (`publisherPacing`), everything else 31.25 ms (`protocolPacing`, `pollerPacing`). A host may slow the tocks (background tab, battery). Retry and back-off waits are injectable (`RetryPolicy`: `operationRetry`, `counselorReceiptRetry`, `kelPublishRetry`; `issuanceQueryResendMs`; `mailboxPolling`). Every owner's delivery goes through one `DeliveryOutbox` (doubling delay, `failure` on an active status). `validateSchema` caches compiled validators per store by verified root SAID (256 per store, oldest evicted). The mailbox poller is a state machine (`PollOutcome`, `nextPoll`): it never posts the KEL, a 403 and a served poll go onto the publisher's input Deck as `polled` packets (`unauthorized` repairs, `served` re-arms a timed-out entry), and `kel`, `endRole`, `location`, `habitat` and `signerHeld` packets re-select the workers they name. Components never call each other through `onX` hooks, listener sets or readiness observers: they push records onto decks wired by composition, or the requester passes its own reply Deck. Single-signature holders use the `receiveIssuance` / `admitAndDeliver` workflows (`receive-issuance.ts`); group issuance derives the group from the Grant and takes an optional coordinator pin (`groupIssuanceElection`, `proposeGroupIssuance`, `approveGroupIssuance`).
+Background loops (`app/runtime/doing.ts`) are packet workers (`workerDo`); there is no fixed-tock loop and no sweep. A worker sleeps on one input Deck or its earliest retry or expiry time, runs a pass and rests one tock; with nothing waiting it arms no timer. Store objects send typed facts where state is committed, on a change only; `fact-router.ts` is their one reader and `factWiring` in `agent-runtime.ts` is the list of who depends on what; `started` covers stored rows. A retry never goes through a public arrival method (it would announce its own row and wake itself). A missing fact is a bug a test must catch: tests of these workers never advance a clock past a deadline to make work run. Never hand a helper a readiness check. A component a CLI may leave unstarted takes packets through a `WorkPort`, which discards them until its loop connects. Apply an expiry before the `canSign` check that parks an item. A request that returns its own answer makes a `Deck<ReplyPacket>`, claims it (`runtime.replies.claim(runtime.protocol.requestKey(frame), deck)`) before it dispatches, uses the packet only when its own decision authorizes it, and in `finally` closes the claim and calls `respondant.oweUnused(deck)`, because a claim takes the answer from the workers and dropping it loses a receipt or another asker's replay; copies of one query by one signer share one `qnfs` row and one answer, which every open claim gets, and then the responder does not send it again; `ProtocolProcessor.publish` is the one producer. An HTTP `mbx` answer is on the Deck when dispatch returns, so only a TCP `logs`/`ksn` query in escrow waits (30 s). `Respondant` is a worker (`work`, `respondDo`) that signs as the answer's local `src`, or as a local listed witness, and parks what it cannot sign for an hour; a test that runs no workers calls `respondOnce(hab)` and reads outputs with `test/support/requests.ts`. The query release after a witnessed event needs the witness's own receipt stored first, so it comes one escrow pass after the receipt. Queries for missing evidence (replies, transaction-state notices, pending exchanges, introductions) are asked on arrival, then after 8 s doubling to 60 s (`core/ask-schedule.ts`); an item with nothing to ask holds no time. `packetOrDue` sleeps past `MAX_TIMER_MS` (2,147,483,647 ms) in pieces, and `runAgentRuntime` releases its fact ports even when a worker fails at startup. Rest after a pass: owners 50 ms (`ownerPacing`), KEL publisher 250 ms (`publisherPacing`), everything else 31.25 ms (`protocolPacing`, `pollerPacing`). A host may slow the tocks (background tab, battery). Retry and back-off waits are injectable (`RetryPolicy`: `operationRetry`, `counselorReceiptRetry`, `kelPublishRetry`; `issuanceQueryResendMs`; `mailboxPolling`). Every owner's delivery goes through one `DeliveryOutbox` (doubling delay, `failure` on an active status). `validateSchema` caches compiled validators per store by verified root SAID (256 per store, oldest evicted). The mailbox poller is a state machine (`PollOutcome`, `nextPoll`): it never posts the KEL, a 403 and a served poll go onto the publisher's input Deck as `polled` packets (`unauthorized` repairs, `served` re-arms a timed-out entry), and `kel`, `endRole`, `location`, `habitat` and `signerHeld` packets re-select the workers they name. Components never call each other through `onX` hooks, listener sets or readiness observers: they push records onto decks wired by composition, or the requester passes its own reply Deck. Single-signature holders use the `receiveIssuance` / `admitAndDeliver` workflows (`receive-issuance.ts`); group issuance derives the group from the Grant and takes an optional coordinator pin (`groupIssuanceElection`, `proposeGroupIssuance`, `approveGroupIssuance`).
 
 WitnessInquisitor owns pending requests and one current attempt, never workflow observers.
-Concrete query operations own accepted-state waits; the composition routes live
-key-state facts once into an explicitly supplied command-owned Deck with one
-noticer consumer. Only received, validated/persisted KSNs produce keyStateSaved;
-ordinary KEL acceptance is observed through the accepted-state store. Runtime
+Concrete query operations own accepted-state waits, through the result watcher. `keyStateNotice` is the one watch whose
+evidence is the packet itself (`keyState`), because a notice that repeats what is stored changes no row; it is held before
+the query is sent. Only received, validated and stored KSNs send `keyState`; ordinary KEL acceptance sends `kel`. Runtime
 pending state describes sending, while the invoking operation represents active semantic work. Tufa owns
 query command display after close; the library (`app/queries/query-workflows.ts`)
 owns workflow choice, worker spawn and the elapsed-deadline race, so a CLI is a thin
 caller. An unsatisfied deadline fails without OOBI catch-up. Key-state query status is
-process-local (its cue leaves no durable record); anchor status is durable. OOBI
+process-local (a notice leaves nothing that says when it came); anchor status is durable. OOBI
 resolution likewise lives in `app/bootstrap/oobi-resolving.ts`: begin queues, status
 reads the Oobiery records, resolve is begin plus an observing wait. HTTP queries acknowledge intake and send-only
 HTTPMessenger binds an endpoint and HTTP
@@ -420,7 +416,7 @@ party causes (`oobiJobFailure`: refused URL, relay-only refusal, `TransportError
 `WireParseError`, other `ParserError`/`SyntaxError`/`RangeError` from a frame) ends that
 job in `eoobi.`/`rmfa.` and removes its queued row; anything else propagates. Refuse at
 intake what `isRequestableHttpUrl` refuses (`/oobis`, `/introduce`, multi-OOBI children).
-Validate all child URLs before writes, then publish cues. Retrieval completion is not universal
+Validate all child URLs before writes. Retrieval completion is not universal
 acceptance; accepted resolution convergence excludes unsolicited receipt delivery
 to static OOBI servers. Ingress/query/escrow dependencies still matter. Authenticator
 uses status-only GET; cleanup failure cannot publish authorization.

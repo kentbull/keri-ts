@@ -1,12 +1,12 @@
 /**
  * Idle cost of agent runtimes: CPU, timer wakes and worker passes of N runtimes with nothing to do.
  *
- * `deno task bench:idle [--runtimes=7] [--seconds=10] [--lmdb] [--stuck[=query|cue|delegation|tel|watch]]`
+ * `deno task bench:idle [--runtimes=7] [--seconds=10] [--lmdb] [--stuck[=query|reply|delegation|tel|watch]]`
  *
  * - By default every store is in memory, so the numbers are scheduling cost and the reads the workers make.
  * - `--lmdb` uses temporary LMDB stores.
  * - `--stuck` leaves each runtime one item that waits for something that never comes, as a long-lived agent may hold:
- *   `query` (the default) a query whose signer is absent, `cue` a reply cue whose signer is not held, `delegation` a
+ *   `query` (the default) a query whose signer is absent, `reply` a reply whose signer is not held, `delegation` a
  *   delegated inception its delegator never anchors, `tel` a registry event whose issuer key state is unknown,
  *   `watch` a wait of one hour for the key state of an identifier that is never introduced.
  *
@@ -21,9 +21,9 @@ import { createHabery } from "../src/app/identity/lmdb-habery.ts";
 import { type AgentRuntime, createAgentRuntime, runAgentRuntime } from "../src/app/runtime/agent-runtime.ts";
 import { type RuntimeClock, systemClock } from "../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../src/app/transport/http-client.ts";
-import type { AgentCue } from "../src/core/cues.ts";
 import { incept, reply } from "../src/core/protocol-eventing.ts";
 import { incept as inceptRegistryEvent } from "../src/core/protocol-vdr-eventing.ts";
+import { type AnswerRequest, QUERY_ANSWER_LIMIT_MS } from "../src/core/requests.ts";
 import { MemStoreOpener } from "../src/db/core/memstore.ts";
 
 /** Time for the first passes over new stores to finish before measuring. */
@@ -47,10 +47,10 @@ const ABSENT_ISSUER = "EAbsentIssuer00000000000000000000000000000000";
 const WATCH_LIMIT_MS = 3_600_000;
 
 /** The one item each runtime is left waiting on, or none. */
-type StuckKind = "none" | "query" | "cue" | "delegation" | "tel" | "watch";
+type StuckKind = "none" | "query" | "reply" | "delegation" | "tel" | "watch";
 
 /** The kinds `--stuck` accepts. */
-const STUCK_KINDS: readonly StuckKind[] = ["query", "cue", "delegation", "tel", "watch"];
+const STUCK_KINDS: readonly StuckKind[] = ["query", "reply", "delegation", "tel", "watch"];
 
 /** Read `--stuck[=kind]`. */
 function stuckKind(): StuckKind {
@@ -61,8 +61,14 @@ function stuckKind(): StuckKind {
   throw new RangeError(`--stuck takes one of ${STUCK_KINDS.join(", ")}`);
 }
 
-/** A habitat whose signer this process does not hold, and a reply cue only it can sign. */
-function keylessReply(hby: Habery, peer: Hab): { keyless: Hab; cue: AgentCue } {
+/** What the `reply` mode leaves waiting. */
+interface KeylessReply {
+  keyless: Hab;
+  answer: AnswerRequest;
+}
+
+/** A habitat whose signer this process does not hold, and an answer only it can sign. */
+function keylessReply(hby: Habery, peer: Hab): KeylessReply {
   const signer = Signer.random({ code: MtrDex.Ed25519_Seed, transferable: false });
   const serder = incept([signer.verfer.qb64], { version: Vrsn_2_0, code: signer.verfer.code, nsith: "0", toad: 0 });
   const keyless = hby.makeSignedHab("keyless", undefined, {
@@ -70,17 +76,31 @@ function keylessReply(hby: Habery, peer: Hab): { keyless: Hab; cue: AgentCue } {
     sigers: [signer.sign(serder.raw, { index: 0 }) as Siger],
   });
   const body = reply("/ksn", { i: keyless.pre }, { pre: keyless.pre, pvrsn: Vrsn_2_0 });
-  return { keyless, cue: { kin: "reply", serder: body, src: keyless.pre, dest: peer.pre } };
+  const answer: AnswerRequest = {
+    kind: "answer",
+    query: body.said!,
+    src: keyless.pre,
+    dest: peer.pre,
+    topic: "/reply",
+    parts: [{ form: "reply", serder: body }],
+  };
+  return { keyless, answer };
 }
 
-/** Leave `runtime` its one waiting item, and return the signer its cue worker is to use, if the mode needs one. */
+/** Leave `runtime` its one waiting item, and return the habitat its workers sign with, if the mode needs one. */
 function leaveStuck(kind: StuckKind, hby: Habery, hab: Hab, runtime: AgentRuntime): Hab | undefined {
   if (kind === "query") {
-    runtime.querying.enqueue({ pre: hab.pre, signer: ABSENT_SIGNER, route: "logs", q: {} });
+    runtime.querying.enqueue({
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      pre: hab.pre,
+      signer: ABSENT_SIGNER,
+      route: "logs",
+      q: {},
+    });
   }
-  if (kind === "cue") {
-    const { keyless, cue } = keylessReply(hby, hab);
-    runtime.cues.append(cue);
+  if (kind === "reply") {
+    const { keyless, answer } = keylessReply(hby, hab);
+    runtime.respondant.work.append(answer);
     return keyless;
   }
   if (kind === "delegation") {
@@ -126,15 +146,6 @@ function countPasses(runtime: AgentRuntime, count: () => void): void {
   // The owners' pass begins with the issuance owner's.
   if (runtime.operations) countCalls(runtime.operations.issuance, "processOnce", count);
   if (runtime.signaler) countCalls(runtime.signaler, "processOnce", count);
-  // A cue pass is a free function; it reads the cue Deck's length once.
-  const cues = runtime.cues;
-  const length = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(cues), "length")!.get!;
-  Object.defineProperty(cues, "length", {
-    get: () => {
-      count();
-      return length.call(cues);
-    },
-  });
 }
 
 /** Open a temporary habery on LMDB or in memory. */
@@ -150,9 +161,9 @@ function* startIdleRuntime(clock: RuntimeClock, count: () => void): Operation<vo
   yield* ensure(() => hby.close(true));
   const hab = hby.makeHab("idle");
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock);
-  const cueHab = leaveStuck(stuckKind(), hby, hab, runtime);
+  const signer = leaveStuck(stuckKind(), hby, hab, runtime);
   countPasses(runtime, count);
-  yield* spawn(() => runAgentRuntime(runtime, { hab: cueHab }));
+  yield* spawn(() => runAgentRuntime(runtime, { hab: signer }));
   if (stuckKind() === "watch") {
     yield* spawn(() =>
       runtime.results.wait({ kind: "keySequence", db: hby.db, pre: ABSENT_ISSUER, sn: 0 }, WATCH_LIMIT_MS)

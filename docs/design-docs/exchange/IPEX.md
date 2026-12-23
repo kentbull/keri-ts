@@ -143,7 +143,7 @@ accepted or pending v2 Grant and its original nested view. It reauthenticates
 stored sender proofs and requires the original `epsd` deadline, exact parties
 and transaction ID, and no terminal response. At deadline equality it returns
 null; accepted presence, retransmission and cache pruning never renew authority.
-The lookup writes no state and emits no recovery or protocol cues. Missing or
+The lookup writes no state and asks nobody. Missing or
 refused evidence returns null; corrupt accepted storage and infrastructure
 failures propagate.
 

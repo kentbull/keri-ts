@@ -11,18 +11,21 @@ import {
 } from "../../../../../cesr/mod.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { type KeverEventEnvelope, Kevery, type QueryEnvelope } from "../../../../src/core/kel/eventing.ts";
+import { consoleLogger } from "../../../../src/core/logger.ts";
+import type { Fact } from "../../../../src/core/packets.ts";
 import { query as makeQuerySerder, reply as makeReplySerder } from "../../../../src/core/protocol-eventing.ts";
+import { type ProtocolOutput, QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Revery } from "../../../../src/core/routing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { encodeDateTimeToDater, makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { eventingTestApi, expectKind, withPatchedMethod } from "../../../private-access.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { ask, kindsOf, outputDeck, replayIn, replyIn, takeAll, takeAnswer } from "../../../support/requests.ts";
 
 function concatMessages(messages: readonly Uint8Array[]): Uint8Array {
   let total = 0;
@@ -65,15 +68,9 @@ function makeInteraction(
   });
 }
 
-function pullCueOfKin(
-  kvy: Kevery,
-  kin: "reply" | "replay" | "invalid" | "stream",
-) {
-  let cue = kvy.cues.pull();
-  while (cue && cue.kin !== kin) {
-    cue = kvy.cues.pull();
-  }
-  return cue;
+/** Empty the output and return the mailbox stream it allows, if any. */
+function streamIn(output: Deck<ProtocolOutput>): ProtocolOutput | undefined {
+  return takeAll(output).find(({ kind }) => kind === "stream");
 }
 
 function replySigGroup(
@@ -136,7 +133,7 @@ function eventEnvelope(args: {
   };
 }
 
-Deno.test("Kevery.processQuery emits a key-state reply cue for the queried prefix", async () => {
+Deno.test("Kevery.processQuery answers with a key-state notice for the queried prefix", async () => {
   await run(function*() {
     const hby = yield* createHabery({
       name: `kevery-ksn-qry-${crypto.randomUUID()}`,
@@ -152,23 +149,17 @@ Deno.test("Kevery.processQuery emits a key-state reply cue for the queried prefi
         toad: 0,
       });
 
-      const kvy = new Kevery(hby.db);
+      const output = outputDeck(), kvy = new Kevery(hby.db, { requests: output });
       const serder = makeQuerySerder("ksn", { i: hab.pre, src: hab.pre });
       kvy.processQuery(signedQueryEnvelope(hab, serder));
 
-      const cue = kvy.cues.pull();
-      assertExists(cue);
-      assertEquals(cue.kin, "reply");
-      if (cue.kin !== "reply") {
-        throw new Error("Expected reply cue.");
-      }
-      assertExists(cue.serder);
-      assertEquals(cue.serder?.route, `/ksn/${hab.pre}`);
+      const answer = takeAnswer(output);
+      assertEquals(replyIn(answer).route, `/ksn/${hab.pre}`);
       assertEquals(
-        (cue.serder?.ked?.a as Record<string, unknown> | undefined)?.i,
+        (replyIn(answer).ked?.a as Record<string, unknown> | undefined)?.i,
         hab.pre,
       );
-      assertEquals(cue.dest, hab.pre);
+      assertEquals(answer?.dest, hab.pre);
     } finally {
       yield* hby.close(true);
     }
@@ -191,10 +182,10 @@ Deno.test("Kevery.processQuery drops malformed queries that omit `q.src` even wh
         toad: 0,
       });
 
-      const kvy = new Kevery(hby.db);
+      const output = outputDeck(), kvy = new Kevery(hby.db, { requests: output });
       const serder = makeQuerySerder("ksn", { i: hab.pre });
       kvy.processQuery(signedQueryEnvelope(hab, serder));
-      assertEquals(kvy.cues.pull(), undefined);
+      assertEquals(takeAll(output), []);
       assertEquals(hby.db.qnfs.cnt(), 0);
     } finally {
       yield* hby.close(true);
@@ -202,7 +193,7 @@ Deno.test("Kevery.processQuery drops malformed queries that omit `q.src` even wh
   });
 });
 
-Deno.test("Kevery.processQuery emits `invalid` only for unsupported routes without throwing", async () => {
+Deno.test("Kevery.processQuery logs an unsupported route and answers nothing", async () => {
   await run(function*() {
     const hby = yield* createHabery({
       name: `kevery-qry-invalid-${crypto.randomUUID()}`,
@@ -218,17 +209,15 @@ Deno.test("Kevery.processQuery emits `invalid` only for unsupported routes witho
         toad: 0,
       });
 
-      const kvy = new Kevery(hby.db);
+      const output = outputDeck(), kvy = new Kevery(hby.db, { requests: output });
       const serder = makeQuerySerder("bogus", { i: hab.pre, src: hab.pre });
-      kvy.processQuery(signedQueryEnvelope(hab, serder));
+      const logged: unknown[][] = [];
+      withPatchedMethod(consoleLogger, "info", (_message: string, fields: { reason: string }) => {
+        logged.push([fields.reason]);
+      }, () => kvy.processQuery(signedQueryEnvelope(hab, serder)));
 
-      const cue = kvy.cues.pull();
-      assertExists(cue);
-      assertEquals(cue.kin, "invalid");
-      if (cue.kin !== "invalid") {
-        throw new Error("Expected invalid cue.");
-      }
-      assertEquals(cue.reason, "Unsupported query route bogus.");
+      assertEquals(takeAll(output), []);
+      assertEquals(logged, [["Unsupported query route bogus."]]);
       assertEquals(hby.db.qnfs.cnt(), 0);
     } finally {
       yield* hby.close(true);
@@ -279,85 +268,87 @@ Deno.test("Kevery reply routing persists `/ksn` key-state notices through `knas.
   });
 });
 
-Deno.test("KSN publication preserves reply and state cue order on shared or distinct decks", async () => {
-  for (const shared of [false, true]) {
-    await run(function*() {
-      const hby = yield* createHabery({ name: `ksn-owners-${crypto.randomUUID()}`, temp: true });
-      try {
-        const hab = hby.makeHab("alice");
-        const kever = hab.kever!;
-        const queries = new Deck<AgentCue>();
-        const states = shared ? queries : new Deck<AgentCue>();
-        const rvy = new Revery(hby.db, { cues: queries });
-        const kvy = new Kevery(hby.db, { rvy, cues: states });
-        kvy.registerReplyRoutes(rvy.rtr);
-        const route = `/ksn/${hab.pre}`;
-        const serder = makeReplySerder(route, kever.state().asDict());
-        const group = (body: SerderKERI, sn = kever.sner) =>
-          new TransIdxSigGroup(
-            new Prefixer({ qb64: hab.pre }),
-            sn,
-            new Diger({ qb64: kever.said }),
-            hab.sign(body.raw, true),
-          );
-        const known = group(serder), missing = group(serder, NumberPrimitive.fromNum(1n));
-        const key = [serder.said!];
-        const unchanged = () => {
-          assertEquals(hby.db.rpys.get(key), null);
-          assertEquals(hby.db.sdts.get(key), null);
-          assertEquals([...hby.db.ssgs.getTopItemIter(key, { topive: true })], []);
-          assertEquals(hby.db.rpes.get([route]), []);
-          assertEquals(hby.db.knas.get([hab.pre, hab.pre]), null);
-          assertEquals(hby.db.ksns.get([kever.said]), null);
-          assertEquals(hby.db.kdts.get([kever.said]), null);
-          assertEquals(queries.length, 0);
-        };
-        const invalid = makeReplySerder(route, { ...kever.state().asDict(), d: serder.said });
+Deno.test("an accepted key-state notice is one fact and its missing endorsers are asked for; a refused or failed one says nothing", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({ name: `ksn-owners-${crypto.randomUUID()}`, temp: true });
+    try {
+      const hab = hby.makeHab("alice");
+      const kever = hab.kever!;
+      const output = outputDeck(), facts = new Deck<Fact>();
+      hby.db.facts.connect(facts);
+      const rvy = new Revery(hby.db, { requests: output });
+      const kvy = new Kevery(hby.db, { rvy, requests: output });
+      kvy.registerReplyRoutes(rvy.rtr);
+      const route = `/ksn/${hab.pre}`;
+      const serder = makeReplySerder(route, kever.state().asDict());
+      const group = (body: SerderKERI, sn = kever.sner) =>
+        new TransIdxSigGroup(
+          new Prefixer({ qb64: hab.pre }),
+          sn,
+          new Diger({ qb64: kever.said }),
+          hab.sign(body.raw, true),
+        );
+      const known = group(serder), missing = group(serder, NumberPrimitive.fromNum(1n));
+      const key = [serder.said!];
+      const unchanged = () => {
+        assertEquals(hby.db.rpys.get(key), null);
+        assertEquals(hby.db.sdts.get(key), null);
+        assertEquals([...hby.db.ssgs.getTopItemIter(key, { topive: true })], []);
+        assertEquals(hby.db.rpes.get([route]), []);
+        assertEquals(hby.db.knas.get([hab.pre, hab.pre]), null);
+        assertEquals(hby.db.ksns.get([kever.said]), null);
+        assertEquals(hby.db.kdts.get([kever.said]), null);
+        assertEquals(output.length, 0);
+      };
+      const invalid = makeReplySerder(route, { ...kever.state().asDict(), d: serder.said });
+      assertThrows(
+        () =>
+          rvy.processReply({ serder: invalid, tsgs: [group(invalid, NumberPrimitive.fromNum(1n)), group(invalid)] }),
+        ValidationError,
+        "Mismatch key state",
+      );
+      assertEquals(hby.db.rpys.get([invalid.said!]), null, "semantic refusal cannot publish an unaccepted proof");
+      assertEquals(hby.db.sdts.get([invalid.said!]), null);
+      unchanged();
+      assertEquals(rvy.processReply({ serder, tsgs: [missing, known] }).kind, "accept");
+      assertExists(hby.db.rpys.get(key));
+      assertEquals(hby.db.ksns.get([kever.said]), kever.state());
+      assertEquals(hby.db.knas.get([hab.pre, hab.pre])?.qb64, kever.said);
+      assertEquals(takeAll(output), [
+        ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: hab.pre, route: "logs", q: {} }),
+      ]);
+      const noticed: Fact = { kind: "keyState", pre: hab.pre, aid: hab.pre, sn: 0, said: kever.said };
+      assertEquals(takeAll(facts).filter(({ kind }) => kind === "keyState"), [noticed]);
+      // A later notice of the same state changes nothing stored about the event, and a waiting query needs it all the same.
+      const again = makeReplySerder(route, kever.state().asDict(), "2026-10-12T00:00:00.000001+00:00");
+      assertEquals(rvy.processReply({ serder: again, tsgs: [group(again)] }).kind, "accept");
+      assertEquals([takeAll(output), takeAll(facts)], [[], [noticed]]);
+      // Unverified replies ask for the endorser and wait in escrow, without a fact.
+      const pending = makeReplySerder(route, kever.state().asDict(), "2026-10-13T00:00:00.000001+00:00");
+      assertEquals(
+        rvy.processReply({ serder: pending, tsgs: [group(pending, NumberPrimitive.fromNum(2n))] }).kind,
+        "unverified",
+      );
+      assertExists(hby.db.rpys.get([pending.said!]));
+      assertEquals(kindsOf(takeAll(output)), ["ask"]);
+      assertEquals(takeAll(facts).some(({ kind }) => kind === "keyState"), false);
+      assertEquals(hby.db.ksns.get([kever.said]), kever.state());
+      const failed = makeReplySerder(route, kever.state().asDict(), "2026-10-13T00:00:00.000002+00:00");
+      withPatchedMethod(hby.db.ksns, "pin", () => {
+        throw new Error("state publication failed");
+      }, () => {
         assertThrows(
-          () =>
-            rvy.processReply({ serder: invalid, tsgs: [group(invalid, NumberPrimitive.fromNum(1n)), group(invalid)] }),
-          ValidationError,
-          "Mismatch key state",
+          () => rvy.processReply({ serder: failed, tsgs: [group(failed, NumberPrimitive.fromNum(3n)), group(failed)] }),
+          Error,
+          "state publication failed",
         );
-        assertEquals(hby.db.rpys.get([invalid.said!]), null, "semantic refusal cannot publish an unaccepted proof");
-        assertEquals(hby.db.sdts.get([invalid.said!]), null);
-        unchanged();
-        assertEquals(rvy.processReply({ serder, tsgs: [missing, known] }).kind, "accept");
-        assertExists(hby.db.rpys.get(key));
-        assertEquals(hby.db.ksns.get([kever.said]), kever.state());
-        assertEquals(hby.db.knas.get([hab.pre, hab.pre])?.qb64, kever.said);
-        assertEquals(queries.toArray().map((cue) => cue.kin), shared ? ["query", "keyStateSaved"] : ["query"]);
-        if (!shared) assertEquals(states.toArray().map((cue) => cue.kin), ["keyStateSaved"]);
-        assertEquals(queries.pull()?.kin, "query");
-        assertEquals(states.pull()?.kin, "keyStateSaved");
-        // Unverified replies publish a query and escrow, without a state cue.
-        const pending = makeReplySerder(route, kever.state().asDict(), "2026-10-13T00:00:00.000001+00:00");
-        assertEquals(
-          rvy.processReply({ serder: pending, tsgs: [group(pending, NumberPrimitive.fromNum(2n))] }).kind,
-          "unverified",
-        );
-        assertExists(hby.db.rpys.get([pending.said!]));
-        assertEquals(queries.toArray().map((cue) => cue.kin), ["query"]);
-        assertEquals(hby.db.ksns.get([kever.said]), kever.state());
-        queries.clear();
-        const failed = makeReplySerder(route, kever.state().asDict(), "2026-10-13T00:00:00.000002+00:00");
-        withPatchedMethod(hby.db.ksns, "pin", () => {
-          throw new Error("state publication failed");
-        }, () => {
-          assertThrows(
-            () =>
-              rvy.processReply({ serder: failed, tsgs: [group(failed, NumberPrimitive.fromNum(3n)), group(failed)] }),
-            Error,
-            "state publication failed",
-          );
-        });
-        assertEquals([queries.length, states.length], [0, 0]);
-        assertExists(hby.db.rpys.get([failed.said!]), "infrastructure failure is not durable rollback");
-      } finally {
-        yield* hby.close(true);
-      }
-    });
-  }
+      });
+      assertEquals([takeAll(output), takeAll(facts)], [[], []]);
+      assertExists(hby.db.rpys.get([failed.said!]), "infrastructure failure is not durable rollback");
+    } finally {
+      yield* hby.close(true);
+    }
+  });
 });
 
 Deno.test("Kevery reply routing accepts `/ksn` from self, backer, and configured watcher sources in non-lax mode", async () => {
@@ -707,7 +698,7 @@ Deno.test("Kevery query-not-found escrows retry once the requested key state arr
       });
       const queryEnvelope = signedQueryEnvelope(bob, querySerder);
 
-      const kvy = new Kevery(remote.db);
+      const output = outputDeck(), kvy = new Kevery(remote.db, { requests: output });
       kvy.processQuery(queryEnvelope);
       assertEquals(remote.db.qnfs.cnt(), 1);
       assertExists(querySerder.said);
@@ -728,18 +719,10 @@ Deno.test("Kevery query-not-found escrows retry once the requested key state arr
       }));
       kvy.processQueryNotFound();
 
-      let cue = kvy.cues.pull();
-      while (cue && cue.kin !== "reply") {
-        cue = kvy.cues.pull();
-      }
-      assertExists(cue);
+      const answer = takeAnswer(output);
       assertEquals(remote.db.qnfs.cnt(), 0);
-      assertEquals(cue.kin, "reply");
-      if (cue.kin !== "reply") {
-        throw new Error("Expected reply cue.");
-      }
-      assertEquals(cue.serder?.route, `/ksn/${bob.pre}`);
-      assertEquals(cue.dest, bob.pre);
+      assertEquals(replyIn(answer).route, `/ksn/${bob.pre}`);
+      assertEquals(answer?.dest, bob.pre);
     } finally {
       yield* remote.close(true);
       yield* source.close(true);
@@ -780,7 +763,7 @@ Deno.test("Kevery.processQueryNotFound keeps escrowed queries on repeated missin
         src: bob.pre,
       });
 
-      const kvy = new Kevery(remote.db);
+      const output = outputDeck(), kvy = new Kevery(remote.db, { requests: output });
       const api = eventingTestApi(kvy);
       const { qsaid } = prepareEscrowedQuery(kvy, bob, querySerder);
 
@@ -789,7 +772,7 @@ Deno.test("Kevery.processQueryNotFound keeps escrowed queries on repeated missin
 
       kvy.processQueryNotFound();
       assertEquals(remote.db.qnfs.cnt(), 1);
-      assertEquals(pullCueOfKin(kvy, "reply"), undefined);
+      assertEquals(takeAll(output), []);
     } finally {
       yield* remote.close(true);
       yield* source.close(true);
@@ -927,7 +910,8 @@ Deno.test("Reactor query ingress preserves transferable requester signatures thr
         toad: 0,
       });
       const query = bob.query(alice.pre, bob.pre, { route: "ksn", q: {} });
-      const reactor = new Reactor(protocolFixture(remote));
+      const output = outputDeck();
+      const reactor = new Reactor(protocolFixture(remote, { output }));
 
       yield* reactor.processBytes(query);
 
@@ -944,17 +928,9 @@ Deno.test("Reactor query ingress preserves transferable requester signatures thr
       }));
       reactor.kvy.processQueryNotFound();
 
-      let cue = reactor.kvy.cues.pull();
-      while (cue && cue.kin !== "reply") {
-        cue = reactor.kvy.cues.pull();
-      }
-      assertExists(cue);
+      const answer = takeAnswer(output);
       assertEquals(remote.db.qnfs.cnt(), 0);
-      assertEquals(cue.kin, "reply");
-      if (cue.kin !== "reply") {
-        throw new Error("Expected reply cue.");
-      }
-      assertEquals(cue.dest, bob.pre);
+      assertEquals(answer?.dest, bob.pre);
     } finally {
       yield* remote.close(true);
       yield* source.close(true);
@@ -1084,7 +1060,7 @@ Deno.test("Kevery.processQuery replays logs from fn=0 when q.fn is omitted", asy
         nsith: "1",
         toad: 0,
       });
-      const kvy = new Kevery(hby.db, { local: true });
+      const output = outputDeck(), kvy = new Kevery(hby.db, { local: true, requests: output });
       const kever = hab.kever;
       assertExists(kever);
 
@@ -1113,14 +1089,9 @@ Deno.test("Kevery.processQuery replays logs from fn=0 when q.fn is omitted", asy
       const serder = makeQuerySerder("logs", { i: hab.pre, src: hab.pre });
       kvy.processQuery(signedQueryEnvelope(hab, serder));
 
-      const cue = pullCueOfKin(kvy, "replay");
-      assertExists(cue);
-      assertEquals(cue.kin, "replay");
-      if (cue.kin !== "replay") {
-        throw new Error("Expected replay cue.");
-      }
+      const answer = takeAnswer(output);
       assertEquals(
-        concatMessages([...cue.msgs]),
+        concatMessages(replayIn(answer)),
         concatMessages([...hby.db.clonePreIter(hab.pre, 0)]),
       );
     } finally {
@@ -1144,7 +1115,7 @@ Deno.test("Kevery.processQuery accepts KERIpy-style numeric logs ordinals", asyn
         nsith: "1",
         toad: 0,
       });
-      const kvy = new Kevery(hby.db, { local: true });
+      const output = outputDeck(), kvy = new Kevery(hby.db, { local: true, requests: output });
 
       const serder = makeQuerySerder("logs", {
         i: hab.pre,
@@ -1154,14 +1125,9 @@ Deno.test("Kevery.processQuery accepts KERIpy-style numeric logs ordinals", asyn
       });
       kvy.processQuery(signedQueryEnvelope(hab, serder));
 
-      const cue = pullCueOfKin(kvy, "replay");
-      assertExists(cue);
-      if (!cue || cue.kin !== "replay") {
-        throw new Error("Expected replay cue.");
-      }
-      assertEquals(cue.pre, hab.pre);
-      assertEquals(cue.dest, hab.pre);
-      assertEquals([...cue.msgs].length > 0, true);
+      const answer = takeAnswer(output);
+      assertEquals(answer?.dest, hab.pre);
+      assertEquals(replayIn(answer).length > 0, true);
     } finally {
       yield* hby.close(true);
     }
@@ -1183,7 +1149,7 @@ Deno.test("Kevery.processQuery replays logs from the requested first-seen ordina
         nsith: "1",
         toad: 0,
       });
-      const kvy = new Kevery(hby.db, { local: true });
+      const output = outputDeck(), kvy = new Kevery(hby.db, { local: true, requests: output });
       const kever = hab.kever;
       assertExists(kever);
 
@@ -1215,14 +1181,9 @@ Deno.test("Kevery.processQuery replays logs from the requested first-seen ordina
       });
       kvy.processQuery(signedQueryEnvelope(hab, serder));
 
-      const cue = pullCueOfKin(kvy, "replay");
-      assertExists(cue);
-      assertEquals(cue.kin, "replay");
-      if (cue.kin !== "replay") {
-        throw new Error("Expected replay cue.");
-      }
+      const answer = takeAnswer(output);
       assertEquals(
-        concatMessages([...cue.msgs]),
+        concatMessages(replayIn(answer)),
         concatMessages([...hby.db.clonePreIter(hab.pre, 1)]),
       );
     } finally {
@@ -1247,7 +1208,7 @@ Deno.test("Kevery.processQuery treats empty logs replay slices as a successful n
         toad: 0,
       });
 
-      const kvy = new Kevery(hby.db, { local: true });
+      const output = outputDeck(), kvy = new Kevery(hby.db, { local: true, requests: output });
       const serder = makeQuerySerder("logs", {
         i: hab.pre,
         src: hab.pre,
@@ -1255,7 +1216,7 @@ Deno.test("Kevery.processQuery treats empty logs replay slices as a successful n
       });
       kvy.processQuery(signedQueryEnvelope(hab, serder));
 
-      assertEquals(pullCueOfKin(kvy, "replay"), undefined);
+      assertEquals(takeAll(output), []);
       assertEquals(hby.db.qnfs.cnt(), 0);
     } finally {
       yield* hby.close(true);
@@ -1305,7 +1266,7 @@ Deno.test("Kevery logs query escrows on q.s and preserves fn plus dest on replay
         sigers: alice.sign(ixn2.raw, true),
       }));
 
-      const kvy = new Kevery(remote.db);
+      const output = outputDeck(), kvy = new Kevery(remote.db, { requests: output });
       const aliceIcp = source.db.getEvtSerder(alice.pre, aliceKever.said);
       assertExists(aliceIcp);
       kvy.processEvent(eventEnvelope({
@@ -1332,16 +1293,11 @@ Deno.test("Kevery logs query escrows on q.s and preserves fn plus dest on replay
       }));
       kvy.processQueryNotFound();
 
-      const cue = pullCueOfKin(kvy, "replay");
-      assertExists(cue);
+      const answer = takeAnswer(output);
       assertEquals(remote.db.qnfs.cnt(), 0);
-      assertEquals(cue.kin, "replay");
-      if (cue.kin !== "replay") {
-        throw new Error("Expected replay cue.");
-      }
-      assertEquals(cue.dest, bob.pre);
+      assertEquals(answer?.dest, bob.pre);
       assertEquals(
-        concatMessages([...cue.msgs]),
+        concatMessages(replayIn(answer)),
         concatMessages([...remote.db.clonePreIter(alice.pre, 1)]),
       );
     } finally {
@@ -1394,7 +1350,7 @@ Deno.test("Kevery logs query escrows on q.a until the anchoring event is availab
         [seal],
       );
 
-      const kvy = new Kevery(remote.db);
+      const output = outputDeck(), kvy = new Kevery(remote.db, { requests: output });
       const delegatorIcp = source.db.getEvtSerder(
         delegator.pre,
         delegatorKever.said,
@@ -1419,16 +1375,11 @@ Deno.test("Kevery logs query escrows on q.a until the anchoring event is availab
       }));
       kvy.processQueryNotFound();
 
-      const cue = pullCueOfKin(kvy, "replay");
-      assertExists(cue);
+      const answer = takeAnswer(output);
       assertEquals(remote.db.qnfs.cnt(), 0);
-      assertEquals(cue.kin, "replay");
-      if (cue.kin !== "replay") {
-        throw new Error("Expected replay cue.");
-      }
-      assertEquals(cue.dest, bob.pre);
+      assertEquals(answer?.dest, bob.pre);
       assertEquals(
-        concatMessages([...cue.msgs]),
+        concatMessages(replayIn(answer)),
         concatMessages([...remote.db.clonePreIter(delegator.pre, 0)]),
       );
     } finally {
@@ -1469,31 +1420,24 @@ Deno.test("Kevery logs replay for delegated identifiers includes the delegator c
       delegator.interact({ data: [eventSeal(delegateKever.serder)] });
       const sourceKey = dgKey(delegate.pre, delegateKever.said);
       hby.db.aess.rem(sourceKey);
-      const cues = new Deck<AgentCue>();
-      const receiver = new Kevery(hby.db, { cues });
+      const found = outputDeck();
+      const receiver = new Kevery(hby.db, { requests: found });
       const query = makeQuerySerder("logs", { i: delegate.pre, src: delegate.pre });
       const envelope = signedQueryEnvelope(delegate, query);
       receiver.processQuery(envelope);
       assertExists(hby.db.aess.get(sourceKey));
-      const output = cues.pull();
-      assertExists(output);
-      assertEquals(output.kin, "replay");
+      assertEquals(kindsOf(takeAll(found)), ["answer"]);
 
-      const kvy = new Kevery(hby.db);
+      const output = outputDeck(), kvy = new Kevery(hby.db, { requests: output });
       const serder = makeQuerySerder("logs", {
         i: delegate.pre,
         src: delegate.pre,
       });
       kvy.processQuery(signedQueryEnvelope(delegate, serder));
 
-      const cue = pullCueOfKin(kvy, "replay");
-      assertExists(cue);
-      assertEquals(cue.kin, "replay");
-      if (cue.kin !== "replay") {
-        throw new Error("Expected replay cue.");
-      }
+      const answer = takeAnswer(output);
       assertEquals(
-        concatMessages([...cue.msgs]),
+        concatMessages(replayIn(answer)),
         concatMessages([
           ...hby.db.clonePreIter(delegate.pre, 0),
           ...hby.db.cloneDelegation(delegateKever),
@@ -1546,7 +1490,7 @@ Deno.test("Kevery.processQuery escrows `ksn` until the authoritative event is fu
       );
       assertExists(controllerEvent);
 
-      const kvy = new Kevery(remote.db);
+      const output = outputDeck(), kvy = new Kevery(remote.db, { requests: output });
       kvy.processEvent(eventEnvelope({
         serder: controllerEvent,
         sigers: source.db.sigs.get([
@@ -1561,7 +1505,7 @@ Deno.test("Kevery.processQuery escrows `ksn` until the authoritative event is fu
       });
       kvy.processQuery(signedQueryEnvelope(requester, querySerder));
       assertEquals(remote.db.qnfs.cnt(), 1);
-      assertEquals(pullCueOfKin(kvy, "reply"), undefined);
+      assertEquals(takeAnswer(output), undefined);
 
       const reactor = new Reactor(protocolFixture(remote));
       yield* reactor.processBytes(witness.witness(controllerEvent));
@@ -1570,15 +1514,10 @@ Deno.test("Kevery.processQuery escrows `ksn` until the authoritative event is fu
 
       kvy.processQueryNotFound();
 
-      const cue = pullCueOfKin(kvy, "reply");
-      assertExists(cue);
+      const answer = takeAnswer(output);
       assertEquals(remote.db.qnfs.cnt(), 0);
-      assertEquals(cue.kin, "reply");
-      if (cue.kin !== "reply") {
-        throw new Error("Expected reply cue.");
-      }
-      assertEquals(cue.serder?.route, `/ksn/${requester.pre}`);
-      assertEquals(cue.dest, requester.pre);
+      assertEquals(replyIn(answer).route, `/ksn/${requester.pre}`);
+      assertEquals(answer?.dest, requester.pre);
     } finally {
       yield* remote.close(true);
       yield* source.close(true);
@@ -1614,7 +1553,7 @@ Deno.test("Kevery.processQuery escrows `mbx` until local mailbox authority exist
         nsith: "1",
         toad: 0,
       });
-      const kvy = new Kevery(remote.db);
+      const output = outputDeck(), kvy = new Kevery(remote.db, { requests: output });
 
       const querySerder = makeQuerySerder("mbx", {
         i: controller.pre,
@@ -1623,7 +1562,7 @@ Deno.test("Kevery.processQuery escrows `mbx` until local mailbox authority exist
       });
       kvy.processQuery(signedQueryEnvelope(controller, querySerder));
       assertEquals(remote.db.qnfs.cnt(), 1);
-      assertEquals(pullCueOfKin(kvy, "invalid"), undefined);
+      assertEquals(takeAll(output), []);
 
       const controllerEvent = source.db.getEvtSerder(
         controller.pre,
@@ -1640,13 +1579,16 @@ Deno.test("Kevery.processQuery escrows `mbx` until local mailbox authority exist
       kvy.processQueryNotFound();
 
       assertEquals(remote.db.qnfs.cnt(), 0);
-      const streamCue = pullCueOfKin(kvy, "stream");
-      assertExists(streamCue);
-      assertEquals(streamCue.kin, "stream");
-      if (streamCue.kin !== "stream") {
-        throw new Error("Expected stream cue.");
-      }
-      assertEquals(streamCue.topics, { "/reply": 0 });
+      assertEquals(
+        takeAll(output).filter(({ kind }) => kind === "stream"),
+        [{
+          kind: "stream",
+          query: querySerder.said!,
+          pre: controller.pre,
+          dest: controller.pre,
+          topics: { "/reply": 0 },
+        }],
+      );
     } finally {
       yield* remote.close(true);
       yield* source.close(true);
@@ -1661,7 +1603,7 @@ Deno.test("mailbox queries require the recipient's current signature threshold",
     try {
       const recipient = source.makeHab("recipient", undefined, { icount: 2, isith: "2", ncount: 2, nsith: "2" });
       const other = source.makeHab("other");
-      const kvy = new Kevery(remote.db);
+      const output = outputDeck(), kvy = new Kevery(remote.db, { requests: output });
       for (const hab of [recipient, other]) {
         const event = source.db.getEvtSerder(hab.pre, hab.kever!.said)!;
         kvy.processEvent(eventEnvelope({ serder: event, sigers: source.db.sigs.get([hab.pre, event.said!]) }));
@@ -1678,19 +1620,19 @@ Deno.test("mailbox queries require the recipient's current signature threshold",
         ]
       ) {
         kvy.processQuery(envelope);
-        assertEquals(pullCueOfKin(kvy, "stream"), undefined, "unverified requester must not authorize mailbox bytes");
+        assertEquals(streamIn(output), undefined, "unverified requester must not authorize mailbox bytes");
       }
       kvy.processQuery(valid);
-      assertExists(pullCueOfKin(kvy, "stream"));
+      assertExists(streamIn(output));
       recipient.rotate();
       const rotation = source.db.getEvtSerder(recipient.pre, recipient.kever!.said)!;
       kvy.processEvent(
         eventEnvelope({ serder: rotation, sigers: source.db.sigs.get([recipient.pre, rotation.said!]) }),
       );
       kvy.processQuery(valid);
-      assertEquals(pullCueOfKin(kvy, "stream"), undefined, "old keys no longer authorize reads");
+      assertEquals(streamIn(output), undefined, "old keys no longer authorize reads");
       kvy.processQuery(signedQueryEnvelope(recipient, query));
-      assertExists(pullCueOfKin(kvy, "stream"));
+      assertExists(streamIn(output));
       const nontransferable = source.makeHab("nontransferable", undefined, { transferable: false });
       const inception = source.db.getEvtSerder(nontransferable.pre, nontransferable.kever!.said)!;
       kvy.processEvent(
@@ -1703,14 +1645,14 @@ Deno.test("mailbox queries require the recipient's current signature threshold",
       });
       kvy.processQuery({ serder: nontransQuery, cigars: nontransferable.sign(query.raw, false) });
       assertEquals(
-        pullCueOfKin(kvy, "stream"),
+        streamIn(output),
         undefined,
         "matching nontransferable key still requires a valid signature",
       );
       kvy.processQuery({ serder: nontransQuery, cigars: nontransferable.sign(nontransQuery.raw, false) });
-      assertExists(pullCueOfKin(kvy, "stream"));
+      assertExists(streamIn(output));
       kvy.processQuery({ serder: query, cigars: nontransferable.sign(query.raw, false) });
-      assertEquals(pullCueOfKin(kvy, "stream"), undefined);
+      assertEquals(streamIn(output), undefined);
     } finally {
       yield* remote.close(true);
       yield* source.close(true);

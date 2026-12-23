@@ -9,6 +9,7 @@ import { runtimeTurn } from "../../../../src/app/runtime/runtime-turn.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { consoleLogger } from "../../../../src/core/logger.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { reserveTcpPort } from "../../../http-test-support.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
@@ -26,7 +27,14 @@ Deno.test("finite query delivery propagates failure after consuming its attempt 
       systemClock,
     );
     try {
-      const request = { pre: hab.pre, src: hab.pre, route: "logs" as const, q: {}, wits: [hab.pre] };
+      const request = {
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: hab.pre,
+        src: hab.pre,
+        route: "logs" as const,
+        q: {},
+        wits: [hab.pre],
+      };
       for (let index = 0; index < 9; index++) runtime.querying.enqueue(request);
 
       assertEquals([
@@ -70,7 +78,14 @@ Deno.test("runtime query shutdown joins a pending response read before closing s
     );
     try {
       hby.db.locs.pin([hab.pre, "https"], { url: "https://query.test/" });
-      runtime.querying.enqueue({ pre: hab.pre, src: hab.pre, route: "logs", q: {}, wits: [hab.pre] });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: hab.pre,
+        src: hab.pre,
+        route: "logs",
+        q: {},
+        wits: [hab.pre],
+      });
 
       const delivery = yield* spawn(function*() {
         try {
@@ -126,7 +141,14 @@ Deno.test("query shutdown after successful response consumption cannot send the 
     const queue = runtime.querying;
     hby.db.locs.pin([hab.pre, "https"], { url: "https://query.test/" });
     for (let index = 0; index < 2; index++) {
-      queue.enqueue({ pre: hab.pre, src: hab.pre, route: "logs", q: {}, wits: [hab.pre] });
+      queue.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: hab.pre,
+        src: hab.pre,
+        route: "logs",
+        q: {},
+        wits: [hab.pre],
+      });
     }
 
     const delivery = yield* spawn(function*() {
@@ -172,8 +194,22 @@ Deno.test("background query sender reports a refusal once and continues unrelate
       systemClock,
     );
     try {
-      runtime.querying.enqueue({ pre: hab.pre, src: hab.pre, route: "ksn", q: {}, wits: [hab.pre] });
-      runtime.querying.enqueue({ pre: hab.pre, src: hab.pre, route: "logs", q: {}, wits: [hab.pre] });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: hab.pre,
+        src: hab.pre,
+        route: "ksn",
+        q: {},
+        wits: [hab.pre],
+      });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: hab.pre,
+        src: hab.pre,
+        route: "logs",
+        q: {},
+        wits: [hab.pre],
+      });
       const worker = yield* spawn(() => runtime.querying.deliverDo());
       try {
         const deadline = Date.now() + 1_000;
@@ -206,7 +242,14 @@ Deno.test("background query sending propagates preparation faults even when they
     const sign = hab.query, failure = new TransportError("signer storage failed");
     try {
       hby.db.locs.pin([hab.pre, "https"], { url: "https://query.test/" });
-      runtime.querying.enqueue({ pre: hab.pre, src: hab.pre, route: "logs", q: {}, wits: [hab.pre] });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: hab.pre,
+        src: hab.pre,
+        route: "logs",
+        q: {},
+        wits: [hab.pre],
+      });
       hab.query = () => {
         throw failure;
       };
@@ -267,8 +310,8 @@ Deno.test("a remote end role without a location does not end query delivery", as
       signer,
     );
     try {
-      inquisitor.enqueue({ pre: subject.pre, route: "logs", q: {} });
-      inquisitor.enqueue({ pre: other.pre, route: "logs", q: {} });
+      inquisitor.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: subject.pre, route: "logs", q: {} });
+      inquisitor.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: other.pre, route: "logs", q: {} });
       yield* runDeliveryUntil(inquisitor, () => sent.length > 0);
       assertEquals([...new Set(sent)], ["http://other.query.test/"]);
       assertEquals(inquisitor.pending.length, 1, "the unaddressable request waits");
@@ -308,8 +351,8 @@ Deno.test("a remote location the HTTP client refuses does not end query delivery
         signer,
       );
       try {
-        inquisitor.enqueue({ pre: subject.pre, route: "logs", q: {} });
-        inquisitor.enqueue({ pre: other.pre, route: "logs", q: {} });
+        inquisitor.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: subject.pre, route: "logs", q: {} });
+        inquisitor.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: other.pre, route: "logs", q: {} });
         yield* runDeliveryUntil(inquisitor, () => sent.length > 0);
         assertEquals([...new Set(sent)], [`127.0.0.1:${port}`]);
         assertEquals(inquisitor.pending.length, 1, "the unaddressable request waits");

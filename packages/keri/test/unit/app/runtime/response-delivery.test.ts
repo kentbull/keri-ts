@@ -1,24 +1,17 @@
 import { call, run, spawn } from "effection";
 import { assertEquals, assertInstanceOf, assertRejects, assertStrictEquals, assertThrows } from "jsr:@std/assert";
-import { MtrDex, SerderKERI, type Siger, Signer, Vrsn_1_0, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
-import type { ResponseCue } from "../../../../src/app/delivery/respondant.ts";
+import { MtrDex, SerderKERI, Signer, Vrsn_1_0, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import { Signaler } from "../../../../src/app/notifications/signaling.ts";
 import { createAgentRuntime, settleRuntimeIngress } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
-import {
-  type ChangeSink,
-  MemoryChangeSink,
-  signalerChangeSink,
-} from "../../../../src/app/runtime/workflow-contract.ts";
 import { CesrHttpRefusal } from "../../../../src/app/transport/cesr-egress.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
-import type { AgentCue, KramRefusedCue } from "../../../../src/core/cues.ts";
-import { incept, reply } from "../../../../src/core/protocol-eventing.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { UnsupportedTelReplayError } from "../../../../src/db/replay/tel-replay.ts";
-import { settleCues } from "../../../support/cues.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { keylessReply } from "../../../support/packet-runtime.ts";
+import { owedBy, replayOf } from "../../../support/requests.ts";
 import { FakeRuntimeHttpClient } from "../../../support/runtime-fakes.ts";
 
 Deno.test("the responder builds a whole replay before it admits any message", async () => {
@@ -46,20 +39,20 @@ Deno.test("the responder builds a whole replay before it admits any message", as
         }
       },
     };
-    const cue: ResponseCue = { kin: "replay", msgs, src: hab.pre, dest: hab.pre };
+    const replay = replayOf(msgs, { src: hab.pre, dest: hab.pre });
     const respondant = runtime.respondant;
     try {
-      respondant.owe(cue);
+      respondant.work.append(replay);
       assertEquals(respondant.respondOnce(hab), null);
       assertEquals([runtime.postman.evts.length, closed], [0, 1], "a partial replay cannot escape");
       assertEquals(respondant.hasPending, false, "a replay that cannot be built is dropped");
       fail = false;
       failCopy = true;
-      respondant.owe(cue);
+      respondant.work.append(replay);
       assertStrictEquals(assertThrows(() => respondant.respondOnce(hab)), cloning);
       assertEquals([runtime.postman.evts.length, closed], [0, 2], "batch copying also completes before publication");
       failCopy = false;
-      respondant.owe(cue);
+      respondant.work.append(replay);
       respondant.respondOnce(hab);
       assertEquals([respondant.hasPending, runtime.postman.evts.length, closed], [false, 2, 3]);
       assertEquals([...runtime.postman.evts].map((evt) => evt.msg), [first, second]);
@@ -69,7 +62,7 @@ Deno.test("the responder builds a whole replay before it admits any message", as
       ]);
       yield* runtime.postman.close();
       assertEquals(closed, 3, "delivery owns bytes, not a live replay iterator");
-      respondant.owe(cue);
+      respondant.work.append(replay);
       assertThrows(() => respondant.respondOnce(hab), Error, "closed");
       assertEquals([respondant.hasPending, closed], [true, 3], "a closed owner must not reopen source production");
     } finally {
@@ -109,8 +102,8 @@ Deno.test("Poster copies complete source messages and reports exceptions without
     const reports: unknown[][] = [], report = console.error;
     console.error = (...args: unknown[]) => reports.push(args);
     try {
-      runtime.cues.push({ kin: "replay", msgs, src: hab.pre, dest: hab.pre });
-      yield* settleCues(runtime, { hab });
+      runtime.respondant.work.append(replayOf(msgs, { src: hab.pre, dest: hab.pre }));
+      runtime.respondant.respondOnce(hab);
       const evt = runtime.postman.evts.peekHead()!;
       source.fill(0);
       assertEquals([closed, evt.msg], [1, wire], "admission owns a copy after eager production finishes");
@@ -166,9 +159,14 @@ Deno.test("complete replay batches precede receipt delivery while refusals prese
     const reports: unknown[][] = [], report = console.error;
     console.error = (...args: unknown[]) => reports.push(args);
     try {
-      runtime.cues.push({ kin: "replay", msgs, src: sender.pre, dest: second.pre });
-      runtime.cues.push({ kin: "receipt", serder: second.kever!.serder });
-      yield* settleCues(runtime, { hab: sender });
+      runtime.respondant.work.append(replayOf(msgs, { src: sender.pre, dest: second.pre }));
+      runtime.respondant.work.append({
+        kind: "acknowledge",
+        serder: second.kever!.serder,
+        receipt: true,
+        witness: null,
+      });
+      runtime.respondant.respondOnce(sender);
       const evts = [...runtime.postman.evts];
       const produced = evts.map(({ msg }) => new SerderKERI({ raw: msg }));
       assertEquals(produced.map((msg) => msg.ilk), ["qry", "qry", "rct"]);
@@ -204,6 +202,7 @@ Deno.test("complete replay batches precede receipt delivery while refusals prese
       hby.db.locs.pin([sender.pre, "https"], { url: "https://query.test/" });
       for (let index = 0; index < 9; index++) {
         runtime.querying.enqueue({
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
           pre: sender.pre,
           signer: sender.pre,
           src: sender.pre,
@@ -224,7 +223,7 @@ Deno.test("complete replay batches precede receipt delivery while refusals prese
   });
 });
 
-Deno.test("cue delivery allows application progress while retaining actual HTTP cleanup", async () => {
+Deno.test("response delivery allows application progress while retaining actual HTTP cleanup", async () => {
   let reading!: () => void, cleaning!: () => void, release!: () => void;
   const started = new Promise<void>((resolve) => reading = resolve);
   const cleanup = new Promise<void>((resolve) => cleaning = resolve);
@@ -250,15 +249,12 @@ Deno.test("cue delivery allows application progress while retaining actual HTTP 
       }),
       systemClock,
     );
-    runtime.cues.push({
-      kin: "replay",
-      msgs: [hab.query(hab.pre, hab.pre, { route: "logs", q: {} })],
-      src: hab.pre,
-      dest: hab.pre,
-    });
+    runtime.respondant.work.append(
+      replayOf([hab.query(hab.pre, hab.pre, { route: "logs", q: {} })], { src: hab.pre, dest: hab.pre }),
+    );
     hby.db.ends.pin([hab.pre, Roles.controller, hab.pre], { allowed: true });
     hby.db.locs.pin([hab.pre, "https"], { url: "https://peer.test/" });
-    yield* settleCues(runtime, { hab });
+    runtime.respondant.respondOnce(hab);
     const delivery = yield* spawn(function*() {
       try {
         yield* runtime.postman.process();
@@ -288,126 +284,24 @@ Deno.test("cue delivery allows application progress while retaining actual HTTP 
   });
 });
 
-/** A refusal as KRAM publishes it; `said` varies so a test can tell messages apart. */
-function refusal(said: string): KramRefusedCue {
-  return {
-    kin: "kramRefused",
-    said,
-    sender: "ESender",
-    ilk: "exn",
-    route: "/ipex/grant",
-    reason: "timeliness",
-    stamp: "2026-10-13T11:00:00.000000+00:00",
-    deadline: "2026-10-13T11:00:06.000000+00:00",
-  };
-}
-
-Deno.test("the cue router publishes kramRefused to the runtime change sink and removes it", async () => {
+Deno.test("the responder keeps a reply its habitat cannot sign yet and goes on with what is behind it", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-    const changes = new MemoryChangeSink();
-    const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
-      operationStores: { changes },
-    });
-    try {
-      assertStrictEquals(runtime.changes, changes, "the injected operation sink is the runtime's sink");
-      const cue = refusal("ESaid");
-      runtime.cues.push(cue);
-      yield* settleCues(runtime);
-      assertEquals(changes.changes, [{ kind: "kramRefused", id: "ESaid", refusal: cue }]);
-      assertEquals(runtime.cues.length, 0);
-
-      // A faulty sink must not wedge the head of the Deck.
-      const failure = new Error("sink failed");
-      const broken: ChangeSink = {
-        push: () => {
-          throw failure;
-        },
-      };
-      const faulty = { ...runtime, changes: broken };
-      runtime.cues.push(refusal("EOther"));
-      let caught: unknown;
-      try {
-        yield* settleCues(faulty);
-      } catch (error) {
-        caught = error;
-      }
-      assertStrictEquals(caught, failure);
-      assertEquals(runtime.cues.length, 0, "the cue was pulled before the sink saw it");
-    } finally {
-      yield* runtime.close();
-      yield* hby.close(true);
-    }
-  });
-});
-
-Deno.test("the cue router drops kramRefused when the runtime has no sink", async () => {
-  await run(function*() {
-    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const { keyless, signer, answer } = keylessReply(hby);
     const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock);
+    const peer = hby.habByName("peer")!;
+    const query = peer.query(peer.pre, peer.pre, { route: "logs", q: {} });
     try {
-      const bare = { ...runtime, changes: null };
-      runtime.cues.push(refusal("ESaid"));
-      yield* settleCues(bare);
-      assertEquals(runtime.cues.length, 0);
-    } finally {
-      yield* runtime.close();
-      yield* hby.close(true);
-    }
-  });
-});
-
-Deno.test("signalerChangeSink carries the refusal and collapses a resent message", () => {
-  const signaler = new Signaler();
-  try {
-    const sink = signalerChangeSink(signaler);
-    const cue = refusal("ESaid");
-    sink.push({ kind: "kramRefused", id: "ESaid", refusal: cue });
-    sink.push({ kind: "kramRefused", id: "ESaid", refusal: cue });
-    sink.push({ kind: "kramRefused", id: "EOther", refusal: refusal("EOther") });
-    assertEquals(
-      signaler.list().map((signal) => [signal.topic, signal.attrs, signal.ckey]),
-      [
-        ["/workflow/kramRefused", { id: "ESaid", ...cue }, "kramRefused:ESaid"],
-        ["/workflow/kramRefused", { id: "EOther", ...refusal("EOther") }, "kramRefused:EOther"],
-      ],
-    );
-  } finally {
-    signaler.close();
-  }
-});
-
-Deno.test("cue pass keeps an unsignable reply cue and routes the cues behind it", async () => {
-  await run(function*() {
-    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-    const peer = hby.makeHab("peer");
-    // A keyless habitat opened without its signer, as a custodial host has before it calls `hold`.
-    const signer = Signer.random({ code: MtrDex.Ed25519_Seed, transferable: false });
-    const serder = incept([signer.verfer.qb64], { version: Vrsn_2_0, code: signer.verfer.code, nsith: "0", toad: 0 });
-    const keyless = hby.makeSignedHab("keyless", undefined, {
-      serder,
-      sigers: [signer.sign(serder.raw, { index: 0 }) as Siger],
-    });
-    const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock);
-    const body = reply("/ksn", { i: keyless.pre }, { pre: keyless.pre, pvrsn: Vrsn_2_0 });
-    const signed: AgentCue = { kin: "reply", serder: body, src: keyless.pre, dest: peer.pre };
-    const replay: AgentCue = {
-      kin: "replay",
-      msgs: [peer.query(peer.pre, peer.pre, { route: "logs", q: {} })],
-      src: keyless.pre,
-      dest: peer.pre,
-    };
-    try {
-      runtime.cues.append(signed);
-      runtime.cues.append(replay);
-      yield* settleCues(runtime, { hab: keyless });
-      assertEquals([runtime.cues.empty, runtime.respondant.hasPending], [true, true], "the reply waits for its signer");
+      runtime.respondant.work.append(answer);
+      runtime.respondant.work.append(replayOf([query], { src: keyless.pre, dest: peer.pre }));
+      runtime.respondant.respondOnce(keyless);
+      assertEquals(runtime.respondant.hasPending, true, "the reply waits for its signer");
       assertEquals([...runtime.postman.evts].map((evt) => evt.topic), ["/replay"], "the replay behind it went");
 
       // No fact router runs here, so the responder reads the key manager's facts itself.
       hby.mgr.facts.connect(runtime.respondant.work);
       hby.mgr.hold([signer]);
-      yield* settleCues(runtime, { hab: keyless });
+      runtime.respondant.respondOnce(keyless);
       assertEquals(runtime.respondant.hasPending, false);
       assertEquals([...runtime.postman.evts].map((evt) => evt.topic), ["/replay", "/reply"]);
     } finally {
@@ -417,7 +311,7 @@ Deno.test("cue pass keeps an unsignable reply cue and routes the cues behind it"
   });
 });
 
-Deno.test("an accepted end-role reply puts no cue on the runtime's deck", async () => {
+Deno.test("an accepted end-role reply owes nobody anything", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const http = new FakeRuntimeHttpClient();
@@ -436,7 +330,11 @@ Deno.test("an accepted end-role reply puts no cue on the runtime's deck", async 
       hby.db.locs.pin([mailbox, "http"], { url });
       http.registerOrigin(url, () => new Response(null, { status: 204 }));
       yield* settleRuntimeIngress(runtime, [hab.makeEndRole(mailbox, Roles.mailbox, true)]);
-      assertEquals(runtime.cues.toArray(), [], "its fact tells the workers that read end roles");
+      assertEquals(
+        [owedBy(runtime), runtime.querying.pending],
+        [[], []],
+        "its fact tells the workers that read end roles",
+      );
     } finally {
       yield* runtime.close();
       yield* hby.close(true);

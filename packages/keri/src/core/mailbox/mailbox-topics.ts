@@ -28,7 +28,7 @@ export const REPLY_MAILBOX_TOPIC = "/reply";
 export type MbxTopics = readonly string[];
 
 /**
- * Per-topic mailbox cursor positions for `mbx` queries and stream cues.
+ * Per-topic mailbox cursor positions for `mbx` queries and `stream` requests.
  *
  * KERIpy correspondence:
  * - mirrors the `topics` dict in `mbx` queries where each topic maps to the

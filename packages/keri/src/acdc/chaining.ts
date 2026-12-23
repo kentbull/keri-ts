@@ -233,7 +233,7 @@ function leafRelation(db: Baser, ops: readonly string[], near: SerderACDC, far: 
  * Under an open walk an undisclosed far node is a non-retryable unknown for its leaf.
  * Protocol callers supply issuer authentication; applications supply their state policy.
  * The graph must come from `walkAcdcGraph` (directly or through a protocol walk).
- * This helper reads schemas and KEL state but writes no records and publishes no cues.
+ * This helper reads schemas and KEL state but writes no records and sends nothing.
  */
 export function evaluateChain(
   graph: AcdcGraph,

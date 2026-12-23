@@ -21,7 +21,7 @@ import {
   type ReplyPacket,
   requestBytes,
   rethrowCleanupFailure,
-  type StreamCue,
+  type StreamRequest,
   ValidationError,
 } from "keri-ts/runtime";
 import { jsonNoContentResponse, textResponse } from "../responses.ts";
@@ -99,7 +99,7 @@ export function classifyCesrIngressRoute(
 /** Open the long-lived mailbox stream an authorized `mbx` query asked for. */
 function querySseResponse(
   context: ProtocolRequestContext,
-  { pre, topics }: StreamCue,
+  { pre, topics }: StreamRequest,
 ): Response {
   return new Response(
     context.runtime!.mailboxDirector.streamMailbox(pre, topics),
@@ -122,13 +122,13 @@ interface IngestedQuery {
   /** Set for a custom query no processor owns, which is acknowledged as received and no more. */
   transportOnly?: boolean;
   /** The mailbox stream this query was answered with, on the reply Deck this request claimed. */
-  stream: StreamCue | null;
+  stream: StreamRequest | null;
 }
 
 /** The mailbox stream in a request's answer, or null when it has none. */
-function streamIn(reply: Deck<ReplyPacket>): StreamCue | null {
-  for (const cue of reply.pull()?.cues ?? []) if (cue.kin === "stream") return cue;
-  return null;
+function streamIn(reply: Deck<ReplyPacket>): StreamRequest | null {
+  const packet = reply.pull();
+  return packet?.kind === "stream" ? packet : null;
 }
 
 /** Run one request in a single owned Effection task and join it on disconnect. */
@@ -302,7 +302,7 @@ function* ingest(
             yield* keepRawArrival(runtime.mailboxDirector, { frame, hostAid: route.mailboxAid, decision });
           }
           if (query) {
-            // SAIDs exclude attachments: authorize this exact envelope, not an older query cue.
+            // SAIDs exclude attachments: authorize this exact envelope, not an earlier copy of the query.
             query.transportOnly = decision?.kind === "drop"
               && (decision.reason === "missingProcessor" || decision.reason === "replay")
               && !["logs", "ksn", "mbx", "tels", "tsn"].includes(query.serder.route ?? "");

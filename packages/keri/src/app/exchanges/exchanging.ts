@@ -26,8 +26,6 @@ import {
 import { call, type Operation } from "npm:effection@^3.6.0";
 import { AskSchedule } from "../../core/ask-schedule.ts";
 import { resolveAttachmentGvrsn } from "../../core/attachment-countering.ts";
-import type { AgentCue } from "../../core/cues.ts";
-import { Deck } from "../../core/deck.ts";
 import { PathedMaterialGroup, TransIdxSigGroup, type TransLastIdxSigGroup } from "../../core/dispatch.ts";
 import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
@@ -41,6 +39,13 @@ import { Kever } from "../../core/kel/kever.ts";
 import { consoleLogger } from "../../core/logger.ts";
 import { exchangeWindow } from "../../core/mailbox/kram-policy.ts";
 import { messageAttachmentGroups, serializeMessage } from "../../core/protocol-serialization.ts";
+import {
+  askAll,
+  DISCARD_REQUESTS,
+  QUERY_ANSWER_LIMIT_MS,
+  type QueryRequest,
+  type RequestPort,
+} from "../../core/requests.ts";
 import { readPrefixer } from "../../core/wire-fields.ts";
 import { hasNests, loadNests, prepareNests, publishNests } from "../../db/exchange/exchange-nests.ts";
 import type { ExchangeRecordShape, ExchangeRegistryStateShape } from "../../db/exchange/exchange-records.ts";
@@ -235,7 +240,8 @@ interface PreparedExchangeEvidence {
 /** Decision and committed follow-up data; asynchronous handlers execute outside the writer. */
 interface ExchangeAdmission {
   decision: ExchangeDecision;
-  cues: AgentCue[];
+  /** What a new escrow row waits on beyond the key state authentication already asked for. */
+  queries: readonly QueryRequest[];
   handling?: ExchangeHandling;
   ejection?: EscrowEjection;
 }
@@ -270,7 +276,6 @@ interface ExchangeStage {
   registryStates: ExchangeRegistryStates;
   /** Set when the dependency is a schema; otherwise it is proof or signatures. */
   missingSchema?: string;
-  needsProof: boolean;
   senderQuery?: MissingExchangeState;
   retainedIpex: boolean;
   meta: ExchangeRecordShape;
@@ -296,7 +301,7 @@ function answered(admission: ExchangeAdmission): ExchangeVerdict {
 }
 
 function rejection(said: string, reason: string): ExchangeAdmission {
-  return { decision: { kind: "reject", said, reason }, cues: [] };
+  return { decision: { kind: "reject", said, reason }, queries: [] };
 }
 
 /** Diagnostic fact emitted only after committed escrow removal. */
@@ -354,11 +359,6 @@ export class RouteRefuser implements ExchangeRouteHandler {
   handle(): void {}
 }
 
-/** Whether a cue asks a peer for evidence. */
-function isQuery(cue: AgentCue): boolean {
-  return cue.kin === "query";
-}
-
 /**
  * Peer-to-peer XIP/EXN processor for one `Habery`.
  *
@@ -376,12 +376,13 @@ function isQuery(cue: AgentCue): boolean {
  * writer, then re-reads retry state and authenticates/persists against that current
  * view. Accepted and pending EXNs share ordinary Baser evidence tables, including
  * main's `essrs.` Texter set. There is no external payload authority to publish
- * or reclaim. Join the LMDB flush before exposing cues or invoking asynchronous
+ * or reclaim. Join the LMDB flush before publishing facts and requests or invoking asynchronous
  * handlers; a handler failure does not roll back an already accepted EXN.
  */
 export class Exchanger {
   readonly hby: Habery;
-  readonly cues: Deck<AgentCue>;
+  /** Where the queries for missing sender state go. */
+  readonly requests: RequestPort;
   readonly routes = new Map<string, ExchangeRouteHandler>();
   private readonly versionedRoutes = new Map<string, Map<number, ExchangeRouteHandler>>();
   /** Borrow the runtime clock for escrow deadlines and retries. */
@@ -394,15 +395,15 @@ export class Exchanger {
   private readonly ejected = new Map<string, string>();
   /** When the queries for each pending exchange's missing evidence are due again, by SAID. */
   private readonly asks = new AskSchedule();
-  /** Bind route handlers, cues and the escrow clock to one habitat database. */
-  constructor(hby: Habery, { handlers = [], cues, now = Date.now }: {
+  /** Bind route handlers, the request output and the escrow clock to one habitat database. */
+  constructor(hby: Habery, { handlers = [], requests = DISCARD_REQUESTS, now = Date.now }: {
     handlers?: readonly ExchangeRouteHandler[];
-    cues?: Deck<AgentCue>;
+    requests?: RequestPort;
     now?: () => number;
   } = {}) {
     this.now = now;
     this.hby = hby;
-    this.cues = cues ?? new Deck();
+    this.requests = requests;
     for (const handler of handlers) {
       this.addHandler(handler);
     }
@@ -481,7 +482,7 @@ export class Exchanger {
    * Prepare nested serialization outside the writer, then decide and persist in
    * one uninterrupted transaction. A retry re-reads current escrow evidence in
    * that writer: work may have accepted/expired while preparation suspended.
-   * Flush committed storage before publishing cues and awaiting the route handler.
+   * Flush committed storage before asking and awaiting the route handler.
    * The caller must keep the Baser open through all these completion boundaries.
    */
   private *admit(
@@ -513,43 +514,38 @@ export class Exchanger {
     // Decide by reads first: an attempt that changes nothing stored (a retry still waiting on the same dependency, a
     // rejection that keeps its escrow) answers without a writer. A decision that does write is reused inside the
     // writer when no commit, from any process, came between, and made again when one did.
-    const found = new Deck<AgentCue>(), before = this.cues.length;
-    const verdict = this.decide(context, retry ? found : this.cues);
-    const authenticationQueries = retry ? [] : this.cues.toArray().slice(before);
-    // A retry's queries all go through the schedule.
-    if (retry) this.cues.extend(this.asks.retried(said, found.toArray(), this.now()));
-    // Sender-state queries publish while authenticating, ahead of the route's hooks; a second decision in the
-    // writer repeats them into a deck nobody reads.
+    const found: QueryRequest[] = [];
+    const verdict = this.decide(context, found);
+    // Sender-state queries go out ahead of the writer. A retry's all go through the schedule.
+    askAll(this.requests, retry ? this.asks.retried(said, found, this.now()) : found);
+    // A second decision in the writer finds the same queries again; nobody reads them.
     const result = verdict.kind === "answer" || verdict.kind === "obsolete"
       ? this.persist(verdict)
       : this.hby.db.transaction(() =>
-        this.persist(this.hby.db.writeVersion === written ? verdict : this.decide(context, new Deck<AgentCue>()))
+        this.persist(this.hby.db.writeVersion === written ? verdict : this.decide(context, []))
       );
     // Before the flush can suspend this arrival: a pass that meets the new row must see that it has been asked for.
     if (!retry && result?.decision.kind === "escrow") {
-      this.scheduleAsks(said, [...authenticationQueries, ...result.cues.filter(isQuery)]);
+      this.scheduleAsks(said, [...found, ...result.queries]);
     }
     // Durable completion joins the actual LMDB flush; a transaction that wrote nothing has nothing to wait for.
     const changed = this.hby.db.writeVersion !== written;
     if (changed) yield* this.hby.db.flushed();
     if (!result) return undefined;
-    const published = retry ? result.cues.filter((cue) => !isQuery(cue)) : result.cues;
-    for (const cue of published) this.cues.push(cue);
+    if (!retry) askAll(this.requests, result.queries);
     if (result.handling && handler) yield* call(() => handler.handle(result.handling!));
     this.sendAdmissionFact(said, result.decision, changed, retry);
     return { decision: result.decision, ejection: result.ejection };
   }
 
   /** Start the wait before an arrival's queries are asked again; an arrival that queued none changes nothing. */
-  private scheduleAsks(said: string, queries: readonly AgentCue[]): void {
+  private scheduleAsks(said: string, queries: readonly QueryRequest[]): void {
     if (queries.length > 0) this.asks.arrived(said, queries, this.now());
   }
 
   /** The queries for what one waiting attempt depends on beyond the key state authentication already asks for. */
-  private dependencyQueries(stage: ExchangeStage): AgentCue[] {
-    const cues = stage.senderQuery ? this.missingStateCues([stage.senderQuery]) : [];
-    if (stage.missingSchema) cues.push({ kin: "query", q: { r: "schema", said: stage.missingSchema } });
-    return cues;
+  private dependencyQueries({ senderQuery }: ExchangeStage): QueryRequest[] {
+    return senderQuery ? this.missingStateQueries([senderQuery]) : [];
   }
 
   /**
@@ -606,7 +602,7 @@ export class Exchanger {
    *
    * @param queries Receives the sender-state queries authentication finds, as it finds them.
    */
-  private decide(context: ExchangeAttemptContext, queries: Deck<AgentCue>): ExchangeVerdict {
+  private decide(context: ExchangeAttemptContext, queries: QueryRequest[]): ExchangeVerdict {
     const { args, retry, selectedGrant } = context, db = this.hby.db;
     const said = args.serder.said!;
     if (selectedGrant) {
@@ -651,7 +647,7 @@ export class Exchanger {
     const current = retry ? this.escrowInput(args.serder) : args;
     const failure = this.verifyEssr(current.serder, current.essrs);
     const verdict = failure
-      ? answered({ decision: failure, cues: [] })
+      ? answered({ decision: failure, queries: [] })
       : this.decideCurrent(
         current,
         retry ? this.resolveProofs(current) : context.resolved,
@@ -678,7 +674,7 @@ export class Exchanger {
     }
     if (retry && verdict.kind === "stage" && verdict.stage.pending) {
       for (const query of this.dependencyQueries(verdict.stage)) queries.push(query);
-      if (this.staysPending(verdict.stage)) return answered({ decision: verdict.stage.pending, cues: [] });
+      if (this.staysPending(verdict.stage)) return answered({ decision: verdict.stage.pending, queries: [] });
     }
     return verdict;
   }
@@ -709,7 +705,7 @@ export class Exchanger {
       && !db.epsd.get([said]);
   }
 
-  /** Apply a verdict inside the owning writer; the cues and handling it returns publish after the commit. */
+  /** Apply a verdict inside the owning writer; the queries and handling it returns go out after the commit. */
   private persist(verdict: ExchangeVerdict): ExchangeAdmission | undefined {
     switch (verdict.kind) {
       case "answer":
@@ -742,12 +738,11 @@ export class Exchanger {
     handler: ExchangeRouteHandler | undefined,
     prepared: PreparedExchangeEvidence,
     preparedContribution: boolean,
-    queries: Deck<AgentCue>,
+    queries: QueryRequest[],
   ): ExchangeVerdict {
     const said = args.serder.said!;
     const authentication = this.authenticate(args.serder, resolved, handler, queries);
-    const cues: AgentCue[] = [];
-    if (authentication.kind === "reject") return answered({ decision: authentication, cues });
+    if (authentication.kind === "reject") return answered({ decision: authentication, queries: [] });
     let pending: Extract<ExchangeDecision, { kind: "escrow" }> | undefined = authentication.kind === "escrow"
       ? { kind: authentication.kind, said, reason: authentication.reason }
       : undefined;
@@ -765,12 +760,11 @@ export class Exchanger {
     ) {
       return answered({
         decision: { kind: "reject", said, reason: "Nested exchange route is not implemented." },
-        cues,
+        queries: [],
       });
     }
     let registryStates: ExchangeRegistryStates = [];
     let missingSchema: string | undefined;
-    let needsProof = false;
     const handling: ExchangeHandling = {
       serder: args.serder,
       attachments: prepared.attachments,
@@ -794,7 +788,7 @@ export class Exchanger {
             said,
             reason: `Exchange route ${args.serder.route ?? ""} failed handler verification.`,
           },
-          cues,
+          queries: [],
         });
       }
       if (typeof verified === "object" && verified.kind === "accept") registryStates = verified.registryStates;
@@ -804,13 +798,12 @@ export class Exchanger {
         if (missingSchema !== undefined && new Diger({ qb64: missingSchema }).qb64 !== missingSchema) {
           throw new ValidationError("Route missing-schema dependency must be a complete SAID.");
         }
-        needsProof = missingSchema === undefined;
       }
     }
     if (pending && this.complete(said)) {
       // The exact prepared-file writer may retain verified added consent while
       // current issuer openings remain unresolved; accepted proof rows stay untouched.
-      const admission: ExchangeAdmission = { decision: pending, cues };
+      const admission: ExchangeAdmission = { decision: pending, queries: [] };
       return preparedContribution && approved
         ? { kind: "retain", input: args, approved, admission }
         : answered(admission);
@@ -831,7 +824,6 @@ export class Exchanger {
         pending,
         registryStates,
         missingSchema,
-        needsProof,
         senderQuery,
         retainedIpex: args.serder.pvrsn.major === 2 && nestedIpexRoute(args.serder.route ?? ""),
         meta,
@@ -843,10 +835,9 @@ export class Exchanger {
     };
   }
 
-  /** Write one staged attempt's evidence, escrow or acceptance, and report the cues it raises. */
+  /** Write one staged attempt's evidence, escrow or acceptance, and report what a new escrow row waits on. */
   private persistStage(stage: ExchangeStage): ExchangeAdmission {
     const { input, pending, approved, missingSchema } = stage, db = this.hby.db, said = input.serder.said!;
-    const cues: AgentCue[] = [];
     if (stage.prepared.nests && !(stage.retainedIpex && this.complete(said))) {
       publishNests(db, said, stage.prepared.nests);
     }
@@ -869,14 +860,8 @@ export class Exchanger {
     // False means an existing qualified member, not a failed write. Exceptions abort the writer.
     for (const texter of input.essrs ?? []) db.essrs.add([said], texter);
     if (stage.metaChanged) db.exchangeMeta.pin([said], stage.meta);
-    if (pending) {
-      if (newEscrow) {
-        cues.push(...this.dependencyQueries(stage));
-        if (stage.needsProof) cues.push({ kin: "proof", said });
-      }
-      return { decision: pending, cues };
-    }
-    return { decision: { kind: "accept", said }, cues, handling: stage.handling };
+    if (pending) return { decision: pending, queries: newEscrow ? this.dependencyQueries(stage) : [] };
+    return { decision: { kind: "accept", said }, queries: [], handling: stage.handling };
   }
 
   /** Retry escrows using ordinary LMDB evidence and retained mailbox provenance. */
@@ -1123,7 +1108,7 @@ export class Exchanger {
     if (!handler?.verify) return false;
     const args = this.escrowInput(serder);
     if (this.verifyEssr(serder, args.essrs)) return false;
-    const approved = this.authenticate(serder, this.resolveProofs(args), handler, new Deck<AgentCue>());
+    const approved = this.authenticate(serder, this.resolveProofs(args), handler, []);
     if (approved.kind !== "verified") return false;
     const meta = this.hby.db.exchangeMeta.get([said]);
     const verified = handler.verify({
@@ -1159,7 +1144,7 @@ export class Exchanger {
     const handler = this.handlerFor(serder);
     if (!handler?.verify) return false;
     const args = this.escrowInput(serder);
-    const approved = this.authenticate(serder, this.resolveProofs(args), handler, new Deck<AgentCue>());
+    const approved = this.authenticate(serder, this.resolveProofs(args), handler, []);
     if (approved.kind !== "verified") return false;
     const meta = this.hby.db.exchangeMeta.get([said]);
     return handler.verify({
@@ -1177,7 +1162,7 @@ export class Exchanger {
   /**
    * Read one selected live pending issuance Grant and its exact registry scope.
    * Escrow presence grants no authority: reauthenticate retained sender factors,
-   * then reuse the v2 route's context checks. This changes no stores or cues
+   * then reuse the v2 route's context checks. This changes no stores and asks nothing
    * and never accepts the Grant. Auxiliary authority expires at deadline equality.
    */
   pendingGrant(
@@ -1199,7 +1184,7 @@ export class Exchanger {
     if (handler?.protocolMajor !== 2 || !handler.pendingGrant) return null;
     const args = this.escrowInput(serder);
     if (this.verifyEssr(serder, args.essrs)) return null;
-    const approved = this.authenticate(serder, this.resolveProofs(args), handler, new Deck<AgentCue>());
+    const approved = this.authenticate(serder, this.resolveProofs(args), handler, []);
     if (approved.kind !== "verified") return null;
     const meta = this.hby.db.exchangeMeta.get([said]);
     const registries = handler.pendingGrant({
@@ -1219,7 +1204,7 @@ export class Exchanger {
    * Reauthenticate a live accepted or pending Grant and its exact retained disclosure.
    * Scope is per registry, not permission to use every disclosed node or Admit.
    * The original deadline and terminal response bound authority; inspection never
-   * writes, renews lifetime, emits cues or hydrates a fuller credential view.
+   * writes, renews lifetime, asks for anything or hydrates a fuller credential view.
    */
   presentationContext(
     said: string,
@@ -1240,7 +1225,7 @@ export class Exchanger {
     if (handler?.protocolMajor !== 2 || !handler.presentationContext) return null;
     const args = this.escrowInput(serder);
     if (this.verifyEssr(serder, args.essrs)) return null;
-    const approved = this.authenticate(serder, this.resolveProofs(args), handler, new Deck<AgentCue>());
+    const approved = this.authenticate(serder, this.resolveProofs(args), handler, []);
     if (approved.kind !== "verified") return null;
     const meta = this.hby.db.exchangeMeta.get([said]);
     const nests = loadNests(this.hby.db, said);
@@ -1329,12 +1314,12 @@ export class Exchanger {
     }
     return result;
   }
-  /** Match sender-factor precedence; the caller supplies live admission or isolated inspection cues. */
+  /** Match sender-factor precedence; the caller supplies the list that collects the queries. */
   private authenticate(
     serder: SerderKERI,
     resolved: ResolvedExchangeFactors,
     handler: ExchangeRouteHandler | undefined,
-    queries: Deck<AgentCue>,
+    queries: QueryRequest[],
   ):
     | AuthenticatedExchange
     | (
@@ -1349,7 +1334,7 @@ export class Exchanger {
     const cigars = senderTsgs.length && !handler?.verifyEvidence ? [] : resolved.cigars;
     const senderCigars = cigars.filter((cigar) => cigar.verfer?.qb64 === sender);
     const extraCigars = cigars.filter((cigar) => cigar.verfer?.qb64 !== sender);
-    for (const cue of this.missingStateCues(resolved.missing)) queries.push(cue);
+    queries.push(...this.missingStateQueries(resolved.missing));
     if (
       resolved.missing.length && (!handler?.acceptsMissingEvidence || resolved.missing.some((m) => m.pre === sender))
     ) {
@@ -1366,7 +1351,7 @@ export class Exchanger {
       sourceSeals: resolved.sourceSeals.filter((seal) => seal.i.qb64 === sender),
     });
     if (sealed.missing.length) {
-      for (const cue of this.missingStateCues(sealed.missing)) queries.push(cue);
+      queries.push(...this.missingStateQueries(sealed.missing));
       return {
         kind: handler?.acceptsSscs ? "escrow" : "reject",
         ...(!handler?.acceptsSscs ? { preserveEscrow: true as const } : {}),
@@ -1416,7 +1401,7 @@ export class Exchanger {
       });
       // Each reference helper invocation deduplicates its own coordinate list. Do not
       // re-query unresolved last groups when passing them on to the selection hook.
-      for (const cue of this.missingStateCues(missing)) queries.push(cue);
+      queries.push(...this.missingStateQueries(missing));
       if (missing.length && !handler.acceptsMissingEvidence) {
         return { kind: "reject", said, preserveEscrow: true, reason: "Missing supplemental proof key state." };
       }
@@ -1446,8 +1431,8 @@ export class Exchanger {
     };
   }
   /** Match _cueMissingKeyState's coordinate deduplication within this invocation. */
-  private missingStateCues(missing: readonly MissingExchangeState[]): AgentCue[] {
-    const cues: AgentCue[] = [];
+  private missingStateQueries(missing: readonly MissingExchangeState[]): QueryRequest[] {
+    const queries: QueryRequest[] = [];
     const seen = new Set<string>();
     for (const { pre, sn } of missing) {
       const key = `${pre}:${sn ?? ""}`;
@@ -1455,14 +1440,14 @@ export class Exchanger {
         continue;
       }
       seen.add(key);
-      cues.push({
-        kin: "query",
+      queries.push({
         pre,
         route: "logs",
         q: sn === null ? {} : { s: sn.toString(16) },
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
       });
     }
-    return cues;
+    return queries;
   }
 
   /** Reattach the persisted verifier to each nontransferable signature before replay or retry. */

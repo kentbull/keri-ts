@@ -34,6 +34,7 @@ import {
   Schemes,
   systemClock,
 } from "keri-ts/runtime";
+import { undelivered } from "../../../keri/test/support/requests.ts";
 import { createObservationBaser, Observer } from "../../../observer/mod.ts";
 import { framed, kel, serveTls, wrongCertificate } from "../../../observer/test/fixtures/service.ts";
 import { startStaticHttpHost } from "../verifier/fixtures.ts";
@@ -524,9 +525,12 @@ Deno.test("ACDC workflow: tufa issuer -> holder -> verifier with revoke webhook"
           http,
           options,
         );
-        const beforeInspection = { sourceQueries, cues: receiver.cues.length, counts: cues.getCounts() };
+        const beforeInspection = { sourceQueries, requests: undelivered(receiver).length, counts: cues.getCounts() };
         const historical = acdcV2.inspectHistorical(exn.said!);
-        assertEquals({ sourceQueries, cues: receiver.cues.length, counts: cues.getCounts() }, beforeInspection);
+        assertEquals(
+          { sourceQueries, requests: undelivered(receiver).length, counts: cues.getCounts() },
+          beforeInspection,
+        );
         assertEquals(historical.credential!.sad, partial.sad);
         for (
           const [endpoint, timeout, expected] of [

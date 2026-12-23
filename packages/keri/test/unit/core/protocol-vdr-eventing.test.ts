@@ -1,6 +1,5 @@
 import { assertEquals, assertInstanceOf } from "jsr:@std/assert";
 import { Diger, Ilks, NumberPrimitive, Prefixer, SealEvent } from "../../../../cesr/mod.ts";
-import type { ReplyCue } from "../../../src/core/cues.ts";
 import { backerIssue, incept, issue, query, state, vcstate } from "../../../src/core/protocol-vdr-eventing.ts";
 import {
   type CredentialKelAnchor,
@@ -8,6 +7,7 @@ import {
   RegStateRecord,
   VcStateRecord,
 } from "../../../src/core/records.ts";
+import type { AnswerPart } from "../../../src/core/requests.ts";
 
 const ISSUER = "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const REGISTRY = "EBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
@@ -83,13 +83,11 @@ Deno.test("protocol-vdr-eventing state builders return KERIpy-shaped records", (
   const qry = query(REGISTRY, VC, { route: "tels" });
 
   // @ts-expect-error A registry reply cannot carry credential state.
-  void ({ kin: "reply", route: "/tsn/registry", data: vsr, dest: ISSUER } satisfies ReplyCue);
+  void ({ form: "state", route: "/tsn/registry", data: vsr } satisfies AnswerPart);
   // @ts-expect-error A credential reply cannot carry registry state.
-  void ({ kin: "reply", route: "/tsn/credential", data: rsr, dest: ISSUER } satisfies ReplyCue);
-  // @ts-expect-error Prebuilt replies cannot also carry a second route/data representation.
-  void ({ kin: "reply", serder: qry, route: "/tsn/registry", data: rsr, dest: ISSUER } satisfies ReplyCue);
-  // @ts-expect-error A TSN data reply must retain its requester's destination.
-  void ({ kin: "reply", route: "/tsn/registry", data: rsr } satisfies ReplyCue);
+  void ({ form: "state", route: "/tsn/credential", data: rsr } satisfies AnswerPart);
+  // @ts-expect-error A finished reply body cannot also carry a second route/data representation.
+  void ({ form: "reply", serder: qry, route: "/tsn/registry", data: rsr } satisfies AnswerPart);
 
   assertInstanceOf(rsr, RegStateRecord);
   assertEquals(rsr.i, REGISTRY);

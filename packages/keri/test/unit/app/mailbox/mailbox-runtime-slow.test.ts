@@ -30,7 +30,6 @@ import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { fetchOp, textOp, waitForServer, waitForTaskHalt } from "../../../effection-http.ts";
 import { controllerOobiResponse, reserveTcpPort, startStaticHttpHost } from "../../../http-test-support.ts";
-import { settleCues } from "../../../support/cues.ts";
 import { httpResponse } from "../../../support/http-client.ts";
 import { FakeRuntimeHttpClient, InProcessRuntimeHost } from "../../../support/runtime-fakes.ts";
 import { testCLICommand } from "../../../utils.ts";
@@ -1380,7 +1379,6 @@ Deno.test("mailbox host only stores forwarded payloads after mailbox authorizati
         });
         const query = inspectCesrRequest(validWire)!;
         yield* settleRuntimeIngress(runtime, [validWire]);
-        yield* settleCues(runtime, { hab: hab! });
         assertEquals(runtime.replies.size, 0, "an accepted poll with no open response leaves nothing to take over");
         const forged = buildCesrRequest(senderHby.habByName("sender")!.endorse(query), { destination: providerPre });
         const response = yield* fetchOp(url, {
@@ -1398,7 +1396,7 @@ Deno.test("mailbox host only stores forwarded payloads after mailbox authorizati
             }),
           )
           : (yield* textOp(response), []);
-        assertEquals(stolen.length, 0, "old accepted cue cannot authorize different request attachments");
+        assertEquals(stolen.length, 0, "an earlier accepted query cannot authorize different request attachments");
       } finally {
         abort.abort();
         yield* senderHby.close();

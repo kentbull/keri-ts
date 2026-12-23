@@ -11,11 +11,10 @@ import { acceptedEventReplayMessage } from "../../../src/app/identity/habbing.ts
 import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
 import { createProtocolProcessor } from "../../../src/app/protocol/protocol-processing.ts";
 import { Reactor } from "../../../src/app/protocol/reactor.ts";
-import type { AgentCue } from "../../../src/core/cues.ts";
-import { Deck } from "../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../src/core/dispatch.ts";
 import { ValidationError } from "../../../src/core/errors.ts";
 import { consoleLogger } from "../../../src/core/logger.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../src/core/requests.ts";
 import { Roles } from "../../../src/core/roles.ts";
 import {
   BasicReplyRouteHandler,
@@ -29,9 +28,10 @@ import {
 import { encodeDateTimeToDater, makeNowIso8601 } from "../../../src/time/mod.ts";
 import type { RegistryReplyDecision } from "../../../src/vdr/eventing.ts";
 import { expectKind, routingTestApi, withPatchedMethod } from "../../private-access.ts";
+import { ask, kindsOf, outputDeck, takeAll } from "../../support/requests.ts";
 
 // @ts-expect-error An accepted proof plan requires verified material and its prior-reply policy.
-void ({ kind: "accept", escrows: [], cues: [] } satisfies ReplyPlan);
+void ({ kind: "accept", escrows: [], queries: [] } satisfies ReplyPlan);
 
 // Compile-time checks: dependency outcomes require their receiver's family;
 // proof verification alone cannot claim a semantic dependency escrow.
@@ -57,10 +57,10 @@ for (const route of ["/end/role", "/loc/scheme"] as const) {
     Deno.test(`endpoint reply replacement is atomic: ${route}, transferable=${transferable}`, async () => {
       await run(function*() {
         const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true });
-        const cues = new Deck<AgentCue>();
+        const output = outputDeck();
         try {
           const hab = hby.makeHab("endpoint", undefined, { transferable, toad: 0 });
-          const rvy = new Revery(hby.db, { cues });
+          const rvy = new Revery(hby.db, { requests: output });
           new BasicReplyRouteHandler(rvy).registerReplyRoutes();
           const body = (replacement: boolean) =>
             new SerderKERI({
@@ -95,8 +95,7 @@ for (const route of ["/end/role", "/loc/scheme"] as const) {
           const pointer = () => route === "/end/role" ? hby.db.eans.get(keys) : hby.db.lans.get(locKeys);
           const projection = () => route === "/end/role" ? hby.db.ends.get(keys) : hby.db.locs.get(locKeys);
           assertEquals(process(prior).kind, "accept");
-          assertEquals(cues.toArray(), []);
-          cues.clear();
+          assertEquals(output.length, 0);
           const previousProjection = projection();
           const previousSignatures = [...hby.db.ssgs.getTopItemIter([prior.said!], { topive: true })];
           const previousCigars = hby.db.scgs.get([prior.said!]).map(([verfer, cigar]) => [verfer.qb64, cigar.qb64]);
@@ -115,7 +114,7 @@ for (const route of ["/end/role", "/loc/scheme"] as const) {
             assertEquals([...hby.db.ssgs.getTopItemIter([incoming.said!], { topive: true })], []);
             assertEquals(hby.db.scgs.get([incoming.said!]), []);
             assertEquals(hby.db.rpes.get([route]), []);
-            assertEquals(cues.length, 0);
+            assertEquals(output.length, 0);
           };
           const failure = new Error("projection write failed");
           const refuse = () => {
@@ -140,10 +139,8 @@ for (const route of ["/end/role", "/loc/scheme"] as const) {
           assertEquals(hby.db.rpys.get([prior.said!]), null);
           assertEquals(hby.db.rpys.get([incoming.said!])?.said, incoming.said);
           // A refused replacement published nothing; the accepted one publishes its queries.
-          assertEquals(cues.toArray().map((cue) => cue.kin), transferable ? ["query"] : []);
-          cues.clear();
+          assertEquals(kindsOf(output), transferable ? ["ask"] : []);
         } finally {
-          cues.clear();
           yield* hby.close(true);
         }
       });
@@ -369,12 +366,12 @@ Deno.test("Revery.acceptReply trims stale-establishment signature groups after a
 
 Deno.test("Revery publishes ordered proof effects and preserves external escrow ownership", async () => {
   await run(function*() {
-    const hby = yield* createHabery({ name: `revery-cue-admission-${crypto.randomUUID()}`, temp: true });
+    const hby = yield* createHabery({ name: `revery-admission-${crypto.randomUUID()}`, temp: true });
     try {
       const hab = hby.makeHab("weighted", undefined, { icount: 2, isith: "2", ncount: 2, nsith: "2", toad: 0 });
       const kever = hab.kever!;
-      const cues = new Deck<AgentCue>();
-      const rvy = new Revery(hby.db, { cues });
+      const output = outputDeck();
+      const rvy = new Revery(hby.db, { requests: output });
       const body = (dt: string) =>
         new SerderKERI({ sad: { t: "rpy", dt, r: "/admission", a: { aid: hab.pre } }, makify: true });
       const group = (serder: SerderKERI, indices: number[], sn = kever.sner) =>
@@ -412,13 +409,14 @@ Deno.test("Revery publishes ordered proof effects and preserves external escrow 
         assertEquals([...hby.db.ssgs.getTopItemIter([saider.qb64], { topive: true })], []);
         assertEquals(hby.db.rpes.get([args.route]), []);
         assertExists(hby.db.rpys.get([priorSaid.qb64]));
-        assertEquals(cues.length, 0);
+        assertEquals(output.length, 0);
       };
       // External escrow must not virtually aggregate proofs which its semantic owner has not published.
       const pending = expectKind(rvy.acceptReply({ ...args, externalEscrow: true }), "unverified");
       assertEquals(pending.reason, "proofPending");
-      assertEquals(cues.toArray(), [{ kin: "query", pre: hab.pre, route: "logs", q: {} }]);
-      cues.clear();
+      assertEquals(takeAll(output), [
+        ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: hab.pre, route: "logs", q: {} }),
+      ]);
       unchanged();
       withPatchedMethod(hby.db.sdts, "pin", () => {
         throw new Error("proof publication failed");
@@ -434,8 +432,7 @@ Deno.test("Revery publishes ordered proof effects and preserves external escrow 
         2,
         "staged signatures aggregate in input order",
       );
-      assertEquals(cues.length, 1, "three proof groups need only one actual query slot");
-      assertEquals(cues.pull()?.kin, "query");
+      assertEquals(kindsOf(takeAll(output)), ["ask"], "three proof groups need only one query");
       const latest = body("2026-10-13T00:00:00.000003+00:00");
       assertEquals(
         rvy.acceptReply({
@@ -449,7 +446,7 @@ Deno.test("Revery publishes ordered proof effects and preserves external escrow 
         "accept",
       );
       assertEquals(hby.db.rpys.get([saider.qb64]), null, "default BADA supersession removes previous proof");
-      assertEquals(cues.length, 0, "complete proof needs no query cue");
+      assertEquals(output.length, 0, "complete proof needs no query");
       const preparedBody = body("2026-10-13T00:00:00.000004+00:00");
       const plan = rvy.decideReply({
         serder: preparedBody,
@@ -460,7 +457,7 @@ Deno.test("Revery publishes ordered proof effects and preserves external escrow 
       });
       const accepted = expectKind(plan, "accept");
       assertEquals(accepted.accepted.kind, "transferable");
-      assertEquals([plan.cues.length, plan.escrows.length], [0, 0]);
+      assertEquals([plan.queries.length, plan.escrows.length], [0, 0]);
       assertEquals(hby.db.rpys.get([preparedBody.said!]), null, "evaluation does not persist proof");
       rvy.writeReply(plan);
       assertEquals(hby.db.rpys.get([preparedBody.said!])?.said, preparedBody.said);

@@ -45,6 +45,7 @@ import { KramPolicy } from "../../../../src/core/mailbox/kram-policy.ts";
 import { stageKram } from "../../../../src/core/mailbox/kram-staging.ts";
 import type { Fact, PacketPort, WorkPacket } from "../../../../src/core/packets.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
@@ -102,7 +103,7 @@ type WorkerName =
 interface Waiting {
   act: () => Operation<void> | void;
   done: () => boolean;
-  /** Habitat the cue worker signs with. */
+  /** Habitat the responder signs with. */
   signer?: Hab;
 }
 
@@ -166,8 +167,8 @@ function* forwardWaiting(world: World) {
 
 /** A parked reply its habitat cannot sign yet. */
 function parkedReply(world: World) {
-  const { keyless, signer, cue } = keylessReply(world.hby);
-  return { keyless, signer, cue, sent: () => world.runtime.postman.evts.length > 0 };
+  const { keyless, signer, answer } = keylessReply(world.hby);
+  return { keyless, signer, answer, sent: () => world.runtime.postman.evts.length > 0 };
 }
 
 /** A remote whose key state, location and end role a queued query needs, minus `missing`. */
@@ -187,7 +188,7 @@ function* queryWaiting(world: World, missing: FactKind | null) {
       if (kind !== missing) yield* world.runtime.reactor.processBytes(message);
     }
   }
-  world.runtime.querying.enqueue({ pre: remote.pre, route: "logs", q: {} });
+  world.runtime.querying.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: remote.pre, route: "logs", q: {} });
   return {
     *arrive() {
       for (const [kind, message] of needed) {
@@ -695,12 +696,12 @@ const cells: Cell[] = [
     kind: "kel",
     worker: "responder",
     *arrange(world) {
-      const { keyless, signer, cue, sent } = parkedReply(world);
+      const { keyless, signer, answer, sent } = parkedReply(world);
       const remote = world.source.makeHab("remote");
-      world.runtime.respondant.owe(cue);
+      world.runtime.respondant.work.append(answer);
       return {
         *act() {
-          // `signerHeld` is not routed here, so only the key state can bring the parked cue back.
+          // `signerHeld` is not routed here, so only the key state can bring the parked reply back.
           world.hby.mgr.hold([signer]);
           yield* accept(world, remote.pre, 0);
         },
@@ -713,8 +714,8 @@ const cells: Cell[] = [
     kind: "signerHeld",
     worker: "responder",
     *arrange(world) {
-      const { keyless, signer, cue, sent } = parkedReply(world);
-      world.runtime.respondant.owe(cue);
+      const { keyless, signer, answer, sent } = parkedReply(world);
+      world.runtime.respondant.work.append(answer);
       return { act: () => world.hby.mgr.hold([signer]), done: sent, signer: keyless };
     },
   },

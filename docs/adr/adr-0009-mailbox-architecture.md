@@ -10,7 +10,7 @@
   - `docs/adr/adr-0008-escrow-decision-architecture.md`
   - `docs/adr/adr-0010-signed-keri-http-ingress.md`
   - `docs/design-docs/mailbox/MAILBOX.md`
-  - `docs/design-docs/runtime/CUES.md`
+  - `docs/design-docs/runtime/FACTS_AND_REQUESTS.md`
   - `packages/keri/src/db/mailbox/mailboxing.ts`
   - `packages/keri/src/app/delivery/forwarding.ts`
   - `packages/keri/src/app/mailbox/mailbox-director.ts`
@@ -42,7 +42,7 @@ which source each interoperability claim uses.
 `keri-ts` now has those same concerns, but not the same runtime shape:
 
 - runtime work is organized around `AgentRuntime`, `Reactor`, `Exchanger`, and
-  explicit cue/runtime bridges instead of HIO doers
+  explicit requests instead of HIO doers
 - mailbox add/remove flows are implemented through the long-lived `tufa agent`
   host plus `POST /mailboxes`
 - `keri-ts` supports an optional CESR "body" mode for Tufa-to-Tufa mailbox
@@ -84,9 +84,9 @@ remaining explicit about the places where `keri-ts` has different runtime or
 operational seams.
 
 This ADR keeps mailbox storage, forwarding, authorization, and transport policy
-in scope. The broader cue-system explanation, including why `mbx` query
-streaming depends on `stream` cue routing and not just mailbox storage, lives in
-`docs/design-docs/runtime/CUES.md`.
+in scope. Why `mbx` query
+streaming depends on a claimed `stream` request and not just mailbox storage is explained in
+`docs/design-docs/runtime/FACTS_AND_REQUESTS.md`.
 
 For the full end-to-end mailbox explainer, including the sender/recipient/
 mailbox-provider split, `/fwd` as a provider transport wrapper, mailbox polling,
@@ -209,7 +209,7 @@ the recipient's durable mailbox payload model.
 2. Independent endpoint workers issue signed `mbx` queries to allowed mailbox
    providers and current KEL witnesses over HTTP(S), including co-resident providers.
    No worker scans local provider storage for recipient input.
-3. Authorized query acceptance emits a correlated `stream` cue at the provider;
+3. Authorized query acceptance makes a `stream` request at the provider;
    its request owner opens the response stream.
 4. The provider streams ordered stored payloads as SSE events.
 5. The poller's awaited consumer ingests each payload through normal protocol
@@ -220,7 +220,7 @@ the recipient's durable mailbox payload model.
 
 The important split is:
 
-- the `stream` cue starts transport work
+- the `stream` request starts transport work
 - `Mailboxer` supplies the payload bytes
 - each HTTP consumer awaits normal protocol acceptance before its provider cursor
   advances; finite commands use the same workers under an elapsed deadline
@@ -395,6 +395,6 @@ Operational rule:
 - inspect `baser.tops` to understand remote poll cursor state
 - inspect `mailboxer.*` to understand provider-side stored mailbox traffic
 
-If mailbox storage looks correct but `mbx` queries still hang, inspect the cue
-bridge next. The common failure mode is not missing stored data; it is broken
-`stream` cue routing between query acceptance and the SSE responder.
+If mailbox storage looks correct but `mbx` queries still hang, inspect the claim
+next. The common failure mode is not missing stored data; it is broken
+correlation of the `stream` request with the HTTP request that claimed it.

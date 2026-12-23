@@ -16,16 +16,17 @@ import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing
 import { saltySigner } from "../../../../src/app/identity/keeping.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup, TransReceiptQuadruple } from "../../../../src/core/dispatch.ts";
 import { Kevery } from "../../../../src/core/kel/eventing.ts";
 import { consoleLogger } from "../../../../src/core/logger.ts";
 import { delcept, receipt as makeReceiptSerder } from "../../../../src/core/protocol-eventing.ts";
+import type { DelegationReport } from "../../../../src/core/requests.ts";
 import { dgKey, snKey } from "../../../../src/db/core/keys.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { eventingTestApi, expectKind, withPatchedMethod } from "../../../private-access.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { kindsOf, outputDeck, takeAll } from "../../../support/requests.ts";
 
 const textEncoder = new TextEncoder();
 const LONG_AGO = new Dater({ dts: "2020-01-01T00:00:00.000000+00:00" });
@@ -481,9 +482,9 @@ Deno.test("Kevery.processEvent returns accept for an in-order local ixn", async 
   });
 });
 
-Deno.test("Kevery commits clone metadata and witness cues before duplicate logging", async () => {
+Deno.test("Kevery commits clone metadata and then asks once for the event to be witnessed, not for late attachments", async () => {
   await run(function*() {
-    const hby = yield* createHabery({ name: `kel-cue-admit-${crypto.randomUUID()}`, temp: true });
+    const hby = yield* createHabery({ name: `kel-admit-${crypto.randomUUID()}`, temp: true });
     try {
       const wit = hby.makeHab("witness", undefined, { transferable: false, ncount: 0 });
       const hab = hby.makeHab("alice", undefined, {
@@ -503,8 +504,8 @@ Deno.test("Kevery commits clone metadata and witness cues before duplicate loggi
         dt: new Dater({ qb64: "1AAG2026-10-13T12c00c00d000000p00c00" }),
       };
       const envelope = { serder, sigers: [sigers[0]], wigers: [], frcs: [frc], sscs: [], ssts: [], local: true };
-      const cues = new Deck<AgentCue>();
-      const kvy = new Kevery(hby.db, { cues, local: true });
+      const output = outputDeck();
+      const kvy = new Kevery(hby.db, { requests: output, local: true });
       const decision = expectKind(kvy.decideEvent(envelope), "accept");
       const key = dgKey(hab.pre, serder.said!);
       const unchanged = () => {
@@ -519,7 +520,7 @@ Deno.test("Kevery commits clone metadata and witness cues before duplicate loggi
         assertEquals(hby.db.kels.getLast(hab.pre, 1), null);
         assertEquals(hby.db.getKever(hab.pre)?.state(), priorState);
         assertEquals(hby.db.states.get(hab.pre), priorState);
-        assertEquals(cues.length, 0);
+        assertEquals(output.length, 0);
       };
       const outerFailure = new Error("outer writer aborted");
       assertEquals(
@@ -559,47 +560,32 @@ Deno.test("Kevery commits clone metadata and witness cues before duplicate loggi
           if (native.writeTxn !== writer) return commit(); // Existing nested writes commit their child transactions.
           assertEquals(kever.state(), priorState, "live state waits for the owning commit");
           assertEquals(hby.db.kevers.get(hab.pre), kever);
-          assertEquals(cues.length, 0, "cues are unpublished before commit");
+          assertEquals(output.length, 0, "nobody is asked for anything before the commit");
           native.abortTxn();
           throw failure;
         }, () => assertEquals(assertThrows(() => kvy.processEvent(envelope)), failure)));
       unchanged();
       expectKind(kvy.processEvent(envelope), "accept");
-      const batch = cues.toArray();
-      assertEquals(batch.map((cue) => cue.kin), ["noticeBadCloneFN", "witness"]);
-      const clone = batch[0];
-      assert(clone.kin === "noticeBadCloneFN");
-      assertEquals(clone.fn, 1);
-      assertEquals(clone.firner, frc.f);
-      assertEquals(clone.dater, frc.dt);
-      assertEquals(clone.serder === serder, true);
-      const notice = batch[1];
-      assert(notice.kin === "witness");
-      assertEquals(notice.serder === serder, true);
+      assertEquals(takeAll(output), [
+        { kind: "acknowledge", serder: envelope.serder, receipt: false, witness: wit.pre },
+      ]);
       const savedState = hby.db.getKever(hab.pre)!.state();
       assertEquals([savedState.f, savedState.dt], ["1", frc.dt.dts]);
       assertEquals(hby.db.dtss.get(key)?.dts, frc.dt.dts);
       assertEquals(hby.db.sigs.get(key).map((s) => s.qb64), [sigers[0].qb64]);
-      cues.clear();
       const duplicate = expectKind(kvy.decideEvent({ ...envelope, sigers: [sigers[1]] }), "duplicate");
       assertEquals(duplicate.duplicate, "lateAttachments");
       kvy.processEvent({ ...envelope, sigers: [sigers[1]] });
       assertEquals(hby.db.sigs.get(key).map((s) => s.qb64).sort(), sigers.map((s) => s.qb64).sort());
       assertEquals(hby.db.getFel(hab.pre, 2), null);
-      assertEquals(cues.length, 0);
+      assertEquals(output.length, 0);
       // A publication infrastructure fault is not durable rollback.
       const next = new SerderKERI({ sad: { t: "ixn", i: hab.pre, s: "2", p: serder.said, a: [] }, makify: true });
       const nextEnvelope = { ...envelope, serder: next, sigers: hab.sign(next.raw, true), frcs: [] };
-      const extend = Deck.prototype.extend;
-      try {
-        Deck.prototype.extend = () => {
-          throw new Error("publication fault");
-        };
-        assertThrows(() => kvy.processEvent(nextEnvelope), Error, "publication fault");
-      } finally {
-        Deck.prototype.extend = extend;
-      }
-      assertEquals(cues.length, 0);
+      withPatchedMethod(output, "append", () => {
+        throw new Error("publication fault");
+      }, () => assertThrows(() => kvy.processEvent(nextEnvelope), Error, "publication fault"));
+      assertEquals(output.length, 0);
     } finally {
       yield* hby.close(true);
     }
@@ -608,14 +594,14 @@ Deno.test("Kevery commits clone metadata and witness cues before duplicate loggi
 
 Deno.test("Kevery publishes escrow queries after persisting partial-witness material", async () => {
   await run(function*() {
-    const source = yield* createHabery({ name: `kel-cue-escrow-source-${crypto.randomUUID()}`, temp: true });
-    const remote = yield* createHabery({ name: `kel-cue-escrow-remote-${crypto.randomUUID()}`, temp: true });
+    const source = yield* createHabery({ name: `kel-escrow-source-${crypto.randomUUID()}`, temp: true });
+    const remote = yield* createHabery({ name: `kel-escrow-remote-${crypto.randomUUID()}`, temp: true });
     try {
       const wit = source.makeHab("witness", undefined, { transferable: false, ncount: 0 });
       const hab = source.makeHab("alice", undefined, { wits: [wit.pre], toad: 1 });
       const serder = hab.kever!.serder;
-      const cues = new Deck<AgentCue>();
-      const kvy = new Kevery(remote.db, { cues });
+      const output = outputDeck();
+      const kvy = new Kevery(remote.db, { requests: output });
       const envelope = {
         serder,
         sigers: hab.sign(serder.raw, true),
@@ -638,8 +624,7 @@ Deno.test("Kevery publishes escrow queries after persisting partial-witness mate
       kvy.processEvent(envelope);
       assertEquals(remote.db.pwes.getOn(hab.pre, 0), [serder.said]);
       assertEquals(remote.db.evts.get(key)?.said, serder.said);
-      assertEquals(cues.toArray().map((cue) => cue.kin), ["query"]);
-      cues.clear();
+      assertEquals(kindsOf(output), ["ask"]);
     } finally {
       yield* remote.close(true);
       yield* source.close(true);
@@ -2609,28 +2594,32 @@ function* heldDelegation() {
   const dip = delcept([template.kever!.verfers[0]!.qb64], delegator.pre, {
     ndigs: [template.kever!.ndigers[0]!.qb64],
   });
-  const kvy = new Kevery(hby.db);
+  const output = outputDeck(), kvy = new Kevery(hby.db, { requests: output });
   const send = () => acceptEvent(kvy, template, dip);
   send();
   assertEquals(hby.db.delegables.get([dip.pre!]), [dip.said]);
   send();
-  assertEquals([...kvy.cues], [{ kin: "delegationRequested", serder: hby.db.getEvtSerder(dip.pre!, dip.said!)! }]);
-  kvy.cues.clear();
+  const report = (state: "waiting" | "ended"): DelegationReport => ({
+    kind: "delegationRequest",
+    state,
+    serder: hby.db.getEvtSerder(dip.pre!, dip.said!)!,
+  });
+  assertEquals(takeAll(output), [report("waiting")]);
   const key = dgKey(dip.pre!, dip.said!);
   const dueAt = () => Date.parse(hby.db.dtss.get(key)!.dts) + Kevery.TimeoutDelegables;
-  return { hby, delegator, dip, kvy, key, send, dueAt };
+  return { hby, delegator, dip, kvy, output, report, key, send, dueAt };
 }
 
 Deno.test("an unapproved delegation request is dropped at its due time and can be sent again", async () => {
   await run(function*() {
-    const { hby, dip, kvy, key, send, dueAt } = yield* heldDelegation();
+    const { hby, dip, kvy, output, report, key, send, dueAt } = yield* heldDelegation();
     const due = dueAt();
     assertEquals(kvy.processEscrows(due - 1), due, "the pass reports when the request expires");
     assertEquals(hby.db.delegables.cnt(), 1);
     kvy.processEscrows(due);
     assertEquals(hby.db.delegables.cnt(), 0);
     assertEquals(hby.db.getKever(dip.pre!), null);
-    assertEquals(kvy.cues.pull(), { kin: "delegationRequestEnded", serder: hby.db.getEvtSerder(dip.pre!, dip.said!)! });
+    assertEquals(takeAll(output), [report("ended")]);
 
     hby.db.dtss.pin(key, LONG_AGO);
     send();

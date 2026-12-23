@@ -12,7 +12,7 @@
  * infrastructure failures throw.
  */
 import { action, type Operation } from "npm:effection@^3.6.0";
-import type { KramRefusedCue } from "../../core/cues.ts";
+import type { KramRefused } from "../../core/requests.ts";
 import type { Signaler } from "../notifications/signaling.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
 
@@ -44,7 +44,7 @@ export interface WorkflowChange {
 export interface KramRefusedChange {
   kind: "kramRefused";
   id: string;
-  refusal: KramRefusedCue;
+  refusal: KramRefused;
 }
 
 /** Everything a {@link ChangeSink} receives. */

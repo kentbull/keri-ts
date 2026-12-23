@@ -1,6 +1,6 @@
 # ADR-0004: Cue ownership across local and hosted processing
 
-- Status: Accepted; cue production and queued delivery simplified
+- Status: Superseded by [ADR-0013](adr-0013-simple-component-flows.md) and [facts and requests](../design-docs/runtime/FACTS_AND_REQUESTS.md). There are no cues in keri-ts. Kept as the record of the earlier design
 - Date: 2026-03-29
 - Scope: Protocol cues, interpretation and host routing
 
@@ -80,7 +80,7 @@ Concrete network failures preserve causes without disguising construction or cle
 faults; unexpected faults publish/report then propagate. Deferred reliability features
 have a separate [roadmap](../plans/runtime/cue-reliability-roadmap.md).
 
-The [cue design](../design-docs/runtime/CUES.md) explains the current graph and
+The [cue design](../design-docs/runtime/FACTS_AND_REQUESTS.md) explains the current graph and
 KERIpy correspondence. The [runtime contract](../design-docs/runtime/INGRESS_AND_EGRESS.md)
 owns operational invariants; the [roadmap](../plans/PARITY_ROADMAP.md) owns future
 regression standards. The [release report](../reports/parity/CLEANUP_RELEASE_2026-10-16.md)

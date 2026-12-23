@@ -21,6 +21,7 @@ import { assert, assertEquals } from "jsr:@std/assert";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import type { ProtocolDispatchResult, ProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
+import { consoleLogger } from "../../../../src/core/logger.ts";
 import { exchange, query } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
@@ -107,10 +108,14 @@ Deno.test("a receipt with an over-wide sequence number is dropped", async () => 
       sad: { v: "KERI10JSON000000_", t: "rct", d: icp.said, i: hab.pre, s: "f".repeat(40) },
       makify: true,
     });
-    yield* dispatchWire(protocol, signed(hab, rct));
-    const cues = [];
-    while (!protocol.cues.empty) cues.push(protocol.cues.pull()!);
-    assertEquals(cues.map((cue) => cue.kin), ["invalid"]);
+    const info = consoleLogger.info, logged: unknown[] = [];
+    consoleLogger.info = (_message, fields) => logged.push((fields as { ilk?: unknown }).ilk);
+    try {
+      yield* dispatchWire(protocol, signed(hab, rct));
+    } finally {
+      consoleLogger.info = info;
+    }
+    assertEquals(logged, ["rct"]);
     assertEquals([...victim.db.ures.getTopItemIter()].length, 0);
   });
 });

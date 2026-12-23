@@ -100,7 +100,7 @@ a savepoint: a nested throw that the outer `fn` catches undoes only the nested
 effects, and an outer rollback discards committed nested work. Only the
 outermost commit publishes. A primitive write outside a writer is its own
 transaction. `inWriteTransaction` distinguishes owning a commit from borrowing a
-caller's writer; only the owner publishes cues after commit.
+caller's writer; only the owner publishes facts and requests after commit.
 
 **`writeVersion`.** A number that increases on every outermost commit that wrote
 rows and does not change on rollback or an empty commit. It is comparable only

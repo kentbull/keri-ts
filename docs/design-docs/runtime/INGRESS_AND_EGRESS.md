@@ -6,7 +6,7 @@ requires concrete component flows without application accounting. ResourcePolicy
 its errors, reservations and constructor plumbing are removed. No compatibility
 policy, renamed ledger or queue/client/listener quota belongs here. A necessary
 private socket constraint requires production evidence; use native backpressure.
-Concrete cue ownership, synchronous protocol commits and shared CLI/host
+Concrete request ownership, synchronous protocol commits and shared CLI/host
 workers are implemented. The [transport plan](../../plans/runtime/TRANSPORT_PLAN.md)
 and [qualification plan](../../plans/qualification/QUALIFICATION_PLAN.md) retain
 composed, failure/restart and installed-package evidence gates.
@@ -30,7 +30,7 @@ TEL-only Tevery needs no Revery; registering TSN routes without one fails before
 registering either route. ProtocolProcessor does not name individual TSN handlers.
 `AgentRuntimeOptions.reger` and `.acdc` borrow caller-owned stores/managers; shutdown
 closes only defaults it acquired. A legacy borrowed Reger gets runtime-created
-processors using the same cue Deck. Application workflows may reject genuine
+processors using the same output Deck. Application workflows may reject genuine
 registry absence, without repeated class assertions or a replacement service bag.
 
 ## Routing references and operation boundaries
@@ -227,10 +227,10 @@ New work beyond the horizon waits for another sweep. Exceptions propagate and
 cancellation joins that scan's active cleanup.
 
 Protocol producers write to their own Deck, wired with the legacy TEL/verifier
-processors at composition. Before publishing to `AgentRuntime.cues`, ProtocolProcessor appends each claimed answer to
-the reply Deck of the request that claimed it ([request answers](CUES.md#request-answers)). Synchronous
+processors at composition. ProtocolProcessor is its one reader: it hands each request to its one consumer, and first appends each claimed answer to
+the reply Deck of the request that claimed it ([request answers](FACTS_AND_REQUESTS.md#request-answers)). Synchronous
 escrow output is published before asynchronous EXN recovery. Background workers cannot consume unfinished
-protocol output or a claimed answer. Interpretation, signing and routing belong to Hab, Respondant,
+protocol output or a claimed answer. Signing and routing belong to Respondant,
 WitnessInquisitor and request owners.
 Poster target preparation is an owned operation that uses the shared codec before
 transport. One complete message from a v2 member, or with a v2 body/genus, becomes a
@@ -238,16 +238,15 @@ signed `/fwd` body-digest envelope with an independent nested payload (a v1 chil
 keeps its own genus selector inside the nest); a v1 member's legacy traffic retains
 its pathed-embed shape. A v2 stream cannot carry v1 pathed couples after the v2
 introduction, which KERIpy's Poster also observes (kentbull/keripy#157).
-Qualified CESR selectors are parsed before body construction. Respondant publishes
-its interpreted source before consuming the cue; Poster owns target preparation
+Qualified CESR selectors are parsed before body construction. Respondant builds
+every message of a response before it admits any; Poster owns target preparation
 and per-attempt forwarding construction. Other producers publish
 signed messages with Poster.send. Network waits happen only in Poster execution.
 
 Reactor processes scoped sources or complete resident messages directly. The
 caller awaits dispatch and joined input cleanup. OOBI, mailbox consumers and
 application workflows use this path; there is no second complete-record queue or
-idle Reactor worker. Runtime shutdown clears its cue flow after dependent work
-joins. Active input lifetime belongs to its actual caller, rather than a queued
+idle Reactor worker. Active input lifetime belongs to its actual caller, rather than a queued
 input flag in runtime convergence.
 
 ## Host workers and finite commands
@@ -305,7 +304,7 @@ reconciles every required signed location/role before listening.
 
 Acquire actual source/socket/store owners before their work children. Cancellation
 aborts pending I/O, joins work and returns its iterator before releasing the
-underlying owner. Ordinary frames, cues and route records need no synthetic lease.
+underlying owner. Ordinary frames, packets and route records need no synthetic lease.
 `abortable` adapts Promise leaves at actual asynchronous edges. Register cleanup
 before starting work so a late independent failure remains observable during halt.
 A bare yielding finally can join a Promise while losing its error during teardown.
@@ -322,37 +321,27 @@ join actual I/O before releasing their readers. HTTP uses native Fetch abort for
 unread bodies and blocked reads, without a second body-cancel pipeline. Runtime shutdown joins output
 before closing owned stores. Scoped checks do not replace composed qualification.
 
-## Cue and query ownership
+## Requests, queries and delivery
 
-Protocol owners write within their transactions and publish cues after commit.
-Cues and query-reply batches are ordinary records in Decks. Hab.processCuesIter
-constructs raw wire; Respondant builds every message of a response before it admits
-any to Poster, so a failure half way sends nothing.
-Composition routes query, stream and reply cues to their concrete owners.
-A query command supplies its own queryCues Deck to runAgentRuntime before worker
-startup. The application cue worker transfers keyStateSaved records once into
-that Deck; the one KeyStateNoticer consumer sleeps on it and drops cues about
-other identifiers. The first usable matching notice selects a fixed catch-up
-target; accepted KEL state determines completion. keyStateSaved is emitted only
-for a validated, persisted remote KSN, never ordinary KEL acceptance. Queued
-notices carry no request correlation/freshness promise. Channels require a separately evidenced production
-use; there is no runtime-wide query notification service.
-CueSink and its optional hooks/root adapters are deleted. Network output runs
-in their concrete delivery operations. A pass consumes its initial extent, so newly appended
-work waits for the next pass. A cue with no emission is still consumed.
+Protocol owners write within their transactions, and send facts and make requests after commit
+([facts and requests](FACTS_AND_REQUESTS.md)). Composition gives each kind of request one consumer.
+Respondant builds every message of a response before it admits any to Poster, so a failure half way sends nothing.
+A key-state query waits through `runtime.results` for the first accepted notice about its subject, which selects a fixed
+catch-up target; accepted KEL state determines completion. The `keyState` fact is sent only for a validated, stored remote
+KSN, never for ordinary KEL acceptance. A notice carries no correlation with the request.
+Network output runs in the concrete delivery operations. A pass consumes its initial extent, so newly appended
+work waits for the next pass.
 
 TEL query replay selects the parsed request genus independently of body version
 and media type. A stored event requiring a newer version raises
 `UnsupportedTelReplayError`; no silent upgrade or signed-body conversion occurs.
-Direct iterators may have yielded earlier events. TCP constructs the whole cue,
+Direct iterators may have yielded earlier events. TCP constructs the whole answer,
 reports `unsupported-replay` locally and closes that connection; EOF is not a
 semantic refusal received by the peer.
 
-Respondant fully constructs local KEL/TEL replay messages before atomic queue
-publication and source removal. Hab.processCuesIter returns raw wire; typed cue
-kin values route other work directly. Direct TCP response owners prepare complete
-correlated TSN pairs before taking their captured records; a failed second TSN
-leaves the pair pending and unpublished. Ordinary HTTP queries acknowledge intake
+Respondant fully constructs local KEL/TEL replay messages before it admits them to Poster. A TCP connection
+does the same before it writes. A registry reply and its credential reply are one `answer`; when the second cannot be
+made, neither is sent. Ordinary HTTP queries acknowledge intake
 with 204 and receive replies through independent transport owners.
 Poster owns endpoint selection, forwarding construction, sequential target loops,
 active I/O and joined cleanup. Each evts record is a signed message or finite ordered stream.
@@ -379,8 +368,7 @@ cleanup failures remain visible.
 
 Poster.send accepts src, dest, topic and signed msg bytes, with optional same-socket
 replies. It copies msg on admission and returns a fresh
-event identity. Callers needing an outcome opt into notify and wait on that exact
-identity, or consume its published cue. A repeated signed message cannot inherit
+event identity. A caller that needs the outcome passes its own Deck. A repeated signed message cannot inherit
 an older success. Outcomes contain kin sent/failed, evt and completed deliveries;
 failed outcomes also retain the error. Missing routes and observed HTTP refusals
 produce failed outcomes; unexpected construction, parser, storage and cleanup
@@ -388,9 +376,7 @@ failures also propagate to the owner. All selected targets are attempted sequent
 after recognized transport failure or observed refusal; unexpected errors stop the
 pass after publishing/reporting the failure and partial successful deliveries.
 
-Only one waiter may observe an event. Cancelling it drops that observation and any
-unconsumed outcome, without withdrawing shared delivery. A published outcome does
-not retain a separate observer registration. Outcome cues are consumable output;
+A caller's Deck has one reader. A wait that ends does not withdraw the message;
 queued and active work alone determine hasPending. Failure reporting retains no
 separate delivery history. Outcomes still contain actual network URLs; a
 `local-mailbox:<eid>` entry identifies provider-local publication without claiming
@@ -469,7 +455,7 @@ OOBI completion waits for accepted resolution and ingress/query/escrow dependenc
 it does not require background receipt delivery to a static OOBI server. Active
 transport still aborts and joins during runtime close.
 
-A request that returns its own answer carries a reply Deck ([request answers](CUES.md#request-answers)). TCP claims the
+A request that returns its own answer carries a reply Deck ([request answers](FACTS_AND_REQUESTS.md#request-answers)). TCP claims the
 answer of every query and the receipts of every event; HTTP claims only the stream of an `mbx` query and the receipt a
 `/receipts` request returns. An answer the claimant does not use goes to Respondant. Every other HTTP query is acknowledged with 204 and answered through Respondant/Poster.
 Duplicate TCP requests can iterate the same readonly replay reference.
@@ -626,7 +612,7 @@ until the response is here. Every KERIpy host ends its output after ours, so one
 does not has failed.
 
 A query is answered on its own connection by an attester that has the state asked for. One
-that lacks it says nothing, so the wait ends at `QUERY_ANSWER_LIMIT_MS`. The first message
+that lacks it says nothing, so the wait ends at the request's `answerWithinMs`. The first message
 that answers ends output; the rest of a replay is read until the peer's end. A relay
 answers into the mailbox, so a query to it expects nothing on the connection.
 
@@ -796,7 +782,7 @@ deferred. Post-header body failure terminates the body and reports its original 
 ### Shared protocol processing and input owners
 
 ProtocolProcessor dispatches to synchronous semantic owners, answers claimed
-requests before application cue publication, and advances shared durable escrows without
+requests before any worker gets the answer, and advances shared durable escrows without
 locking independent operations. Reactor owns source parsing and an independent Kevery. Each receiving TCP messenger instance also
 creates its own Kevery over the same Baser cache and configured policy. Shared
 Revery/Exchanger/TEL owners remain long-lived; input construction never replaces

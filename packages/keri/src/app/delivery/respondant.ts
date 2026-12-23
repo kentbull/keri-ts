@@ -1,11 +1,12 @@
 /** Signing and sending what this host owes others: receipts, witness receipts, replays and replies. */
+import type { SerderKERI } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
-import type { AgentCue, ReceiptCue, ReplayCue, ReplyCue, WitnessCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { consoleLogger } from "../../core/logger.ts";
 import type { WorkPacket } from "../../core/packets.ts";
+import type { AcknowledgeRequest, AnswerPart, AnswerRequest } from "../../core/requests.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
 import type { ReplyPacket } from "../queries/query-replies.ts";
@@ -17,30 +18,43 @@ import type { Poster } from "./forwarding.ts";
 /** How long a response waits for its signer: a later receipt or reply is stale, and the peer asks again. */
 export const PARKED_RESPONSE_LIMIT_MS = 3_600_000;
 
-/** A cue that asks this host to sign and send something. */
-export type ResponseCue = ReceiptCue | WitnessCue | ReplayCue | ReplyCue;
+/** A request to sign and send something; the packet is the work itself, as nothing stored records it. */
+export type ResponseRequest = AcknowledgeRequest | AnswerRequest;
 
-/** A response this host owes; the packet is the work itself, as nothing stored records it. */
-export interface OwedResponse {
-  kind: "owed";
-  cue: ResponseCue;
+/** What the responder's input Deck carries: requests, and facts that may let a parked response be signed. */
+export type ResponderPacket = ResponseRequest | WorkPacket;
+
+/** The receipt this host owes the controller of an event, from its own habitat or from one that is its witness. */
+interface ReceiptResponse {
+  kind: "receipt" | "witness";
+  serder: SerderKERI;
+  signer: Hab;
 }
 
-/** What the responder's input Deck carries: owed responses, and facts that may let a parked one be signed. */
-export type ResponderPacket = OwedResponse | WorkPacket;
+/** The answer to one query, from the habitat it asked. */
+interface AnswerResponse {
+  kind: "answer";
+  request: AnswerRequest;
+  signer: Hab;
+}
+
+/**
+ * What one local habitat signs of a request. An acknowledgment can need two habitats, and one that cannot sign yet does not
+ * hold up the other. The habitat is chosen once, whatever habitats appear since.
+ */
+type Response = ReceiptResponse | AnswerResponse;
 
 /** One response waiting for its signer. */
 interface ParkedResponse {
-  cue: ResponseCue;
-  /** The habitat first chosen for it, whatever habitats appear since. */
-  signer: Hab;
+  response: Response;
   /** Epoch milliseconds, on the runtime clock, when it first could not be signed. */
   since: number;
 }
 
-/** Whether `cue` is for the responder to act on. */
-export function isResponseCue(cue: AgentCue): cue is ResponseCue {
-  return cue.kin === "receipt" || cue.kin === "witness" || cue.kin === "replay" || cue.kin === "reply";
+/** Where a response goes. */
+interface Destination {
+  dest: string;
+  topic: string;
 }
 
 /**
@@ -48,7 +62,7 @@ export function isResponseCue(cue: AgentCue): cue is ResponseCue {
  *
  * KERIpy correspondence:
  * - the local analogue of `Respondant` (`app/storing.py`) for reply, replay and receipt cues
- * - `Hab.processCuesIter()` makes the messages; `Poster` delivers them
+ * - it makes the messages `Hab.processCuesIter()` makes there; `Poster` delivers them
  *
  * Boundary rule:
  * - this class signs and admits to Poster; it never delivers and never writes provider mailboxes
@@ -58,21 +72,19 @@ export function isResponseCue(cue: AgentCue): cue is ResponseCue {
  * worker, off the Deck, until a fact says that may have changed or {@link PARKED_RESPONSE_LIMIT_MS} passes.
  */
 export class Respondant {
-  /** The worker's input. A response appended before the worker starts is sent when it does. */
-  readonly work = new Deck<ResponderPacket>();
   private readonly parked: ParkedResponse[] = [];
 
-  /** Bind borrowed identity, delivery and time without acquiring stores or network lifetimes. */
+  /**
+   * Bind borrowed identity, delivery and time without acquiring stores or network lifetimes.
+   *
+   * @param work The worker's input. Composition makes it first, so a request made before the worker starts is held.
+   */
   constructor(
     private readonly hby: Habery,
     private readonly postman: Poster,
     private readonly clock: RuntimeClock,
+    readonly work: Deck<ResponderPacket> = new Deck<ResponderPacket>(),
   ) {}
-
-  /** Give the worker a response this host owes. */
-  owe(cue: ResponseCue): void {
-    this.work.append({ kind: "owed", cue });
-  }
 
   /**
    * Take over the answers a requester claimed and did not use.
@@ -85,35 +97,30 @@ export class Respondant {
    */
   oweUnused(reply: Deck<ReplyPacket>): void {
     for (let packet = reply.pull(); packet !== undefined; packet = reply.pull()) {
-      for (const cue of packet.cues) {
-        if (isResponseCue(cue)) this.owe(cue);
-      }
+      if (packet.kind !== "stream") this.work.append(packet);
     }
   }
 
   /** Whether a response waits to be signed or sent to Poster. */
   get hasPending(): boolean {
-    return this.parked.length > 0 || this.work.toArray().some((packet) => packet.kind === "owed");
+    return this.parked.length > 0 || this.work.toArray().some(isResponseRequest);
   }
 
   /**
    * Make the messages a connected requester gets on its own connection, in order.
    *
-   * A response whose habitat cannot sign now is left to the worker instead, which sends it once it can.
+   * When a habitat it needs cannot sign now, the whole request is left to the worker, which sends each part once it can.
    *
-   * @param cues The claimed answer. A `stream` cue has no messages: only an HTTP response can carry a mailbox stream.
-   * @param hab The connection's service habitat, used when the cue names no local signer.
+   * @param packet The claimed answer. A `stream` has no messages: only an HTTP response can carry a mailbox stream.
+   * @param hab The connection's service habitat, used when the request names no local signer.
    * @throws ValidationError when a message cannot be built.
    */
-  answer(cues: readonly AgentCue[], hab: Hab): Uint8Array[] {
-    const msgs: Uint8Array[] = [];
-    for (const cue of cues) {
-      if (!isResponseCue(cue)) continue;
-      const signer = this.signerFor(cue, hab) ?? hab;
-      if (canProduce(cue, signer)) msgs.push(...signer.processCuesIter([cue]));
-      else this.owe(cue);
-    }
-    return msgs;
+  answer(packet: ReplyPacket, hab: Hab): Uint8Array[] {
+    if (packet.kind === "stream") return [];
+    const responses = this.split(packet, hab);
+    if (responses.every(canProduce)) return responses.flatMap((response) => [...messagesOf(response)]);
+    this.work.append(packet);
+    return [];
   }
 
   /**
@@ -124,21 +131,20 @@ export class Respondant {
    */
   respondOnce(hab: Hab | null = null): number | null {
     this.postman.ensureOpen();
-    const owed: ResponseCue[] = [];
+    const requests: ResponseRequest[] = [];
     let retry = false;
     for (let packet = this.work.pull(); packet !== undefined; packet = this.work.pull()) {
-      if (packet.kind === "owed") owed.push(packet.cue);
+      if (isResponseRequest(packet)) requests.push(packet);
       else retry = true;
     }
     // Parked responses are older than anything on the Deck, so they go first.
     const released = retry ? this.parked.splice(0) : [];
-    for (const { cue, signer, since } of released) this.respond(cue, signer, since);
-    for (const cue of owed) {
-      const signer = this.signerFor(cue, hab);
-      if (signer) this.respond(cue, signer, this.clock.now());
+    for (const { response, since } of released) this.respond(response, since);
+    for (const request of requests) {
+      for (const response of this.split(request, hab)) this.respond(response, this.clock.now());
     }
     this.dropExpired();
-    return earliest(...this.parked.map((response) => response.since + PARKED_RESPONSE_LIMIT_MS));
+    return earliest(...this.parked.map(({ since }) => since + PARKED_RESPONSE_LIMIT_MS));
   }
 
   /**
@@ -158,101 +164,144 @@ export class Respondant {
   }
 
   /** Sign one response and admit it to Poster, or park it until its habitat can sign. */
-  private respond(cue: ResponseCue, signer: Hab, since: number): void {
-    const dest = recipientOf(cue);
-    if (!dest) return;
-    const topic = topicOf(cue);
-    const deliverable = this.isDeliverable(cue, signer, dest, topic);
-    if (!deliverable && !this.isWitnessing(cue, signer)) return;
-    if (!canProduce(cue, signer)) {
-      this.parked.push({ cue, signer, since });
+  private respond(response: Response, since: number): void {
+    const destination = destinationOf(response);
+    const isDeliverable = this.isDeliverable(response, destination);
+    if (!isDeliverable && !this.isWitnessing(response)) return;
+    if (!canProduce(response)) {
+      this.parked.push({ response, since });
       return;
     }
-    const msgs = this.produce(cue, signer);
-    if (!deliverable) return;
+    const msgs = produce(response);
+    if (!isDeliverable) return;
     // Every message is built before any is admitted, so a replay that fails half way sends nothing.
-    this.postman.sendAll(msgs.map((msg) => ({ src: signer.pre, dest, topic, msg })));
-  }
-
-  /** Build the messages; one that cannot be built costs only this response, not the worker. */
-  private produce(cue: ResponseCue, signer: Hab): Uint8Array[] {
-    try {
-      return [...signer.processCuesIter([cue])];
-    } catch (error) {
-      if (!(error instanceof ValidationError)) throw error;
-      consoleLogger.warn(`Dropping a ${cue.kin} response that cannot be built: ${error.message}`);
-      return [];
-    }
+    const src = response.signer.pre;
+    this.postman.sendAll(msgs.map((msg) => ({ src, ...destination, msg })));
   }
 
   /**
-   * The local habitat that signs and sends `cue`:
+   * What each local habitat signs of `request`, in the order it is sent:
    * - a query's answer is the queried source's (`src`), as KERIpy's `Respondant` picks it by `habByPre(src)`
-   * - a witness receipt is a listed witness's: the host's own habitat when it is one, else another local one
-   * - otherwise, or when that habitat is not local, the host's; without one, the sole local habitat
+   * - a receipt is the host's own; a witness receipt is a listed witness's, the host's own habitat when it is one
+   * - when the habitat named is not local, the host's signs; without one, the sole local habitat
    *
-   * Null when several habitats are local and nothing says which: the runtime must not guess.
+   * A part nobody can be chosen for is left out: with several local habitats the runtime must not guess.
    */
-  private signerFor(cue: ResponseCue, hab: Hab | null): Hab | null {
-    const fallback = hab ?? soleHab(this.hby);
-    if (cue.kin === "receipt") return fallback;
-    if (cue.kin === "witness") {
-      const witnesses = this.hby.db.acceptedEventWitnesses(cue.serder) ?? [];
-      const isListed = fallback !== null && witnesses.includes(fallback.pre);
-      if (isListed) return fallback;
-      const local = witnesses.find((pre) => this.hby.habs.has(pre));
-      return local ? this.hby.habs.get(local)! : fallback;
+  private split(request: ResponseRequest, hab: Hab | null): Response[] {
+    const own = hab ?? soleHab(this.hby);
+    if (request.kind === "answer") {
+      const signer = (request.src ? this.hby.habs.get(request.src) : undefined) ?? own;
+      return signer ? [{ kind: "answer", request, signer }] : [];
     }
-    return (cue.src ? this.hby.habs.get(cue.src) : undefined) ?? fallback;
+    const { serder, receipt, witness } = request;
+    const responses: Response[] = [];
+    if (receipt && own) responses.push({ kind: "receipt", serder, signer: own });
+    const signer = witness === null ? null : this.witnessFor(serder, witness, own);
+    if (signer) responses.push({ kind: "witness", serder, signer });
+    return responses;
+  }
+
+  /** The habitat that witnesses `serder`: the host's own when the event lists it, else the local witness named. */
+  private witnessFor(serder: SerderKERI, witness: string, own: Hab | null): Hab | null {
+    const isListed = own !== null && this.isWitness(serder, own);
+    return isListed ? own : this.hby.habs.get(witness) ?? own;
+  }
+
+  /** Whether the accepted event `serder` lists `hab` as witness. */
+  private isWitness(serder: SerderKERI, hab: Hab): boolean {
+    return this.hby.db.acceptedEventWitnesses(serder)?.includes(hab.pre) ?? false;
   }
 
   /**
-   * Whether `cue` has somewhere to go. A receipt goes to the controller of the event it receipts, so it has nowhere
+   * Whether `response` has somewhere to go. A receipt goes to the controller of the event it receipts, so it has nowhere
    * to go when that controller is a group this runtime is a member of (the group's own event: its members are the
    * Counselor's business) or when the controller has no end role to deliver to. Deciding that here keeps an attempt
    * that could only fail from being made, and logged, for every event of a group.
    */
-  private isDeliverable(cue: ResponseCue, signer: Hab, dest: string, topic: string): boolean {
-    const isReceipt = cue.kin === "receipt" || cue.kin === "witness";
-    if (!isReceipt) return true;
+  private isDeliverable({ kind, signer }: Response, { dest, topic }: Destination): boolean {
+    if (kind === "answer") return true;
     const subject = this.hby.habs.get(dest);
     if (subject && isLocalGroupHab(this.hby, subject)) return false;
     return this.postman.canReach(signer.pre, dest, topic);
   }
 
-  /** Whether signing `cue` stores a witness's own signature, which `GET /receipts` serves even if nothing is sent. */
-  private isWitnessing(cue: ResponseCue, signer: Hab): boolean {
-    if (cue.kin !== "receipt" && cue.kin !== "witness") return false;
-    return this.hby.db.acceptedEventWitnesses(cue.serder)?.includes(signer.pre) ?? false;
+  /** Whether signing `response` stores a witness's own signature, which `GET /receipts` serves even if nothing is sent. */
+  private isWitnessing(response: Response): boolean {
+    return response.kind !== "answer" && this.isWitness(response.serder, response.signer);
   }
 
   private dropExpired(): void {
     const now = this.clock.now();
     for (let index = this.parked.length - 1; index >= 0; index--) {
-      const { cue, since } = this.parked[index];
+      const { response, since } = this.parked[index];
       if (now - since < PARKED_RESPONSE_LIMIT_MS) continue;
       this.parked.splice(index, 1);
-      consoleLogger.warn(`Dropping a ${cue.kin} response: its signer was not held in time.`);
+      consoleLogger.warn(`Dropping ${nameOf(response)}: its signer was not held in time.`);
     }
   }
 }
 
-/** Whether `signer` can make the messages now; a replay carries already signed ones. */
-function canProduce(cue: ResponseCue, signer: Hab): boolean {
-  return cue.kin === "replay" || signer.canSign();
+/** Whether `packet` is work for the responder rather than news for it. */
+function isResponseRequest(packet: ResponderPacket): packet is ResponseRequest {
+  return packet.kind === "acknowledge" || packet.kind === "answer";
 }
 
-/** The mailbox topic a response is sent on. */
-function topicOf(cue: ResponseCue): string {
-  if (cue.kin === "replay") return "/replay";
-  if (cue.kin === "reply") return "/reply";
-  return "/receipt";
+/** Whether the habitat can make the messages now; a replay carries already signed ones. */
+function canProduce(response: Response): boolean {
+  const isSigned = response.kind === "answer" && response.request.parts.every(({ form }) => form === "messages");
+  return isSigned || response.signer.canSign();
 }
 
-/** Whom a response goes to: the asker, or the controller of the receipted event; null when the cue names nobody. */
-function recipientOf(cue: ResponseCue): string | null {
-  if (cue.kin === "replay" || cue.kin === "reply") return cue.dest ?? null;
-  return cue.serder.pre ?? null;
+/** The signed messages of one response, in order. */
+function* messagesOf(response: Response): Generator<Uint8Array> {
+  switch (response.kind) {
+    case "receipt":
+      yield response.signer.receipt(response.serder);
+      return;
+    case "witness":
+      yield response.signer.witness(response.serder);
+      return;
+    case "answer":
+      for (const part of response.request.parts) yield* messagesOfPart(part, response.signer);
+  }
+}
+
+/** The messages of one part of an answer, signed by the attester where they are not signed yet. */
+function* messagesOfPart(part: AnswerPart, signer: Hab): Generator<Uint8Array> {
+  switch (part.form) {
+    case "messages":
+      yield* part.msgs;
+      return;
+    case "reply":
+      yield signer.endorse(part.serder);
+      return;
+    case "state":
+      yield signer.reply(`${part.route}/${signer.pre}`, part.data.asDict());
+  }
+}
+
+/** Build the messages; one that cannot be built costs only this response, not the worker. */
+function produce(response: Response): Uint8Array[] {
+  try {
+    return [...messagesOf(response)];
+  } catch (error) {
+    if (!(error instanceof ValidationError)) throw error;
+    consoleLogger.warn(`Dropping ${nameOf(response)} that cannot be built: ${error.message}`);
+    return [];
+  }
+}
+
+/** A response's name in the log. */
+function nameOf(response: Response): string {
+  if (response.kind === "answer") return `the answer to query ${response.request.query}`;
+  return `the ${response.kind === "witness" ? "witness receipt" : "receipt"} for ${response.serder.said}`;
+}
+
+/** Whom a response goes to, and on which mailbox topic: the asker, or the controller of the receipted event. */
+function destinationOf(response: Response): Destination {
+  if (response.kind !== "answer") return { dest: response.serder.pre!, topic: "/receipt" };
+  const { dest, topic } = response.request;
+  return { dest, topic };
 }
 
 /** The only local habitat, or null for none or several. */

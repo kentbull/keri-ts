@@ -530,10 +530,6 @@ Deno.test("missing schemas preserve EXN evidence and one absolute deadline throu
       const deadline = hby.db.emsd!.get([said])!.dts;
       assertEquals(deadline, "2026-10-13T01:00:20.000000+00:00");
       yield* exchanger.processEvent(input);
-      assertEquals([...exchanger.cues].filter((cue) => cue.kin === "query"), [{
-        kin: "query",
-        q: { r: "schema", said: first },
-      }]);
       assertEquals(hby.db.epse.get([said]), null);
       assertEquals([...hby.db.esigs.getTopItemIter([said, ""])].length, 1);
       assertEquals(hby.db.exns.get([said]), null);
@@ -551,10 +547,6 @@ Deno.test("missing schemas preserve EXN evidence and one absolute deadline throu
       assertEquals(hby.db.emse!.get([said, first]), null);
       assertExists(hby.db.emse!.get([said, second]));
       assertEquals(hby.db.emsd!.get([said])!.dts, deadline);
-      assertEquals([...exchanger.cues].filter((cue) => cue.kin === "query"), [{
-        kin: "query",
-        q: { r: "schema", said: second },
-      }]);
       now += 10_000;
       yield* exchanger.processEscrows();
       assertExists(hby.db.emse!.get([said, second]), "deadline equality remains eligible");

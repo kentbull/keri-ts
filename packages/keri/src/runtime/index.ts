@@ -9,10 +9,9 @@
  */
 // Host lifecycle, direct ingress and concrete I/O boundaries.
 export {
-  type OwedResponse,
   Respondant,
   type ResponderPacket,
-  type ResponseCue,
+  type ResponseRequest,
 } from "../app/delivery/respondant.ts";
 export {
   type AuxiliaryQueryProcessor,
@@ -29,12 +28,12 @@ export {
   type IntakeOptions,
   type ProtocolDispatchResult,
   ProtocolProcessor,
+  type RequestOutlets,
 } from "../app/protocol/protocol-processing.ts";
 export {
   Reactor,
 } from "../app/protocol/reactor.ts";
 export {
-  type AnswerCue,
   eventKey,
   QueryReplies,
   type ReplyClaim,
@@ -50,12 +49,11 @@ export {
   createAgentRuntime,
   runAgentRuntime,
   runtimeOobiConverged,
+  type RuntimeWorkerOptions,
   settleMailboxPollBatch,
   settleRuntimeIngress,
 } from "../app/runtime/agent-runtime.ts";
-export {
-  cueDo,
-} from "../app/runtime/cue-runtime.ts";
+export { HostReporter } from "../app/runtime/host-reporter.ts";
 export { NETWORK_ATTEMPT_LIMIT_MS, withinAttempt } from "../app/transport/attempt.ts";
 export {
   chunkBytes,
@@ -530,7 +528,6 @@ export { RawRecord } from "../core/records.ts";
 export {
   type CredentialStateProvider,
   Verifier,
-  type VerifierCue,
   type VerifierDecision,
   type VerifierEscrowReason,
   type VerifierOptions,
@@ -637,33 +634,6 @@ export {
   type RootReplicatorStatus,
 } from "../app/credentials/root-replicator.ts";
 export { publishPendingTel } from "../app/credentials/tel-publishing.ts";
-export {
-  type AgentCue,
-  type CredentialRevokedCue,
-  type CredentialSavedCue,
-  type InvalidCue,
-  type KelQueryFields,
-  type KeyStateSavedCue,
-  type KramRefusedCue,
-  type NoticeBadCloneFNCue,
-  type NoticeCue,
-  type OobiFailedCue,
-  type OobiQueuedCue,
-  type OobiResolvedCue,
-  type PartialSigUnescrowCue,
-  type ProofCue,
-  type QueryCue,
-  type QueryInstruction,
-  type QueryRequest,
-  type ReceiptCue,
-  type RemoteMemberedSigCue,
-  type ReplayCue,
-  type ReplyCue,
-  type StreamCue,
-  type TelQueryCue,
-  type TransactionStateSavedCue,
-  type WitnessCue,
-} from "../core/cues.ts";
 export { Deck } from "../core/deck.ts";
 export type { KeriDispatchEnvelope, TransIdxSigGroup } from "../core/dispatch.ts";
 export {
@@ -782,6 +752,26 @@ export {
   WellKnownAuthN,
   type WellKnownAuthNShape,
 } from "../core/records.ts";
+export {
+  type AcknowledgeRequest,
+  type AnswerPart,
+  type AnswerRequest,
+  type AskRequest,
+  type DelegationReport,
+  DISCARD_REQUESTS,
+  type HostReport,
+  type KelQueryFields,
+  type KramRefused,
+  type ProtocolOutput,
+  type ProtocolRequest,
+  QUERY_ANSWER_LIMIT_MS,
+  type QueryInstruction,
+  type QueryRequest,
+  type RefusedReport,
+  type RequestPort,
+  type StreamRequest,
+  type TelQueryFields,
+} from "../core/requests.ts";
 export {
   type EndpointRole,
   EndpointRoles,
@@ -911,7 +901,6 @@ export {
   anchorQueryStatus,
   beginAnchorQuery,
   beginKeyStateQuery,
-  type KeyStateQueryDeps,
   QUERY_TIMEOUT_MS,
   queryAnchor,
   type QueryDeps,

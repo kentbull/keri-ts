@@ -15,11 +15,10 @@ import { Exchanger } from "../../../../src/app/exchanges/exchanging.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { outputDeck, takeAll } from "../../../support/requests.ts";
 
 /** Keep acceptance on real signature and LMDB paths. */
 async function scenario(test: (hby: Habery, sender: Hab) => Promise<void>): Promise<void> {
@@ -247,15 +246,15 @@ Deno.test("ESSR expired escrow removes only pending evidence and retains its ori
     assertEquals(hby.db.essrs.cnt([serder.said!]), 0);
   });
 });
-Deno.test("EXN pending cues follow persisted escrow transitions without duplicate publication", async () => {
+Deno.test("EXN asks only for missing key state, once, and keeps its row's date through escrow transitions", async () => {
   await scenario(async (hby, sender) => {
     const schema = new Diger({ raw: Diger.digest(b("pending schema"), "E"), code: "E" }).qb64;
     for (const outcome of ["sender", "proof", "schema"] as const) {
       const incoming = payload([outcome]);
       const serder = message(sender, outcome), said = serder.said!;
-      const cues = new Deck<AgentCue>();
+      const output = outputDeck();
       const exchanger = new Exchanger(hby, {
-        cues,
+        requests: output,
         handlers: [{
           resource: "/essr/test",
           verify() {
@@ -277,20 +276,16 @@ Deno.test("EXN pending cues follow persisted escrow transitions without duplicat
       }
       const input = { serder, tsgs: groups, essrs: incoming, mailboxAid: sender.pre };
       assertEquals((await run(() => exchanger.processEvent(input))).kind, "escrow");
-      const cue = cues.pull()!;
-      assertEquals(cue.kin, outcome === "proof" ? "proof" : "query");
-      if (cue.kin === "query") {
-        assertEquals(cue.q, outcome === "schema" ? { r: "schema", said: schema } : { s: "63" });
-      }
+      const asked = takeAll(output).map((packet) => packet.kind === "ask" && packet.request.q);
+      assertEquals(asked, outcome === "sender" ? [{ s: "63" }] : [], "a schema or proof has nobody to ask");
       const date = (outcome === "schema" ? hby.db.emsd! : hby.db.epsd).get([said])!.dts;
       assertEquals((await run(() => exchanger.processEvent(input))).kind, "escrow");
-      assertEquals(cues.length, 0);
+      assertEquals(output.length, 0);
       assertEquals((outcome === "schema" ? hby.db.emsd! : hby.db.epsd).get([said])!.dts, date);
       assertExists(hby.db.exchangeMeta.get([said])?.gvrsn);
       if (outcome === "schema") {
         exchanger.routes.get("/essr/test")!.verify = () => ({ kind: "escrow", reason: "proof unavailable" });
         assertEquals((await run(() => exchanger.processEvent(input))).kind, "escrow");
-        assertEquals(cues.pull(), { kin: "proof", said });
         assertEquals(hby.db.emse!.get([said, schema]), null);
         assertExists(hby.db.epse.get([said]));
         assertEquals(hby.db.emsd!.get([said])!.dts, date);

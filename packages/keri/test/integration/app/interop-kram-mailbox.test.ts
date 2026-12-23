@@ -59,6 +59,10 @@ interface Snapshot {
   provider: string;
   sender: { event: string; witnesses: string[]; threshold: number; receipts: number[] } | null;
   rows: { said: string; cached: boolean; pending: boolean; stamp: string | null; proofs: number[] }[];
+  /**
+   * The queries whose mailbox stream the provider authorized: every one since a keri-ts provider started, and those a
+   * KERIpy provider has yet to open.
+   */
   streams: string[];
 }
 interface Sent {
@@ -298,7 +302,8 @@ async function exercise(
     { said: forged.said, cached: false, pending: false, stamp: null, proofs: [] },
     "a foreign-key signature cannot authenticate this sender",
   );
-  assertEquals(refused.streams.includes(first.said), false, "replay cannot dispatch another stream");
+  const streamsOf = (state: Snapshot) => state.streams.filter((said) => said === first.said).length;
+  assertEquals(streamsOf(refused), streamsOf(complete), "replay cannot authorize another stream");
   assertEquals(refused.streams.includes(stale.said), false);
   assertEquals(refused.streams.includes(forged.said), false);
 

@@ -235,7 +235,7 @@ function* receive(context: Replication, options: RegistryRootOptions): Operation
 
 /**
  * The `root_copy` lines of a group command's copies to the other members, once the runtime's replicator has
- * sent them. The runtime owns the one `RootReplicator`: its loop already sends what the DH completion cue
+ * sent them. The runtime owns the one `RootReplicator`: its loop already sends what the DH completion record
  * owes while the command runs, so this prompts the group, runs the replicator's passes for what remains
  * (under the command's own `timeoutMs` budget, hosting Poster delivery for them only) and reads each copy's
  * outcome back from the state the replicator keeps, never sending a copy twice. A copy the loop sent earlier

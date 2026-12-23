@@ -1,6 +1,6 @@
 /**
  * A v2 registry event held because its anchoring issuer KEL event is not accepted yet makes the recipient ask once
- * for that KEL through the ordinary `logs` query cue, as a v1 TEL event does in `Tevery`.
+ * for that KEL through an ordinary `logs` query, as a v1 TEL event does in `Tevery`.
  */
 import { b, parseBytes, SealSource } from "cesr-ts";
 import { call, run } from "effection";
@@ -11,11 +11,11 @@ import { RegistryStore } from "../../../src/acdc/registering.ts";
 import { acceptedEventReplayMessage, type Habery } from "../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
-import type { AgentCue } from "../../../src/core/cues.ts";
-import { Deck } from "../../../src/core/deck.ts";
 import { missingAnchorQuery } from "../../../src/core/missing-anchor-query.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../src/core/requests.ts";
 import { openLmdbRegistry } from "../../../src/db/lmdb-stores.ts";
 import fixture from "../../fixtures/keripy-registry-vectors.json" with { type: "json" };
+import { ask, outputDeck, takeAll } from "../../support/requests.ts";
 
 /** Process signed KEL bytes through the recipient's ordinary dispatch. */
 async function ingest(hby: Habery, wire: string | Uint8Array): Promise<void> {
@@ -24,26 +24,19 @@ async function ingest(hby: Habery, wire: string | Uint8Array): Promise<void> {
   }
 }
 
-/** Take every cue published so far. */
-function drain(cues: Deck<AgentCue>): AgentCue[] {
-  const taken: AgentCue[] = [];
-  for (let cue = cues.pull(); cue; cue = cues.pull()) taken.push(cue);
-  return taken;
-}
-
-/** Sender and recipient Haberys, a recipient registry store and its observer publishing to `cues`. */
+/** Sender and recipient Haberys, a recipient registry store and its observer asking through `output`. */
 function* recipient() {
   const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
   const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
   const baser = yield* openLmdbRegistry({ name: crypto.randomUUID(), temp: true });
-  const store = new RegistryStore(baser), cues = new Deck<AgentCue>();
+  const store = new RegistryStore(baser), output = outputDeck();
   return {
     source,
     hby,
     baser,
     store,
-    cues,
-    observer: new RegistryObserver(hby.db, store, cues),
+    output,
+    observer: new RegistryObserver(hby.db, store, output),
     *close() {
       yield* baser.close(true);
       yield* hby.close(true);
@@ -63,18 +56,20 @@ Deno.test("a v2 inception whose anchor the recipient lacks asks once for the iss
       assertEquals(r.hby.db.getKever(issuer.pre)?.sn, 0);
 
       assertEquals(r.observer.processEvent(rip).kind, "escrow");
-      assertEquals(drain(r.cues), [{ kin: "query", pre: issuer.pre, route: "logs", q: { fn: "1" } }]);
+      assertEquals(takeAll(r.output), [
+        ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: issuer.pre, route: "logs", q: { fn: "1" } }),
+      ]);
 
       r.observer.processEscrows(regid);
       r.observer.processEscrows(regid);
       r.observer.processAllEscrows();
       assertEquals(r.observer.processEvent(rip).kind, "escrow");
-      assertEquals(drain(r.cues), [], "Retries and a repeat arrival do not ask again");
+      assertEquals(takeAll(r.output), [], "Retries and a repeat arrival do not ask again");
 
       yield* call(() => ingest(r.hby, acceptedEventReplayMessage(r.source, issuer.pre, 1).message));
       r.observer.processEscrows(regid);
       assertEquals(r.store.head(regid)?.qb64, regid);
-      assertEquals(drain(r.cues), []);
+      assertEquals(takeAll(r.output), []);
     } finally {
       yield* r.close();
     }
@@ -91,9 +86,11 @@ Deno.test("a v2 inception from an issuer the recipient does not know asks for th
       assertEquals(anchor.length > 0, true);
 
       assertEquals(r.observer.processEvent(rip, { sscs: [seal] }).kind, "escrow");
-      assertEquals(drain(r.cues), [{ kin: "query", pre: issuer.pre, route: "logs", q: { fn: "0", s: "1" } }]);
+      assertEquals(takeAll(r.output), [
+        ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: issuer.pre, route: "logs", q: { fn: "0", s: "1" } }),
+      ]);
       r.observer.processEscrows(regid);
-      assertEquals(drain(r.cues), []);
+      assertEquals(takeAll(r.output), []);
     } finally {
       yield* r.close();
     }
@@ -112,14 +109,16 @@ Deno.test("a v2 credential state update whose anchor the recipient lacks asks on
         yield* call(() => ingest(r.hby, acceptedEventReplayMessage(r.source, issuer.pre, sn).message));
       }
       assertEquals(r.observer.processEvent(rip).kind, "accept");
-      assertEquals(drain(r.cues), []);
+      assertEquals(takeAll(r.output), []);
 
       assertEquals(r.observer.processEvent(update).kind, "escrow");
-      assertEquals(drain(r.cues), [{ kin: "query", pre: issuer.pre, route: "logs", q: { fn: "2" } }]);
+      assertEquals(takeAll(r.output), [
+        ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: issuer.pre, route: "logs", q: { fn: "2" } }),
+      ]);
 
       r.observer.processEscrows(regid);
       assertEquals(r.observer.processEvent(update).kind, "escrow");
-      assertEquals(drain(r.cues), [], "Retries and a repeat arrival do not ask again");
+      assertEquals(takeAll(r.output), [], "Retries and a repeat arrival do not ask again");
 
       yield* call(() => ingest(r.hby, acceptedEventReplayMessage(r.source, issuer.pre, 2).message));
       r.observer.processEscrows(regid);
@@ -137,7 +136,7 @@ Deno.test("an update for a registry whose inception the recipient lacks asks not
       const issuer = r.source.makeHab("issuer"), regid = regcept(issuer.pre).said!;
       const update = blindate(regid, regid, fixture.disclosures.issued.d);
       assertEquals(r.observer.processEvent(update).kind, "escrow");
-      assertEquals(drain(r.cues), []);
+      assertEquals(takeAll(r.output), []);
     } finally {
       yield* r.close();
     }

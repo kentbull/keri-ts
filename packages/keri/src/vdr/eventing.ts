@@ -23,20 +23,26 @@ import {
   Verfer,
   Vrsn_2_0,
 } from "cesr-ts";
-import type { AgentCue } from "../core/cues.ts";
-import { Deck } from "../core/deck.ts";
 import { dueMs, earliest } from "../core/due.ts";
 import { DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import type { QueryEnvelope } from "../core/kel/eventing.ts";
 import { acceptEscrow, dropEscrow, keepEscrow } from "../core/kel/kever-decisions.ts";
 import { Kever } from "../core/kel/kever.ts";
 import { consoleLogger } from "../core/logger.ts";
+import { missingAnchorRequest } from "../core/missing-anchor-query.ts";
 import {
   projectRegistrySeal,
   state as registryState,
   vcstate as credentialState,
 } from "../core/protocol-vdr-eventing.ts";
 import { RegStateRecord } from "../core/records.ts";
+import {
+  askAll,
+  DISCARD_REQUESTS,
+  QUERY_ANSWER_LIMIT_MS,
+  type QueryRequest,
+  type RequestPort,
+} from "../core/requests.ts";
 import {
   acceptReplyDecision,
   type ReplyPlan,
@@ -148,10 +154,11 @@ export interface TeveryOptions {
   db: Baser;
   local?: boolean;
   lax?: boolean;
-  cues?: Deck<AgentCue>;
+  /** Where the queries for missing evidence and the answers go; dropped when absent. */
+  requests?: RequestPort;
 }
 
-export interface TeverOptions extends Omit<TeveryOptions, "rvy" | "cues"> {
+export interface TeverOptions extends Omit<TeveryOptions, "rvy" | "requests"> {
   rsr?: RegStateRecord | null;
   serder?: SerderKERI | null;
   seqner?: NumberPrimitive | null;
@@ -367,7 +374,7 @@ function serderForTel(
  *
  * `Tever` carries registry state and evaluates/writes one private admission
  * candidate through `Reger`. Input policy is supplied for that admission rather
- * than cached. `Tevery` owns transactions, accepted cache publication, cues and replay.
+ * than cached. `Tevery` owns transactions, accepted cache publication, requests and replay.
  */
 export class Tever {
   readonly db: Baser;
@@ -759,7 +766,7 @@ export class Tever {
     return accept(serder, this.regk);
   }
 
-  /** Persist accepted revocation evidence; Tevery publishes its cue after commit. */
+  /** Persist accepted revocation evidence; Tevery sends the `credential` fact after commit. */
   private logRevoked(
     serder: SerderKERI,
     sn: number,
@@ -988,7 +995,7 @@ export class Tevery {
   readonly reger: Reger;
   readonly local: boolean;
   readonly lax: boolean;
-  readonly cues: Deck<AgentCue>;
+  readonly requests: RequestPort;
 
   constructor(options: TeveryOptions) {
     this.rvy = options.rvy;
@@ -996,7 +1003,7 @@ export class Tevery {
     this.reger = options.reger;
     this.local = options.local ?? false;
     this.lax = options.lax ?? true;
-    this.cues = options.cues ?? new Deck<AgentCue>();
+    this.requests = options.requests ?? DISCARD_REQUESTS;
     this.reloadRegistryStates();
   }
 
@@ -1039,7 +1046,7 @@ export class Tevery {
   }
 
   /**
-   * Decide and persist under one owned writer, then publish accepted cache state and cues.
+   * Decide and persist under one owned writer, then publish accepted cache state, facts and requests.
    *
    * Arrivals and escrow retries both come through here. It does not say that an event is waiting: a retry that
    * says so for a row that stayed put would wake the worker that retried it.
@@ -1129,13 +1136,8 @@ export class Tevery {
     if (accepted) this.tevers.set(accepted.regk, accepted);
     if (decision.kind === "accept") this.reger.facts.send({ kind: "registry", regk: decision.regk });
     if (decision.kind === "escrow" && decision.query) {
-      // The event is now escrowed; ask the issuer's KEL holders for what its anchor needs through the ordinary cue path.
-      const { pre, fn, s } = decision.query;
-      this.cues.push({ kin: "query", pre, route: "logs", q: { fn, s } });
-    }
-    if (decision.kind === "accept" && (decision.ilk === Ilks.rev || decision.ilk === Ilks.brv)) {
-      // Keep publication outside semantic error conversion and after the writer has committed.
-      this.cues.push({ kin: "revoked", serder: args.serder });
+      // The event is now escrowed; ask the issuer's KEL holders for what its anchor needs.
+      this.requests.append({ kind: "ask", request: missingAnchorRequest(decision.query) });
     }
     return decision;
   }
@@ -1178,7 +1180,7 @@ export class Tevery {
     if (serder.route === "tsn") {
       const result = prepareTsnQuery({ serder, source, cigars }, this.tevers);
       if (result.kind === "drop") return result;
-      if (result.kind === "reply") this.cues.extend(result.replies);
+      if (result.kind === "reply") this.requests.append(result.answer);
       return;
     }
     if (serder.route !== "tels") return { kind: "drop", reason: "unsupportedRoute" };
@@ -1186,7 +1188,7 @@ export class Tevery {
     if (!dest) return { kind: "drop", reason: "missingAuthentication" };
     const query = serder.ked?.q;
     if (
-      !query || typeof query !== "object" || Array.isArray(query)
+      !serder.said || !query || typeof query !== "object" || Array.isArray(query)
       || !("ri" in query) || typeof query.ri !== "string" || !query.ri
       || !("src" in query) || typeof query.src !== "string" || !query.src
       || !("i" in query) || typeof query.i !== "string"
@@ -1202,12 +1204,13 @@ export class Tevery {
         if (credential) yield* credential;
       },
     };
-    this.cues.push({
-      kin: "replay",
-      querySaid: serder.said ?? undefined,
+    this.requests.append({
+      kind: "answer",
+      query: serder.said,
       src: query.src,
       dest,
-      msgs: messages,
+      topic: "/replay",
+      parts: [{ form: "messages", msgs: messages }],
     });
   }
 
@@ -1256,14 +1259,14 @@ export class Tevery {
     }
     const kever = this.db.getKever(issuer, { refresh: true });
 
-    let queryCues: readonly AgentCue[] = [];
+    let proofQueries: readonly QueryRequest[] = [];
     const escrow = (typ: RegistryEscrowFamily, query: boolean, proof?: ReplyPlan): RegistryReplyDecision => {
       const isNew = !this.reger.txnsb.hasStateNotice(typ, regk, aid, diger);
-      const cues: AgentCue[] = !isNew || !query
+      const queries: QueryRequest[] = !isNew || !query
         ? []
         : typ === "registry-mae"
-        ? [{ kin: "query", pre: issuer, src: aid, route: "logs", q: {} }]
-        : [{ kin: "query", pre: issuer, src: aid, route: "tels", q: { ri: regk, i: "" } }];
+        ? [{ pre: issuer, src: aid, route: "logs", q: {}, answerWithinMs: QUERY_ANSWER_LIMIT_MS }]
+        : [{ pre: issuer, src: aid, route: "tels", q: { ri: regk, i: "" }, answerWithinMs: QUERY_ANSWER_LIMIT_MS }];
 
       if (proof) rvy.writeReply(proof);
       const added = this.reger.txnsb.escrowStateNotice({
@@ -1279,8 +1282,8 @@ export class Tevery {
       if (added !== isNew) throw new Error("Registry escrow membership changed before publication");
       // Broker now owns copied pending proof; retain prior accepted BADA evidence in Baser.
       disposeIncoming();
-      rvy.ask(diger.qb64, queryCues);
-      if (cues.length) rvy.cues.extend(cues);
+      rvy.ask(diger.qb64, proofQueries);
+      askAll(rvy.requests, queries);
       return {
         kind: "unverified",
         reason: "dependencyPending",
@@ -1310,12 +1313,12 @@ export class Tevery {
       retainPrevious: true,
       externalEscrow: true,
     });
-    queryCues = proof.cues;
+    proofQueries = proof.queries;
 
     if (proof.kind !== "accept") {
       if (proof.reason === "proofPending") return escrow("registry-mae", false, proof);
       rvy.writeReply(proof);
-      rvy.ask(diger.qb64, queryCues);
+      rvy.ask(diger.qb64, proofQueries);
       return reject("Unverified registry state attester.");
     }
     const accepted = this.reger.tels.getOn(regk, sn);
@@ -1332,13 +1335,10 @@ export class Tevery {
     if (fields.some((key) => JSON.stringify(record[key]) !== JSON.stringify(stored[key]))) {
       return reject("Registry state metadata mismatch.");
     }
-    const cues: AgentCue[] = [{ kin: "txnStateSaved", record }];
-
     rvy.writeReply(proof);
     this.reger.txnsb.updateReply(aid, serder, diger, dater);
     if (previous?.qb64 !== diger.qb64) rvy.removeReply(previous);
-    rvy.ask(diger.qb64, queryCues);
-    if (cues.length) rvy.cues.extend(cues);
+    rvy.ask(diger.qb64, proofQueries);
     return acceptReplyDecision();
   }
 
@@ -1367,19 +1367,19 @@ export class Tevery {
     if (saved && !stored) throw new Error("Corrupt stored registry state.");
     const issuer = stored?.ii ?? aid;
 
-    let queryCues: readonly AgentCue[] = [];
+    let proofQueries: readonly QueryRequest[] = [];
     const escrow = (typ: CredentialEscrowFamily, query: boolean, proof?: ReplyPlan): CredentialReplyDecision => {
       const isNew = !this.reger.txnsb.hasStateNotice(typ, vci, aid, diger);
-      const cues: AgentCue[] = !isNew || !query
+      const queries: QueryRequest[] = !isNew || !query
         ? []
         : typ === "credential-mae"
-        ? [{ kin: "query", pre: issuer, src: aid, route: "logs", q: {} }]
+        ? [{ pre: issuer, src: aid, route: "logs", q: {}, answerWithinMs: QUERY_ANSWER_LIMIT_MS }]
         : [{
-          kin: "query",
           pre: issuer,
           src: aid,
           route: "tels",
           q: { ri: regk, i: typ === "credential-mre" ? "" : vci },
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         }];
 
       if (proof) rvy.writeReply(proof);
@@ -1395,8 +1395,8 @@ export class Tevery {
       });
       if (added !== isNew) throw new Error("Credential escrow membership changed before publication");
       disposeIncoming();
-      rvy.ask(diger.qb64, queryCues);
-      if (cues.length) rvy.cues.extend(cues);
+      rvy.ask(diger.qb64, proofQueries);
+      askAll(rvy.requests, queries);
       return {
         kind: "unverified",
         reason: "dependencyPending",
@@ -1437,12 +1437,12 @@ export class Tevery {
       retainPrevious: true,
       externalEscrow: true,
     });
-    queryCues = proof.cues;
+    proofQueries = proof.queries;
 
     if (proof.kind !== "accept") {
       if (proof.reason === "proofPending") return escrow("credential-mae", false, proof);
       rvy.writeReply(proof);
-      rvy.ask(diger.qb64, queryCues);
+      rvy.ask(diger.qb64, proofQueries);
       return reject("Unverified credential state attester.");
     }
     const accepted = this.reger.tels.getOn(vci, sn);
@@ -1462,13 +1462,10 @@ export class Tevery {
       || (["s", "d"] as const).some((key) => record.a[key] !== current.a[key])
       || (["i", "s", "d"] as const).some((key) => record.ra[key] !== current.ra[key])
     ) return reject("Credential state does not match current accepted TEL and anchors.");
-    const cues: AgentCue[] = [{ kin: "txnStateSaved", record }];
-
     rvy.writeReply(proof);
     this.reger.txnsb.updateReply(aid, serder, diger, dater);
     if (previous?.qb64 !== diger.qb64) rvy.removeReply(previous);
-    rvy.ask(diger.qb64, queryCues);
-    if (cues.length) rvy.cues.extend(cues);
+    rvy.ask(diger.qb64, proofQueries);
     return acceptReplyDecision();
   }
 

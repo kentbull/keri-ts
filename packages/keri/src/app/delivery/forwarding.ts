@@ -402,9 +402,9 @@ export class Poster {
   }
 
   /**
-   * Construct all source records before atomically publishing a complete cue or reply pair.
+   * Construct all source records before atomically publishing a complete response.
    *
-   * @param evts Finite iterable for one cue/pair; every record is checked and copied before atomic queue publication.
+   * @param evts Finite iterable for one response; every record is checked and copied before atomic queue publication.
    * @throws Any construction failure leaves the runnable queue unchanged.
    */
   sendAll(evts: Iterable<PosterMsg>): void {
@@ -1043,7 +1043,7 @@ function* buildForwardedDelivery(hab: Hab, args: ForwardedDelivery): Operation<U
  * Include the sender's latest KEL before locally stored `/reply` payloads.
  *
  * KERIpy's `Revery` escrows transferable replies whose signer establishment
- * event is unknown. Python KLI does not route that escrow's follow-up query cue
+ * event is unknown. Python KLI does not route that escrow's follow-up query
  * during the bounded `kli query` command, so a local mailbox host must provide
  * the verification context with the reply itself for rotated `/ksn` replies.
  *

@@ -45,12 +45,13 @@ import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.t
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { genusFramed } from "../../../../src/core/genus-framing.ts";
 
-import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { Kevery } from "../../../../src/core/kel/eventing.ts";
+import { DISCARD_REQUESTS, QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { fetchStoredTsgs } from "../../../../src/core/routing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
+import { kindsOf, owedBy } from "../../../support/requests.ts";
 
 function makeExchangeSerder(
   route: string,
@@ -418,6 +419,7 @@ Deno.test("Anchorer uses the proxy habitat for delegated inception and retries w
       assertEquals(event.pre, delegate.pre);
       assertEquals(event.ilk, "dip");
       assertEquals(queuedQueries, [{
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: delegator.pre,
         route: "logs",
         q: {
@@ -868,6 +870,7 @@ Deno.test("Anchorer uses the delegate habitat for delegated rotation and queues 
       );
       assertEquals(new SerderKERI({ raw: sent[1]!.message }).ilk, "drt");
       assertEquals(queuedQueries, [{
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: delegator.pre,
         route: "logs",
         q: {
@@ -1568,7 +1571,7 @@ Deno.test("Habery holds pending delegated group records during reopen, unaccepte
   });
 });
 
-Deno.test("Habery keeps a local kevery separate from runtime-owned kevery cues", async () => {
+Deno.test("a runtime's Kevery is not its Habery's, and only it asks for work to be done", async () => {
   const name = `habery-local-kevery-${crypto.randomUUID()}`;
   const headDirPath = `/tmp/tufa-habery-${crypto.randomUUID()}`;
 
@@ -1593,17 +1596,13 @@ Deno.test("Habery keeps a local kevery separate from runtime-owned kevery cues",
       assertStrictEquals(hby.kevery.local, true);
       assertStrictEquals(hby.kevery.lax, false);
       assertEquals(runtime.reactor.kvy === hby.kevery, false);
-      assertEquals(runtime.reactor.kvy.cues === runtime.cues, false);
-      assertEquals(runtime.cues === hby.kevery.cues, false);
-      const localCues = hby.kevery.cues.toArray();
+      assertStrictEquals(hby.kevery.requests, DISCARD_REQUESTS);
       const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
       try {
         const peer = remote.makeHab("peer");
         yield* settleRuntimeIngress(runtime, remote.db.clonePreIter(peer.pre));
         assertEquals(hby.db.getKever(peer.pre)?.said, peer.kever!.said);
-        assertEquals(runtime.reactor.kvy.cues.empty, true);
-        assertEquals(runtime.cues.toArray().map((cue) => cue.kin), ["receipt"]);
-        assertEquals(hby.kevery.cues.toArray(), localCues);
+        assertEquals(kindsOf(owedBy(runtime)), ["acknowledge"]);
       } finally {
         yield* runtime.close();
         yield* remote.close(true);

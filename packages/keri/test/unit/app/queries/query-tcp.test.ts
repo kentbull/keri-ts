@@ -3,10 +3,10 @@ import { concatBytes } from "cesr-ts";
 import { call, type Operation, run } from "effection";
 import { assert, assertEquals, assertInstanceOf } from "jsr:@std/assert";
 import type { Relay } from "../../../../src/app/delivery/relaying.ts";
-import { QUERY_ANSWER_LIMIT_MS, WitnessInquisitor } from "../../../../src/app/queries/witness-inquisitor.ts";
+import { WitnessInquisitor } from "../../../../src/app/queries/witness-inquisitor.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
-import type { QueryRequest } from "../../../../src/core/cues.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { composeRuntime, elapse, flush, temporaryHabery } from "../../../support/packet-runtime.ts";
@@ -24,6 +24,7 @@ function* scene() {
   const inquisitor = (relay: Relay | null) =>
     new WitnessInquisitor(hby, runtime.protocol, new NodeHttpClient(), clock, relay);
   const request: QueryRequest = {
+    answerWithinMs: QUERY_ANSWER_LIMIT_MS,
     pre: subject.pre,
     signer: signer.pre,
     src: attester,
@@ -93,6 +94,30 @@ Deno.test("a query without an answer fails at its limit, and the next one is sen
     assertEquals(accepted(), undefined);
     yield* querying.deliverOnce();
     assertEquals([peer.connections, accepted()], [2, 1]);
+    yield* close();
+  });
+});
+
+Deno.test("each query fails at the limit its own caller stated", async () => {
+  await run(function*() {
+    const { hby, attester, inquisitor, request, clock, close } = yield* scene();
+    const peer = yield* listen((socket) => {
+      socket.once("end", () => socket.end());
+    });
+    hby.db.locs.pin([attester, Schemes.tcp], { url: peer.url });
+    const querying = inquisitor(null);
+    for (const answerWithinMs of [2_000, 20_000]) {
+      const asked = peer.connections;
+      querying.enqueue({ ...request, answerWithinMs });
+      const sent = yield* observed(querying.deliverOnce());
+      yield* until(() => peer.connections > asked);
+      yield* flush();
+      yield* elapse(clock, answerWithinMs - 1);
+      assertEquals(sent.outcome, "pending", `still waiting just before ${answerWithinMs} ms`);
+      yield* elapse(clock, 1);
+      yield* until(() => sent.outcome !== "pending");
+      assertInstanceOf(sent.error, TransportError);
+    }
     yield* close();
   });
 });

@@ -36,7 +36,6 @@ import { join } from "jsr:@std/path";
 import {
   type AgentRuntime,
   createAgentRuntime,
-  cueDo,
   envelopeFromFrame,
   exchange,
   type Hab,
@@ -58,7 +57,7 @@ import { incept as inceptRegistry, issue } from "../../keri/src/core/protocol-vd
 import type { Reger } from "../../keri/src/db/reger.ts";
 import { makeNowIso8601 } from "../../keri/src/time/mod.ts";
 import { Tevery } from "../../keri/src/vdr/eventing.ts";
-import { settleCues } from "../../keri/test/support/cues.ts";
+import { owedBy } from "../../keri/test/support/requests.ts";
 import { createProtocolHandler } from "../src/http/protocol-handler.ts";
 import { buildProtocolRequestContext } from "../src/http/protocol/context.ts";
 
@@ -303,15 +302,14 @@ Deno.test("concurrent HTTP queries acknowledge intake and publish replay through
       const bob = hby.makeHab("bob");
       yield* runtime.reactor.processBytes(alice.makeEndRole(alice.pre, "mailbox", true));
       const background: string[] = [];
-      const owe = runtime.respondant.owe.bind(runtime.respondant);
-      runtime.respondant.owe = (cue) => {
-        if (cue.kin === "replay") background.push(cue.querySaid ?? "unclaimed");
-        owe(cue);
+      const { work } = runtime.respondant, append = work.append.bind(work);
+      work.append = (packet) => {
+        if (packet.kind === "answer") background.push(packet.query);
+        return append(packet);
       };
-      const worker = yield* spawn(() => cueDo(runtime, { hab: alice }));
       const responder = yield* spawn(() => runtime.respondant.respondDo(alice));
       const handler = createProtocolHandler(runtime, { serviceHab: alice });
-      // Replies use the ordinary responder even when requests and cue draining overlap.
+      // Replies use the ordinary responder even when requests overlap.
       const requests = [alice, bob].map((hab) =>
         handler(
           new Request("http://localhost/", {
@@ -373,7 +371,6 @@ Deno.test("concurrent HTTP queries acknowledge intake and publish replay through
         else assertEquals((yield* call(() => promptly(pending))).status, 408);
       }
       runtime.mailboxDirector.streamMailbox = open;
-      yield* worker.halt();
       yield* responder.halt();
     } finally {
       yield* runtime.close();
@@ -422,11 +419,11 @@ Deno.test("multi-frame ordinary HTTP queries publish every accepted replay witho
       const prefixes = async (bytes: Uint8Array) =>
         (await parseBytes(bytes)).map(({ body }) => (body as SerderKERI).pre);
       assertEquals(
-        [runtime.cues.empty, runtime.postman.hasPending],
-        [false, false],
-        "HTTP leaves answers to the workers",
+        [owedBy(runtime).map(({ kind }) => kind), runtime.postman.hasPending],
+        [["answer", "answer", "answer"], false],
+        "HTTP leaves answers to the workers, and an event held already owes nothing",
       );
-      yield* settleCues(runtime, { hab: alice });
+      runtime.respondant.respondOnce(alice);
       assertEquals(runtime.postman.hasPending, true);
       assertEquals([...runtime.mailboxer!.getTopicMsgs(`${alice.pre}/replay`)], []);
       for (let pass = 0; pass < 8 && runtime.postman.hasPending; pass++) yield* runtime.postman.process();
@@ -550,7 +547,7 @@ Deno.test("v2 sender refusal cannot reopen a previously authorized HTTP mailbox 
         pvrsn: Vrsn_2_0,
       });
       const wire = messagize(body, { sigers: sender.sign(body.raw, true), gvrsn: Vrsn_2_0 });
-      /** Reuse the exact signed SAID so an earlier stream cue cannot authorize denied intake. */
+      /** Reuse the exact signed SAID so an earlier authorized stream cannot authorize denied intake. */
       const post = () =>
         handler(
           new Request("http://localhost/", {
@@ -880,7 +877,7 @@ Deno.test("KRAM HTTP mailbox authorization uses the complete sender pool and ref
       assertEquals(hby.db.pmkm.get(key), null);
       assertExists(hby.db.msgc.get(key));
       const replay = yield* call(() => post(1));
-      assertEquals(replay.status, 403, "an old matching mailbox cue cannot override KRAM replay refusal");
+      assertEquals(replay.status, 403, "an earlier authorized poll cannot override KRAM replay refusal");
       yield* call(() => replay.text());
       body = query("mbx", { i: sender.pre, src: sender.pre, topics: { "/reply": 0 }, probe: "guards" }, {
         pre: sender.pre,
@@ -897,10 +894,9 @@ Deno.test("KRAM HTTP mailbox authorization uses the complete sender pool and ref
           new Diger({ qb64: sender.kever!.said }),
         ]);
         const missing = yield* call(() => post(0, [source]));
-        assertEquals(missing.status, 403, "an older authorized cue cannot override missing source state");
+        assertEquals(missing.status, 403, "an earlier authorized poll cannot override missing source state");
         yield* call(() => missing.text());
-        yield* settleCues(runtime);
-        const pending = runtime.querying.pending.peekHead();
+        const pending = runtime.querying.pending[0];
         assert(pending?.route === "logs");
         assertEquals(
           pending.q.s,
@@ -978,7 +974,7 @@ Deno.test("HTTP TSN queries publish both independently verifiable replies throug
           ))
         );
         assertEquals(response.status, 204);
-        yield* settleCues(runtime, { hab: issuer });
+        runtime.respondant.respondOnce(issuer);
         yield* runtime.postman.process();
         const bytes = concatBytes(...[...runtime.mailboxer!.getTopicMsgs(`${requester.pre}/reply`)].slice(before));
 

@@ -8,9 +8,9 @@ import {
   type ReceiptResponse,
   ResponseWatch,
 } from "../../../../src/app/transport/expected-response.ts";
-import type { QueryRequest } from "../../../../src/core/cues.ts";
 import { receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { temporaryHabery } from "../../../support/packet-runtime.ts";
 import { openReceipt } from "../../../support/tcp-peer.ts";
 
@@ -100,18 +100,24 @@ Deno.test("a query is answered by a message about what it asks for, and by no ot
     const { pre } = subject;
     const none = events(other);
     const cases: [string, QueryRequest, Uint8Array[], Uint8Array][] = [
-      ["any event of the log", { pre, route: "logs", q: {} }, none, inception],
-      ["from an event on", { pre, route: "logs", q: { fn: "0", s: "1" } }, [...none, inception], interaction],
-      ["key state", { pre, route: "ksn", q: {} }, [inception, notice("/ksn", other.pre)], notice("/ksn", pre)],
+      ["any event of the log", { answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre, route: "logs", q: {} }, none, inception],
+      ["from an event on", { answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre, route: "logs", q: { fn: "0", s: "1" } }, [
+        ...none,
+        inception,
+      ], interaction],
+      ["key state", { answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre, route: "ksn", q: {} }, [
+        inception,
+        notice("/ksn", other.pre),
+      ], notice("/ksn", pre)],
       [
         "registry state",
-        { pre, route: "tsn", q: { ri: "ERegistry", i: "" } },
+        { answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre, route: "tsn", q: { ri: "ERegistry", i: "" } },
         [notice("/tsn/credential", "ERegistry"), notice("/tsn/registry", "EOther")],
         notice("/tsn/registry", "ERegistry"),
       ],
       [
         "credential state, which follows the registry's",
-        { pre, route: "tsn", q: { ri: "ERegistry", i: "ECredential" } },
+        { answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre, route: "tsn", q: { ri: "ERegistry", i: "ECredential" } },
         [notice("/tsn/registry", "ERegistry")],
         notice("/tsn/credential", "ECredential"),
       ],

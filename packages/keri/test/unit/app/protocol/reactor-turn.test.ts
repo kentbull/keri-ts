@@ -26,9 +26,6 @@ import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runti
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
-import { settleCues } from "../../../support/cues.ts";
-
-import type { AgentCue, ReplayCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
@@ -38,6 +35,7 @@ import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
 import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 import { httpClient } from "../../../support/http-client.ts";
+import { owedBy, replayOf, takeOwed, undelivered } from "../../../support/requests.ts";
 
 /** Explicit test gates make turn ordering observable without timing sleeps. */
 function gate(): { wait: Promise<void>; open: () => void } {
@@ -172,7 +170,7 @@ Deno.test("KEL and query recovery progress while an accepted EXN handler awaits 
             }
             yield* protocol.processEscrowsOnce();
             assertEquals(target.db.getKever(queried.pre)?.sn, 1);
-            assertEquals(answer.pull()?.cues[0].kin, "replay");
+            assertEquals(answer.pull()?.kind, "answer");
             assertEquals(finished, false);
           }),
           call(function*() {
@@ -438,40 +436,38 @@ Deno.test("a non-transferable group member reads its group's mailbox by the sign
   });
 });
 
-Deno.test("two claimed requests keep their answers through an interleaved background cue pass", async () => {
+Deno.test("two claimed requests keep their answers while the unclaimed one goes to the responder", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock),
       reactor = runtime.reactor;
     const first = new Deck<ReplyPacket>(), second = new Deck<ReplyPacket>();
     const claims = [
-      runtime.replies.claim(queryKey("query-a"), first),
-      runtime.replies.claim(queryKey("query-b"), second),
+      runtime.replies.claim(queryKey("query-a", "asker"), first),
+      runtime.replies.claim(queryKey("query-b", "asker"), second),
     ];
     const ready = gate(), release = gate();
-    const replayA: ReplayCue = { kin: "replay", querySaid: "query-a", msgs: [Uint8Array.of(1)] };
-    const replayB: ReplayCue = { kin: "replay", querySaid: "query-b", msgs: [Uint8Array.of(2)] };
-    const ordinary: ReplayCue = { kin: "replay", msgs: [Uint8Array.of(3)] };
+    const output = undelivered(runtime);
+    const replayA = replayOf([Uint8Array.of(1)], { query: "query-a" });
+    const replayB = replayOf([Uint8Array.of(2)], { query: "query-b" });
+    const ordinary = replayOf([Uint8Array.of(3)], { query: "query-c" });
     try {
       reactor.protocol.exc.processEscrows = function*() {
-        reactor.kvy.cues.push(replayB);
+        output.append(replayB);
         ready.open();
         yield* call(() => release.wait);
-        reactor.kvy.cues.push(ordinary);
-        reactor.kvy.cues.push(replayA);
+        output.append(ordinary);
+        output.append(replayA);
         return null;
       };
       const producing = yield* spawn(() => reactor.protocol.processEscrowsOnce());
       yield* call(() => ready.wait);
-      yield* settleCues(runtime);
-      assertEquals(runtime.cues.toArray(), [], "unfinished protocol output is not exposed to application consumers");
+      assertEquals([owedBy(runtime), first.empty, second.empty], [[], true, true], "nobody gets unfinished output");
       release.open();
       yield* producing;
-      assertEquals(runtime.cues.toArray(), [ordinary]);
-      yield* settleCues(runtime);
-      assertEquals(runtime.cues.empty, true);
-      assertStrictEquals(first.pull()?.cues[0], replayA);
-      assertStrictEquals(second.pull()?.cues[0], replayB);
+      assertEquals(takeOwed(runtime), [ordinary]);
+      assertStrictEquals(first.pull(), replayA);
+      assertStrictEquals(second.pull(), replayB);
     } finally {
       for (const claim of claims) claim.close();
       yield* runtime.close();
@@ -505,38 +501,10 @@ Deno.test("dispatch returns mailbox authorization from its exact protocol state"
   });
 });
 
-Deno.test("cue routing keeps its initial extent when query admission appends more work", async () => {
+Deno.test("an escrow pass accepts an event that arrived out of order", async () => {
   await run(function*() {
-    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-    const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock);
-    const enqueue = runtime.querying.enqueueCue.bind(runtime.querying);
-    try {
-      for (const withHab of [false, true]) {
-        const hab = withHab ? hby.makeHab("recipient") : undefined;
-        runtime.cues.push({ kin: "query", pre: "first", route: "logs", q: {} });
-        let observed = 0;
-        runtime.querying.enqueueCue = (cue, signer) => {
-          observed++;
-          enqueue(cue, signer);
-          runtime.cues.push({ kin: "query", pre: "next", route: "logs", q: {} });
-        };
-        yield* settleCues(runtime, { hab });
-        assertEquals([observed, runtime.cues.length], [1, 1]);
-        runtime.cues.clear();
-        runtime.querying.enqueueCue = enqueue;
-      }
-    } finally {
-      runtime.querying.enqueueCue = enqueue;
-      yield* runtime.close();
-      yield* hby.close(true);
-    }
-  });
-});
-
-Deno.test("queued cues do not prevent KEL acceptance or out-of-order escrow recovery", async () => {
-  await run(function*() {
-    const source = yield* createHabery({ name: `cue-source-${crypto.randomUUID()}`, temp: true, skipConfig: true });
-    const target = yield* createHabery({ name: `cue-target-${crypto.randomUUID()}`, temp: true, skipConfig: true });
+    const source = yield* createHabery({ name: `order-source-${crypto.randomUUID()}`, temp: true, skipConfig: true });
+    const target = yield* createHabery({ name: `order-target-${crypto.randomUUID()}`, temp: true, skipConfig: true });
     try {
       const sender = source.makeHab("sender");
       const initial = acceptedEventReplayMessage(source, sender.pre, 0).message;
@@ -545,93 +513,13 @@ Deno.test("queued cues do not prevent KEL acceptance or out-of-order escrow reco
       yield* reactor.process((signal) => chunkBytes(later, { signal }));
 
       assertEquals(Array.from(target.db.ooes.getTopItemIter()).length, 1);
-      reactor.protocol.cues.clear();
-      reactor.protocol.cues.push({ kin: "replay", msgs: [new Uint8Array()] });
       yield* reactor.process((signal) => chunkBytes(initial, { signal }));
       yield* reactor.protocol.processEscrowsOnce();
       assertEquals(target.db.getKever(sender.pre)!.sn, 1);
       assertEquals(Array.from(target.db.ooes.getTopItemIter()).length, 0);
-      assertEquals(reactor.protocol.cues.peekHead()?.kin, "replay", "existing cues remain ahead of new protocol cues");
     } finally {
       yield* target.close(true);
       yield* source.close(true);
-    }
-  });
-});
-
-Deno.test("OOBI result publication preserves cues appended during HTTP fetch", async () => {
-  await run(function*() {
-    const hby = yield* createHabery({ name: `cue-oobi-${crypto.randomUUID()}`, temp: true, skipConfig: true });
-    try {
-      const reactor = new Reactor(protocolFixture(hby));
-      const oobi = new Oobiery(
-        hby,
-        reactor.protocol,
-        reactor.protocol.rvy,
-        httpClient(() => {
-          // Model another producer filling the shared queue while this request is suspended in transport.
-          reactor.protocol.cues.push({ kin: "replay", msgs: [new Uint8Array()] });
-          return Promise.resolve(new Response(null, { status: 404 }));
-        }),
-        systemClock,
-        reactor.protocol.cues,
-      );
-      const url = "http://example.test/oobi";
-      reactor.protocol.cues.push({ kin: "replay", msgs: [new Uint8Array()] });
-      oobi.resolve(url);
-      yield* oobi.processOnce();
-      assertEquals(hby.db.oobis.get(url), null);
-      assertEquals(hby.db.eoobi.get(url)?.state, "http-404");
-      assertEquals(reactor.protocol.cues.toArray().map((cue) => cue.kin), [
-        "replay",
-        "oobiQueued",
-        "replay",
-        "oobiFailed",
-      ]);
-    } finally {
-      yield* hby.close(true);
-    }
-  });
-});
-
-Deno.test("direct ingress processes without waiting for cue delivery", async () => {
-  await run(function*() {
-    const source = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-    const target = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-    try {
-      const sender = source.makeHab("sender");
-      const wire = acceptedEventReplayMessage(source, sender.pre, 0).message;
-
-      const reactor = new Reactor(protocolFixture(target));
-      reactor.protocol.cues.push({ kin: "replay", msgs: [new Uint8Array()] });
-      yield* reactor.processBytes(wire);
-
-      assertEquals(target.db.getKever(sender.pre)!.sn, 0);
-    } finally {
-      yield* target.close(true);
-      yield* source.close(true);
-    }
-  });
-});
-
-Deno.test("runtime explicit close and scope exit clear cues", async () => {
-  await run(function*() {
-    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-    try {
-      let runtime!: AgentRuntime;
-      for (const explicit of [true, false]) {
-        yield* call(function*() {
-          runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock);
-          runtime.cues.push({ kin: "oobiQueued", url: "https://peer.test/" });
-          if (explicit) {
-            yield* runtime.close();
-            assertEquals(runtime.cues.length, 0);
-          }
-        });
-        assertEquals(runtime.cues.length, 0);
-      }
-    } finally {
-      yield* hby.close(true);
     }
   });
 });
@@ -835,11 +723,7 @@ Deno.test("OOBI CESR intake accepts before EOF, retains partial work through joi
     ["cancel", "application/json+cesr"],
     ["failure", "application/cesr"],
   ] as const;
-  const cases = scenarios.flatMap(([mode, contentType]) => [
-    [mode, contentType, false] as const,
-    [mode, contentType, true] as const,
-  ]);
-  for (const [mode, contentType, separateCues] of cases) {
+  for (const [mode, contentType] of scenarios) {
     await run(function*() {
       const source = yield* createHabery({
         name: `oobi-source-${crypto.randomUUID()}`,
@@ -853,7 +737,6 @@ Deno.test("OOBI CESR intake accepts before EOF, retains partial work through joi
       });
 
       const reactor = new Reactor(protocolFixture(target));
-      const resultCues = separateCues ? new Deck<AgentCue>() : reactor.protocol.cues;
       const hab = source.makeHab("source");
       const first = acceptedEventReplayMessage(source, hab.pre, 0).message;
       hab.interact();
@@ -894,7 +777,6 @@ Deno.test("OOBI CESR intake accepts before EOF, retains partial work through joi
           );
         }),
         systemClock,
-        resultCues,
       );
 
       const processEvent = oobi.kvy.processEvent;
@@ -905,8 +787,6 @@ Deno.test("OOBI CESR intake accepts before EOF, retains partial work through joi
       };
       const url = `http://oobi.test/oobi/${hab.pre}/controller`;
       oobi.resolve(url);
-      resultCues.clear();
-      reactor.protocol.cues.clear();
       const worker = yield* spawn(function*() {
         try {
           yield* oobi.processOnce();
@@ -929,7 +809,6 @@ Deno.test("OOBI CESR intake accepts before EOF, retains partial work through joi
         assertEquals([finished, target.db.roobi.get(url), target.db.eoobi.get(url)], [false, null, null]);
         assertEquals(target.db.oobis.get(url)?.state, "queued");
         assertEquals(target.db.coobi.get(url)?.state, "streaming");
-        assertEquals(resultCues.toArray().some((cue) => cue.kin === "oobiResolved"), false);
         if (mode === "cancel") {
           let haltFinished = false;
           const halted = yield* spawn(function*() {
@@ -946,7 +825,6 @@ Deno.test("OOBI CESR intake accepts before EOF, retains partial work through joi
           next.open();
           yield* worker;
         }
-        if (separateCues && mode === "complete") assertEquals(resultCues.pull()?.kin, "oobiResolved");
 
         assertEquals(signal?.aborted, true);
         assertEquals(target.db.coobi.get(url), null);
@@ -959,27 +837,19 @@ Deno.test("OOBI CESR intake accepts before EOF, retains partial work through joi
           assertEquals(target.db.getState(hab.pre)?.s, "0", "Earlier independently accepted events survive");
           assertEquals([target.db.roobi.get(url), target.db.oobis.get(url)], [null, null]);
           assertEquals(target.db.eoobi.get(url)?.state, "unparseable-response");
-          assertEquals(resultCues.toArray().find((cue) => cue.kin === "oobiFailed"), {
-            kin: "oobiFailed",
-            url,
-            reason: "unparseable-response",
-          });
         } else {
           assertEquals(target.db.getState(hab.pre)?.s, "0", "Earlier independently accepted events survive");
           assertEquals(target.db.roobi.get(url), null);
           assertEquals(target.db.oobis.get(url)?.state, "queued");
-          reactor.protocol.cues.clear();
           yield* oobi.processOnce();
           assertEquals(target.db.getState(hab.pre)?.s, "1");
           assertEquals(target.db.roobi.get(url)?.state, "resolved");
           assertEquals(target.db.oobis.get(url), null);
-          if (separateCues) assertEquals(resultCues.pull()?.kin, "oobiResolved");
         }
       } finally {
         next.open();
         cleanup.open();
         yield* worker.halt();
-        resultCues.clear();
         yield* target.close(true);
         yield* source.close(true);
       }

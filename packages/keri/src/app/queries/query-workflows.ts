@@ -5,8 +5,7 @@
  * beside the host's runtime workers, which send the request and ingest the reply.
  * These functions never start those workers: a wallet already runs them, and the
  * CLI runs them around the call (`cli/common/runtime-workers.ts`). The host must
- * have configured the sender with the signing hab (`runAgentRuntime` does) and,
- * for key state, wired its cue owner to the `cues` Deck it passes here.
+ * have configured the sender with the signing hab (`runAgentRuntime` does).
  *
  * Begin/status/wait split. `begin*` spawns the workflow in the caller's scope and
  * returns a {@link QueryRun}; `wait` observes it against a deadline; `queryKeyState`
@@ -14,8 +13,6 @@
  * them, so a UI that begins a query keeps that scope open and halts the run.
  */
 import { call, type Operation, race, spawn, type Task } from "effection";
-import type { AgentCue } from "../../core/cues.ts";
-import type { Deck } from "../../core/deck.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
@@ -39,16 +36,11 @@ export interface QueryDeps {
   readonly changes?: ChangeSink;
 }
 
-/** Key-state queries also need the Deck the host's cue owner fills with saved notices. */
-export interface KeyStateQueryDeps extends QueryDeps {
-  readonly cues: Deck<AgentCue>;
-}
-
 /**
  * Status of a query. `scope` says where the fact lives: `"process"` means it is
  * held only by the running {@link QueryRun} and is lost on restart or reload
- * (key-state completion rides a transient `keyStateSaved` cue that leaves no
- * durable record); `"durable"` means it was recomputed from stores
+ * (key-state completion rides the transient `keyState` fact, as no store
+ * records that a notice came); `"durable"` means it was recomputed from stores
  * ({@link anchorQueryStatus}).
  */
 export type QueryStatus =
@@ -104,9 +96,9 @@ export function anchorQueryStatus(
 }
 
 /** Start a key-state query in the caller's scope. */
-export function* beginKeyStateQuery(deps: KeyStateQueryDeps, target: QueryTarget): Operation<QueryRun> {
+export function* beginKeyStateQuery(deps: QueryDeps, target: QueryTarget): Operation<QueryRun> {
   requireQueryRequester(deps.hby, target.hab);
-  const workflow = new KeyStateNoticer(deps.hby.db, deps.querying, deps.results, target.prefix, deps.cues, {
+  const workflow = new KeyStateNoticer(deps.hby.db, deps.querying, deps.results, target.prefix, {
     signer: target.hab.pre,
   });
   return yield* startQuery(deps, target.prefix, workflow);
@@ -131,7 +123,7 @@ export function* beginAnchorQuery(
  * stale local state as success. Workflow failures propagate.
  */
 export function* queryKeyState(
-  deps: KeyStateQueryDeps,
+  deps: QueryDeps,
   target: QueryTarget,
   options: QueryWaitOptions = {},
 ): Operation<QueryOutcome> {

@@ -122,8 +122,7 @@ Changed:
 
 ## Mailboxes and hosting
 
-- A rotation is announced to the identifier's mailboxes by the runtime's `KelPublisher` (a cue from
-  `completeEvent` and the Counselor, its own fiber, a durable `Baser.kpub` record). `completeEvent`
+- A rotation is announced to the identifier's mailboxes by the runtime's `KelPublisher` (its own fiber, a durable `Baser.kpub` record). `completeEvent`
   and the Counselor push a `RotatedCue`; they no longer post inline, and `EventCompletion.mailboxes`
   and `tellMailboxes` do not exist. The wallet exposes `mailboxes.publication` and
   `mailboxes.waitForPublication`, and `health()` reports `mailbox-unreachable`. See the
@@ -164,6 +163,24 @@ caller may already use:
 - `settleProposedRotation` takes a `ProposedRotation`.
 - Schemas are validated by `@cfworker/json-schema`: `$dynamicRef` and an unknown `$schema`
   are refused.
+
+## Cues are gone
+
+keri-ts has no cues. What a processor decides is a typed request with one consumer, a committed change is a fact, and what
+only the host may want to know is a report; see [facts and requests](../../design-docs/runtime/FACTS_AND_REQUESTS.md).
+There are no aliases for the old names.
+
+| Before                                                                | Now                                                                                        |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `runtime.cues`, `cueDo`, `processCuesOnce`, the `queryCues` option    | nothing to run or read; `runAgentRuntime` wires everything                                 |
+| reading `kramRefused` or `delegationRequested` cues                   | the `ChangeSink` you pass as `operationStores.changes`, as before                          |
+| `new Kevery(db, { cues })`, and `Revery`, `Tevery`, `Exchanger` alike | `{ requests }`, a port for `ProtocolOutput`; `DISCARD_REQUESTS` drops it                   |
+| `Verifier` with `cues`                                                | it has none: a saved credential is the `credential` fact                                   |
+| `respondant.owe(cue)`, `querying.enqueueCue(cue, hab)`                | `respondant.work.append(request)`; `querying.configure({ hab })` and `querying.enqueue(…)` |
+| `Hab.processCuesIter`                                                 | `Respondant` signs and sends                                                               |
+| `new KeyStateNoticer(db, inquisitor, pre, cues, options)`             | `new KeyStateNoticer(db, inquisitor, runtime.results, pre, options)`                       |
+| a `QueryRequest` without a time limit                                 | `answerWithinMs` is required; `QUERY_ANSWER_LIMIT_MS` is the usual value                   |
+| `queryKeyState({ hby, querying, cues, results }, …)`                  | the same without `cues`                                                                    |
 
 ## Known limits
 

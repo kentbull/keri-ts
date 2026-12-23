@@ -61,8 +61,8 @@ import { GROUP_PROPOSAL_WATCH } from "../multisig/proposals.ts";
 import type { GroupProposal, GroupProposalWatch } from "../multisig/proposals.ts";
 import { REJOIN_WATCH } from "../multisig/rejoin-group.ts";
 import type { RejoinReading, RejoinWatch } from "../multisig/rejoin-group.ts";
-import { KEY_SEQUENCE_WATCH, SEALING_EVENT_WATCH } from "../queries/querying.ts";
-import type { KeySequenceWatch, SealingEventWatch } from "../queries/querying.ts";
+import { KEY_SEQUENCE_WATCH, KEY_STATE_NOTICE_WATCH, SEALING_EVENT_WATCH } from "../queries/querying.ts";
+import type { KeySequenceWatch, KeyStateNoticeWatch, SealingEventWatch } from "../queries/querying.ts";
 import type { WatchRule } from "./watch-rule.ts";
 
 /** A watch record and the status its waiter gets. */
@@ -82,6 +82,7 @@ interface WatchTypes {
   endpointRole: Watched<EndpointRoleWatch, EndpointRoleState>;
   kelPublication: Watched<KelPublicationWatch, KelPublicationStatus[]>;
   keySequence: Watched<KeySequenceWatch, number | null>;
+  keyStateNotice: Watched<KeyStateNoticeWatch, number | null>;
   sealingEvent: Watched<SealingEventWatch, boolean>;
   groupEvent: Watched<GroupEventWatch, GroupEventStatus>;
   groupProposal: Watched<GroupProposalWatch, GroupProposal | null>;
@@ -125,6 +126,7 @@ export const WATCH_RULES: WatchRules = {
   endpointRole: ENDPOINT_ROLE_WATCH,
   kelPublication: KEL_PUBLICATION_WATCH,
   keySequence: KEY_SEQUENCE_WATCH,
+  keyStateNotice: KEY_STATE_NOTICE_WATCH,
   sealingEvent: SEALING_EVENT_WATCH,
   groupEvent: GROUP_EVENT_WATCH,
   groupProposal: GROUP_PROPOSAL_WATCH,

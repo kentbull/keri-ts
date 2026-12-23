@@ -125,7 +125,7 @@ function* witnessSchemeReplies(
 export class Receiptor {
   /** Borrowed accepted state and local signer collection. */
   readonly hby: Habery;
-  /** Shared receipt verification, cue publication and escrow processing. */
+  /** Shared receipt verification, request answers and escrow processing. */
   readonly protocol: ProtocolProcessor;
   /** Input-owned Kevery (kvy) for request-owned receipt GET/POST evidence. */
   private readonly kvy: Kevery;

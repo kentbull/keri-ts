@@ -23,6 +23,7 @@ import {
   resolveDidWebs,
 } from "../../../src/did/index.ts";
 import { httpClient } from "../../support/http-client.ts";
+import { takeOwed } from "../../support/requests.ts";
 
 Deno.test("did/webs - parses DID Webs host, path, AID, and artifact URLs", () => {
   const parsed = parseDid("did:webs:127.0.0.1%3A7678:dws:EAid?meta=true");
@@ -189,13 +190,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
     const did = `did:webs:example.com:dws:${hab.pre}`;
     const aliases = bindDesignatedAliases(source.vdr!, { alias: "issuer", dids: [did, `did:keri:${hab.pre}`] });
     const artifacts = generateDidWebsArtifacts(source.vdr!, { alias: "issuer", did });
-    const clearSavedCue = () => {
-      assertEquals(runtime.cues.toArray().map((cue) => cue.kin === "saved" ? cue.creder.said : cue.kin), [
-        aliases.issued,
-      ]);
-      assertEquals(runtime.vdr!.reger.saved.get([aliases.issued])?.qb64, aliases.issued);
-      runtime.cues.clear();
-    };
+    const assertSaved = () => assertEquals(runtime.vdr!.reger.saved.get([aliases.issued])?.qb64, aliases.issued);
     const first = [...issuer.db.clonePreIter(hab.pre)][0];
     let controller: ReadableStreamDefaultController<Uint8Array>, canceled = false, finishCleanup = () => {};
     const cleanup = new Promise<void>((resolve) => finishCleanup = resolve);
@@ -220,19 +215,11 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
       assertEquals((yield* task).document.id, did);
       assertEquals(escrowPasses, 2, "Preserve both legacy convergence passes after complete intake");
       assertEquals(
-        runtime.cues.toArray().map((cue) =>
-          cue.kin === "receipt"
-            ? [cue.kin, cue.serder.pre, cue.serder.said]
-            : cue.kin === "saved"
-            ? [cue.kin, cue.creder.said]
-            : [cue.kin]
-        ),
-        [...issuer.db.getKelItemIter(hab.pre)].map(([, said]) => ["receipt", hab.pre, said])
-          .concat([["saved", aliases.issued]]),
+        takeOwed(runtime).map((owed) => owed.kind === "acknowledge" ? [owed.receipt, owed.serder.said] : [owed.kind]),
+        [...issuer.db.getKelItemIter(hab.pre)].map(([, said]) => [true, said]),
       );
       assertEquals(target.db.getState(hab.pre)?.d, hab.kever!.said);
-      assertEquals(runtime.vdr!.reger.saved.get([aliases.issued])?.qb64, aliases.issued);
-      runtime.cues.clear();
+      assertSaved();
       fetches = [];
       body = new ReadableStream({
         start(current) {
@@ -299,7 +286,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
         runtime.protocol.processEscrowsOnce = escrows;
       }
       assertEquals(fetches.length, 1, "Escrow/storage failures cannot become an alternate artifact fetch");
-      clearSavedCue();
+      assertSaved();
       fetches = [];
       body = new ReadableStream({
         start(current) {
@@ -340,7 +327,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
           did,
         );
         assertEquals(fetches.slice(0, 2).map((url) => new URL(url).protocol), ["https:", "http:"]);
-        clearSavedCue();
+        assertSaved();
       }
 
       for (const [failure, expected] of [["mismatch", ValidationError]] as const) {
@@ -360,7 +347,7 @@ Deno.test("did/webs - streamed resolution waits for EOF and joins cancellation w
         }
         assertEquals(rejected instanceof expected, true, `${failure}: ${String(rejected)}`);
         assertEquals(fetches.length, 2, "DID JSON/content failures cannot trigger transport fallback");
-        clearSavedCue();
+        assertSaved();
       }
     } finally {
       finishCleanup();

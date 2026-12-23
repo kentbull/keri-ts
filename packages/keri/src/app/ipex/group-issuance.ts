@@ -25,7 +25,7 @@
  *
  * Automatic, inside `processOnce`: sending a member's own proposal, authenticating the Grant, approving DH once
  * the Grant is authenticated, the custodian's evidence, query and reply traffic, wrapper intake, finishing the
- * Grant and the proof broadcast to the other members. Root copies are not sent here: the DH completion cue
+ * Grant and the proof broadcast to the other members. Root copies are not sent here: the DH completion record
  * feeds the runtime's `RootReplicator`, which sends exactly one copy per member.
  *
  * Automatic follow: when a proof or a pending Grant arrives the owner begins the proof-only follow, in either role, of

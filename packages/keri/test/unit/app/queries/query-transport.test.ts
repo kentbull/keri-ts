@@ -25,12 +25,13 @@ import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing
 import { chunkBytes } from "../../../../src/app/transport/byte-source.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
-import { settleCues } from "../../../support/cues.ts";
 import { failureOf, watchingRuntime } from "../../../support/packet-runtime.ts";
 
 import { SeqNoQuerier } from "../../../../src/app/queries/querying.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { waitForTaskHalt } from "../../../effection-http.ts";
+import { ask, takeOwed } from "../../../support/requests.ts";
 
 /** Preserve each signed frame and its declared HTTP genus in the expected request bytes. */
 async function expectedMessages(bytes: Uint8Array): Promise<Uint8Array[]> {
@@ -111,8 +112,6 @@ Deno.test("query transport prepends KERIpy-style introduction before outbound qr
               true,
             ),
           ]);
-
-          runtime.cues.clear(); // Setup cues are separate from the queried replay under test.
           let query!: Uint8Array;
           const signQuery = sender.query;
           sender.query = function(...args) {
@@ -120,13 +119,14 @@ Deno.test("query transport prepends KERIpy-style introduction before outbound qr
           };
           const bodyStart = bodies.length;
 
-          runtime.querying.enqueueCue({
-            kin: "query",
+          runtime.querying.configure({ hab: sender });
+          runtime.querying.enqueue({
+            answerWithinMs: QUERY_ANSWER_LIMIT_MS,
             pre: remoteController.pre,
             src: remoteController.pre,
             route: "logs" as const,
             q: { s: "0", fn: "0" },
-          }, sender);
+          });
 
           // The query owner queues signed wire; this separate turn owns the response.
           assertEquals(bodies.length, bodyStart);
@@ -142,28 +142,29 @@ Deno.test("query transport prepends KERIpy-style introduction before outbound qr
             return selectedQuery = selectedSign.apply(this, args);
           };
           const beforeSelected = bodies.length;
-          runtime.querying.enqueueCue({
-            kin: "query",
+          runtime.querying.configure({ hab: sender });
+          runtime.querying.enqueue({
+            answerWithinMs: QUERY_ANSWER_LIMIT_MS,
             pre: remoteController.pre,
             src: remoteController.pre,
             signer: selected.pre,
             route: "logs",
             q: {},
-          }, sender);
+          });
           yield* runtime.querying.deliverOnce();
           assertEquals(
             bodies.slice(beforeSelected),
             yield* call(() => expectedMessages(concatBytes(introduce(selected, remoteController.pre), selectedQuery))),
             "the introduction must authenticate the selected query signer, not the ambient Hab",
           );
-          const cue = {
-            kin: "query" as const,
+          const recovery: QueryRequest = {
+            answerWithinMs: QUERY_ANSWER_LIMIT_MS,
             pre: remoteController.pre,
             src: remoteController.pre,
-            route: "logs" as const,
+            route: "logs",
             q: { s: "0", fn: "0" },
           };
-          runtime.cues.push(cue);
+          runtime.querying.work.append(ask(recovery));
           runtime.querying.configure({ hab: sender });
           const sign = sender.query, resolve = sender.endsFor;
           const signed: Uint8Array[] = [];
@@ -177,23 +178,22 @@ Deno.test("query transport prepends KERIpy-style introduction before outbound qr
           };
           try {
             runtime.querying.enqueue({
+              answerWithinMs: QUERY_ANSWER_LIMIT_MS,
               pre: remoteController.pre,
               src: remoteController.pre,
               route: "logs" as const,
               q: {},
             });
-            const pending = runtime.querying.pending.peekHead();
+            const pending = runtime.querying.pending[0];
             const foreign = new Error("foreign signing busy");
             sender.query = () => {
               throw foreign;
             };
-            yield* settleCues(runtime, { hab: sender });
-            assertEquals(runtime.cues.empty, true);
             assertStrictEquals(
               yield* call(() => assertRejects(() => run(() => runtime.querying.deliverOnce()))),
               foreign,
             );
-            assertStrictEquals(runtime.querying.pending.peekHead(), pending);
+            assertStrictEquals(runtime.querying.pending[0], pending);
             sender.query = function(...args) {
               const wire = sign.apply(this, args);
               signed.push(wire);
@@ -201,7 +201,7 @@ Deno.test("query transport prepends KERIpy-style introduction before outbound qr
             };
             const before = bodies.length;
             yield* runtime.querying.deliverOnce();
-            assertEquals([runtime.querying.pending.empty, signed.length], [true, 2]);
+            assertEquals([runtime.querying.pending.length, signed.length], [0, 2]);
             const expected: Uint8Array[] = [];
             for (const query of signed) {
               expected.push(
@@ -320,8 +320,6 @@ Deno.test("query transport resolves explicit witness-targeted queries from witne
             ),
             remoteWitness.makeLocScheme(tcpUrl, remoteWitness.pre, "tcp"),
           ]);
-
-          runtime.cues.clear(); // Setup cues are separate from the queried replay under test.
           let query!: Uint8Array;
           const signQuery = sender.query;
           sender.query = function(...args) {
@@ -329,8 +327,9 @@ Deno.test("query transport resolves explicit witness-targeted queries from witne
           };
           const bodyStart = bodies.length;
 
-          runtime.querying.enqueueCue({
-            kin: "query",
+          runtime.querying.configure({ hab: sender });
+          runtime.querying.enqueue({
+            answerWithinMs: QUERY_ANSWER_LIMIT_MS,
             pre: remoteController.pre,
             src: remoteWitness.pre,
             route: "logs" as const,
@@ -340,7 +339,7 @@ Deno.test("query transport resolves explicit witness-targeted queries from witne
               a: { i: sender.pre, s: "0", d: sender.kever!.said! },
             },
             wits: [remoteWitness.pre],
-          }, sender);
+          });
 
           // The query owner queues signed wire; this separate turn owns the response.
           assertEquals(bodies.length, bodyStart);
@@ -356,6 +355,7 @@ Deno.test("query transport resolves explicit witness-targeted queries from witne
           runtime.querying.configure({ hab: sender });
           const enqueue = () =>
             runtime.querying.enqueue({
+              answerWithinMs: QUERY_ANSWER_LIMIT_MS,
               pre: remoteController.pre,
               route: "logs" as const,
               q: { s: "1", fn: "0" },
@@ -395,16 +395,12 @@ Deno.test("query transport resolves explicit witness-targeted queries from witne
 
           yield* waiting;
           assertEquals(accepted, true, "the sequence workflow observes verified accepted state");
-          assertEquals(
-            runtime.cues.toArray().map((cue) =>
-              cue.kin === "receipt"
-                ? [cue.kin, cue.serder.pre, cue.serder.said]
-                : [cue.kin]
-            ),
-            [["receipt", remoteController.pre, remoteController.kever!.said]],
-          );
-
-          runtime.cues.clear(); // Ordinary accepted output records carry no transport lease.
+          assertEquals(takeOwed(runtime).at(-1), {
+            kind: "acknowledge",
+            serder: remoteController.kever!.serder,
+            receipt: true,
+            witness: null,
+          });
 
           yield* runtime.protocol.processEscrowsOnce();
         } finally {
@@ -517,8 +513,6 @@ Deno.test("ordinary query acknowledgement leaves state unchanged until an indepe
           replay = Uint8Array.from(
             concatBytes(...remoteHby.db.clonePreIter(remoteController.pre)),
           );
-
-          runtime.cues.clear(); // Setup cues are separate from the queried replay under test.
           let query!: Uint8Array;
           const signQuery = sender.query;
           sender.query = function(...args) {
@@ -602,7 +596,14 @@ Deno.test("ordinary query delivery drains an unsolicited response while accepted
       hby.db.locs.pin([peer.pre, "http"], { url: "http://query-peer.test/" });
       hby.db.ends.pin([peer.pre, EndpointRoles.controller, peer.pre], { allowed: true });
 
-      runtime.querying.enqueueCue({ kin: "query", pre: peer.pre, src: peer.pre, route: "logs", q: {} }, sender);
+      runtime.querying.configure({ hab: sender });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: peer.pre,
+        src: peer.pre,
+        route: "logs",
+        q: {},
+      });
       assertEquals([requests, runtime.querying.pending.length], [0, 1]);
       yield* runtime.querying.deliverOnce();
       assertEquals(hby.db.getKever(peer.pre), null);

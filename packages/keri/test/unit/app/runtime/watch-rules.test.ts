@@ -35,7 +35,7 @@ import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { HUMAN_WAIT_MS, timestampDueMs } from "../../../../src/core/due.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import type { Fact } from "../../../../src/core/packets.ts";
-import { interact } from "../../../../src/core/protocol-eventing.ts";
+import { interact, reply as replyEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
@@ -78,6 +78,8 @@ interface Scene {
   readonly act: () => Operation<void> | void;
   /** The runtime whose stores the commit writes to, when it is not the world's. */
   readonly runtime?: AgentRuntime;
+  /** The fact itself is the evidence, and no store shows afterwards that the condition was reached. */
+  readonly isTransient?: boolean;
 }
 
 /** One way a fact of `fact` ends a wait; `about` tells two scenes of the same fact apart. */
@@ -396,6 +398,18 @@ const scenes: Readonly<Record<WatchKind, readonly FactScene[]>> = {
     *arrange(world) {
       const { db } = world.hby, { pre } = world.source.makeHab("remote");
       return { watch: { kind: "keySequence", db, pre, sn: 0 }, act: () => accept(world, pre, 0) };
+    },
+  }],
+  keyStateNotice: [{
+    fact: "keyState",
+    *arrange(world) {
+      const remote = yield* knownRemote(world);
+      const notice = replyEvent(`/ksn/${remote.pre}`, remote.kever!.state().asDict());
+      return {
+        watch: { kind: "keyStateNotice", pre: remote.pre },
+        act: () => world.runtime.reactor.processBytes(remote.endorse(notice, { pipelined: false })),
+        isTransient: true,
+      };
     },
   }],
   sealingEvent: [{
@@ -764,8 +778,8 @@ function* staged(arrange: FactScene["arrange"]) {
   const world: World = { ...(yield* composeRuntime(undefined, BRAN)), source };
   yield* ensure(() => world.hby.close(true));
   yield* ensure(() => world.runtime.close());
-  const { watch, act, runtime = world.runtime } = yield* arrange(world);
-  return { clock: world.clock, watch, act, runtime };
+  const { watch, act, runtime = world.runtime, isTransient = false } = yield* arrange(world);
+  return { clock: world.clock, watch, act, runtime, isTransient };
 }
 
 /** Wait for `watch` with no deadline, so only the watcher can end it; the result is whether it has. */
@@ -782,7 +796,7 @@ function* waitedOn({ results }: AgentRuntime, watch: ResultWatch): Operation<() 
 /** Whether the scene's commit ends the wait, with its fact routed to the watcher or with nothing routed. */
 function* settles({ fact, arrange }: FactScene, routed: boolean): Operation<boolean> {
   return yield* scoped(function*() {
-    const { watch, act, runtime } = yield* staged(arrange);
+    const { watch, act, runtime, isTransient } = yield* staged(arrange);
     yield* routeFacts(runtime, routed ? wiringOf(runtime, fact) : {});
     yield* spawn(() => runtime.results.watchDo());
     const isOver = yield* waitedOn(runtime, watch);
@@ -790,7 +804,10 @@ function* settles({ fact, arrange }: FactScene, routed: boolean): Operation<bool
     const acting = act();
     if (acting) yield* acting;
     yield* flush();
-    if (!routed) assert(WATCH_RULES[watch.kind].read(watch as never).isReached, "the commit makes the condition true");
+    if (!routed) {
+      const { isReached } = WATCH_RULES[watch.kind].read(watch as never);
+      assertEquals(isReached, !isTransient, "the commit makes the condition true");
+    }
     return isOver();
   });
 }

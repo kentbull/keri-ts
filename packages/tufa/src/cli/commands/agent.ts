@@ -187,8 +187,8 @@ export function* agentCommand(args: Record<string, unknown>): Operation<void> {
       agentArgs.schemas ?? [],
       agentArgs.schemaDirs ?? [],
     );
-    const cueHab = hostedHabs[0];
-    if (!cueHab) {
+    const responderHab = hostedHabs[0];
+    if (!responderHab) {
       throw new ValidationError(
         "Agent host requires at least one local identifier.",
       );
@@ -197,7 +197,7 @@ export function* agentCommand(args: Record<string, unknown>): Operation<void> {
     yield* runIndirectHost(hby, {
       port,
       listenHost: "127.0.0.1",
-      serviceHab: cueHab,
+      serviceHab: responderHab,
       hostedPrefixes: hostedHabs.map((hab) => hab.pre),
       kram: hby.cf?.get<{ kram?: KramConfig }>().kram,
       relay: agentArgs.relay ?? false,

@@ -1,5 +1,5 @@
 /** What one kind of watch is: which facts can satisfy it, and how the store is read for it. */
-import type { Fact, PacketOf } from "../../core/packets.ts";
+import type { Fact, PacketBatch, PacketOf } from "../../core/packets.ts";
 
 /** What one look at the state behind a watch found. */
 export interface WatchReading<S> {
@@ -27,6 +27,11 @@ export interface WatchRule<W, S> {
   readonly wakes: FactTests<W>;
   /** What this watch is about, for the log; never a secret such as a challenge's words. */
   key(watch: W): string;
-  /** Pure read; what it throws ends the wait and is thrown to the waiter. */
-  read(watch: W): WatchReading<S>;
+  /**
+   * Pure read; what it throws ends the wait and is thrown to the waiter.
+   *
+   * @param packets The packets that made the watcher look. Only a rule about something no store records reads them; the
+   *   first look and the one at the deadline have none.
+   */
+  read(watch: W, packets?: PacketBatch): WatchReading<S>;
 }

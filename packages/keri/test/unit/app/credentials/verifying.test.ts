@@ -19,10 +19,8 @@ import {
   SerderACDC,
   Signer,
 } from "../../../../../cesr/mod.ts";
-import { Verifier, type VerifierCue, type VerifierDecision } from "../../../../src/app/credentials/verifying.ts";
+import { Verifier, type VerifierDecision } from "../../../../src/app/credentials/verifying.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { consoleLogger } from "../../../../src/core/logger.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { createReger } from "../../../../src/db/lmdb-stores.ts";
@@ -179,7 +177,6 @@ Deno.test("Verifier saves direct revoked credentials and KERIpy indexes", async 
       assertEquals(reger.issus.get([issuer.qb64]).map((saider) => saider.qb64), [creder.said]);
       assertEquals(reger.schms.get([schemer.said]).map((saider) => saider.qb64), [creder.said]);
       assertEquals(reger.subjs.get([issuer.qb64]).map((saider) => saider.qb64), [creder.said]);
-      assertEquals(verifier.cues.peekTail()?.kin, "saved");
     } finally {
       yield* reger.close(true);
       yield* hby.close(true);
@@ -187,7 +184,7 @@ Deno.test("Verifier saves direct revoked credentials and KERIpy indexes", async 
   });
 });
 
-Deno.test("Verifier escrows missing registry and emits telquery cue", async () => {
+Deno.test("Verifier escrows a credential whose registry is missing", async () => {
   await run(function*() {
     const hby = yield* createHabery({
       name: `verifier-mre-${crypto.randomUUID()}`,
@@ -215,10 +212,6 @@ Deno.test("Verifier escrows missing registry and emits telquery cue", async () =
 
       assertDecision(decision, "escrow", "missingRegistry");
       assertExists(reger.mre.get([creder.said!]));
-      assertEquals(verifier.cues.peekTail(), {
-        kin: "telquery",
-        q: { ri: registry, i: creder.said!, issr: issuer.qb64 },
-      });
     } finally {
       yield* reger.close(true);
       yield* hby.close(true);
@@ -309,7 +302,6 @@ Deno.test("Verifier escrows missing chains and rejects revoked chains", async ()
         "missingChain",
       );
       assertExists(reger.mce.get([parent.said!]));
-      assertEquals(verifier.cues.peekTail(), { kin: "proof", said: child.said! });
 
       assertDecision(verifier.processCredential(anchorArgs(child, issuer)), "accept");
       assertDecision(
@@ -451,10 +443,10 @@ Deno.test("Verifier checks I1I issuer identity and refuses delegated DI1I withou
   });
 });
 
-Deno.test("Verifier publishes saved and dependency cues with credential or escrow writes", async () => {
+Deno.test("Verifier stores a credential or escrows it by what it lacks, and a repeat keeps a dated row", async () => {
   await run(function*() {
-    const hby = yield* createHabery({ name: `verifier-cues-${crypto.randomUUID()}`, temp: true, skipConfig: true });
-    const reger = yield* createReger({ name: `verifier-cues-${crypto.randomUUID()}`, temp: true });
+    const hby = yield* createHabery({ name: `verifier-rows-${crypto.randomUUID()}`, temp: true, skipConfig: true });
+    const reger = yield* createReger({ name: `verifier-rows-${crypto.randomUUID()}`, temp: true });
     try {
       const issuer = makePrefixer();
       for (const branch of ["registry", "state", "staleState", "schema", "chain", "staleChain", "saved"] as const) {
@@ -475,8 +467,7 @@ Deno.test("Verifier publishes saved and dependency cues with credential or escro
         if (branch === "staleState") {
           (reger.tevers.get(registry) as FakeTever).states.get(creder.said!)!.dt = "2000-01-01T00:00:00Z";
         }
-        const cues = new Deck<AgentCue>();
-        const verifier = new Verifier(hby, { reger, cues, credentialExpiryMs: 60_000 });
+        const verifier = new Verifier(hby, { reger, credentialExpiryMs: 60_000 });
         if (branch === "staleChain") {
           verifier.saveCredential(anchorArgs(child, issuer));
           setState(reger, registry, child.said!);
@@ -489,29 +480,14 @@ Deno.test("Verifier publishes saved and dependency cues with credential or escro
           ? "missingChain"
           : "missingRegistry";
         assertDecision(decision, branch === "saved" ? "accept" : "escrow", branch === "saved" ? undefined : reason);
-        const expected: VerifierCue = branch === "saved"
-          ? { kin: "saved", creder }
-          : branch === "schema"
-          ? { kin: "query", q: { r: "schema", said: schema.said } }
-          : branch === "chain"
-          ? { kin: "proof", said: child.said! }
-          : branch === "staleChain"
-          ? { kin: "query", q: { r: "tels", pre: child.said! } }
-          : {
-            kin: "telquery",
-            q: { ri: registry, i: creder.said!, ...(branch === "registry" ? { issr: issuer.qb64 } : {}) },
-          };
-        assertEquals(cues.pull(), expected);
         if (branch === "saved") {
           assertEquals(reger.saved.get([creder.said!])?.qb64, creder.said);
           assertEquals(reger.creds.get([creder.said!])?.raw, creder.raw);
         } else if (reason === "missingChain") {
           assertDecision(verifier.processCredential(anchorArgs(creder, issuer)), "escrow", reason);
-          assertEquals(cues.pull(), expected);
         } else {
           const date = (reason === "missingSchema" ? reger.mse : reger.mre).get([creder.said!])!.dts;
           assertDecision(verifier.processCredential(anchorArgs(creder, issuer)), "escrow", reason);
-          assertEquals(cues.length, 0);
           assertEquals((reason === "missingSchema" ? reger.mse : reger.mre).get([creder.said!])!.dts, date);
         }
       }
@@ -542,11 +518,9 @@ Deno.test("Verifier replay retains original escrow on storage failure and advanc
           ...(migration ? { edge: { child: { n: child.said } } } : {}),
         });
         setState(reger, registry, creder.said!);
-        const cues = new Deck<AgentCue>();
-        const verifier = new Verifier(hby, { reger, cues });
+        const verifier = new Verifier(hby, { reger });
         hby.db.schema.rem(schema.said);
         assertDecision(verifier.processCredential(anchorArgs(creder, issuer)), "escrow", "missingSchema");
-        cues.clear();
         const date = reger.mse.get([creder.said!])!.dts;
         hby.db.schema.pin(schema.said, schema);
         const verify = Schemer.prototype.verify, verifyChain = verifier.verifyChain;
@@ -582,10 +556,8 @@ Deno.test("Verifier replay retains original escrow on storage failure and advanc
         }
         verifier.processEscrows();
         assertEquals(reger.mse.get([creder.said!]), null);
-        assertEquals(cues.peekTail()?.kin, migration ? "proof" : "saved");
         assertEquals(reger.saved.get([creder.said!]) !== null, !migration);
         assertEquals(reger.mce.get([creder.said!]) !== null, migration);
-        cues.clear();
         if (migration) reger.mce.rem([creder.said!]);
       }
       assertEquals(warnings, [], "successful recovery, dependency migration and storage faults are not ejections");
@@ -598,10 +570,8 @@ Deno.test("Verifier replay retains original escrow on storage failure and advanc
         attrib: { i: issuer.qb64 },
       });
       setState(reger, registry, invalid.said!);
-      const cues = new Deck<AgentCue>();
-      const verifier = new Verifier(hby, { reger, cues });
+      const verifier = new Verifier(hby, { reger });
       assertDecision(verifier.processCredential(anchorArgs(invalid, issuer)), "escrow", "missingSchema");
-      cues.clear();
       hby.db.schema.pin(invalidSchema.said, invalidSchema);
       consoleLogger.warn = (...args) => {
         assertEquals(reger.mse.get([invalid.said!]), null, "report rejection only after membership is removed");
@@ -610,7 +580,6 @@ Deno.test("Verifier replay retains original escrow on storage failure and advanc
       verifier.processEscrows();
       assertEquals(reger.mse.get([invalid.said!]), null);
       assertEquals(reger.saved.get([invalid.said!]), null);
-      assertEquals(cues.length, 0);
       assertEquals(warnings.length, 1);
       const detail = warnings[0][1];
       assert(detail !== null && typeof detail === "object" && "cause" in detail);

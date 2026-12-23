@@ -23,8 +23,8 @@ import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
-import { settleCues } from "../../../support/cues.ts";
 import { httpClient } from "../../../support/http-client.ts";
 
 const RELAY_OOBI_ORIGIN = "http://agent-oobi.test";
@@ -159,17 +159,23 @@ function* authorizeAgent(scene: RelayScene): Operation<void> {
   assertEquals(scene.agentRuntime.hby.db.ends.get([scene.edge.pre, Roles.mailbox, scene.agent.pre])?.allowed, true);
 }
 
-/** The edge sends one query per route about `subject`; the agent ingests them and routes its cues. */
+/** The edge sends one query per route about `subject`; the agent ingests them and answers. */
 function* edgeQueries(scene: RelayScene, subject: string, routes: readonly ("logs" | "ksn")[]): Operation<void> {
   for (const route of routes) {
-    scene.edgeRuntime.querying.enqueue({ pre: subject, signer: scene.edge.pre, route, q: {} });
+    scene.edgeRuntime.querying.enqueue({
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      pre: subject,
+      signer: scene.edge.pre,
+      route,
+      q: {},
+    });
   }
   yield* scene.edgeRuntime.querying.deliverOnce();
   assertEquals(queries(scene.edgeOut).map((serder) => serder.route), [...routes]);
   for (const { bytes } of scene.edgeOut) {
     yield* settleRuntimeIngress(scene.agentRuntime, [bytes]);
-    // As the agent's cue router and responder do after each request.
-    yield* settleCues(scene.agentRuntime, { hab: scene.agent });
+    // As the agent's responder does after each request.
+    scene.agentRuntime.respondant.respondOnce(scene.agent);
   }
   scene.edgeOut.length = 0;
 }
@@ -188,9 +194,8 @@ Deno.test("served query for a remote prefix enqueues the agent's own query", asy
     yield* authorizeAgent(scene);
     yield* edgeQueries(scene, scene.remote.pre, ["logs"]);
 
-    const pending = scene.agentRuntime.querying.pending.peekHead();
+    const pending = scene.agentRuntime.querying.pending[0];
     assertEquals(scene.agentRuntime.querying.pending.length, 1);
-    // The queued record also carries the sender's own unaddressed-pass count; only the request is this test's concern.
     assertObjectMatch(pending!, { pre: scene.remote.pre, route: "logs", q: {}, signer: scene.agent.pre });
     assertEquals(pending!.wits, undefined);
 
@@ -230,7 +235,7 @@ Deno.test("an unserved sender's query does not make the agent query anyone", asy
     yield* settleRuntimeIngress(scene.agentRuntime, [...scene.edgeRuntime.hby.db.replay(scene.edge.pre)!]);
     const query = scene.edge.query(scene.remote.pre, scene.agent.pre, { route: "logs", q: {} });
     yield* settleRuntimeIngress(scene.agentRuntime, [query]);
-    yield* settleCues(scene.agentRuntime, { hab: scene.agent });
+    scene.agentRuntime.respondant.respondOnce(scene.agent);
 
     assertEquals(scene.agentRuntime.querying.pending.length, 0);
     yield* scene.agentRuntime.querying.deliverOnce();
@@ -238,14 +243,13 @@ Deno.test("an unserved sender's query does not make the agent query anyone", asy
   });
 });
 
-Deno.test("repeated edge queries for one subject enqueue one agent query", async () => {
+Deno.test("repeated edge queries for one subject send one agent query", async () => {
   await withScene(RECORDED, function*(scene) {
     yield* authorizeAgent(scene);
     yield* edgeQueries(scene, scene.remote.pre, ["logs", "ksn", "logs"]);
 
-    assertEquals(scene.agentRuntime.querying.pending.length, 1);
     yield* scene.agentRuntime.querying.deliverOnce();
-    assertEquals(queries(scene.agentOut).length, 1);
+    assertEquals([queries(scene.agentOut).length, scene.agentRuntime.querying.pending.length], [1, 0]);
   });
 });
 
@@ -296,10 +300,16 @@ Deno.test("the edge's query is answered when the agent's refresh query fails", a
     assertEquals(scene.agentRuntime.hby.db.ends.get([scene.edge.pre, Roles.mailbox, scene.agent.pre])?.allowed, true);
 
     // The edge's query is accepted at once: the agent only queues its own refresh while handling the request.
-    scene.edgeRuntime.querying.enqueue({ pre: scene.remote.pre, signer: scene.edge.pre, route: "logs", q: {} });
+    scene.edgeRuntime.querying.enqueue({
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      pre: scene.remote.pre,
+      signer: scene.edge.pre,
+      route: "logs",
+      q: {},
+    });
     yield* scene.edgeRuntime.querying.deliverOnce();
     assertEquals(scene.agentOut, [], "the request did not wait on the agent's own query");
-    yield* settleCues(scene.agentRuntime, { hab: scene.agent });
+    scene.agentRuntime.respondant.respondOnce(scene.agent);
     assertEquals(scene.agentRuntime.querying.pending.length, 1);
 
     // The answer reaches the edge from what the agent holds.

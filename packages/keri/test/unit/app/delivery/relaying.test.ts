@@ -37,9 +37,9 @@ import type { TCPMessenger } from "../../../../src/app/transport/tcp-messenger.t
 import type { TCPStreamMessenger } from "../../../../src/app/transport/tcp-stream-messenger.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { Deck } from "../../../../src/core/deck.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { EndpointRoles, Roles } from "../../../../src/core/roles.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
-import { settleCues } from "../../../support/cues.ts";
 import { httpClient } from "../../../support/http-client.ts";
 import { outcomeOf } from "../../../support/poster-outcomes.ts";
 
@@ -550,9 +550,21 @@ Deno.test("querier with a relay addresses the relay", async () => {
     const inquisitor = new WitnessInquisitor(hby, protocolFixture(hby), guarded, systemClock, relay, signer);
     try {
       assertEquals(inquisitor.attestersFor(subject.pre), [relay.aid]);
-      inquisitor.enqueue({ pre: subject.pre, route: "logs", q: {} });
-      inquisitor.enqueue({ pre: subject.pre, route: "ksn", q: {}, src: witness.pre });
-      inquisitor.enqueue({ pre: subject.pre, route: "logs", q: {}, wits: [witness.pre] });
+      inquisitor.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: subject.pre, route: "logs", q: {} });
+      inquisitor.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: subject.pre,
+        route: "ksn",
+        q: {},
+        src: witness.pre,
+      });
+      inquisitor.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: subject.pre,
+        route: "logs",
+        q: {},
+        wits: [witness.pre],
+      });
       // Until the signer has authorized the relay as mailbox (where the answer goes) nothing is sent.
       yield* inquisitor.deliverOnce();
       assertEquals(received, []);
@@ -604,14 +616,20 @@ Deno.test("agent answers logs into the edge mailbox", async () => {
 
         // The edge queries the agent; the agent receives the query.
         edgeOut.length = 0;
-        edgeRuntime.querying.enqueue({ pre: remote.pre, signer: edge.pre, route: "logs", q: {} });
+        edgeRuntime.querying.enqueue({
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+          pre: remote.pre,
+          signer: edge.pre,
+          route: "logs",
+          q: {},
+        });
         yield* edgeRuntime.querying.deliverOnce();
         assert(edgeOut.every(({ url, destination }) => url === RELAY_URL && destination === relay.aid));
         assertEquals(edgeOut.flatMap(queries).map((serder) => serder.route), ["logs"]);
         yield* settleRuntimeIngress(agentRuntime, edgeOut.map(({ bytes }) => bytes));
 
         // The agent answers from its own store through Respondant and Poster into the edge's mailbox it hosts.
-        yield* settleCues(agentRuntime, { hab: agent });
+        agentRuntime.respondant.respondOnce(agent);
         for (let pass = 0; pass < 4 && agentRuntime.postman.hasPending; pass++) yield* agentRuntime.postman.process();
         const stored = agentRuntime.mailboxer!.getTopicMsgs(mailboxTopicKey(edge.pre, "/replay"));
         assert(stored.length > 0, "the replay is in the edge's mailbox");

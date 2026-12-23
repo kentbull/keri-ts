@@ -38,7 +38,7 @@ function* requested() {
     responder,
     owner,
     /** How often the issuer's KEL was asked for. */
-    asked: () => f.presenter.runtime.cues.toArray().filter((cue) => cue.kin === "query").length,
+    asked: () => f.presenter.runtime.querying.pending.length,
     arrive() {
       for (const [sn, said] of lacking) db.kels.addOn(pre, sn, said);
     },

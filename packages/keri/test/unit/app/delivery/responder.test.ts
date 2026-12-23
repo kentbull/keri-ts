@@ -116,11 +116,11 @@ Deno.test("an answer owed before the workers start is sent once they do, and cou
       reachable(runtime, controller);
       const sent = sentBy(runtime);
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, controller.pre, 0).message);
-      assertEquals(runtimePendingState(runtime).cues, true);
+      assertEquals(runtimePendingState(runtime).responsesPending, true);
       yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
       yield* tocks(clock);
       assertEquals(sent.map(({ src, dest }) => [src, dest]), [[host.pre, controller.pre]]);
-      assertEquals(runtimePendingState(runtime).cues, false);
+      assertEquals(runtimePendingState(runtime).responsesPending, false);
     } finally {
       yield* close();
     }
@@ -132,7 +132,7 @@ Deno.test("a response waiting for its signer is pending work, and one no local h
     const { hby, runtime, clock, source, close } = yield* compose();
     try {
       // Several local habitats and no configured one: nothing says who should receipt a remote event.
-      const { cue, signer } = keylessReply(hby);
+      const { answer, signer } = keylessReply(hby);
       const controller = source.makeHab("controller");
       reachable(runtime, controller);
       const sent = sentBy(runtime);
@@ -142,12 +142,12 @@ Deno.test("a response waiting for its signer is pending work, and one no local h
       yield* tocks(clock);
       assertEquals([sent.length, runtime.respondant.hasPending], [0, false]);
 
-      runtime.respondant.owe(cue);
+      runtime.respondant.work.append(answer);
       yield* tocks(clock);
-      assertEquals([sent.length, runtimePendingState(runtime).cues], [0, true]);
+      assertEquals([sent.length, runtimePendingState(runtime).responsesPending], [0, true]);
       hby.mgr.hold([signer]);
       yield* tocks(clock);
-      assertEquals([sent.length, runtimePendingState(runtime).cues], [1, false]);
+      assertEquals([sent.length, runtimePendingState(runtime).responsesPending], [1, false]);
     } finally {
       yield* close();
     }
@@ -269,11 +269,11 @@ Deno.test("a receipt a witness cannot sign yet is sent when its signer is held",
       yield* failureOf(() => witnessReceiptPost(runtime, keyless, inception));
       yield* tocks(clock);
       const said = controller.kever!.said;
-      assertEquals([sent.length, runtimePendingState(runtime).cues], [0, true]);
+      assertEquals([sent.length, runtimePendingState(runtime).responsesPending], [0, true]);
       hby.mgr.hold([signer]);
       yield* tocks(clock);
       assertEquals(hby.db.wigs.get([controller.pre, said]).length, 1);
-      assertEquals([sent.length, runtimePendingState(runtime).cues], [2, false]);
+      assertEquals([sent.length, runtimePendingState(runtime).responsesPending], [2, false]);
     } finally {
       yield* close();
     }

@@ -27,6 +27,7 @@ import {
   temporaryHabery,
   tocks,
 } from "../../../support/packet-runtime.ts";
+import { countAsks } from "../../../support/requests.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** A two-of-two identifier of `source` and a location reply carrying only the first of its signatures. */
@@ -226,14 +227,14 @@ Deno.test("work stored while the runtime is stopped is done when it starts again
   });
 });
 
-Deno.test("a cue parked before a restart is sent when its signer was held while the runtime was stopped", async () => {
+Deno.test("a reply parked before a restart is sent when its signer was held while the runtime was stopped", async () => {
   await run(function*() {
     const { hby, runtime, clock } = yield* composeRuntime();
     try {
-      const { keyless, signer, cue } = keylessReply(hby);
+      const { keyless, signer, answer } = keylessReply(hby);
       const first = yield* spawn(() => runAgentRuntime(runtime, { hab: keyless, pollMailbox: false }));
       yield* tocks(clock);
-      runtime.cues.append(cue);
+      runtime.respondant.work.append(answer);
       yield* tocks(clock);
       yield* first.halt();
       assertEquals([runtime.respondant.hasPending, runtime.postman.evts.length], [true, 0], "the reply is parked");
@@ -278,7 +279,7 @@ Deno.test("a pending exchange asks again for what it lacks, on a widening schedu
     const scene = yield* composeRuntime();
     const { hby, runtime, clock } = scene;
     try {
-      const asked = counted(runtime.querying, "enqueueCue");
+      const asked = countAsks(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
       yield* tocks(clock);
       const exchange = yield* partiallySignedExchange(scene);
@@ -341,7 +342,7 @@ Deno.test("a waiting introduction asks for its signer once, however many passes 
         new Diger({ qb64: hab.kever!.said }),
         hab.sign(body.raw, true) as Siger[],
       );
-      const asked = counted(runtime.querying, "enqueueCue");
+      const asked = countAsks(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
       yield* tocks(clock);
       runtime.protocol.rvy.processReply({ serder: body, tsgs: [tsg] });

@@ -973,7 +973,6 @@ function registerRegistry(
         hab,
         reger: rgy.reger,
         tvy: rgy.tvy,
-        cues: rgy.cues,
         regk,
         estOnly: options.estOnly,
       }),
