@@ -29,6 +29,7 @@ import { call, ensure, type Operation } from "effection";
 import type { RegistryObserver } from "../../acdc/observing.ts";
 import { type RegistryEvent, validateRip, validateUpdate } from "../../acdc/regeventing.ts";
 import type { RegistryStore } from "../../acdc/registering.ts";
+import { saltCiphers, SALTS_FIELD } from "../../acdc/salt-sealing.ts";
 import { ValidationError } from "../../core/errors.ts";
 import {
   exchange,
@@ -50,6 +51,7 @@ import { IPEX_GRANT_ROUTE } from "../ipex/ipexing.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../protocol/parsering.ts";
 import { abortable, rethrowCleanupFailure } from "../runtime/abortable.ts";
+import { isBlindedByRoot } from "./blind-approval.ts";
 import { groupSigningMembers, groupThresholdSigned, isLocalGroupHab, localIpexContribution } from "./group-members.ts";
 import { multisigEmbeddedSection, multisigPayloadSaid } from "./multisig-messaging.ts";
 
@@ -275,8 +277,20 @@ export function sameRegistryProposal(left: SerderKERI, right: SerderKERI): boole
     && ["gid", "tel", "anc"].every(field => a[field] === b[field]);
 }
 
+/** The children of a checked `/multisig/rip` or `/multisig/bup`, and the salts that came with them. */
+export interface RegistryProposal {
+  tel: SerderACDC;
+  anchor: SerderKERI;
+  /** The root of a blinded registry, sealed to the members; null when the proposal brings none. */
+  salts: string[] | null;
+}
+
 /** Validate both child commitments and every supplied source coordinate without writing evidence. */
-export function acdcV2RegistryProposal(wrapper: SerderKERI, nests: readonly CesrFrame[], store: RegistryStore | null) {
+export function acdcV2RegistryProposal(
+  wrapper: SerderKERI,
+  nests: readonly CesrFrame[],
+  store: RegistryStore | null,
+): RegistryProposal | null {
   const payload = wrapper.sad?.a;
   const route = wrapper.route ?? "";
   if (
@@ -313,7 +327,9 @@ export function acdcV2RegistryProposal(wrapper: SerderKERI, nests: readonly Cesr
   ) {
     return null;
   }
-  return { tel, anchor };
+  const salts = saltCiphers(payload[SALTS_FIELD]);
+  const hasUnreadSalts = payload[SALTS_FIELD] !== undefined && (salts === null || tel.ilk !== "bup");
+  return hasUnreadSalts ? null : { tel, anchor, salts };
 }
 
 /** Compare retained event bytes without normalizing their signed representation. */
@@ -321,12 +337,13 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
-/** Commit one exact ACDC v2 registry/anchor pair using the ordinary nested-wire serializer. */
+/** Commit one exact ACDC v2 registry/anchor pair, and the salts it brings, using the ordinary nested-wire serializer. */
 export function* prepareAcdcV2RegistryExn(
   sender: string,
   tel: Uint8Array,
   anchor: Uint8Array,
   store: RegistryStore | null,
+  salts: readonly string[] | null = null,
   options: MultisigBuilderOptions = {},
 ): Operation<MultisigMessage> {
   const children = [tel, anchor].map(wire => parseBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), wire)));
@@ -339,6 +356,7 @@ export function* prepareAcdcV2RegistryExn(
     gid: nests[1].body.pre,
     tel: nests[0].body.said,
     anc: nests[1].body.said,
+    ...(salts ? { [SALTS_FIELD]: [...salts] } : {}),
   }, {
     ...options,
     sender,
@@ -977,6 +995,19 @@ export class Multiplexor {
     return this.inspect(serder, nests).ok;
   }
 
+  /**
+   * The children of a wrapper as they are processed here. An opening that came with a blinded update is for the members:
+   * processed with the update it would be kept, and sent to every reader of the registry, as a published one.
+   */
+  private withoutBlindOpening(wrapper: SerderKERI, nests: readonly CesrFrame[]): readonly CesrFrame[] {
+    if (wrapper.route !== MULTISIG_BUP_ROUTE) return nests;
+    const group = (wrapper.sad!.a as { gid: string }).gid, bup = nests[0].body as SerderACDC;
+    const { bsqs, bsss } = envelopeFromFrame(nests[0]), [opening] = [...bsqs, ...bsss];
+    const isBlinded = SALTS_FIELD in (wrapper.sad!.a as object)
+      || (opening !== undefined && isBlindedByRoot(this.hby, group, bup, opening));
+    return isBlinded ? [{ ...nests[0], attachments: [] }, ...nests.slice(1)] : nests;
+  }
+
   /** Process only the approved direct child; arbitrary descendants remain guarded. */
   private *processApproved(nests: readonly CesrFrame[]): Operation<void> {
     for (const child of nests) {
@@ -1065,7 +1096,7 @@ export class Multiplexor {
           const serder = frame.body as SerderKERI;
           if (!self.verify(serder, frame.nests)) throw new Error("Stored multisig proposal failed revalidation.");
           if (serder.pvrsn.major === 1) yield* self.processLegacyApproved(serder);
-          else yield* self.processApproved(frame.nests ?? []);
+          else yield* self.processApproved(self.withoutBlindOpening(serder, frame.nests ?? []));
         }
       } finally {
         controller.abort();

@@ -17,6 +17,7 @@ import {
   registryEventRef,
   registryEventStatus,
   runAgentRuntime,
+  saltsFor,
   Schemer,
   settleRegistryEvent,
   validateAcdcSchema,
@@ -55,7 +56,9 @@ export function* approveAcdcV2RegistryEvent(
   opening?: RegistryDisclosure,
   auths?: WitnessAuthMap,
 ): Operation<void> {
-  const approved = yield* approveAcdcV2Registry(hby, runtime.protocol, hab, registryEvent, { opening });
+  const isBlinded = registryEvent.ilk === "bup" && !opening;
+  const salts = isBlinded ? saltsFor(hby, runtime.acdc!.store, hab.pre, registryEvent) : null;
+  const approved = yield* approveAcdcV2Registry(hby, runtime.protocol, hab, registryEvent, { opening, salts });
   yield* publishAcdcV2Registry(hby, runtime.postman, hab, approved);
   const anchor = (approved[0].sad!.a as { anc: string }).anc;
   const sealing = hby.db.getEvtSerder(hab.pre, anchor)!;
@@ -187,7 +190,7 @@ export function* acdcV2AuthorCommand(
               }
               const acdc = author.create(reg, bodyOptions);
               const staged = group ? author.stage(reg, acdc, "issued", options) : undefined;
-              if (staged) yield* approve(staged.event, staged.opening);
+              if (staged) yield* approve(staged.event, publicOpening ? staged.opening : undefined);
               const record = staged
                 ? wallet.recordIssued(acdc, staged.event.said!, { blinder: staged.opening })
                 : yield* author.issue(reg, acdc, options);
@@ -206,7 +209,7 @@ export function* acdcV2AuthorCommand(
               const staged = operation === "revoke"
                 ? author.stageRevocation(reg, said, options)
                 : author.stage(reg, wallet.issuedCredential(said), required(args.state, "state"), options);
-              yield* approve(staged.event, staged.opening);
+              yield* approve(staged.event, publicOpening ? staged.opening : undefined);
               return { credential: said, registry: reg.regk, update: staged.event.said, accepted: true };
             }
             const event = operation === "revoke"

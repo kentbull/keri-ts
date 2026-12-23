@@ -22,7 +22,6 @@
  * {@link ROOT_COPY_WAIT_MS}.
  */
 import {
-  type CesrFrame,
   concatBytes,
   Counter,
   Dater,
@@ -41,8 +40,6 @@ import {
   type SerderACDC,
   type SerderKERI,
   Texter,
-  unblindBlindState,
-  unblindBoundState,
   type Verfer,
   Vrsn_2_0,
 } from "cesr-ts";
@@ -66,11 +63,11 @@ import { Kever } from "../core/kel/kever.ts";
 import { exchange } from "../core/protocol-eventing.ts";
 import type { Baser } from "../db/basing.ts";
 import { dgKey } from "../db/core/keys.ts";
-import { hasNests, loadNests } from "../db/exchange/exchange-nests.ts";
 import { makeNowIso8601 } from "../time/mod.ts";
+import { NO_SUBJECT, openUpdate, openUpdateFor, registrySubjects, type UpdateSubject } from "./blind-updates.ts";
 import { type RegistryDisclosure, validateRip, validateUpdate, verifyRegistryAnchor, vetBlind } from "./regeventing.ts";
 import type { Regery } from "./registraring.ts";
-import { MemberKeyUnsupportedError, sealingKeys, takesSealedBox } from "./salt-sealing.ts";
+import { MemberKeyUnsupportedError, SALTS_FIELD, sealingKeys, takesSealedBox } from "./salt-sealing.ts";
 
 /** A stored registry-root copy that can never be retained as received. */
 export class RootRefused extends ValidationError {
@@ -265,7 +262,6 @@ export function rootExn(
 export class RegistryRoot implements ExchangeRouteHandler {
   static readonly Route = "/registry/root";
   static readonly Note = "/exn/registry/root";
-  static readonly States = ["issued", "revoked", "presented"] as const;
   readonly resource = RegistryRoot.Route;
   readonly protocolMajor = 2;
   readonly hby: Habery;
@@ -458,6 +454,26 @@ export class RegistryRoot implements ExchangeRouteHandler {
     return member ? copiedRoots(this.hby, gid, member) : new Set();
   }
 
+  /**
+   * Whether `member` signed an accepted update of the registry with the salts in its proposal. It read the root before it
+   * signed, so it is owed no copy. A pure read of the stored `/multisig/bup` exchanges.
+   */
+  signedWithSalts(registry: string, member: string): boolean {
+    const { store } = this.rgy,
+      { db } = this.hby,
+      last = Number(BigInt(`0x${store.headEvent(registry)?.sad?.n ?? "0"}`));
+    for (let ordinal = 1; ordinal <= last; ordinal++) {
+      const update = store.seqEvent(registry, ordinal), anchor = update && store.anchor(update.said!);
+      const wrappers = anchor ? db.meids.get([anchor[1].qb64]) : [];
+      const isSigned = wrappers.some(({ qb64 }) => {
+        const wrapper = db.exns.get([qb64]), attributes = wrapper?.sad?.a as Record<string, unknown> | undefined;
+        return wrapper?.pre === member && attributes?.tel === update!.said && SALTS_FIELD in attributes;
+      });
+      if (isSigned) return true;
+    }
+    return false;
+  }
+
   /** Return the registry SAIDs with a root retained locally for `gid`. */
   held(gid: string): string[] {
     return this.hby.mgr.registriesWithRoot(gid);
@@ -503,18 +519,17 @@ export class RegistryRoot implements ExchangeRouteHandler {
       }
     }
     if (!root) throw new ValidationError("no local root is held for this registry");
-    const [bup, sn] = this.event(registry, event ?? this.rgy.store.headEvent(registry)!.said!, rip);
-    const uuid = makeBlindUuid({ salt: root.qb64, sn }).qb64;
+    const [bup] = this.event(registry, event ?? this.rgy.store.headEvent(registry)!.said!, rip);
     let hint: string | undefined = td;
     if (hint === undefined) {
-      hint = this.hint(gid, registry, uuid, bup) ?? undefined;
+      hint = this.hint(gid, registry, root, bup) ?? undefined;
       if (hint === undefined && hinted) {
         throw new RootUnverified(
           `no held opening or stored Grant ACDC lets this root reproduce registry ${registry} update ${bup.said}; `
             + "send it with an ACDC hint",
         );
       }
-    } else if (hint && !this.reproduces(bup.sad!.b as string, uuid, hint, gid)) {
+    } else if (hint && !openUpdate(this.hby.db, bup, root, { credential: hint, boundTo: gid })) {
       throw new ValidationError(
         `the local root does not reproduce registry ${registry} update ${bup.said} with ACDC hint ${hint}`,
       );
@@ -523,54 +538,32 @@ export class RegistryRoot implements ExchangeRouteHandler {
   }
 
   /**
-   * Return the ACDC SAID by which `uuid` reproduces `bup`'s commitment, or null.
+   * Return the ACDC SAID by which `root` reproduces `bup`'s commitment, or null.
    *
    * Derived per registry, never shared across registries: the ACDC of the
    * BUP's locally held opening first, then each ACDC of `registry` nested in a
    * locally stored exchange. A candidate counts only when it reproduces the
    * commitment, which is the sender self-check.
    */
-  hint(gid: string, registry: string, uuid: string, bup: SerderACDC): string | null {
-    const held = this.rgy.store.publicOpening(bup.said!)?.td.nonce;
-    const blid = bup.sad!.b as string;
-    if (held && this.reproduces(blid, uuid, held, gid)) return held;
-    for (const td of this.acdcs(registry)) {
-      if (this.reproduces(blid, uuid, td, gid)) return td;
-    }
-    return null;
+  hint(gid: string, registry: string, root: Salter, bup: SerderACDC): string | null {
+    const subjects = [...this.published(bup, gid), ...this.subjects(registry, gid)];
+    const subject = subjects.find((candidate) => openUpdate(this.hby.db, bup, root, candidate));
+    return subject?.credential ?? null;
+  }
+
+  /** The credential that the opening of `bup` held here names, if one is held. */
+  private published(bup: SerderACDC, gid: string): UpdateSubject[] {
+    const credential = this.rgy.store.publicOpening(bup.said!)?.td.nonce;
+    return credential ? [{ credential, boundTo: gid }] : [];
   }
 
   /**
-   * Yield SAIDs of ACDCs in `registry` nested in any locally stored exchange.
-   *
-   * A custodian finds them in its own `/ipex/grant`; a member holding only a
-   * received copy finds them nested in the `/multisig/exn` proposal it signed.
-   * Nests are walked recursively, so the wrapper depth does not matter, and no
-   * index table is needed. An exchange whose stored nests no longer decode is
-   * skipped: hint search is advisory and the self-check still guards the copy.
+   * The ACDCs of `registry` nested in any exchange stored here. A custodian finds them in its own `/ipex/grant`; a member
+   * that holds only a received copy finds them in the `/multisig/exn` proposal it signed.
    */
-  private *acdcs(registry: string): Generator<string> {
-    const db = this.hby.db;
-    for (const [keys] of db.exns.getTopItemIter()) {
-      const said = keys.join(".");
-      if (!hasNests(db, said)) continue;
-      let nests: CesrFrame[];
-      try {
-        nests = loadNests(db, said);
-      } catch (error) {
-        if (error instanceof ParserError || error instanceof ValidationError) continue;
-        throw error;
-      }
-      yield* RegistryRoot.nested(nests, registry);
-    }
-  }
-
-  /** Depth-first SAIDs of nested bodies whose `rd` is `registry`. */
-  private static *nested(nests: readonly CesrFrame[], registry: string): Generator<string> {
-    for (const nest of nests) {
-      if (nest.body.ked?.rd === registry && nest.body.said) yield nest.body.said;
-      yield* RegistryRoot.nested(nest.nests ?? [], registry);
-    }
+  private subjects(registry: string, gid: string): UpdateSubject[] {
+    const found = [...registrySubjects(this.hby.db, registry)];
+    return found.map(({ credential, boundTo }) => ({ credential, boundTo: boundTo ?? gid }));
   }
 
   // receiving
@@ -749,19 +742,16 @@ export class RegistryRoot implements ExchangeRouteHandler {
    *
    * @throws RootUnverified for an update that nothing here explains; the credential it is about may still arrive.
    */
-  private requireWholeRegistry(copy: OpenedCopy, named: SerderACDC, credentials: ReadonlySet<string>): void {
-    const { gid, registry, root } = copy,
-      { store } = this.rgy,
-      last = Number(BigInt(`0x${store.headEvent(registry)!.sad!.n}`));
+  private requireWholeRegistry(copy: OpenedCopy, named: SerderACDC, subjects: readonly UpdateSubject[]): void {
+    const { registry, root } = copy, { store } = this.rgy;
+    const last = Number(BigInt(`0x${store.headEvent(registry)!.sad!.n}`));
     for (let ordinal = 1; ordinal <= last; ordinal++) {
       const update = store.seqEvent(registry, ordinal);
       if (update?.ilk !== "bup") continue;
-      const [bup, sn] = this.event(registry, update.said!), blid = bup.sad!.b as string;
-      const uuid = makeBlindUuid({ salt: root.qb64, sn }).qb64;
-      const isReproduced = [...credentials].some((credential) => this.reproduces(blid, uuid, credential, gid));
-      if (isReproduced) continue;
-      const published = store.publicOpening(bup.said!);
-      const isOpenedOtherwise = published !== null && published.u.qb64 !== uuid && vetBlind(published, blid);
+      const [bup, sn] = this.event(registry, update.said!);
+      if (openUpdateFor(this.hby.db, bup, root, subjects)) continue;
+      const published = store.publicOpening(bup.said!), blind = makeBlindUuid({ salt: root.qb64, sn }).qb64;
+      const isOpenedOtherwise = published !== null && published.u.qb64 !== blind;
       if (!isOpenedOtherwise || bup.said === named.said) {
         throw new RootUnverified(`root does not reproduce registry update ${bup.said} for a credential held here`);
       }
@@ -799,11 +789,14 @@ export class RegistryRoot implements ExchangeRouteHandler {
     if (opening && !vetBlind(opening, bup.sad!.b as string)) {
       throw new ValidationError("held opening does not match the registry commitment");
     }
-    const published = this.rgy.store.publicOpening(bup.said!);
-    const named = [plain.td, opening?.td.nonce, published?.td.nonce].filter((acdc) => acdc !== undefined);
-    // The empty one stands for an update that names no credential.
-    const credentials = new Set(["", ...named, ...this.acdcs(registry)]);
-    this.requireWholeRegistry({ gid, registry, root }, bup, credentials);
+    const named = [plain.td, opening?.td.nonce].filter((credential) => credential !== undefined);
+    const subjects = [
+      NO_SUBJECT,
+      ...named.map((credential) => ({ credential, boundTo: gid })),
+      ...this.published(bup, gid),
+      ...this.subjects(registry, gid),
+    ];
+    this.requireWholeRegistry({ registry, root }, bup, subjects);
     const added = this.hby.mgr.putRegistryRoot(gid, registry, root);
     this.hby.db.rrpe.rem([said]);
     if (added && this.notifier) {
@@ -902,17 +895,6 @@ export class RegistryRoot implements ExchangeRouteHandler {
     return true;
   }
 
-  private reproduces(blid: string, uuid: string, td: string, gid: string): boolean {
-    const states = [...RegistryRoot.States];
-    if (unblindBlindState({ said: blid, uuid, acdc: td, states })) return true;
-    const db = this.hby.db, kever = db.getKever(gid), bounds: [number, string][] = [];
-    for (let sn = 0; kever && sn <= kever.sn; sn++) {
-      const dig = db.kels.getLast(gid, sn);
-      if (dig) bounds.push([sn, dig]);
-    }
-    return unblindBoundState({ said: blid, uuid, acdc: td, states, bounds }) !== null;
-  }
-
   /** List escrowed copies awaiting automatic retention, without decrypting. */
   pending(): PendingRootCopy[] {
     const items: PendingRootCopy[] = [];
@@ -936,7 +918,6 @@ export class RegistryRoot implements ExchangeRouteHandler {
 
 /** A copy's own claim, before it is checked. */
 interface OpenedCopy {
-  gid: string;
   registry: string;
   root: Salter;
 }

@@ -7,7 +7,7 @@
  * real Poster to a capturing HTTP client and delivered from there. Grants are stored as the Exchanger stores them (`exns` plus `enst` rows),
  * the only evidence the hint search reads.
  */
-import { makeBlindUuid } from "cesr-ts";
+import type { Salter } from "cesr-ts";
 import { call, ensure, type Operation, run, spawn } from "effection";
 import { assertEquals, assertStringIncludes, assertThrows } from "jsr:@std/assert";
 import { registryRoot } from "../../../../tufa/src/cli/commands/registry-root.ts";
@@ -109,10 +109,9 @@ function* deliverPosted(w: World, posted: readonly Uint8Array[], reports: readon
   }
 }
 
-/** The uuid `side`'s retained root derives for the registry's head BUP. */
-function uuid(side: Side, gid: string, registry: string): string {
-  const root = side.hby.mgr.getRegistryRoot(gid, registry)!;
-  return makeBlindUuid({ salt: root.qb64, sn: 1 }).qb64;
+/** The root `side` retains for a registry. */
+function rootOf(side: Side, gid: string, registry: string): Salter {
+  return side.hby.mgr.getRegistryRoot(gid, registry)!;
 }
 
 /** Give Alice a second individual-issuer registry root: two roots, each with its own ACDC. */
@@ -137,7 +136,7 @@ Deno.test("registry root replication: multi-registry copies derive their own hin
     yield* storeGrant(w.alice, Object.values(acdcs));
     for (const regk of regks) {
       const bup = w.alice.rgy.store.headEvent(regk)!;
-      assertEquals(w.alice.root.hint(w.gid, regk, uuid(w.alice, w.gid, regk), bup), acdcs[regk].said);
+      assertEquals(w.alice.root.hint(w.gid, regk, rootOf(w.alice, w.gid, regk), bup), acdcs[regk].said);
       // One hint for every registry, the old newcomers behavior, fails the self-check.
       const wrong = regks.find(other => other !== regk)!;
       assertThrows(
@@ -184,11 +183,11 @@ Deno.test("registry root replication: a held opening, else a Grant nested in a s
     const bup = w.alice.rgy.store.headEvent(w.registry)!;
     // A held opening is the first hint source.
     w.alice.rgy.store.retainOpening(w.event, w.opening);
-    assertEquals(w.alice.root.hint(w.gid, w.registry, uuid(w.alice, w.gid, w.registry), bup), w.acdc);
+    assertEquals(w.alice.root.hint(w.gid, w.registry, rootOf(w.alice, w.gid, w.registry), bup), w.acdc);
     // Bob holds only a received copy; the Grant nested in the /multisig/exn proposal he signed is his evidence.
-    assertEquals(w.bob.root.hint(w.gid, w.registry, uuid(w.bob, w.gid, w.registry), bup), null);
+    assertEquals(w.bob.root.hint(w.gid, w.registry, rootOf(w.bob, w.gid, w.registry), bup), null);
     yield* storeGrant(w.bob, [w.credential], { wrapped: true });
-    assertEquals(w.bob.root.hint(w.gid, w.registry, uuid(w.bob, w.gid, w.registry), bup), w.acdc);
+    assertEquals(w.bob.root.hint(w.gid, w.registry, rootOf(w.bob, w.gid, w.registry), bup), w.acdc);
     w.bob.root.prepare(w.bob.hab, w.alice.hab.pre!, w.gid, w.registry, { hinted: true });
   });
 });

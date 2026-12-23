@@ -9,7 +9,8 @@
  * member (a signing one of any weight, or one that only rotates), a copy is owed unless
  * `Baser.rrsn` shows one sealed to the keys of the member's latest establishment event. A
  * new member has no row and a member that rotated has a row for its earlier event, so both
- * are owed a (re-sealed) copy. The marker is written when the Poster reports a copy sent,
+ * are owed a (re-sealed) copy. A member that signed the registry's first blinded update read the root in its
+ * proposal and is owed none. The marker is written when the Poster reports a copy sent,
  * and names that event, never a root. A crash between send and marker costs one harmless resend, since
  * receiving is idempotent.
  *
@@ -164,6 +165,11 @@ export class RootReplicator {
       // While this pass sent or waited, another one may have sent the copy or found that it is no longer owed.
       if (this.#pending.get(id) !== entry) continue;
       if (entry.retryAt > clock.now() || !this.#canSend(entry.group)) continue;
+      // It signed the update with the root after the copy became due.
+      if (this.#deps.root.signedWithSalts(entry.registry, entry.recipient)) {
+        this.#pending.delete(id);
+        continue;
+      }
       const open = this.#turns.get(id);
       if (open && awaitsOpen) {
         // The pass that sends it records the outcome.
@@ -324,6 +330,7 @@ export class RootReplicator {
     let isChanged = false;
     for (const registry of registries) {
       for (const recipient of members) {
+        if (root.signedWithSalts(registry, recipient)) continue;
         const id = idOf(group, registry, recipient), at = root.sealedAt(recipient);
         wanted.add(id);
         // What failed for the keys a member had says nothing about its new ones.

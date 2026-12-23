@@ -129,6 +129,7 @@ export {
   UnusableKeyError,
 } from "../acdc/dhke-wire.ts";
 export { Dhke, type DhkeApproval } from "../acdc/dhking.ts";
+export { type MemberKeyReason, MemberKeyUnsupportedError } from "../acdc/salt-sealing.ts";
 export { type RegistryRootWaitOptions, waitForRegistryRoot } from "../acdc/salting.ts";
 export {
   type PendingRootCopy,
@@ -423,6 +424,7 @@ export {
   preferredUrl,
   resolveHostedEndpointPath,
 } from "../app/mailbox/mailboxing.ts";
+export { type BlindUpdateReason, BlindUpdateRefused, saltsFor } from "../app/multisig/blind-approval.ts";
 export {
   type CounselBlock,
   type CounselInputs,
