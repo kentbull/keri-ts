@@ -614,7 +614,7 @@ class IpexPeer:
                 grantRaw=selected.raw.decode() if selected else None, admit=admission.qb64 if admission else None,
                 witnesses=dict(threshold=self.hab.kever.toader.num, count=len(self.hab.kever.wits)))
         return dict(messages=[body.sad for body in messages], received=self.received, **auxiliary,
-                    known=list(self.kvy.kevers), **({} if self.witnessed else dict(notifications=len(self.recorder.items))), inspected=inspected,
+                    known=list(self.kvy.kevers), **({} if self.witnessed else dict(notices=[dict(r=item["r"], d=item["d"]) for item in self.recorder.items])), inspected=inspected,
                     nodes=[dict(said=nest.serder.said, attributes=nest.serder.sad["a"],
                                 raw=nest.serder.raw.decode(),
                                 proof=serializeParsedSubstream(nest).decode(),

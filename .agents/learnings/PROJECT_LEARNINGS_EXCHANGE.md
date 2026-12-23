@@ -188,7 +188,9 @@ Generic XIP dispatch and Exchanger admission/retry use the same independent send
 authentication and evidence stores as EXN. Selected v2-spec public vectors own
 the four-codec XIP/EXN body contract; an XIP uses its own SAID for transaction
 schema deadlines. The handler still owns route acceptance. IPEX openers are XIP and derive their identity from their own SAID; EXN replies
-carry that identity in x and preserve the accepted prior chain. An IPEX conversation never
+carry that identity in x and preserve the accepted prior chain. An accepted v2 IPEX message's
+notice route is KERIpy's `/{ilk}{route}` (`/xip/ipex/grant` opens, `/exn/ipex/admit` replies); v1
+notices stay `/exn/ipex/...`. Interop peers report notices so both sides assert this. An IPEX conversation never
 crosses KERI versions: the v1 and v2 handlers each refuse a prior of the other version, because
 neither can check the other's recipient binding (v1 `rp`/`a.i`, v2 `ri`/`x`). Only Offer/Grant
 XIP routes admit child trees. The selected wire uses exactly one outer DAG list,

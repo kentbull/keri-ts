@@ -67,7 +67,13 @@ async function assertConversation(
     assertEquals(snapshot.messages.length, verbs.length + previous.length, "all prior evidence remains retained");
     for (const said of previous) assertExists(snapshot.messages.find((message) => message.d === said));
     const current = snapshot.messages.filter((message) => !previous.includes(message.d));
-    if (snapshot.notifications !== undefined) assertEquals(snapshot.notifications, verbs.length + previous.length);
+    if (snapshot.notices !== undefined) {
+      // Every accepted exchange is announced once under its own ilk: `/xip/ipex/...` opens, `/exn/ipex/...` replies.
+      assertEquals(
+        snapshot.notices.map(({ r, d }) => `${r} ${d}`).sort(),
+        snapshot.messages.map((message) => `/${message.t}${message.r} ${message.d}`).sort(),
+      );
+    }
     const lineage = verbs.map((verb) => {
       const message = current.find((message) => message.r === `/ipex/${verb}`);
       assertExists(message, verb);
@@ -115,7 +121,7 @@ for (const issuer of ["TypeScript", "KERIpy"] as const) {
         const snapshot = await peer.snapshot(said);
         assertEquals(snapshot.inspected?.accepted, true);
         assertEquals(snapshot.inspected?.escrowed, false);
-        if (snapshot.notifications !== undefined) assertEquals(snapshot.notifications, 1);
+        if (snapshot.notices !== undefined) assertEquals(snapshot.notices, [{ r: "/xip/ipex/grant", d: said }]);
         assertEquals(snapshot.nodes[0].said, issuer.info.commitment);
       }
     }));
