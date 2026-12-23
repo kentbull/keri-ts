@@ -88,7 +88,7 @@ while corrupt accepted storage and infrastructure failures propagate. Pending
 `lead` is an explicit opt-in to this scope only when no accepted exchange exists;
 full sender threshold and historical member-index election still apply. Neither
 scope nor election implies disclosure consent, issued-state policy or Admit.
-`IndividualDhke` stores its round, keys and one signed message, so a restart makes
+`Dhke` stores its round, keys and one signed message, so a restart makes
 no second query or reply. No message names a salt suite: the issuer uses its host's
 (`issuerSaltSuite`), and a holder keeps an `S0` and an `S1` candidate and finds the
 suite by opening the anchored update. Judge a peer's key with `agreementKeyFrom*`
@@ -100,14 +100,13 @@ and the attester's signature, so KRAM exempts it; give it that shape in tests.
 An issuer's round is `confirm` only once its update is staged; ending earlier drops
 the root and frees the registry. `DhkeRounds.end` sends `roundEnded`, and the
 operation owners delete the round's secrets, so any path may end a round.
-`Dhke` is the group owner, with process-local keys and
-stable retry bytes. Groups explicitly approve
-their own accepted coordinator and custodian, freezing the historical verified
-index/key. Later signatures do not reelect; current member authority is rechecked.
-Members contribute to exact custodian-signed proposals through ordinary Hab.sign;
-only the custodian generates or retains roots. Own full query/reply intake uses
-Parser/KRAM plus independent query verification/Revery before becoming outstanding
-or retaining roots. Sign cues request review, never confer consent or copy roots.
+A group uses the same `Dhke` and row. The member that proposed the Grant is its
+custodian; there is no election. Members sign its query (`/multisig/qry`) before the
+Grant leaves the group, so a peer's clock starts only when the query is ready. In a
+holder group any consenting member replies; replies may compete, and the issuer's
+anchored update decides whose salts count. Signatures are pooled from stored
+wrappers, never from memory. An open round holds its partly signed Grant in escrow
+past the ordinary partial-signature timeout.
 `retainedInput(..., {pending:true})` reuses stored authentication and Exchanger's
 original deadline clock without requiring fresh RIP after BUP arrival. Finish
 verifies all current anchored issued openings before retrying exact Grant/child

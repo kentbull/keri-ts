@@ -170,40 +170,16 @@ Election and auxiliary scope supply neither delivery consent, credential-use
 policy nor Admit. This contract follows Python `28ccfc25` (the relevant modules
 are unchanged at `63a33e88`).
 
-`Dhke` implements individual and group issuer/issuee flows for an explicitly selected
-fresh pending Grant. For individuals, `start(grant)` is the issuer's explicit approval and returns
-stable signed query bytes, which `outstandingQuery(xid)` repeats and signs again only after a rotation; the issuee must call `approve(grant)` before query
-intake. Composition injects the owner as `ProtocolProcessor.qvy`, registers
-`/ipex/dhke` on the same habitat Revery's Router, and delivers its `outgoing`
-Deck. Constructor or wire intake never supplies consent.
-
-Each group member explicitly calls `approve(grant, {coordinator: {sn, said}, custodian})` with its own group's accepted KEL event and elected member. The
-coordinator can be an interaction: its governing accepted establishment supplies
-the keys and threshold. Approval freezes the lowest verified coordinator-signature
-index and its key. Subsequent checks require that original threshold evidence and
-index, the custodian's historical contribution, and both custodian/local-member
-contributions to current group keys. Later signatures or group reordering do not
-reelect custody; removing either member's authority refuses further use.
-
-Only the elected custodian generates ephemeral keys. `start` returns its partial
-query proposal until ordinary full query intake makes it outstanding. Other
-members explicitly `contribute(xid, proposal)` to that unchanged, custodian-signed
-body. An issuee contribution also requires the authenticated peer query. Own full
-query and reply messages pass through Parser/KRAM and ordinary independent query
-verification or Revery. Only own complete reply acceptance permits the issuee
-custodian to retain roots. The `query`/`reply` cues carry completed wire for peer
-delivery; `sign` carries the exact reply proposal for member review, not approval.
-Noncustodians sign without generating or retaining roots. This uses the same
-scalar shared-root profile below, with no signature pool or durable consent.
-Once issuance completes, the custodian sends fire-and-forget root copies to the
-other members (see automatic copies below). Final Admit remains a separate
-ordinary IPEX operation.
+`Dhke` (`acdc/dhking.ts`) runs the key exchange of an explicitly selected fresh pending Grant, for an individual and
+for a group alike. `start(grant)` is the issuer's approval, and the issuee calls `approve(grant)`; no message and no
+constructor is a consent. Composition injects the owner as `ProtocolProcessor.qvy`, registers `/ipex/dhke` on the same
+habitat Revery's Router, and delivers its `outgoing` Deck. [Groups](#groups) says what a group adds.
 
 The derivation ports Python's local profile
 `KERI/ipex/dhke/X25519-HKDF-SHA256-Salt128/v1`, carried in KERI/CESR v2 JSON
 query/reply bodies. It is not a standardized KERI key derivation. cesr-ts names
 it `SALT_SUITE_S1`. Its sibling `SALT_SUITE_S0` is the derivation in upstream
-KERIpy's `/ipex/dhke` example. A group uses `SALT_SUITE_S1` alone. Each registry
+KERIpy's `/ipex/dhke` example. Each registry
 uses fresh X25519 keys, never converted signing keys. HKDF-SHA256 binds the exact
 XID, Grant SAID, registry, issuer, issuee and both public keys with length-prefixed
 fields and the existing profile domain. Every root is derived, including
@@ -211,8 +187,7 @@ noncontributory-key checks, before any encrypted Keeper root is retained.
 Approval requires current encrypted/unlocked Keeper access and refuses existing
 roots.
 
-An individual's round is durable (`IndividualDhke`, `acdc/dhke-individual.ts`), and the anchored
-blinded state is its key confirmation:
+The round is durable (`Baser.dhrd.`, `DhkeRounds`), and the anchored blinded state is its key confirmation:
 
 1. The holder consents. Its private keys and the candidate root of its reply are stored
    encrypted, and the signed reply is stored in the round.
@@ -257,10 +232,44 @@ A registry takes one round: an issuer's Grant on a registry with a root is refus
 (`RegistryUsedError`), and so is a holder's consent. Nothing on the wire says which rule a peer
 follows, so a peer that keeps its root when it derives it works unchanged.
 
-A group's round (`Dhke`) keeps consent, private keys and stable retry bytes in the custodian's
-process; restarting does not restore them. Its `abandon` drops private-key references and refuses
-further use without deleting roots. One mark is stored: a custodian that replied and restarted makes
-no second reply.
+#### Groups
+
+A group runs the same round, with the same class and the same stored row. What it adds is in `app/ipex/group-issuance.ts`.
+Every member consents to the Grant; what follows from that is signed without asking again.
+
+**Issuer group.** The custodian of a Grant is the member that proposed it. Nobody is elected, and two Grants have two
+custodians.
+
+1. When the Grant has the group's threshold, the custodian makes the keys and proposes the query over `/multisig/qry`.
+   Members sign it. The Grant and then the query go out once the query has its threshold, so the peer's time starts when
+   the query is ready. If the members do not sign in time the custodian dates a new body with the same keys, at most
+   three bodies in all; none of them was sent.
+2. From the reply the custodian derives the salt and stages the registry update. It proposes the update over
+   `/multisig/bup`. The field `salts` holds the salt sealed to every current key of every member, including weight 0.
+3. A member signs the update after three checks: the anchor seals exactly this update; registry, group and Grant agree;
+   and a salt it opened gives the update's blinded state for the credential and state it approved. It keeps the root
+   first. So the members that sign can all read what they sign. A member that refuses says why in the status field
+   `notice`: `saltMissing`, `saltUnopenable`, `anchorMismatch` or `updateMismatch`.
+
+**Holder group.** Any member that consented and saw no reply answers the query over `/multisig/rpy`, with the salts it
+derived in `salts`. Several replies do no harm: the issuer takes the first, and its update opens under the salts of that
+one alone. Each member keeps the root when the update opens for it. Until then it reads `awaitingRoot` and does not sign
+the group's Admit (`AwaitingRootError`). A credential that came with its opening in public needs no root.
+
+A proposal with `salts` never carries the opening of its update, because the wrapper is public evidence later.
+
+**Members' keys.** A salt is sealed to a member's current Ed25519 keys, converted to X25519, with at most 64 ciphers in one
+proposal. A member whose key is of another code, or is held where this process cannot open a box, is refused by name
+(`MemberKeyUnsupportedError`) before the group anchors a registry
+([keri-ts#1178](https://github.com/kentbull/keri-ts/issues/1178)).
+
+**Lost and late members.** Signatures are read from the stored wrappers, so a restarted member finds the same threshold and
+sends its own again. A custodian that is lost before its update is proposed cannot be replaced: the round ends at its
+deadline and the registry can be used by a new Grant. Once the update is proposed any member can finish it. A member that
+signed nothing gets the root over `/registry/root`, and accepts the Grant by it or by another member's
+`/multisig/ipex-proof`.
+
+**Mixed groups.** A member that neither reads nor writes `salts` cannot take part with members that do.
 
 Every `/ipex/dhke` and `/ipex/unblind` query is signed with a transferable indexed
 signature group naming the sender's prefix and its latest establishment event
@@ -290,8 +299,9 @@ storage failure does not imply completion or distributed atomicity.
 the KERIpy local-profile `/registry/root` ESSR `exn`
 (`packages/keri/src/acdc/salting.ts`). It neither starts DH nor creates custody.
 The sending member's individual Hab signs one bare v2 `exn` per (recipient,
-registry) with `a={essr, gid, rd}`; the attached ESSR payload is a sealed box to
-the recipient's current first Ed25519 key holding `{i, ri, gid, rd, s, e[, td]}`.
+registry) with `a={essr, gid, rd}`; the attached ESSR payload is one sealed box
+for each current Ed25519 key of the recipient, each holding `{i, ri, gid, rd, s, e[, td]}`.
+A recipient with one key gets one box, as KERIpy makes it.
 `createAgentRuntime` registers one owner on its Exchanger whenever a v2 registry
 is available (`runtime.registryRoot`), so every runtime that polls the
 `credential` mailbox retains copies; `registryRoots: "refuse"` registers the
@@ -300,13 +310,13 @@ roles. Construction runs `reconcile()`, which escrows and attempts stored copies
 in `exns`/`essrs` that an Exchanger without the handler accepted but never
 escrowed. Authorization reads accepted
 KEL/TEL state only: the recipient is a local individual Hab that is a current
-signing member of `gid` (next-key-only participation is insufficient), the
+signing or rotation member of `gid`, the
 sender a historical member of `gid`, the registry issuer or a historical issuer
 group member, and the registry an accepted, issuer-anchored TEL with a BUP head.
 
 `verify` runs inside the Exchanger writer and only reads. It refuses, persisting
 nothing, a copy that can never be retained (shape, identifiers, ESSR digest,
-non-local or group recipient, `i == ri`, foreign local holder, non-Ed25519 key,
+non-local or group recipient, `i == ri`, foreign local holder, no Ed25519 key,
 or membership/sender failure against complete state). Missing local state
 (registry TEL, a KEL, the local group Hab, or a holder rotation whose next keys
 commit to the recipient but is not accepted here) defers: the copy is stored. A
@@ -317,11 +327,10 @@ route by default; the SAID-keyed store and immutable retention replace replay
 protection.
 
 Acceptance is automatic (KERIpy kentbull/keripy#168). After commit `handle`
-escrows the copy in `Baser.rrpe` (exn SAID to the time it entered escrow; like the
-v2 TEL dependency escrows it has no timeout) and attempts it at once: full re-authorization, decryption, the inner
-`i/ri/gid/rd` equal to the outer exchange, and the Salt128 root verified against
-a held opening or by reproducing the accepted BUP `b` commitment from the `td`
-hint before retain-once encrypted Keeper storage. Success removes the escrow
+escrows the copy in `Baser.rrpe` (exn SAID to the time it entered escrow, for at most
+7 days, `ROOT_COPY_WAIT_MS`) and attempts it at once: full re-authorization, decryption, the inner
+`i/ri/gid/rd` equal to the outer exchange, and the Salt128 root has to reproduce
+every blinded update anchored on that registry, each for a credential held here, before retain-once encrypted Keeper storage. Success removes the escrow
 entry; a newly retained root adds one informational `/exn/registry/root` note
 (`d, i, ri, gid, rd`). `RootUnverified` (including `RootDeferred` and a locked
 Keeper) keeps the entry until a later attempt retains or refuses it; `RootRefused` or any other
@@ -337,7 +346,7 @@ members whose contributing key changed.
 
 `prepare` derives each copy's `td` hint for its own registry: the ACDC of the
 head BUP's held public opening, else an ACDC of that registry nested at any
-depth in a locally stored exchange (a custodian's own `/ipex/grant`, or the
+depth in a locally stored exchange (the group's own `/ipex/grant`, or the
 Grant inside the `/multisig/exn` proposal a copy-holding member signed). Before
 sealing, the sender checks that its own root reproduces the BUP with the derived
 or override hint and refuses otherwise. `--acdc` on the Tufa commands overrides
@@ -347,16 +356,13 @@ sending a copy no local evidence can verify.
 Group commands send copies without being asked, on a fire-and-forget happy path
 (KERIpy kentbull/keripy root replication phase 1):
 
-- **Group issuance.** Once issuance completes, so the root is retained and an
-  accepted, issuer-anchored BUP exists, the DH custodian sends a copy to every
-  other current signing member: the issuer custodian at the end of
-  `tufa ipex grant --issue`, the holder custodian at the end of its group
-  `tufa ipex setup`. KERIpy's holder sends after its group Admit; keri-ts keeps
-  DH setup separate from Admit, and setup already holds the root and the BUP.
+- **Group issuance.** Once issuance completes, every member that holds the root owes a copy to the current members that did
+  not read it in the registry update: members of weight 0, members that were away, and members of a holder group whose own
+  salts did not open the update. A member that signed the update with `salts` holds the root already and is owed none.
 - **Accepted group rotation.** After `tufa multisig rotate` or
   `tufa multisig join` sees a group rotation accepted, every signer of it that
   held a key in the prior establishment and holds roots for the group sends each
-  root to every current signing member that is new in that rotation or whose
+  root to every current member that is new in that rotation or whose
   contributing key changed (`resealed`). Receivers decrypt only with their
   current key, so a rotated member needs a copy sealed to its new key. No
   sender is elected.

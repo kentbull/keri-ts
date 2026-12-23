@@ -163,52 +163,37 @@ Optional `--artifact FILE...` supplies exact authenticated far-node streams, and
 writes the signed pending Grant plus public support without starting DH; later
 `--resume GRANT` selects those same retained bytes within their original lifetime.
 Recipient `setup --input FILE` can ingest that evidence before explicit approval.
-Timeouts abandon local operation state; there is no persistent DH restart or replacement-root recovery.
+A command that runs out of time abandons its round; a round cut short by a crash goes on with the next runtime of the store.
 
-Group issuance uses the same fresh body and pending Grant, with each invocation
-selecting the accepted `--coordinator EVENT_SAID` and its elected `--custodian MEMBER_AID`. Every member explicitly selects the exact Grant proposal; ordinary
-signature thresholds still gate the Grant and DH messages. Only the elected
-member derives and retains the root. Group/member mailbox routes or all selected
-controller endpoints must deliver the peer query to every recipient member.
+Group issuance uses the same fresh body and pending Grant. The member that proposes the Grant runs the key exchange for
+its group; the others name the Grant. Every member stays until the registry update is accepted: its one approval also
+signs the key exchange and the update, once it read in the update what it approved. Group/member mailbox routes or all
+selected controller endpoints must deliver the peer query to every recipient member.
 
 ```sh
-# Issuer custodian prepares the exact proposal file before waiting for members.
+# The proposing issuer member prepares the exact proposal file, then waits for the others.
 tufa ipex grant --issue -n ISSUER_LEAD_STORE -a ISSUER_GROUP -r RECIPIENT_GROUP \
-  --credential credential.cesr --coordinator ISSUER_EVENT --custodian ISSUER_LEAD \
-  --proposal-output proposal.cesr --timeout 120
+  --credential credential.cesr --proposal-output proposal.cesr --timeout 120
 # Other issuer members select that file and the printed Grant SAID.
 tufa ipex grant --issue -n ISSUER_PEER_STORE -a ISSUER_GROUP -r RECIPIENT_GROUP \
-  --resume GRANT --proposal proposal.cesr --coordinator ISSUER_EVENT \
-  --custodian ISSUER_LEAD --timeout 120
-# Each recipient member explicitly runs setup against the delivered pending Grant.
-tufa ipex setup -n RECIPIENT_STORE -a RECIPIENT_GROUP --said GRANT \
-  --coordinator RECIPIENT_EVENT --custodian RECIPIENT_LEAD --timeout 120
+  --resume GRANT --proposal proposal.cesr --timeout 120
+# Each recipient member runs setup against the delivered pending Grant.
+tufa ipex setup -n RECIPIENT_STORE -a RECIPIENT_GROUP --said GRANT --timeout 120
 ```
 
-The issuer contributor returns after its DH query contribution. It must then
-separately review and approve the proposed BUP with the existing `multisig join`
-command; DH setup does not authorize that registry update. The issuer custodian
-waits for that approval, then sends each other issuer member, by mailbox on topic
-`multisig`, the accepted public evidence and a `/multisig/ipex-proof` wrapper of
-the exact original Grant with its issued opening (KERIpy's form). After BUP
-approval, each departed issuer contributor explicitly polls its mailbox and
-verifies that proof:
+The proposer also sends each other issuer member, by mailbox on topic `multisig`, the accepted public evidence and a
+`/multisig/ipex-proof` wrapper of the exact Grant with its issued opening (KERIpy's form). A member that took no part
+runs the same `setup` command in its own store and accepts the Grant by that proof.
 
-```sh
-tufa ipex setup -n ISSUER_PEER_STORE -a ISSUER_GROUP --said GRANT \
-  --coordinator ISSUER_EVENT --custodian ISSUER_LEAD --timeout 120
-```
-
-As a fallback, the custodian's `--proof-output FILE` also writes the same proof,
+As a fallback, the proposer's `--proof-output FILE` also writes the same proof,
 and a member's `setup --proof FILE` verifies it without the mailbox.
 
-Recipient members remain live through reply contribution and proof delivery.
-Rootless members verify the original issuer authentication and appended opening;
-they do not claim root custody or run root-dependent DH finish. All phases retain
+Recipient members remain live until the update opens for them; each then holds the registry root. `ipex admit` is
+refused as `awaitingRoot` for a member that does not hold it yet. All phases retain
 the original Grant deadline, and acceptance still requires a separate explicit
 `ipex admit --acdc-v2 --consent --said GRANT` to record held inventory. A group
 `grant --issue --out FILE` prepares only the exact proposal, for explicit later
-`--resume GRANT --proposal FILE`; it does not persist an ephemeral DH session.
+`--resume GRANT --proposal FILE`; no key is made before that.
 
 Live opening acquisition/release selects an exact retained presentation Grant on
 each party. The command infers requester (Grant recipient) or responder (Grant
