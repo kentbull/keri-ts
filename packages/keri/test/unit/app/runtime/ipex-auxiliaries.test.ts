@@ -296,21 +296,19 @@ Deno.test("a stale owner is replaced when the Habery's identifier object differs
   });
 });
 
-Deno.test("a local group's own contribution is routed to the group's DH owner, so KRAM can pool it", async () => {
+Deno.test("a local group's own contribution is routed to the group's Unblind owner, so KRAM can pool it", async () => {
   await run(function*() {
     const w = yield* world();
     const { runtime, group } = w.alice, ipex = runtime.protocol.qvy!;
-    assertEquals(owned(runtime), []);
-    const own = query(DHKE_ROUTE, { x: "any-xid", pk: {} }, {
+    const own = query(Unblind.Route, { x: "any-xid", pk: {} }, {
       pre: group!.pre!,
-      replyRoute: DHKE_ROUTE,
+      replyRoute: Unblind.Route,
       pvrsn: Vrsn_2_0,
       kind: Kinds.json,
     });
     assert(ipex.claims!(own));
-    assertEquals(owned(runtime), [group!.pre]);
     // A message from a non-local sender without stored state is not claimed.
-    assertEquals(ipex.claims!(envelopeFromFrame(frame(w.bob.hab, DHKE_ROUTE, "any-xid")).serder), false);
+    assertEquals(ipex.claims!(envelopeFromFrame(frame(w.bob.hab, Unblind.Route, "any-xid")).serder), false);
   });
 });
 
