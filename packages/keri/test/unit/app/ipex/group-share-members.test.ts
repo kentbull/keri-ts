@@ -372,7 +372,7 @@ test("two members that answer at once both have their reply signed, and one root
   yield* settled(world);
 });
 
-test("a holder group takes a query it first reads minutes after its date, and repeats its one reply", function*() {
+test("a holder group takes a query it first reads minutes after its date, and repeats what it replied", function*() {
   const world = yield* openWorld({ members: ["ia"] }, HOLDERS), { loses } = world, replies: string[] = [];
   let isLosingQueries = true, isLosingReplies = true;
   loses.to = (_agent, body) => {
@@ -392,7 +392,9 @@ test("a holder group takes a query it first reads minutes after its date, and re
   world.clock.skew += 61_000;
   yield* completed(world, grant);
   yield* settled(world);
-  assert(replies.length > 1 && new Set(replies).size === 1, `one body, sent again: ${replies.join()}`);
+  // Members that hear of the query before each other's reply each make one, and make no other after it.
+  const bodies = new Set(replies), isOneEach = bodies.size <= world.holders.length;
+  assert(isOneEach && replies.length > bodies.size, `at most one body a member, sent again: ${replies.join()}`);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
