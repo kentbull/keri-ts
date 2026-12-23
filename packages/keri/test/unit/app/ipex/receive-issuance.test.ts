@@ -19,6 +19,7 @@ import { admitAndDeliver, receiveIssuance } from "../../../../src/app/ipex/recei
 import { KramRefusedError } from "../../../../src/core/errors.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { watchingRuntime } from "../../../support/packet-runtime.ts";
+import { kindsOf } from "./dhke-fixtures.ts";
 import { deadlineOf, pastDeadline, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 /** The issuer has begun a fresh issuance to the holder and its Grant and query are on the way. */
@@ -77,8 +78,8 @@ Deno.test("with the default windows a consent given days after the Grant complet
       const { issuerOps, holderOps, grant } = yield* begun(s, makeNowIso8601(new Date(s.clock.now())));
       s.clock.skew = 0;
       yield* s.holder.runtime.protocol.processEscrowsOnce();
-      const held = s.holder.hby.db.heldq.get([s.holder.habs[0].pre!, grant]);
-      assert(held, "the query read with the Grant still waits for the consent");
+      const held = kindsOf(s, s.holder.habs[0], grant);
+      assertEquals(held, ["authenticated"], "the query read with the Grant still waits for the consent");
       const task = yield* spawn(() => receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 5000 }));
       yield* drive(issuerOps, holderOps, () => issuanceStatus(holderOps, grant).state !== "active", 60);
       const received = yield* task;
