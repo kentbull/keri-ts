@@ -9,7 +9,6 @@ import {
   type DerivedGroupPair,
   type DerivedIpexPeer,
   type GroupHolderPeer,
-  groupKeyTest,
   observed,
   PythonGroupPeer,
   TypeScriptGroupPeer,
@@ -48,7 +47,7 @@ async function readsCredential(peers: DerivedIpexPeer[], grant: string): Promise
   }
 }
 
-groupKeyTest(
+Deno.test(
   "Interop group DH: a keri-ts issuer group and a KERIpy holder",
   () =>
     withDerivedGroupPair("TypeScript group", "KERIpy", async pair => {
@@ -64,7 +63,7 @@ groupKeyTest(
     }),
 );
 
-groupKeyTest(
+Deno.test(
   "Interop group DH: a keri-ts issuer group and a KERIpy holder group",
   () =>
     withDerivedGroupPair("TypeScript group", "KERIpy group", async pair => {
@@ -84,7 +83,7 @@ groupKeyTest(
     }),
 );
 
-groupKeyTest(
+Deno.test(
   "Interop group DH: a KERIpy issuer and a keri-ts holder group",
   () =>
     withDerivedGroupPair("KERIpy", "TypeScript group", async ({ issuers: [issuer], holders }) => {

@@ -3,7 +3,6 @@ import { b, collectPayload, nestedPayload, parseBytes, Vrsn_2_0 } from "cesr-ts"
 import { assertEquals, assertExists, assertNotEquals, assertRejects } from "jsr:@std/assert";
 import type { DerivedIpexPeers, IpexPeer, IpexPeers, Verb } from "./ipex/peers.ts";
 import {
-  groupKeyTest,
   observed,
   withDerivedGroupIpexPeers,
   withDerivedIpexPeers,
@@ -439,7 +438,7 @@ Deno.test("IPEX reciprocal TypeScript issuer → KERIpy holder: derived issuance
 Deno.test("IPEX reciprocal KERIpy issuer → TypeScript holder: derived issuance and rootless verifier Unblind", () =>
   withDerivedIpexPeers({ issuer: "KERIpy" }, derivedIssuanceAndUnblind));
 
-groupKeyTest(
+Deno.test(
   "IPEX reciprocal groups: KERIpy issuer → TypeScript holder → rootless KERIpy verifier",
   () =>
     withDerivedGroupIpexPeers(async ({ issuers, holders, verifier, plan, rotateHolders }) => {

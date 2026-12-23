@@ -1,5 +1,5 @@
 {
-  "commit": "7d28e6e536ffbdcb34c297cc5104f2e24f5ef5fb",
+  "commit": "709532cf774a1822d7f6b0f2b91803ec7a58e0c5",
   "candidate": {
     "applications": {
       "dolly": { "repository": "kentbull/dolly", "commit": "7f9ebe35dbe5288e91ddd86c760946e5e94269eb" },
@@ -27,7 +27,7 @@
   },
   "profiles": {
     "candidate": {
-      "commit": "7d28e6e536ffbdcb34c297cc5104f2e24f5ef5fb",
+      "commit": "709532cf774a1822d7f6b0f2b91803ec7a58e0c5",
       "python": "3.14",
       "hio": "0.7.24+kentbull.2",
       "hioSource": "git+https://github.com/kentbull/hio.git@22412a3ea9f8ab40a412f72bcfa94b3efe4be199",
