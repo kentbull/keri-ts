@@ -692,6 +692,65 @@ export class TxnMsgCacheRecord extends RawRecord<TxnMsgCacheRecordShape> impleme
   declare pxl?: number;
 }
 
+/** Which party of a DH round the local identifier is. */
+export type DhkeRole = "issuer" | "issuee";
+/** Where a DH round is: its Grant is parked, or the local identifier consented and keys are exchanged. */
+export type DhkePhase = "declare" | "agree";
+/** How a DH round ended: its Grant was accepted, or this side gave the round up. */
+export type DhkeOutcome = "confirmed" | "abandoned";
+/** What the issuer query held for a round has proven: its sender, or nothing yet (its key state must be fetched). */
+export type HeldQueryKind = "authenticated" | "raw";
+
+export interface DhkeRoundRecordShape {
+  /** SAID of the Grant that opened the round. */
+  grant?: string;
+  /** The Grant's sender, the issuer. */
+  sender?: string;
+  /** The Grant's recipient, the issuee. */
+  recipient?: string;
+  role?: DhkeRole;
+  phase?: DhkePhase;
+  /** Registries the round agrees salts for. */
+  registries?: string[];
+  /** The Grant's own date; no query of its round is older. */
+  opened?: string;
+  /** The Grant's exchange deadline (ISO 8601); the round and its held query end with it. */
+  due?: string;
+  /** SAID and date of the newest query accepted for the round. */
+  querySaid?: string;
+  queryDate?: string;
+  /** How many later-dated queries replaced the first one. */
+  replaced?: number;
+  /** What `heldq.` keeps for the round; absent when it keeps nothing. */
+  held?: HeldQueryKind;
+  /** Present once the round is over; only `grant`, `sender`, `role`, `phase` and `at` stay with it. */
+  outcome?: DhkeOutcome;
+  at?: string;
+}
+
+/**
+ * One local party's view of a DH round, keyed by `(AID, x)` in `Baser.dhrd`.
+ *
+ * Local index with no KERIpy counterpart: it says which Grant a DH transaction id belongs to without reading KRAM's
+ * cache rows, which end long before the Grant does. Owned by `DhkeRounds`.
+ */
+export class DhkeRoundRecord extends RawRecord<DhkeRoundRecordShape> implements DhkeRoundRecordShape {
+  declare grant?: string;
+  declare sender?: string;
+  declare recipient?: string;
+  declare role?: DhkeRole;
+  declare phase?: DhkePhase;
+  declare registries?: string[];
+  declare opened?: string;
+  declare due?: string;
+  declare querySaid?: string;
+  declare queryDate?: string;
+  declare replaced?: number;
+  declare held?: HeldQueryKind;
+  declare outcome?: DhkeOutcome;
+  declare at?: string;
+}
+
 export interface WellKnownAuthNShape {
   url: string;
   dt: string;

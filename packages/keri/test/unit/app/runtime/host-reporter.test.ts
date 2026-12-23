@@ -48,6 +48,25 @@ Deno.test("a refusal reaches the runtime's change sink in the pass that decided 
   });
 });
 
+Deno.test("an exchange refused for want of room reaches the change sink with its facts", async () => {
+  await run(function*() {
+    const hby = yield* temporaryHabery();
+    const changes = new MemoryChangeSink();
+    const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), new ManualRuntimeClock(0), {
+      operationStores: { changes },
+    });
+    try {
+      const parked = { said: "ESaid", sender: "ESender", route: "/ipex/grant", limit: "grants" } as const;
+      undelivered(runtime).append({ kind: "parkedLimit", refusal: parked });
+      yield* runtime.protocol.processEscrowsOnce();
+      assertEquals(changes.changes, [{ kind: "parkedLimit", id: "ESaid", refusal: parked }]);
+    } finally {
+      yield* runtime.close();
+      yield* hby.close(true);
+    }
+  });
+});
+
 Deno.test("a sink that throws loses its own report and nothing behind it", async () => {
   await run(function*() {
     const hby = yield* temporaryHabery();

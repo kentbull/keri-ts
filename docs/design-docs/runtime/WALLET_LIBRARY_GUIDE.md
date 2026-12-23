@@ -289,7 +289,16 @@ When this receiver's KRAM refuses a message another party sent, in a mailbox pol
 has one. With the Signaler sink it appears as a signal on `/workflow/kramRefused`, collapsed per SAID. A local caller
 never gets it: its own call already reports the refusal.
 
-What it proves is narrow: a message signed by `sender` arrived too late (`timeliness`), after its exchange closed
+An exchange refused because too many like it already wait is pushed as a `ParkedLimitChange` (`kind: "parkedLimit"`, `id` the
+message SAID, `refusal` with `sender`, `route` and the `limit` that was reached). The caps are the runtime option
+`parkedLimits`; see [the policy](WAITING_WORK_POLICY.md#exchanges-strangers-leave-waiting).
+
+A holder declines a pending issuance Grant with `spurnIssuance(operations, grant, text)` and delivers the Spurn with
+`deliverIssuanceSpurn`; both sides then read `spurned`. An `expired` status names the `phase` that did not finish: `declare`
+(no consent) or `agree` (no key exchange). An individual's DH round has one query and one reply, so a round that was given
+up, or that a restart interrupted before a root was held, needs a new Grant.
+
+What a `KramRefusedChange` proves is narrow: a message signed by `sender` arrived too late (`timeliness`), after its exchange closed
 (`lifetime`) or outside any live exchange (`unknownThread`). It does not prove the sender is misbehaving now. For a
 multi-key sender one valid signature is enough to produce it, and old authentic bytes re-posted after the replay row
 was pruned produce it too. Match `xid` against the exchange the user is waiting on and treat the rest as
@@ -384,11 +393,11 @@ flattened, `retryAt`); presentation status has no `attempts` or `blocked` fields
 The waits are injectable through the runtime options, with the production values as defaults: `RetryPolicy`
 (`baseMs`, `maxMs`, `boundMs`; `DEFAULT_RETRY_POLICY` is 1 s, 30 s, 10 minutes) for `operationRetry` (delivery retries),
 `counselorReceiptRetry` and `kelPublishRetry` (`DEFAULT_KEL_PUBLISH_RETRY`, 1 s doubling to 60 s with a 5 minute bound);
-`issuanceQueryResendMs` for the individual issuer's DH query resend; and `mailboxPolling` (request-open, poll-window,
+`issuanceQueryResendMs` for the first repeat of the issuer's DH query (the gap then doubles up to one hour); and `mailboxPolling` (request-open, poll-window,
 read-idle and refusal back-off times). Group issuance keeps the production delays.
 
 Two requests are durable so a restart does not lose what KRAM would drop as a replay: a DH query that reached an Issuee
-before its consent (`Baser.heldq`, keyed by exchange id) and an Unblind request a discloser has accepted and owes a reply
+before its consent (`Baser.heldq`, keyed by holder and exchange id, for as long as the Grant is pending) and an Unblind request a discloser has accepted and owes a reply
 to (`Baser.heldu`, keyed by discloser and exchange id, removed when the operation ends). No `ipexQueries` runtime option
 exists. The issuance owner rescans for resumable Grants every `ISSUANCE_SWEEP_MS` (5 s) rather than once, so a custodian
 that reloaded while its registry update awaited the other members resumes when the update is accepted.

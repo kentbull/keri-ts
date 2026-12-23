@@ -183,7 +183,7 @@ Deno.test("the proof support sent after proving carries only the anchoring event
   });
 });
 
-Deno.test("the query is resent each second, freshly dated with the same keys, until DH completes", async () => {
+Deno.test("the query is repeated byte for byte with a gap that doubles, until the exchange ends", async () => {
   await run(function*() {
     const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
@@ -194,11 +194,25 @@ Deno.test("the query is resent each second, freshly dated with the same keys, un
     s.clock.skew += 1100;
     yield* ops.processOnce();
     assertEquals(queries().length, 2);
-    const [first, resent] = queries().map((sent) => new TextDecoder().decode(parseBytes(sent.msg)[0].body.raw));
-    assert(first !== resent, "an identical resend would be a KRAM replay");
-    const keys = (query: string) => JSON.stringify(JSON.parse(query).q);
-    assertEquals(keys(resent), keys(first), "start() is not repeated: same transaction and ephemeral keys");
-    assertEquals(issuanceStatus(ops, grant).state, "active");
+    s.clock.skew += 1100;
+    yield* ops.processOnce();
+    assertEquals(queries().length, 2, "the second gap is twice the first");
+    s.clock.skew += 1000;
+    yield* ops.processOnce();
+    assertEquals(queries().length, 3);
+    // Gaps of 4, 8, 16, 32, 64 and 128 s fit into the rest of the five minutes.
+    for (let i = 0; i < 270; i++) {
+      s.clock.skew += 1_000;
+      yield* ops.processOnce();
+    }
+    assertEquals(queries().length, 9);
+    s.clock.skew = pastDeadline(s.issuer, grant);
+    yield* ops.processOnce();
+    s.clock.skew += 600_000;
+    yield* ops.processOnce();
+    assertEquals(queries().length, 9, "an ended exchange sends nothing more");
+    const [first] = queries();
+    for (const repeat of queries()) assert(bytesEqual(repeat.msg, first.msg), "one round has one query body");
   });
 });
 
@@ -436,36 +450,30 @@ Deno.test("two identifiers issue concurrently on one owner without crossing", as
   });
 });
 
-Deno.test("a query the peer never got is replaced by a freshly dated one, which is accepted", async () => {
+Deno.test("a query the transport lost arrives as its identical repeat and is answered", async () => {
   await run(function*() {
-    // A 300 ms single-key window lets the query age in real time.
-    const s = yield* scenario(1, undefined, true, {
-      enabled: true,
-      caches: { "~": [100, 300, 60000, 300000, 300, 60000, 300000] },
-    });
-    let lose = true;
+    const s = yield* scenario();
+    let isLosing = true;
     const queries: Uint8Array[] = [];
     const ops = s.owner({
-      queryResendMs: 100,
       delivery: {
         *deliver(sent) {
-          if (text(sent.msg).includes("/ipex/dhke") && parseBytes(sent.msg)[0].body.ilk === "qry") {
-            queries.push(sent.msg);
-            if (lose) return [sent.dest]; // the transport reported success, the peer never got it
-          }
-          return yield* s.delivery(sent);
+          const isQuery = text(sent.msg).includes("/ipex/dhke") && parseBytes(sent.msg)[0].body.ilk === "qry";
+          if (isQuery) queries.push(sent.msg);
+          // The transport reported success; the peer never got it.
+          return isQuery && isLosing ? [sent.dest] : yield* s.delivery(sent);
         },
       },
     });
     const reg = yield* s.registry(0);
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     yield* ops.processOnce();
-    holderApproves(s, grant); // the Grant arrived; the query did not
-    yield* sleep(350); // past the 100 ms resend interval and the 300 ms window
-    lose = false;
+    holderApproves(s, grant);
+    isLosing = false;
+    s.clock.skew += 1100;
     yield* ops.processOnce();
-    assertEquals(queries.length, 2, "the query was due again");
-    assert(text(queries[0]) !== text(queries[1]), "the resend is signed with a new date, not repeated");
+    assertEquals(queries.length, 2);
+    assert(bytesEqual(queries[0], queries[1]), "a repeat is never re-dated");
     yield* settle(s, ops, [grant]);
     assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "issued" });
   });
@@ -480,26 +488,6 @@ Deno.test("a peer that took the query and lost it before consenting still answer
     holderDh.close(); // the process that held it ends: KRAM keeps the replay record, the persisted query stays
     holderApproves(s, grant);
     assertEquals(holderDh.outgoing.length, 1, "consent replays the persisted query without a resend");
-    yield* settle(s, ops, [grant]);
-    assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "issued" });
-  });
-});
-
-Deno.test("a fresh query that reaches a peer holding a persisted one replaces it, and consent answers the latest", async () => {
-  await run(function*() {
-    const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
-    const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
-    yield* ops.processOnce();
-    const holderDh = s.holder.runtime.ipex!.dhke(s.holder.habs[0]);
-    holderDh.close();
-    const db = s.holder.hby.db, first = db.heldq.get([grant]);
-    assert(first);
-    s.clock.skew += 1100; // past the single-key window: the issuer signs a fresh query on its next resend
-    yield* ops.processOnce();
-    const latest = db.heldq.get([grant]);
-    assert(latest && !bytesEqual(latest, first), "the successor replaced the persisted query");
-    holderApproves(s, grant);
-    assertEquals(holderDh.outgoing.length, 1);
     yield* settle(s, ops, [grant]);
     assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "issued" });
   });

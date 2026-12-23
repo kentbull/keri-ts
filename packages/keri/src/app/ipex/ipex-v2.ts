@@ -15,6 +15,7 @@ import {
   type SerderKERI,
 } from "cesr-ts";
 import { type AcdcWalkPolicy, type ChainVerdict, DEFAULT_GRANT_WALK, evaluateChain } from "../../acdc/chaining.ts";
+import { DhkeRounds } from "../../acdc/dhke-rounds.ts";
 import {
   type RegistryDisclosure,
   validateUpdate,
@@ -538,7 +539,7 @@ export class IpexV2Handler implements ExchangeRouteHandler {
 
   /** Enforce reciprocal parties, exchange id and the prior's single accepted response. */
   private prior(verb: Exclude<IpexVerb, "apply">, current: SerderKERI, said: string): SerderKERI | null {
-    const prior = this.hby.db.exns.get(said);
+    const prior = this.hby.db.exns.get(said) ?? (verb === "spurn" ? this.pendingIssuanceGrant(said) : null);
     const previous = prior?.route?.split("/");
     if (
       !prior || previous?.length !== 3 || previous[0] !== "" || previous[1] !== "ipex"
@@ -557,6 +558,17 @@ export class IpexV2Handler implements ExchangeRouteHandler {
     const response = this.hby.db.erpy.get(said);
     if (response && response.qb64 !== current.said && this.hby.db.exns.get(response.qb64)) return null;
     return prior;
+  }
+
+  /**
+   * A Grant that waits for its issuance, which only a Spurn may answer. Its DH round was recorded once its sender
+   * authenticated, so a Grant that still lacks signatures is not one.
+   */
+  private pendingIssuanceGrant(said: string): SerderKERI | null {
+    const grant = this.hby.db.epse.get([said]), rounds = new DhkeRounds(this.hby.db);
+    if (!grant) return null;
+    const parties = [grant.pre, grant.sad!.ri].filter((aid): aid is string => typeof aid === "string");
+    return parties.some((aid) => rounds.ofGrant(aid, grant) !== null) ? grant : null;
   }
 
   /** Resolve empty-plan dittos only through accepted prior exchanges. */

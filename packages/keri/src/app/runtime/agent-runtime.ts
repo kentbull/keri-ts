@@ -34,6 +34,7 @@ import { type Relay, relayEndpoint, relayOnlyHttpClient } from "../delivery/rela
 import { ReplyStreams } from "../delivery/reply-streams.ts";
 import { Respondant, type ResponderPacket } from "../delivery/respondant.ts";
 import { Exchanger, RouteRefuser } from "../exchanges/exchanging.ts";
+import type { ParkedLimits } from "../exchanges/parked-limits.ts";
 import { loadChallengeHandlers } from "../identity/challenging.ts";
 import { Anchorer, loadDelegationHandlers } from "../identity/delegating.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
@@ -238,7 +239,12 @@ export interface AgentRuntimeOptions {
   mailboxPolling?: Partial<MailboxPollingTimeoutPolicy>;
   /** Delivery retry delays of the issuance, presentation and Unblind operations; the production policy when absent. */
   operationRetry?: Readonly<RetryPolicy>;
-  /** Milliseconds between issuer DH query resends of an individual issuance; one second when absent. */
+  /**
+   * How many exchanges remote senders may leave waiting here: blind-share Grants without consent, and unanswered
+   * Applies and Offers. {@link DEFAULT_PARKED_LIMITS} where absent; a refused one is reported as `parkedLimit`.
+   */
+  parkedLimits?: Partial<ParkedLimits>;
+  /** Milliseconds before the first repeat of an individual issuer's DH query, which then backs off; one second when absent. */
   issuanceQueryResendMs?: number;
   /** Receipt retry delays of the Counselor; only `baseMs` and `maxMs` apply. Production policy when absent. */
   counselorReceiptRetry?: Readonly<RetryPolicy>;
@@ -430,7 +436,7 @@ export function* createAgentRuntime(
     kramer,
     now,
   });
-  const exc = new Exchanger(hby, { requests: output, now });
+  const exc = new Exchanger(hby, { requests: output, now, limits: options.parkedLimits });
   const registry = acdc ? new RegistryObserver(hby.db, acdc.store, output) : null;
   const ownerWork = new WorkPort(), pollerWork = new WorkPort();
   // Every runtime with a v2 registry store owns the per-identifier DH and Unblind owners: one dispatch path.

@@ -107,6 +107,8 @@ function within(value: bigint, lower: bigint, upper: bigint): boolean {
 /**
  * Resolve sender-local/shared openers and retain cached multi windows.
  * Receipt time freezes at completion. Staging publishes the cache atomically.
+ *
+ * @param hasOwnWindow Whether the receiver judged the age of the message itself; only a date in the future is refused then.
  */
 export function evaluateKramTime(
   db: Baser,
@@ -114,6 +116,7 @@ export function evaluateKramTime(
   inspection: KramReplayInspection,
   authentication: KramTimeAuthentication,
   receiverTime: string,
+  hasOwnWindow = false,
 ): KramTimePlan | KramTimeRefusal {
   const receipt = timestampMicros(receiverTime);
   if (receipt === null) throw new Error("Invalid KRAM receiver clock");
@@ -125,7 +128,8 @@ export function evaluateKramTime(
     const type = policy.cacheType(body.ilk!, body.route), multi = authentication.kind === "multi";
     const ml = multi ? type.ll : type.sl, pml = multi ? type.pll : type.psl;
     const reach = (BigInt(type.d) + BigInt(ml)) * 1000n;
-    if (!within(mdt, receipt - reach, receipt + BigInt(type.d) * 1000n)) {
+    const earliest = hasOwnWindow ? 0n : receipt - reach;
+    if (!within(mdt, earliest, receipt + BigInt(type.d) * 1000n)) {
       return { kind: "drop", reason: "timeliness", deadline: timestampFromMicros(mdt + reach) };
     }
     values = { mdt: body.stamp!, d: type.d, ml, pml, xl: type.xl, pxl: type.pxl };

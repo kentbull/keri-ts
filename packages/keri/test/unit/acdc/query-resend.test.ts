@@ -1,7 +1,13 @@
 /** The resend schedule of a group's unchanged threshold query: backoff to a cap, and a stop at the KRAM window. */
 import { Vrsn_2_0 } from "cesr-ts";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
-import { QUERY_RESEND_CAP_MS, QUERY_RESEND_MS, ThresholdQueryResend } from "../../../src/acdc/query-resend.ts";
+import {
+  QUERY_REPEAT_CAP_MS,
+  QUERY_RESEND_CAP_MS,
+  QUERY_RESEND_MS,
+  QueryRepeats,
+  ThresholdQueryResend,
+} from "../../../src/acdc/query-resend.ts";
 import { query } from "../../../src/core/protocol-eventing.ts";
 import { makeNowIso8601 } from "../../../src/time/mod.ts";
 
@@ -24,6 +30,20 @@ function sends(resend: ThresholdQueryResend, start: number, seconds: number, win
   }
   return at;
 }
+
+Deno.test("a DH query's gap doubles to one hour and stays there; new keys send it at once", () => {
+  const repeats = new QueryRepeats(QUERY_RESEND_MS), gaps: number[] = [];
+  let now = 1_000_000;
+  for (let i = 0; i < 14; i++) {
+    repeats.sent(now);
+    gaps.push((repeats.nextAt - now) / 1000);
+    now = repeats.nextAt;
+  }
+  assertEquals(gaps, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 3600, 3600]);
+  assertEquals(QUERY_REPEAT_CAP_MS, 3_600_000);
+  repeats.restart();
+  assert(repeats.nextAt <= now);
+});
 
 Deno.test("the resend gap doubles from the base to the cap, and the unchanged query stops at the multi-key window", () => {
   const start = Date.parse("2026-01-01T00:00:00Z");

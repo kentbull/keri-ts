@@ -8,15 +8,16 @@
  *
  * Dispatch key: an `/ipex/*` message carries the sender (`pre`) and the transaction id (`q.x` for
  * a query, `a.x` for a reply) but no recipient. The addressed local identifier is, from stored state:
- * the holder of an approved operation for that id; for DH the recipient of a Grant `sender` opened in
- * that transaction, and for Unblind the sender of a Grant addressed to `sender`; and, for a local
+ * the holder of an approved operation for that id; for DH the recipient of a pending Grant `sender` opened in
+ * that transaction whose round is open, and for Unblind the sender of a Grant addressed to `sender`; and, for a local
  * group, itself when it is `sender` (its own members' contributions, which KRAM must pool). Exactly one
  * such identifier owns the message; none or several leave it unowned, which is exactly a runtime without
  * that owner: queries drop as `missingProcessor` before KRAM, and replies fail with the Router's
  * missing-route error. Creating an owner grants no consent.
  */
 import type { SerderKERI } from "cesr-ts";
-import { Dhke } from "../../acdc/dhking.ts";
+import { DhkeRounds } from "../../acdc/dhke-rounds.ts";
+import { Dhke, transactionOf } from "../../acdc/dhking.ts";
 import type { RegistryObserver } from "../../acdc/observing.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
@@ -39,12 +40,13 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   readonly resource = "/ipex";
   private readonly dhkes = new Map<string, Dhke>();
   private readonly unblinds = new Map<string, Unblind>();
+  private readonly rounds: DhkeRounds;
 
   /**
    * @param exc Exchanger shared by every owner.
    * @param registry Public registry observer shared by every owner.
    * @param rvy Reply verifier whose router the owners' routes are registered on.
-   * @param asks The query sender's input, where an Unblind owner asks for an issuer's KEL.
+   * @param asks The query sender's input, where an owner asks for an issuer's KEL.
    * @param now Receiver clock shared by every owner.
    * @param kram Whether KRAM is enabled; with it off, `approve` of either owner throws.
    */
@@ -58,7 +60,9 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     private readonly kram: boolean,
     /** Told of every message an owner took, which is what lets the operation on it go on. */
     private readonly owners?: Outlet<WorkPacket>,
-  ) {}
+  ) {
+    this.rounds = new DhkeRounds(exc.hby.db);
+  }
 
   /** Every live DH owner. */
   dhkeOwners(): IterableIterator<Dhke> {
@@ -88,11 +92,6 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     }
   }
 
-  /** Remove the stored DH queries whose Grant ended without this side's consent. */
-  dropEndedQueries(): void {
-    Dhke.dropEndedQueries(this.exc, this.now());
-  }
-
   /** Register the DH and Unblind reply routes once; owners are looked up on each reply. */
   registerReplyRoutes(rtr: Router): void {
     rtr.addRoute(Dhke.Route, { processReply: (args: ReplyArgs) => this.reply("dhke", args) });
@@ -108,6 +107,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       exc: this.exc,
       registryStore: this.registry.store,
       rvy: this.rvy,
+      asks: this.asks,
       now: this.now,
       kram: this.kram,
     });
@@ -151,6 +151,34 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
 
   claims(serder: SerderKERI): boolean {
     return this.select(serder).length > 0;
+  }
+
+  /** A DH query signed under key state this store lacks is kept as it came; see {@link Dhke.holdUnread}. */
+  holdUnread(envelope: KeriDispatchEnvelope): boolean {
+    if (envelope.serder.route !== Dhke.Route) return false;
+    let isHeld = false;
+    for (const owner of this.select(envelope.serder)) {
+      if (owner instanceof Dhke && owner.holdUnread(envelope)) isHeld = true;
+    }
+    if (isHeld) this.owners?.append({ kind: "answered" });
+    return isHeld;
+  }
+
+  /**
+   * A copy of an accepted DH query says that its issuer may lack the reply. A local group's own query is no such copy:
+   * each member's delivery of it would send it to the peer again.
+   */
+  takesRepeat(serder: SerderKERI): boolean {
+    if (serder.route !== Dhke.Route) return false;
+    const isOwn = serder.pre !== null && this.exc.hby.habs.has(serder.pre);
+    return !isOwn && this.claims(serder);
+  }
+
+  /** A DH query or reply is timely for the life of the Grant it names; see {@link Dhke.isInGrantLife}. */
+  hasOwnWindow(serder: SerderKERI): boolean {
+    if (serder.route !== Dhke.Route) return false;
+    const owners = this.claimants("dhke", serder.pre, transactionOf(serder));
+    return owners.some((owner) => owner instanceof Dhke && owner.isInGrantLife(serder));
   }
 
   /**
@@ -208,8 +236,10 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     const parties = new Set<string>();
     for (const [pre, owner] of owners) if (owner.inTransaction(sender, xid)) parties.add(pre);
     if (kind === "dhke") {
-      for (const recipient of Dhke.recipients(this.exc.hby.db, sender, xid)) {
-        if (habs.has(recipient)) parties.add(recipient);
+      for (const pre of habs.keys()) {
+        const round = this.rounds.open(pre, xid, this.now());
+        const isIssuee = round?.role === "issuee" && round.sender === sender;
+        if (isIssuee) parties.add(pre);
       }
     } else {
       for (const pre of habs.keys()) {

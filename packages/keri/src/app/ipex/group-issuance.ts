@@ -56,13 +56,13 @@ import {
 import { call, type Operation } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../acdc/authoring.ts";
 import { RegistryCustody } from "../../acdc/custody.ts";
-import { Dhke, grantTransactionId } from "../../acdc/dhking.ts";
-import { ThresholdQueryResend } from "../../acdc/query-resend.ts";
+import { grantTransactionId } from "../../acdc/dhke-rounds.ts";
+import { Dhke } from "../../acdc/dhking.ts";
+import { QueryRepeats } from "../../acdc/query-resend.ts";
 import { vet } from "../../acdc/regeventing.ts";
 import { copiedRoots } from "../../acdc/salting.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Kever } from "../../core/kel/kever.ts";
-import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { messagize } from "../../core/protocol-serialization.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import { timestampMicros } from "../../time/mod.ts";
@@ -732,8 +732,8 @@ export class GroupIssuance {
   started = false;
   /** Exact DH message this member contributes to, once frozen. */
   frozen?: Uint8Array;
-  /** The frozen threshold query and its resend schedule; a group cannot re-date it (`Dhke.requery` refuses groups). */
-  readonly resend = new ThresholdQueryResend();
+  /** The frozen threshold query and when it goes; a group cannot sign it again without its members. */
+  outstanding?: { query: Uint8Array; repeats: QueryRepeats };
   /** Where the next step looks for the custodian's proof; null when there is no reason to look. */
   proofLook: WrapperLook | null = "stored";
   /** What {@link takeProof} waits for, by the ids packets name: a proof of the Grant, or an update of its registries. */
@@ -1040,6 +1040,7 @@ export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation
     }
   }
   dh.answerHeld(xid);
+  const resendMs = deps.queryResendMs ?? ISSUANCE_QUERY_RESEND_MS;
   while (dh.outgoing.length) {
     const message = dh.outgoing.pull()!;
     if (message.kin === "sign") {
@@ -1047,19 +1048,16 @@ export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation
       g.frozen = child.body.raw;
       yield* deps.protocol.dispatch(child, { local: true });
       yield* broadcast(yield* party.wrap(child, MULTISIG_RPY_ROUTE));
-    } else if (message.kin === "query") g.resend.set(message.msg);
+    } else if (message.kin === "query") g.outstanding = { query: message.msg, repeats: new QueryRepeats(resendMs) };
     else yield* send(message.dest, message.msg, "credential");
   }
-  // The unchanged query is resent with backoff while the holder can still accept it; the operation keeps waiting
-  // for the holder past that, to its own deadline.
+  // The unchanged query goes again, ever more slowly, until the holder's reply completes the exchange.
   op.exchanged = dh.complete(xid);
-  const now = deps.clock.now(), base = deps.queryResendMs ?? ISSUANCE_QUERY_RESEND_MS;
-  if (
-    g.resend.ready(now) && g.resend.fresh(now, multiKeyQueryWindow(deps.hby.db, Dhke.Route))
-    && !op.exchanged
-  ) {
-    yield* send(g.grant.sad!.ri as string, g.resend.query!, "credential");
-    g.resend.sent(now, base);
+  const now = deps.clock.now(), { outstanding } = g;
+  const isDue = outstanding !== undefined && !op.exchanged && now >= outstanding.repeats.nextAt;
+  if (isDue) {
+    yield* send(g.grant.sad!.ri as string, outstanding.query, "credential");
+    outstanding.repeats.sent(now);
   }
   if (!lead || !op.exchanged) return false;
   const { rgy, receiptor, derived, hby } = deps, registry = op.registry;

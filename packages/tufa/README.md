@@ -149,7 +149,7 @@ tufa ipex grant --issue -n ISSUER_STORE -a ISSUER -r RECIPIENT \
 tufa ipex setup -n RECIPIENT_STORE -a RECIPIENT --said GRANT --timeout 60
 ```
 
-The issuer sends the pending Grant and retries the same signed DH query until
+The issuer sends the pending Grant and repeats the same signed DH query with a growing gap until
 recipient setup approves that exact Grant. A direct HTTP 403 for that query keeps
 the bounded wait active; other delivery failures propagate. Retry preserves the original query,
 keys and Grant deadline. DH completion supplies the existing encrypted root to
