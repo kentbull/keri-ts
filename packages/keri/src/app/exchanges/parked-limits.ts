@@ -81,7 +81,7 @@ export function parkGrant(
   { sender, registries }: { sender: string; registries: readonly string[] },
 ): ParkingDecision {
   if (registries.length > limits.registriesPerGrant) return refused("registriesPerGrant");
-  const rows = [...rounds.rows()], parked = rows.filter(isParked);
+  const rows = [...rounds.entries()].map(({ row }) => row), parked = rows.filter(isParked);
   const ofSender = parked.filter((row) => row.sender === sender);
   if (ofSender.length >= limits.grantsPerSender) return refused("grantsPerSender");
   if (parked.length < limits.grants) return ROOM;

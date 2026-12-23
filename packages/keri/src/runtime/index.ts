@@ -110,16 +110,22 @@ export {
   RegistryCustody,
   type RegistryCustodyOptions,
 } from "../acdc/custody.ts";
+export {
+  type DhkeReply,
+  IndividualDhke,
+  type IndividualDhkeDeps,
+  RegistryUsedError,
+  type RootProof,
+} from "../acdc/dhke-individual.ts";
 export { grantTransactionId } from "../acdc/dhke-rounds.ts";
 export {
   decodePublicKey,
   deriveRoot,
-  Dhke,
-  type DhkeApproval,
   type DhkeContext,
   type DhkeOutgoing,
   generateKeyPair,
-} from "../acdc/dhking.ts";
+} from "../acdc/dhke-wire.ts";
+export { Dhke, type DhkeApproval } from "../acdc/dhking.ts";
 export { type RegistryRootWaitOptions, waitForRegistryRoot } from "../acdc/salting.ts";
 export {
   type PendingRootCopy,
@@ -1008,6 +1014,7 @@ export {
   type IssuanceBegun,
   type IssuanceDelivery,
   type IssuanceDeps,
+  type IssuanceDonePhase,
   type IssuanceEndState,
   type IssuanceNeed,
   IssuanceOperations,

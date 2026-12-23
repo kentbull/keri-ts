@@ -206,9 +206,28 @@ XID, Grant SAID, registry, issuer, issuee and both public keys with length-prefi
 fields and the existing profile domain. Every root is derived, including
 noncontributory-key checks, before any encrypted Keeper root is retained.
 Approval requires current encrypted/unlocked Keeper access and refuses existing
-roots. Consent, private keys and stable retry bytes are process-local; restarting
-does not restore authorization or unfinished ephemeral keys. `abandon` drops
-private-key references and refuses further operation use without deleting roots.
+roots.
+
+An individual's round is durable (`IndividualDhke`, `acdc/dhke-individual.ts`), and the anchored
+blinded state is its key confirmation:
+
+1. The holder consents. Its private keys and the candidate root of its reply are stored
+   encrypted, and the signed reply is stored in the round.
+2. The issuer derives its candidate from the reply. It keeps the root when it stages the update made
+   from it, so a root exists on the issuer's side exactly when an update does.
+3. The holder keeps a root when an update the issuer anchored opens under it as the credential it was
+   granted. It then removes the private keys and the other candidates. An update that opens under none
+   ends the round as `headUnopenable`, and nothing is kept.
+4. The issuer reads `shared` when it has accepted the holder's signed Admit.
+
+A registry takes one round: an issuer's Grant on a registry with a root is refused
+(`RegistryUsedError`), and so is a holder's consent. Nothing on the wire says which rule a peer
+follows, so a peer that keeps its root when it derives it works unchanged.
+
+A group's round (`Dhke`) keeps consent, private keys and stable retry bytes in the custodian's
+process; restarting does not restore them. Its `abandon` drops private-key references and refuses
+further use without deleting roots. One mark is stored: a custodian that replied and restarted makes
+no second reply.
 
 Every `/ipex/dhke` and `/ipex/unblind` query is signed with a transferable indexed
 signature group naming the sender's prefix and its latest establishment event

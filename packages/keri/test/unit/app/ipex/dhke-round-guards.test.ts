@@ -1,0 +1,177 @@
+/**
+ * What a hostile or careless peer cannot do to a DH round: queries that prove nothing, several Grants in one transaction,
+ * Grants that would wait here without being counted, and floods of copies.
+ */
+import { concatBytes, type Kind, Kinds, parseBytes, Seqner, type SerderACDC, Vrsn_2_0 } from "cesr-ts";
+import { run } from "effection";
+import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
+import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
+import type { Hab } from "../../../../src/app/identity/habbing.ts";
+import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
+import { exchangeWire, IpexDiscloser } from "../../../../src/app/ipex/ipex-discloser.ts";
+import { approveIssuanceExchange, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
+import { envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
+import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
+import { ValidationError } from "../../../../src/core/errors.ts";
+import { query } from "../../../../src/core/protocol-eventing.ts";
+import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import { makeNowIso8601 } from "../../../../src/time/mod.ts";
+import {
+  complete,
+  groupHolder,
+  heldOf,
+  isDh,
+  kindsOf,
+  opened,
+  type QueryShape,
+  rowOf,
+  sendQuery,
+  signedQuery,
+  text,
+} from "./dhke-fixtures.ts";
+import { type Scenario, scenario, type Sent } from "./issuance-fixtures.ts";
+
+/** A query "from" `issuer` whose signature group names a far later establishment event and signs other bytes. */
+function forgedQuery(s: Scenario, issuer: Hab, shape: QueryShape): Uint8Array {
+  const genuine = signedQuery(s, issuer, shape), kind: Kind = Kinds.json;
+  const [group] = envelopeFromFrame(parseBytes(genuine.wire)[0]).tsgs;
+  const body = query(DHKE_ROUTE, { x: shape.xid, pk: { [shape.regid]: generateKeyPair().publicKey } }, {
+    pre: issuer.pre!,
+    replyRoute: DHKE_ROUTE,
+    pvrsn: Vrsn_2_0,
+    kind,
+    stamp: makeNowIso8601(new Date(s.clock.now() + (shape.offset ?? 0))),
+  });
+  const future = new TransIdxSigGroup(
+    group.prefixer,
+    new Seqner({ code: "0A", raw: new Uint8Array(16).fill(1) }),
+    group.diger,
+    group.sigers,
+  );
+  return messagize(body, { tsgs: [future], gvrsn: Vrsn_2_0 });
+}
+
+Deno.test("a forged query held beside the genuine one leaves one reply for the round, also after a restart", async () => {
+  await run(function*() {
+    let isLosing = true;
+    const s = yield* scenario(), queries: Sent[] = [], replies: string[] = [];
+    const { issuerOps, holderOps, reg, grant, issuer, holder } = yield* opened(s, (sent) => {
+      if (isDh(sent, "qry")) queries.push(sent);
+      if (isDh(sent, "rpy")) replies.push(text(sent.msg));
+      return isLosing && isDh(sent, "qry");
+    });
+    yield* s.holder.runtime.reactor.processBytes(forgedQuery(s, issuer, { xid: grant, regid: reg.regid }));
+    assertEquals(kindsOf(s, holder, grant), ["raw"]);
+    approveIssuanceExchange(holderOps, grant);
+    yield* s.holder.runtime.reactor.processBytes(queries[0].msg);
+    assertEquals(heldOf(s, holder, grant), [], "an answered round holds nothing");
+    yield* holderOps.processOnce();
+    assertEquals(replies.length, 1);
+
+    s.holder.runtime.ipex!.release(holder.pre!);
+    const again = s.holderOwner({ delivery: holderOps.deps.delivery });
+    approveIssuanceExchange(again, grant);
+    yield* s.holder.runtime.reactor.processBytes(queries[0].msg);
+    yield* again.processOnce();
+    assertEquals([replies.length, new Set(replies).size], [2, 1], "the restarted holder sends the same reply");
+    isLosing = false;
+    yield* complete(s, issuerOps, again, grant);
+    const ready = issuanceStatus(again, grant);
+    assertEquals(ready.state === "active" && ready.phase, "awaitingAdmitConsent");
+    const [left, right] = [issuer, holder].map((hab) => hab.mgr.getRegistryRoot(hab.pre!, reg.regid)!.qb64);
+    assertEquals(left, right);
+  });
+});
+
+Deno.test("a forged query removes no genuine unread one, and four unread ones are kept", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { reg, grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const rotation = issuer.rotate(), shape = { xid: grant, regid: reg.regid };
+    yield* sendQuery(s, issuer, shape);
+    for (let i = 0; i < 6; i++) yield* s.holder.runtime.reactor.processBytes(forgedQuery(s, issuer, shape));
+    assertEquals(kindsOf(s, holder, grant), ["raw", "raw", "raw", "raw"]);
+    yield* s.holder.runtime.reactor.processBytes(rotation);
+    const dh = s.holder.runtime.ipex!.individualDhke(holder);
+    dh.approve(grant);
+    assertEquals([dh.outgoing.length, dh.heldAskAt(grant)], [1, null], "the genuine one is answered");
+    assertEquals(heldOf(s, holder, grant), []);
+  });
+});
+
+Deno.test("five hundred copies of a query leave one unsent reply", async () => {
+  await run(function*() {
+    const s = yield* scenario(), queries: Sent[] = [];
+    const { grant, holder } = yield* opened(s, (sent) => {
+      if (isDh(sent, "qry")) queries.push(sent);
+      return false;
+    });
+    const dh = s.holder.runtime.ipex!.individualDhke(holder);
+    dh.approve(grant);
+    for (let i = 0; i < 500; i++) yield* s.holder.runtime.reactor.processBytes(queries[0].msg);
+    assertEquals(dh.outgoing.length, 1);
+  });
+});
+
+Deno.test("a group holder that replied and restarted does not make a second reply in the round", async () => {
+  await run(function*() {
+    const s = yield* scenario(), group = yield* groupHolder(s), queries: Sent[] = [];
+    const { grant } = yield* opened(s, (sent) => {
+      if (isDh(sent, "qry")) queries.push(sent);
+      return isDh(sent, "qry");
+    });
+    const { runtime } = s.holder, dh = runtime.ipex!.groupDhke(group);
+    const party = { coordinator: { sn: group.kever!.sn, said: group.kever!.said }, custodian: s.holder.habs[1].pre! };
+    dh.approve(grant, party);
+    yield* runtime.reactor.processBytes(queries[0].msg);
+    const proposal = dh.outgoing.pull()!;
+    yield* runtime.reactor.processBytes(proposal.msg, { local: true });
+    assertEquals([...dh.outgoing].filter(({ kin }) => kin === "reply").length, 1);
+    runtime.ipex!.release(group.pre!);
+    s.clock.skew += 120_000;
+    const reopened = runtime.ipex!.groupDhke(group);
+    assertThrows(() => reopened.approve(grant, party), ValidationError, "already replied");
+    yield* runtime.reactor.processBytes(queries[0].msg);
+    assertEquals(reopened.outgoing.length, 0);
+  });
+});
+
+/**
+ * A blind-share Grant as a sender makes it that asks no operation of this library whether it may: the evidence and the
+ * signed exchange.
+ */
+function* rawGrant(s: Scenario, credential: SerderACDC, recipient: string, priorSaid?: string) {
+  const [issuer] = s.issuer.habs, { hby, rgy, runtime, receiptor } = s.issuer;
+  const discloser = new IpexDiscloser(hby, rgy.store, runtime.exc, receiptor);
+  const prepared = yield* discloser.prepareIssuanceGrantBody(issuer.pre!, credential, {
+    recipient,
+    message: "Issue",
+    priorSaid,
+  });
+  const support = discloser.proofSupport(prepared.raw, issuer);
+  return { grant: prepared.exn.said!, wire: concatBytes(support, exchangeWire(issuer, prepared.exn, prepared.nests)) };
+}
+
+/** Grants on registries of their own that all answer one Apply of the holder, delivered to it in order. */
+function* siblingGrants(s: Scenario, count: number) {
+  const [issuer, holder] = [s.issuer.habs[0], s.holder.habs[0]], grants: string[] = [], regids: string[] = [];
+  const { schema } = (yield* s.registry(0)).credential();
+  const schemaSaid = typeof schema === "string" ? schema : (schema as { $id: string }).$id;
+  const apply = ipexExnBody(holder.pre!, "/ipex/apply", [], {
+    recipient: issuer.pre!,
+    message: "please",
+    plan: [[schemaSaid, "/", []]],
+    date: makeNowIso8601(new Date(s.clock.now())),
+  });
+  const wire = exchangeWire(holder, apply), x = apply.said!;
+  yield* s.holder.runtime.reactor.processBytes(wire, { local: true });
+  yield* s.issuer.runtime.reactor.processBytes(wire);
+  for (let i = 0; i < count; i++) {
+    const reg = yield* s.registry(0), made = yield* rawGrant(s, reg.credential(), holder.pre!, x);
+    yield* s.holder.runtime.reactor.processBytes(made.wire);
+    grants.push(made.grant);
+    regids.push(reg.regid);
+  }
+  return { x, grants, regids, issuer, holder };
+}
+
+const isParked = (s: Scenario, grant: string) => s.holder.hby.db.epse.get([grant]) !== null;

@@ -955,7 +955,7 @@ function* takeProof(deps: IssuanceDeps, g: GroupIssuance): Operation<boolean> {
  */
 export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation<boolean> {
   const g = op.group!, { deps } = ops, { party } = g, { member, lead, coordinator, custodian } = party;
-  const hab = party.group, { grant, xid } = op, dh = op.dh, issuer = g.role === "issuer";
+  const hab = party.group, { grant, xid } = op, dh = deps.dhkes.groupDhke(hab), issuer = g.role === "issuer";
   const send = function*(dest: string, msg: Uint8Array, topic = "multisig") {
     ops.enqueue(op, { src: member.pre!, dest, msg, topic });
   };

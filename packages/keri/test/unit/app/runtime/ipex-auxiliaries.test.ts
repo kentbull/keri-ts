@@ -1,8 +1,8 @@
 /** Per-identifier IPEX auxiliary owners: registry, dispatch by transaction, KRAM invariant and legacy option. */
 import { Diger, Kinds, parseBytes, Vrsn_2_0 } from "cesr-ts";
 import { ensure, run, sleep, spawn } from "effection";
-import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert";
-import { Dhke } from "../../../../src/acdc/dhking.ts";
+import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
+import { DHKE_ROUTE } from "../../../../src/acdc/dhke-wire.ts";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import { Unblind } from "../../../../src/acdc/unblinding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
@@ -13,7 +13,7 @@ import {
   createAgentRuntime,
   runAgentRuntime,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import type { IpexAuxiliaries } from "../../../../src/app/runtime/ipex-auxiliaries.ts";
+import type { DhkeOwner, IpexAuxiliaries } from "../../../../src/app/runtime/ipex-auxiliaries.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
@@ -63,7 +63,7 @@ const frame = (remote: Hab, route: string, xid: string) =>
   ))[0];
 
 /** Replace an owner's query entry so the test sees exactly which owner a query reached. */
-function spyQueries(owner: Dhke | Unblind, tag: string, seen: string[]) {
+function spyQueries(owner: DhkeOwner | Unblind, tag: string, seen: string[]) {
   owner.processQuery = () => {
     seen.push(tag);
     return { kind: "accept" };
@@ -71,12 +71,22 @@ function spyQueries(owner: Dhke | Unblind, tag: string, seen: string[]) {
 }
 
 /** Stand in for an approved operation, which is what makes an owner claim a transaction; removed before teardown. */
-function* approve(owner: Dhke | Unblind, xid: string) {
+function* approve(owner: Unblind, xid: string) {
   const operations = (owner as unknown as { operations: Map<string, unknown> }).operations;
   operations.set(xid, {});
   yield* ensure(() => {
     operations.delete(xid);
   });
+}
+
+/** An open DH round between `hab` and `remote`, which is what makes a message of `remote` belong to its owner. */
+function openTo(hab: Hab, remote: Hab, xid: string, role: "issuer" | "issuee"): void {
+  const [sender, recipient] = role === "issuee" ? [remote.pre!, hab.pre!] : [hab.pre!, remote.pre!];
+  const due = makeNowIso8601(new Date(Date.now() + 300000));
+  hab.db.dhrd.pin(
+    [hab.pre!, xid],
+    new DhkeRoundRecord({ grant: xid, sender, recipient, role, phase: "agree", registries: [], due }),
+  );
 }
 
 Deno.test("per-identifier owners are created once per identifier and kind, and released", async () => {
@@ -102,10 +112,10 @@ Deno.test("each identifier receives only its own DH queries, and both kinds coex
     spyQueries(ipex.dhke(a), "dhke-a", seen);
     spyQueries(ipex.dhke(b), "dhke-b", seen);
     spyQueries(ipex.unblind(a), "unblind-a", seen);
-    yield* approve(ipex.dhke(a), "xid-a");
-    yield* approve(ipex.dhke(b), "xid-b");
+    openTo(a, remote, "xid-a", "issuee");
+    openTo(b, remote, "xid-b", "issuee");
     yield* approve(ipex.unblind(a), "xid-u");
-    for (const [route, xid] of [[Dhke.Route, "xid-b"], [Dhke.Route, "xid-a"], [Unblind.Route, "xid-u"]]) {
+    for (const [route, xid] of [[DHKE_ROUTE, "xid-b"], [DHKE_ROUTE, "xid-a"], [Unblind.Route, "xid-u"]]) {
       const envelope = envelopeFromFrame(frame(remote, route, xid));
       assert(runtime.protocol.qvy!.claims!(envelope.serder));
       runtime.protocol.qvy!.processQuery(envelope);
@@ -120,11 +130,11 @@ Deno.test("a message for an identifier with no owner is handled as without any o
   await run(function*() {
     const { a, remote, runtime } = yield* wallet();
     const plain = yield* wallet(() => ({}));
-    yield* approve(runtime.ipex!.dhke(a), "xid-a");
+    openTo(a, remote, "xid-a", "issuee");
     for (const side of [runtime, plain.runtime]) {
-      const result = yield* side.protocol.dispatch(frame(remote, Dhke.Route, "unowned"));
+      const result = yield* side.protocol.dispatch(frame(remote, DHKE_ROUTE, "unowned"));
       assertEquals(result.decision, { kind: "drop", reason: "missingProcessor" });
-      const unowned = reply(Dhke.Route, { x: "unowned", pk: {} }, {
+      const unowned = reply(DHKE_ROUTE, { x: "unowned", pk: {} }, {
         pre: remote.pre,
         pvrsn: Vrsn_2_0,
         kind: Kinds.json,
@@ -132,7 +142,7 @@ Deno.test("a message for an identifier with no owner is handled as without any o
       const error = assertThrows(() =>
         side.protocol.rvy.rtr.dispatch({ serder: unowned, diger: new Diger({ qb64: unowned.said! }) })
       );
-      assertEquals((error as Error).message, `No resource is registered to handle route ${Dhke.Route}`);
+      assertEquals((error as Error).message, `No resource is registered to handle route ${DHKE_ROUTE}`);
     }
   });
 });
@@ -149,10 +159,10 @@ Deno.test("replies reach the owner of their transaction, including owners regist
         seen.push(tag);
         return { kind: "accept" };
       };
-      yield* approve(owner, `xid-${tag}`);
+      openTo(hab, remote, `xid-${tag}`, "issuer");
     }
     for (const xid of ["xid-b", "xid-a"]) {
-      const serder = reply(Dhke.Route, { x: xid, pk: {} }, { pre: remote.pre, pvrsn: Vrsn_2_0, kind: Kinds.json });
+      const serder = reply(DHKE_ROUTE, { x: xid, pk: {} }, { pre: remote.pre, pvrsn: Vrsn_2_0, kind: Kinds.json });
       runtime.protocol.rvy.rtr.dispatch({ serder, diger: new Diger({ qb64: serder.said! }) });
     }
     assertEquals(seen, ["b", "a"]);
@@ -202,7 +212,7 @@ Deno.test("a hab made after the runtime gets its owner at the first DH query, wi
     assertEquals(owned(runtime), []);
     const late = hby.makeHab("late");
     const xid = stored(hby, remote, late, { pending: true });
-    const envelope = envelopeFromFrame(frame(remote, Dhke.Route, xid));
+    const envelope = envelopeFromFrame(frame(remote, DHKE_ROUTE, xid));
     assert(runtime.protocol.qvy!.claims!(envelope.serder));
     assertEquals(owned(runtime), [late.pre]);
     const seen: string[] = [];
@@ -216,11 +226,11 @@ Deno.test("two habs with the same remote and different exchange ids each get onl
   await run(function*() {
     const { hby, a, b, remote, runtime } = yield* wallet();
     const [xa, xb] = [stored(hby, remote, a, { pending: true }), stored(hby, remote, b, { pending: true })];
-    assert(runtime.protocol.qvy!.claims!(envelopeFromFrame(frame(remote, Dhke.Route, xa)).serder));
+    assert(runtime.protocol.qvy!.claims!(envelopeFromFrame(frame(remote, DHKE_ROUTE, xa)).serder));
     assertEquals(owned(runtime), [a.pre]);
-    assert(runtime.protocol.qvy!.claims!(envelopeFromFrame(frame(remote, Dhke.Route, xb)).serder));
+    assert(runtime.protocol.qvy!.claims!(envelopeFromFrame(frame(remote, DHKE_ROUTE, xb)).serder));
     assertEquals(owned(runtime), [a.pre, b.pre]);
-    assertEquals(runtime.protocol.qvy!.claims!(envelopeFromFrame(frame(remote, Dhke.Route, "unknown")).serder), false);
+    assertEquals(runtime.protocol.qvy!.claims!(envelopeFromFrame(frame(remote, DHKE_ROUTE, "unknown")).serder), false);
   });
 });
 
@@ -230,10 +240,10 @@ Deno.test("DH and Unblind resolve to one identifier from the Grants each kind in
     const dh = stored(hby, remote, a, { pending: true }), unblind = stored(hby, a, remote, { pending: false });
     const ipex = runtime.protocol.qvy!;
     assert(ipex.claims!(envelopeFromFrame(frame(remote, Unblind.Route, unblind)).serder));
-    assert(ipex.claims!(envelopeFromFrame(frame(remote, Dhke.Route, dh)).serder));
+    assert(ipex.claims!(envelopeFromFrame(frame(remote, DHKE_ROUTE, dh)).serder));
     assertEquals(owned(runtime), [a.pre]);
     assertEquals(ipex.claims!(envelopeFromFrame(frame(remote, Unblind.Route, dh)).serder), false);
-    assertEquals(ipex.claims!(envelopeFromFrame(frame(remote, Dhke.Route, unblind)).serder), false);
+    assertEquals(ipex.claims!(envelopeFromFrame(frame(remote, DHKE_ROUTE, unblind)).serder), false);
   });
 });
 
@@ -242,7 +252,7 @@ Deno.test("without DH traffic no owner is allocated, and an unclaimed or ambiguo
     const { hby, a, b, remote, runtime } = yield* wallet();
     assertEquals(owned(runtime), []);
     const ipex = runtime.protocol.qvy!;
-    assertEquals(ipex.claims!(envelopeFromFrame(frame(remote, Dhke.Route, "nothing stored")).serder), false);
+    assertEquals(ipex.claims!(envelopeFromFrame(frame(remote, DHKE_ROUTE, "nothing stored")).serder), false);
     assertEquals(owned(runtime), []);
     // Two local identifiers are both party to the same sender and exchange id.
     const [grant] = exchange("/ipex/grant", { n: "shared" }, {
@@ -264,7 +274,7 @@ Deno.test("without DH traffic no owner is allocated, and an unclaimed or ambiguo
         new TxnMsgCacheRecord({ mdt: now, d: 1000, ml: 5000, pml: 5000, xl: 300000, pxl: 300000, xdt: now, rdt: now }),
       );
     }
-    assertEquals(ipex.claims!(envelopeFromFrame(frame(remote, Dhke.Route, "shared")).serder), false);
+    assertEquals(ipex.claims!(envelopeFromFrame(frame(remote, DHKE_ROUTE, "shared")).serder), false);
     assertEquals(owned(runtime), []);
   });
 });
@@ -277,7 +287,7 @@ Deno.test("a stale owner is replaced when the Habery's identifier object differs
     const reloaded = Object.create(a) as Hab;
     hby.habs.set(a.pre!, reloaded);
     try {
-      assert(runtime.protocol.qvy!.claims!(envelopeFromFrame(frame(remote, Dhke.Route, xid)).serder));
+      assert(runtime.protocol.qvy!.claims!(envelopeFromFrame(frame(remote, DHKE_ROUTE, xid)).serder));
       assert(ipex.dhke(reloaded) !== first && ipex.dhke(reloaded).hab === reloaded);
     } finally {
       hby.habs.set(a.pre!, a);
@@ -290,16 +300,16 @@ Deno.test("a local group's own contribution is routed to the group's DH owner, s
     const w = yield* world();
     const { runtime, group } = w.alice, ipex = runtime.protocol.qvy!;
     assertEquals(owned(runtime), []);
-    const own = query(Dhke.Route, { x: "any-xid", pk: {} }, {
+    const own = query(DHKE_ROUTE, { x: "any-xid", pk: {} }, {
       pre: group!.pre!,
-      replyRoute: Dhke.Route,
+      replyRoute: DHKE_ROUTE,
       pvrsn: Vrsn_2_0,
       kind: Kinds.json,
     });
     assert(ipex.claims!(own));
     assertEquals(owned(runtime), [group!.pre]);
     // A message from a non-local sender without stored state is not claimed.
-    assertEquals(ipex.claims!(envelopeFromFrame(frame(w.bob.hab, Dhke.Route, "any-xid")).serder), false);
+    assertEquals(ipex.claims!(envelopeFromFrame(frame(w.bob.hab, DHKE_ROUTE, "any-xid")).serder), false);
   });
 });
 

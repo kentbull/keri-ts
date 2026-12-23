@@ -43,6 +43,7 @@ import { messageAttachmentGroups, serializeMessage } from "../../core/protocol-s
 import {
   askAll,
   DISCARD_OUTPUT,
+  type ParkedLimitKind,
   type ParkedRefusal,
   type ProtocolOutlet,
   QUERY_ANSWER_LIMIT_MS,
@@ -328,6 +329,12 @@ function rejection(said: string, reason: string): ExchangeAdmission {
   return { decision: { kind: "reject", said, reason }, queries: [] };
 }
 
+/** Do not store an exchange that may not wait here, and report which limit it met. */
+function refusal(serder: SerderKERI, limit: ParkedLimitKind, reason: string): ExchangeVerdict {
+  const said = serder.said!, refusal = { said, sender: serder.pre!, route: serder.route!, limit };
+  return { kind: "refuse", serder, admission: { ...rejection(said, reason), refusal } };
+}
+
 /** Diagnostic fact emitted only after committed escrow removal. */
 interface EscrowEjection {
   family: "epse" | "emse";
@@ -340,7 +347,8 @@ interface EscrowEjection {
 type EscrowStatus =
   | { kind: "accepted" }
   | { kind: "absent" }
-  | { kind: "pending"; family: "epse" | "emse"; expiresAt: number }
+  /** Without a time while its DH round, and not the escrow, decides when the Grant ends. */
+  | { kind: "pending"; family: "epse" | "emse"; expiresAt: number | null }
   | { kind: "expired"; family: "epse" | "emse"; expiresAt: number }
   | { kind: "missingTimestamp"; family: "epse" | "emse" };
 
@@ -641,8 +649,9 @@ export class Exchanger {
       const stored = selectedGrant === "proof" ? db.epse.get([said]) : db.exns.get([said]) ?? db.epse.get([said]);
       const deadline = stored && this.exchangeDeadline(stored);
       const expiry = deadline ? timestampMicros(deadline) : null;
+      const isInTime = expiry !== null && this.nowMicros() < expiry;
       const live = stored && this.isV2Grant(stored) && !db.erpy.get([said])
-        && expiry !== null && this.nowMicros() < expiry;
+        && (isInTime || this.rounds.isCommitted(stored));
       const original = !live ? null : selectedGrant === "proof"
         ? this.retainedInput(said, { pending: true })
         : { serder: stored, nests: loadNests(db, said) };
@@ -844,19 +853,10 @@ export class Exchanger {
         : answered(admission);
     }
     const isRemote = !this.hby.habs.has(args.serder.pre!);
-    const parking = isRemote && approved && !retained
-      ? this.parking(args.serder, nests, pending !== undefined)
-      : null;
+    const mustPark = isRemote && approved && !retained;
+    const parking = mustPark ? this.parking(args.serder, nests, pending !== undefined) : null;
     if (parking?.kind === "refuse") {
-      const { route, pre } = args.serder;
-      return {
-        kind: "refuse",
-        serder: args.serder,
-        admission: {
-          ...rejection(said, `No room for another waiting exchange: ${parking.limit}.`),
-          refusal: { said, sender: pre!, route: route!, limit: parking.limit },
-        },
-      };
+      return refusal(args.serder, parking.limit, `No room for another waiting exchange: ${parking.limit}.`);
     }
     const meta: ExchangeRecordShape = {
       mailboxAid,
@@ -892,13 +892,16 @@ export class Exchanger {
    * stored already, or it neither parks a blind-share Grant nor opens a thread.
    */
   private parking(serder: SerderKERI, nests: readonly CesrFrame[], isPending: boolean): ParkingDecision | null {
-    const { db } = this.hby, said = serder.said!, sender = serder.pre!;
-    const isStored = this.complete(said) || db.epse.get([said]) !== null || db.hasSchemaEscrow(said);
-    if (isStored) return null;
+    if (this.isStored(serder)) return null;
+    const { db } = this.hby, sender = serder.pre!;
     if (isOpener(serder)) return parkOpener(db, this.limits, sender);
     if (!isPending || !this.isV2Grant(serder)) return null;
     const registries = blindRegistries(serder, nests);
     return registries.length > 0 ? parkGrant(db, this.rounds, this.limits, { sender, registries }) : null;
+  }
+
+  private isStored({ said }: SerderKERI): boolean {
+    return this.complete(said!) || this.hby.db.epse.get([said!]) !== null || this.hby.db.hasSchemaEscrow(said!);
   }
 
   /** The DH rounds an authenticated pending Grant opens for its local parties, without those already recorded. */
@@ -934,7 +937,7 @@ export class Exchanger {
     if (stage.evicts !== undefined) this.evict(stage.evicts);
     if (!pending && approved) {
       this.rounds.confirm(input.serder, this.now());
-      this.retireSpurned(input.serder);
+      this.answerRound(input.serder);
       this.clearEscrow(input.serder, true);
       for (const [node, record] of stage.registryStates) db.exrs.pin([said, node], record);
       this.logAcceptedEvent({
@@ -963,11 +966,28 @@ export class Exchanger {
     if (serder) this.clearEscrow(serder);
   }
 
-  /** An accepted Spurn ends its Grant, so a Grant that was still pending leaves the store with its round. */
-  private retireSpurned(serder: SerderKERI): void {
-    if (serder.pvrsn.major < 2 || serder.route !== "/ipex/spurn") return;
-    const grant = this.hby.db.epse.get([serder.sad!.p as string]);
-    if (grant) this.clearEscrow(grant);
+  /**
+   * An accepted answer to a Grant ends its DH round: an Admit as `shared`, a Spurn as `spurned`. A Grant that was still
+   * pending leaves the store with a Spurn.
+   */
+  private answerRound(answer: SerderKERI): void {
+    const isAdmit = answer.route === "/ipex/admit", isSpurn = answer.route === "/ipex/spurn";
+    if (answer.pvrsn.major < 2 || !(isAdmit || isSpurn)) return;
+    const { epse, exns } = this.hby.db, prior = [answer.sad!.p as string], pending = epse.get(prior);
+    const grant = pending ?? exns.get(prior);
+    if (!grant || !this.isV2Grant(grant)) return;
+    if (isAdmit) return this.rounds.share(grant, this.now());
+    this.rounds.spurn(grant, answer, this.now());
+    if (pending) this.clearEscrow(pending);
+  }
+
+  /** Remove a pending exchange whose deadline passed, now that nothing holds it here any more. */
+  retireLapsed(said: string): void {
+    const serder = this.pendingExchange(said);
+    if (!serder || this.escrowStatus(said).kind !== "expired") return;
+    const deadline = this.lifetime(serder);
+    this.hby.db.transaction(() => this.clearEscrow(serder));
+    if (deadline) this.ejected.set(said, deadline);
   }
 
   /** A pending exchange by SAID, whether it waits for proof or for a schema. */
@@ -1179,7 +1199,7 @@ export class Exchanger {
   /**
    * Rehydrate authenticated retained factors without route handling or writes.
    * Pending-only access also enforces the original deadline with this owner's
-   * clock and refuses terminal responses. It does not require fresh RIP state:
+   * clock, except for a Grant whose DH round this store is committed to, and refuses terminal responses. It does not require fresh RIP state:
    * an approved issuance may need these exact factors after its BUP arrives.
    */
   retainedInput(said: string, { pending = false }: { pending?: boolean } = {}): ExchangeInput | null {
@@ -1187,11 +1207,11 @@ export class Exchanger {
     const serder = pending ? db.epse.get([said]) : db.exns.get([said]) ?? db.epse.get([said]);
     if (!serder || serder.said !== said || !serder.verify()) return null;
     if (pending) {
-      const deadline = this.exchangeDeadline(serder);
-      if (!deadline || this.complete(said) || db.erpy.get([said])) return null;
-      const expiry = timestampMicros(deadline);
-      if (expiry === null) throw new Error("Corrupt accepted exchange deadline.");
-      if (this.nowMicros() >= expiry) return null;
+      if (this.complete(said) || db.erpy.get([said])) return null;
+      const deadline = this.exchangeDeadline(serder), expiry = deadline ? timestampMicros(deadline) : null;
+      if (deadline && expiry === null) throw new Error("Corrupt accepted exchange deadline.");
+      const isInTime = expiry !== null && this.nowMicros() < expiry;
+      if (!isInTime && !this.rounds.isCommitted(serder)) return null;
     }
     const args = this.escrowInput(serder);
     const verified = verifyExchangeProofs(db, serder, args);
@@ -1911,7 +1931,7 @@ export class Exchanger {
     const retainedIpex = accepted?.pvrsn.major === 2 && nestedIpexRoute(accepted.route ?? "");
     if (!retainedIpex) this.hby.db.epath.rem([said]);
     if (!keepEvidence) {
-      this.rounds.forget(serder);
+      this.rounds.forget(serder, this.now());
       this.hby.db.essrs.rem([said]);
       this.hby.db.enst.rem([said]);
       this.hby.db.exchangeMeta.rem([said]);
@@ -1955,7 +1975,12 @@ export class Exchanger {
     }
     // The deadline itself is still eligible, so the due time is the first whole millisecond after it.
     const expiresAt = Number(first / 1000n) + 1;
-    if (now > first) return { kind: "expired", family, expiresAt };
+    if (now > first) {
+      const serder = partial ? this.hby.db.epse.get([said]) : null;
+      // Its DH round ends the Grant then, and this escrow has no time of its own for it.
+      const isHeldByRound = serder !== null && this.rounds.isCommitted(serder);
+      return isHeldByRound ? { kind: "pending", family, expiresAt: null } : { kind: "expired", family, expiresAt };
+    }
     return { kind: "pending", family, expiresAt };
   }
 

@@ -747,8 +747,6 @@ export interface DhkeRoundRecordShape {
   queryDate?: string;
   /** How many later-dated queries replaced the first one. */
   replaced?: number;
-  /** What the query held for the round has proven. Present only while one is held. */
-  held?: HeldQueryKind;
   /** The one message this side made, signed: an individual issuer's query or issuee's reply. Gone when the round ends. */
   own?: string;
   /** The establishment event `own` is signed under; after a rotation the same body is signed again. */
@@ -779,7 +777,6 @@ export class DhkeRoundRecord extends RawRecord<DhkeRoundRecordShape> implements 
   declare querySaid?: string;
   declare queryDate?: string;
   declare replaced?: number;
-  declare held?: HeldQueryKind;
   declare own?: string;
   declare signedAt?: string;
   declare replied?: boolean;

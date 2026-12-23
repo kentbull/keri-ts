@@ -8,7 +8,9 @@ import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { type Operation } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { BaserDerivedUpdateStore, RegistryCustody } from "../../../../src/acdc/custody.ts";
+import { RegistryUsedError } from "../../../../src/acdc/dhke-individual.ts";
 import { RootDeferred } from "../../../../src/acdc/salting.ts";
+import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import {
   abandonIssuance,
   admitIssuance,
@@ -23,8 +25,8 @@ import {
   rebuildIssuanceAdmit,
   waitForIssuance,
 } from "../../../../src/app/ipex/issuance.ts";
+import { LAST_ANSWER_WAIT_MS } from "../../../../src/app/runtime/human-wait.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
-import { PacketBatch } from "../../../../src/core/packets.ts";
 import { settle, watchingRuntime } from "../../../support/packet-runtime.ts";
 import { deadlineOf, pastDeadline, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
 
@@ -50,7 +52,7 @@ function* exchange(a: IssuanceOperations, b: IssuanceOperations, done: () => boo
 
 Deno.test("holder: consent, exchange, wait for the registry update, finish, then a separate Admit", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, holderOps, reg, grant, holderHab } = yield* started(s);
+    const s = yield* scenario(), { issuerOps, holderOps, reg, grant } = yield* started(s);
     const awaiting = issuanceStatus(holderOps, grant);
     assertEquals(awaiting.state === "active" && [awaiting.phase, awaiting.needs], [
       "awaitingExchangeConsent",
@@ -65,7 +67,7 @@ Deno.test("holder: consent, exchange, wait for the registry update, finish, then
     yield* holderOps.processOnce();
     yield* holderOps.processOnce();
     const waiting = issuanceStatus(holderOps, grant);
-    assertEquals(waiting.state === "active" && waiting.phase, "rootRetained");
+    assertEquals(waiting.state === "active" && waiting.phase, "awaitingAnchor");
     yield* exchange(
       issuerOps,
       holderOps,
@@ -111,32 +113,42 @@ Deno.test("pending Grants are listed for the holder before consent, with no stat
   });
 });
 
-Deno.test("holder reload before it answered: consent is asked again, no reply is sent, and nothing can be admitted", async () => {
+Deno.test("holder reload before it answered: the consent stands, and nothing can be admitted yet", async () => {
   await run(function*() {
-    const s = yield* scenario(), { holderOps, grant, holderHab, reg } = yield* started(s);
+    const loses = ({ msg }: { msg: Uint8Array }) => parseBytes(msg)[0].body.ilk === "qry";
+    const s = yield* scenario(), deliver = route([s.issuer, s.holder], s.log);
+    const issuerOps = s.owner({
+      delivery: {
+        *deliver(sent) {
+          return loses(sent) ? [sent.dest] : yield* deliver(sent);
+        },
+      },
+    });
+    const holderOps = s.holderOwner(), reg = yield* s.registry(0), [holderHab] = s.holder.habs;
+    const { grant } = yield* proposeIssuance(issuerOps, {
+      credential: reg.credential(),
+      options: { recipient: holderHab.pre!, message: "Issue" },
+    });
+    yield* issuerOps.processOnce();
     approveIssuanceExchange(holderOps, grant);
-    // As if the process ended before the holder answered: approval retains at once when the query is waiting.
-    holderHab.mgr.ks.rroots.rem([holderHab.pre!, reg.regid]);
     s.holder.runtime.ipex!.release(holderHab.pre!);
     const sent = s.log.length, reloaded = s.holderOwner();
-    const status = issuanceStatus(reloaded, grant);
-    assertEquals(status.state === "active" && [status.phase, status.needs], ["awaitingExchangeConsent", "exchange"]);
+    const waiting = {
+      state: "active",
+      role: "holder",
+      phase: "exchangingKeys",
+      deadline: deadlineOf(s.holder, grant),
+    } as const;
+    assertEquals(issuanceStatus(reloaded, grant), waiting);
     yield* reloaded.processOnce();
-    assertEquals(s.log.length, sent);
-    let refused = "";
-    try {
-      yield* admitIssuance(reloaded.deps, grant);
-    } catch (error) {
-      refused = (error as Error).message;
-    }
-    assert(refused.includes("Accepted ACDC v2 exchange"), refused);
+    assertEquals([issuanceStatus(reloaded, grant), s.log.length], [waiting, sent]);
+    yield* refuses(() => admitIssuance(reloaded.deps, grant), "Accepted ACDC v2 exchange");
   });
 });
 
 Deno.test("holder expiry and abandon end the exchange locally", async () => {
   await run(function*() {
-    const s = yield* scenario(), { holderOps, grant, holderHab } = yield* started(s);
-    approveIssuanceExchange(holderOps, grant);
+    const s = yield* scenario(), { holderOps, grant } = yield* started(s);
     s.clock.skew = pastDeadline(s.holder, grant);
     assertEquals(issuanceStatus(holderOps, grant).state, "expired");
     const sent = s.log.length;
@@ -205,7 +217,7 @@ Deno.test("a DH query nobody consented to leaves the store once its Grant has en
 
 Deno.test("holder refusals: another party's Grant, a repeat, an unaccepted Grant and an unknown Grant", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, holderOps, grant, issuerHab, holderHab } = yield* started(s);
+    const s = yield* scenario(), { issuerOps, holderOps, grant } = yield* started(s);
     assertThrows(
       () => approveIssuanceExchange(issuerOps, grant), // the Grant is not addressed to any identifier of the issuer's store
       ValidationError,
@@ -226,7 +238,7 @@ Deno.test("holder refusals: another party's Grant, a repeat, an unaccepted Grant
 
 Deno.test("Admit of an accepted Grant reads admitted from the stored Admit, and cannot repeat", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, holderOps, grant, holderHab } = yield* started(s);
+    const s = yield* scenario(), { issuerOps, holderOps, grant } = yield* started(s);
     approveIssuanceExchange(holderOps, grant);
     yield* exchange(
       issuerOps,
@@ -245,22 +257,25 @@ Deno.test("Admit of an accepted Grant reads admitted from the stored Admit, and 
   });
 });
 
-/** The holder has consented and answered, and the issuer has the reply: both retained the same root, nothing is anchored. */
-function* bothRetained(s: Scenario) {
+/** The holder has consented and answered, and the issuer has the reply: nothing is anchored, so nobody has a root. */
+function* bothReplied(s: Scenario) {
   const begun = yield* started(s);
   approveIssuanceExchange(begun.holderOps, begun.grant);
   yield* begun.holderOps.processOnce(); // the holder's reply reaches the issuer
-  const { issuerHab, holderHab, reg } = begun;
-  assert(
-    issuerHab.mgr.getRegistryRoot(issuerHab.pre!, reg.regid)
-      && holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid),
+  const { issuerHab, holderHab, reg, grant } = begun;
+  assertEquals(
+    [s.issuer, s.holder].map(({ hby }, index) => {
+      const hab = [issuerHab, holderHab][index];
+      return [hby.db.dhrd.get([hab.pre!, grant])!.phase, hab.mgr.getRegistryRoot(hab.pre!, reg.regid)];
+    }),
+    [["commit", null], ["confirm", null]],
   );
   return begun;
 }
 
 Deno.test("holder away while the issuer anchors: the next pass completes it, nothing signed, then Admit", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, grant, holderHab, reg } = yield* bothRetained(s);
+    const s = yield* scenario(), { issuerOps, grant, holderHab, reg } = yield* bothReplied(s);
     s.holder.runtime.ipex!.release(holderHab.pre!); // the holder closed its tab
     yield* issuerOps.processOnce(); // the issuer anchors, finishes and sends proof support
     assertEquals(issuanceStatus(issuerOps, grant), { state: "done", role: "issuer", phase: "issued" });
@@ -269,7 +284,7 @@ Deno.test("holder away while the issuer anchors: the next pass completes it, not
     const waiting = {
       state: "active",
       role: "holder",
-      phase: "rootRetained",
+      phase: "awaitingAnchor",
       deadline: deadlineOf(s.holder, grant),
     } as const;
     assertEquals(issuanceStatus(reloaded, grant), waiting);
@@ -279,7 +294,8 @@ Deno.test("holder away while the issuer anchors: the next pass completes it, not
     const ready = issuanceStatus(reloaded, grant);
     assertEquals(ready.state === "active" && [ready.phase, ready.needs], ["awaitingAdmitConsent", "admit"]);
     assert(s.holder.runtime.exc.complete(grant));
-    assertEquals([s.log.length, holderHab.kever!.sn], [sent, sn], "nothing sent, no KEL event signed");
+    // Its stored reply goes out again: the new process cannot know that it arrived.
+    assertEquals([s.log.length, holderHab.kever!.sn], [sent + 1, sn], "no KEL event signed");
     const admitted = yield* admitIssuance(reloaded.deps, grant);
     yield* deliverIssuanceAdmit(reloaded.deps.delivery, admitted);
     assertEquals(s.issuer.hby.db.erpy.get([grant])!.qb64, admitted.admit.said);
@@ -288,12 +304,12 @@ Deno.test("holder away while the issuer anchors: the next pass completes it, not
 
 Deno.test("holder restarts before the update: it waits, then completes by itself when the update arrives", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, grant, holderHab } = yield* bothRetained(s);
+    const s = yield* scenario(), { issuerOps, grant, holderHab } = yield* bothReplied(s);
     s.holder.runtime.ipex!.release(holderHab.pre!);
     const reloaded = s.holderOwner();
     yield* reloaded.processOnce();
     const waiting = issuanceStatus(reloaded, grant);
-    assertEquals(waiting.state === "active" && waiting.phase, "rootRetained");
+    assertEquals(waiting.state === "active" && waiting.phase, "awaitingAnchor");
     assertEquals(s.holder.runtime.exc.complete(grant), false);
     yield* issuerOps.processOnce();
     yield* reloaded.processOnce();
@@ -302,55 +318,80 @@ Deno.test("holder restarts before the update: it waits, then completes by itself
   });
 });
 
-Deno.test("holder away past the deadline: expired, and the reason says when the update arrived in time", async () => {
+Deno.test("a wallet reopened after the due time opens an update that was anchored in time", async () => {
   await run(function*() {
-    const s = yield* scenario(), { grant, holderHab } = yield* bothRetained(s);
+    const s = yield* scenario(), { issuerOps, grant, holderHab, reg } = yield* bothReplied(s);
     s.holder.runtime.ipex!.release(holderHab.pre!);
-    const silent = s.holderOwner();
-    s.clock.skew = pastDeadline(s.holder, grant);
-    const never = issuanceStatus(silent, grant);
-    assertEquals(never.state, "expired");
-    assert(never.state === "expired" && !never.reason.includes("update arrived"), String(never));
-
-    // The update arrived in time, but completing a Grant needs it live (`acceptPendingGrantProof`).
-    const t = yield* scenario(), late = yield* bothRetained(t);
-    t.holder.runtime.ipex!.release(late.holderHab.pre!);
-    yield* late.issuerOps.processOnce();
-    t.clock.skew = pastDeadline(t.holder, late.grant);
-    const returned = t.holderOwner(), status = issuanceStatus(returned, late.grant);
-    assertEquals(status.state, "expired");
-    assert(status.state === "expired" && status.reason.includes("ask the issuer for a new Grant"), String(status));
+    yield* issuerOps.processOnce();
+    s.clock.skew = pastDeadline(s.holder, grant) + 60_000;
+    yield* s.holder.runtime.protocol.processEscrowsOnce();
+    const returned = s.holderOwner();
+    assertEquals(issuanceStatus(returned, grant).state, "active");
     yield* returned.processOnce();
-    assertEquals(t.holder.runtime.exc.complete(late.grant), false);
+    const ready = issuanceStatus(returned, grant);
+    assertEquals(ready.state === "active" && [ready.phase, ready.needs], ["awaitingAdmitConsent", "admit"]);
+    assert(holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid));
   });
 });
 
-Deno.test("a returning holder whose held root does not open the update refuses it and reports why", async () => {
+Deno.test("a reopened holder first gets two minutes for the update to arrive, then ends headUnopenable without keys", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, grant, holderHab, issuerHab, reg } = yield* bothRetained(s);
-    const wrong = new Salter({ raw: crypto.getRandomValues(new Uint8Array(16)), code: MtrDex.Salt_128 });
-    // The issuer's stored root no longer matches the holder's, so its update opens only under the wrong root.
-    issuerHab.mgr.ks.rroots.pin(
-      [issuerHab.pre!, reg.regid],
-      new Encrypter({ verkey: issuerHab.mgr.aeid }).encrypt({ prim: wrong }),
-    );
+    const s = yield* scenario(), { grant, holderHab, reg } = yield* bothReplied(s), { ks } = s.holder.hby.mgr;
+    const secrets = () => [ks.scand, ks.sroot].map((table) => [...table.getTopItemIter()].length);
+    assertEquals([[...ks.sroot.getTopItemIter()].length, secrets()[0] > 0], [0, true]);
     s.holder.runtime.ipex!.release(holderHab.pre!);
+    s.clock.skew = pastDeadline(s.holder, grant) + 60_000;
+    yield* s.holder.runtime.protocol.processEscrowsOnce();
+    const returned = s.holderOwner(), turn = yield* returned.processOnce();
+    assertEquals(issuanceStatus(returned, grant).state, "active", "the update may be on its way");
+    assertEquals(turn.dueAt! - s.clock.now() <= LAST_ANSWER_WAIT_MS, true);
+    s.clock.skew += LAST_ANSWER_WAIT_MS + 1_000;
+    yield* returned.processOnce();
+    for (const ops of [returned, s.holderOwner()]) assertEquals(issuanceStatus(ops, grant).state, "headUnopenable");
+    assertEquals(secrets(), [0, 0]);
+    assertEquals(holderHab.mgr.hasRegistryRoot(holderHab.pre!, reg.regid), false);
+    assertEquals(s.holder.hby.db.epse.get([grant]), null, "the Grant left the store with its round");
+  });
+});
+
+/** Replace every candidate salt of the issuer: it then anchors an update the holder's salt does not open. */
+function spoilIssuerSalt(issuer: Hab): void {
+  const { ks } = issuer.mgr, encrypter = new Encrypter({ verkey: issuer.mgr.aeid });
+  for (const [keys] of [...ks.scand.getTopItemIter([issuer.pre!, ""])]) {
+    if (keys.at(-1) === "key") continue;
+    const wrong = new Salter({ raw: crypto.getRandomValues(new Uint8Array(16)), code: MtrDex.Salt_128 });
+    ks.scand.pin(keys, encrypter.encrypt({ prim: wrong }));
+  }
+}
+
+Deno.test("an update under a wrong salt opens nothing: the holder ends headUnopenable and keeps nothing", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { issuerOps, holderOps, grant, holderHab, issuerHab, reg } = yield* bothReplied(s);
+    spoilIssuerSalt(issuerHab);
     yield* issuerOps.processOnce();
-    const holderRoot = holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64;
-    const reloaded = s.holderOwner();
-    yield* reloaded.processOnce();
-    const failed = issuanceStatus(reloaded, grant);
-    assertEquals(failed.state, "failed");
-    assert(failed.state === "failed" && failed.reason.includes("does not open this credential"), String(failed));
+    yield* holderOps.processOnce();
+    const waiting = issuanceStatus(holderOps, grant);
+    assertEquals(waiting.state === "active" && waiting.phase, "awaitingAnchor", "a later update may open");
+    assertEquals(holderHab.mgr.hasRegistryRoot(holderHab.pre!, reg.regid), false);
+    s.clock.skew = pastDeadline(s.holder, grant);
+    yield* holderOps.processOnce();
+    s.clock.skew += LAST_ANSWER_WAIT_MS + 1_000;
+    yield* holderOps.processOnce();
+    const ended = issuanceStatus(holderOps, grant);
+    assert(ended.state === "headUnopenable" && ended.reason.includes("ask the issuer to issue it again"));
+    const { ks } = holderHab.mgr;
+    assertEquals([...ks.scand.getTopItemIter(), ...ks.sroot.getTopItemIter()], []);
     assertEquals(s.holder.runtime.exc.complete(grant), false, "the Grant is not accepted");
-    assertEquals(holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64, holderRoot);
+    // The issuer knows only that no Admit came: its credential is issued, and nobody confirmed that it can be read.
+    assertEquals(issuanceStatus(issuerOps, grant), { state: "done", role: "issuer", phase: "unconfirmed" });
   });
 });
 
 Deno.test("an issuer that crashed after anchoring completes by itself without a second update", async () => {
   await run(function*() {
-    const s = yield* scenario(), { holderOps, grant, issuerHab, reg } = yield* bothRetained(s);
+    const s = yield* scenario(), { holderOps, grant, issuerHab, reg } = yield* bothReplied(s);
     const credential = s.issuer.runtime.exc.retainedInput(grant)!.nests![0].body as SerderACDC;
+    s.issuer.runtime.ipex!.individualDhke(issuerHab).commit(grant);
     s.issuer.runtime.ipex!.release(issuerHab.pre!);
     // The crash window: the update is staged, anchored and accepted, but the Grant is not finished or proved.
     const custody = new RegistryCustody({
@@ -368,7 +409,7 @@ Deno.test("an issuer that crashed after anchoring completes by itself without a 
     assertEquals(issuanceStatus(reloaded, grant).state === "active" && issuanceStatus(reloaded, grant), {
       state: "active",
       role: "issuer",
-      phase: "rootRetained",
+      phase: "awaitingAnchor",
       deadline: deadlineOf(s.issuer, grant),
     });
     for (let i = 0; i < 40 && issuanceStatus(reloaded, grant).state === "active"; i++) {
@@ -388,7 +429,7 @@ Deno.test("an issuer that crashed after anchoring completes by itself without a 
 
 Deno.test("two live Grants on one registry cannot both take its root", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, grant, issuerHab, holderHab, reg } = yield* started(s);
+    const s = yield* scenario(), { issuerOps, grant, holderHab, reg } = yield* started(s);
     const other = yield* prepareIssuanceGrant(issuerOps, {
       credential: reg.credential(),
       options: { recipient: holderHab.pre!, message: "Issue again" },
@@ -402,92 +443,62 @@ Deno.test("two live Grants on one registry cannot both take its root", async () 
   });
 });
 
-Deno.test("a second interruption before the new exchange retains its root leaves the old root", async () => {
-  await run(function*() {
-    const s = yield* scenario(), first = yield* bothRetained(s), { holderOps, issuerHab, holderHab, reg } = first;
-    const held: Uint8Array[] = [], deliver = route([s.issuer, s.holder], s.log);
-    let hold = false;
-    const delivery = {
-      *deliver(sent: { src: string; dest: string; msg: Uint8Array }) {
-        if (hold && parseBytes(sent.msg)[0].body.ilk === "qry") {
-          held.push(sent.msg); // the second query is in flight when the holder restarts
-          return [sent.dest];
-        }
-        return yield* deliver(sent);
-      },
-    };
-    s.issuer.runtime.ipex!.release(issuerHab.pre!);
-    const reloaded = s.owner({ delivery });
-    abandonIssuance(holderOps, first.grant, "starting over");
-    hold = true;
-    const second = yield* proposeIssuance(reloaded, {
-      credential: reg.credential(),
-      options: { recipient: holderHab.pre!, message: "Issue again" },
-    });
-    yield* reloaded.processOnce(); // the Grant arrives, the query is held back
-    assertEquals(held.length, 1);
-    const oldRoot = holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64;
-    approveIssuanceExchange(holderOps, second.grant);
-    assertEquals(
-      holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64,
-      oldRoot,
-      "approving overwrites nothing",
-    );
+/** Stage the credential's update from the root the round committed to, as the issuer's step does. */
+function stage(s: Scenario, issuer: Hab, regid: string, grant: string) {
+  s.issuer.runtime.ipex!.individualDhke(issuer).commit(grant);
+  const custody = new RegistryCustody({
+    hby: s.issuer.hby,
+    hab: issuer,
+    registry: s.issuer.rgy.store,
+    store: s.derived,
+  });
+  const credential = s.issuer.runtime.exc.retainedInput(grant)!.nests![0].body as SerderACDC;
+  return new RegistryAuthor(s.issuer.rgy, s.issuer.receiptor, custody)
+    .stage(s.issuer.rgy.regs.get(regid)!, credential, "issued").event;
+}
 
-    // The holder restarts: the second consent is gone, the registry still has its root, and consent works again.
-    s.holder.runtime.ipex!.release(holderHab.pre!);
-    const holderAgain = s.holderOwner();
-    assertEquals(holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64, oldRoot);
-    approveIssuanceExchange(holderAgain, second.grant);
-    hold = false;
-    s.clock.skew += 1100; // the issuer resends its unchanged query
-    for (let i = 0; i < 40 && issuanceStatus(reloaded, second.grant).state === "active"; i++) {
-      yield* reloaded.processOnce();
-      yield* holderAgain.processOnce();
-    }
-    assertEquals(issuanceStatus(reloaded, second.grant), { state: "done", role: "issuer", phase: "issued" });
-    assert(holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64 !== oldRoot, "overwritten on retention");
+Deno.test("an issuer that ended between staging and anchoring anchors that same update after its restart", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { holderOps, grant, issuerHab, holderHab, reg } = yield* bothReplied(s);
+    const staged = stage(s, issuerHab, reg.regid, grant);
+    assertEquals(s.issuer.rgy.store.headEvent(reg.regid)!.ilk, "rip", "staged, not accepted");
+    const root = issuerHab.mgr.getRegistryRoot(issuerHab.pre!, reg.regid)!.qb64;
+    s.issuer.runtime.ipex!.release(issuerHab.pre!);
+    // The Grant's time passes while the wallet is closed; the staged update is finished all the same.
+    s.clock.skew = pastDeadline(s.issuer, grant) + 60_000;
+    yield* s.issuer.runtime.protocol.processEscrowsOnce();
+    const reloaded = s.owner();
+    yield* reloaded.processOnce();
+    assertEquals(s.issuer.rgy.store.headEvent(reg.regid)!.said, staged.said, "not a second update");
+    assertEquals(issuerHab.mgr.getRegistryRoot(issuerHab.pre!, reg.regid)!.qb64, root);
+    const issued = issuanceStatus(reloaded, grant);
+    assertEquals(issued.state === "done" && issued.phase, "unconfirmed");
+    yield* holderOps.processOnce();
+    assertEquals(holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64, root);
   });
 });
 
-Deno.test("a staged or accepted update keeps the refusal of a second exchange on that registry", async () => {
+Deno.test("a registry whose root was kept takes no second exchange, also after the first one was given up", async () => {
   await run(function*() {
-    const s = yield* scenario(), first = yield* bothRetained(s), { issuerOps, issuerHab, holderHab, reg } = first;
+    const s = yield* scenario(), { issuerOps, grant, issuerHab, holderHab, reg } = yield* bothReplied(s);
     const options = { recipient: holderHab.pre!, message: "Issue again" };
-    const credential = s.issuer.runtime.exc.retainedInput(first.grant)!.nests![0].body as SerderACDC;
-    const pending = yield* prepareIssuanceGrant(issuerOps, {
-      credential: reg.credential(),
-      options,
-    });
-    abandonIssuance(issuerOps, first.grant, "starting over");
-    // A staged update was derived from the held root, so that root is no longer unused.
-    const custody = new RegistryCustody({
-      hby: s.issuer.hby,
-      hab: issuerHab,
-      registry: s.issuer.rgy.store,
-      store: s.derived,
-    });
-    new RegistryAuthor(s.issuer.rgy, s.issuer.receiptor, custody).stage(
-      s.issuer.rgy.regs.get(reg.regid)!,
-      credential,
-      "issued",
-    );
-    assertEquals(s.issuer.rgy.store.headEvent(reg.regid)!.ilk, "rip", "staged, not accepted");
-    // The staged update is listable from the escrow and the held root reproduces its blind: staging it again
-    // returns the same event. Anchoring it would need an explicit step this design does not have (reported).
-    assertEquals([...s.issuer.rgy.store.baser.maes.getTopItemIter(reg.regid)].length, 1);
+    const pending = yield* prepareIssuanceGrant(issuerOps, { credential: reg.credential(), options });
+    stage(s, issuerHab, reg.regid, grant);
     const root = issuerHab.mgr.getRegistryRoot(issuerHab.pre!, reg.regid)!.qb64;
-    yield* refuses(
-      () => beginIssuance(issuerOps, pending.grant),
-      "a DH-issued registry must not have a custody root",
+    abandonIssuance(issuerOps, grant, "starting over");
+    yield* refuses(() => beginIssuance(issuerOps, pending.grant), "holds a root already");
+    const refused = assertThrows(
+      () => s.issuer.runtime.ipex!.individualDhke(issuerHab).approve(pending.grant),
+      RegistryUsedError,
     );
-    assertEquals(issuerHab.mgr.getRegistryRoot(issuerHab.pre!, reg.regid)!.qb64, root);
+    assertEquals(refused.registry, reg.regid);
+    assertEquals(issuerHab.mgr.getRegistryRoot(issuerHab.pre!, reg.regid)!.qb64, root, "the staged update needs it");
   });
 });
 
 Deno.test("once the update is accepted a new exchange on that registry is refused as before and the root is untouched", async () => {
   await run(function*() {
-    const s = yield* scenario(), first = yield* bothRetained(s), { issuerOps, issuerHab, holderHab, reg } = first;
+    const s = yield* scenario(), first = yield* bothReplied(s), { issuerOps, issuerHab, holderHab, reg } = first;
     const pending = yield* prepareIssuanceGrant(issuerOps, {
       credential: reg.credential(),
       options: { recipient: holderHab.pre!, message: "Issue again" },
@@ -502,7 +513,7 @@ Deno.test("once the update is accepted a new exchange on that registry is refuse
           credential: reg.credential(),
           options: { recipient: holderHab.pre!, message: "Too late" },
         }),
-      "Fresh issuance requires the issuer's accepted anchored RIP without updates",
+      "holds a root already",
     );
     assertEquals(issuerHab.mgr.getRegistryRoot(issuerHab.pre!, reg.regid)!.qb64, root);
   });
@@ -510,7 +521,8 @@ Deno.test("once the update is accepted a new exchange on that registry is refuse
 
 Deno.test("a root that no accepted update commits is never offered for copying to other members", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, issuerHab, reg } = yield* bothRetained(s);
+    const s = yield* scenario(), { issuerOps, issuerHab, reg, grant } = yield* bothReplied(s);
+    s.issuer.runtime.ipex!.individualDhke(issuerHab).commit(grant);
     const copies = s.issuer.runtime.registryRoot!;
     assertEquals(copies.held(issuerHab.pre!), [reg.regid], "the issuer holds the uncommitted root");
     // Every copy is authorized through `registry()`, which needs the accepted, anchored update.
@@ -523,8 +535,8 @@ Deno.test("a root that no accepted update commits is never offered for copying t
 Deno.test("an honest issuer cannot send a second Grant after anchoring, and a holder with its first exchange live refuses one", async () => {
   await run(function*() {
     const s = yield* scenario(),
-      first = yield* bothRetained(s),
-      { issuerOps, holderOps, issuerHab, holderHab, reg } = first;
+      first = yield* bothReplied(s),
+      { issuerOps, holderOps, holderHab, reg, grant } = first;
     const options = { recipient: holderHab.pre!, message: "Issue again" };
     const second = yield* prepareIssuanceGrant(issuerOps, {
       credential: reg.credential(),
@@ -534,17 +546,18 @@ Deno.test("an honest issuer cannot send a second Grant after anchoring, and a ho
     // the holder is away from it. The issuer cannot send the second Grant: its registry is no longer fresh.
     yield* issuerOps.processOnce();
     assertEquals(s.issuer.rgy.store.headEvent(reg.regid)!.ilk, "bup");
-    yield* refuses(() => beginIssuance(issuerOps, second.grant), "fresh");
+    yield* refuses(() => beginIssuance(issuerOps, second.grant), "fresh registry scope");
     // Even a Grant forced onto the holder (a dishonest issuer) cannot take the root: the first exchange is live.
     yield* s.holder.runtime.reactor.processBytes(second.wire);
     yield* s.holder.runtime.protocol.processEscrowsOnce();
     assertEquals(s.holder.runtime.exc.retainedInput(second.grant, { pending: true }) !== null, true);
-    const root = holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64;
     assertThrows(
       () => approveIssuanceExchange(holderOps, second.grant),
       ValidationError,
     );
-    assertEquals(holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64, root);
+    yield* holderOps.processOnce();
+    assert(s.holder.runtime.exc.complete(grant), "the first exchange completes");
+    assertThrows(() => approveIssuanceExchange(holderOps, second.grant), ValidationError);
   });
 });
 
@@ -558,11 +571,11 @@ Deno.test("status after a reopen equals status before, for issuer and holder at 
     yield* holderOps.processOnce(); // answers; the root is retained and the issuer anchors on its next pass
     s.holder.runtime.ipex!.release(holderHab.pre!);
     assertEquals(issuanceStatus(reopened()[1], grant).state, "active");
-    // Holder waiting for the update (root held): live reads rootRetained, a reopened owner reads the same.
+    // Holder waiting for the update: a reopened owner reads the same as the live one.
     const fresh = s.holderOwner();
     yield* fresh.processOnce();
     const waiting = issuanceStatus(fresh, grant);
-    assertEquals(waiting.state === "active" && waiting.phase, "rootRetained");
+    assertEquals(waiting.state === "active" && waiting.phase, "awaitingAnchor");
     assertEquals(issuanceStatus(reopened()[1], grant), waiting);
     // Issuer anchors; holder is ready for Admit; issuer is done.
     yield* issuerOps.processOnce();

@@ -6,7 +6,6 @@ import { selectNewcomerCopies } from "@keri-ts/multisync/v2";
 import { Wallet, WalletAuthor, WalletDerivedUpdates } from "@keri-ts/wallet";
 import { createWalletBaser } from "@keri-ts/wallet/lmdb";
 import {
-  bytesEqual,
   type CesrFrame,
   collectPayload,
   concatBytes,
@@ -34,8 +33,10 @@ import {
 import { prepareDerivedIssuance, runDerivedIssuance } from "../../../../tufa/src/cli/commands/ipex-issuance.ts";
 import { joinWalletIpex } from "../../../../tufa/src/cli/commands/ipex.ts";
 import { loadNests } from "../../../db.ts";
-import { grantTransactionId } from "../../../src/acdc/dhke-rounds.ts";
-import { deriveRoot, Dhke, generateKeyPair } from "../../../src/acdc/dhking.ts";
+import { IndividualDhke } from "../../../src/acdc/dhke-individual.ts";
+import { DhkeRounds, grantTransactionId } from "../../../src/acdc/dhke-rounds.ts";
+import { deriveRoot, DHKE_ROUTE, generateKeyPair } from "../../../src/acdc/dhke-wire.ts";
+import { Dhke } from "../../../src/acdc/dhking.ts";
 import { acdcmap, blindate, regcept } from "../../../src/acdc/messaging.ts";
 import { type RegistryStore } from "../../../src/acdc/registering.ts";
 import { Regery } from "../../../src/acdc/registraring.ts";
@@ -201,7 +202,7 @@ Deno.test("v2 KERI/ACDC bilateral group DH keeps custody with approved elected m
         hab,
         store: rgy.store,
         exc: runtime.exc,
-        dh: runtime.ipex!.dhke(hab),
+        dh: runtime.ipex!.groupDhke(hab),
         protocol: runtime.protocol,
         reactor: runtime.reactor,
         runtime,
@@ -745,13 +746,7 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
       });
       yield* ensure(() => runtime.close());
       assert(runtime.ipex);
-      const dh = runtime.ipex!.dhke(hab);
-      assertEquals(
-        dh.rvy === runtime.protocol.rvy,
-        true,
-        "DH authenticates replies through its composed runtime owner",
-      );
-      assertEquals(dh.rvy === hab.rvy, false, "the ordinary runtime has its own Revery");
+      const dh = runtime.ipex!.individualDhke(hab);
       assertEquals(runtime.protocol.qvy === runtime.ipex && runtime.ipex.dhke(hab) === dh, true);
       assertEquals(dh.outgoing.length, 0, "construction implies no approval or delivery");
       parties.push({
@@ -804,10 +799,9 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     const originalBodies = parties.map(party => loadNests(party.hby.db, grant.said!).map(nest => nest.body.raw));
     skew += 11000;
     assertEquals(left.dh.approve(grant.said!), grant.said!);
-    const started = left.dh.start(grant.said!);
-    assertEquals(left.dh.start(grant.said!), started, "retry preserves the exact signed query");
-    const query = left.dh.outstandingQuery(grant.said!);
-    assertEquals(query, started, "every later send carries the same bytes");
+    const started = left.dh.outstandingQuery(grant.said!);
+    assertEquals(left.dh.outstandingQuery(grant.said!), started, "retry preserves the exact signed query");
+    const query = started;
     assertEstablishmentSignatures(parseBytes(query)[0], [issuer]);
     assertEquals(right.dh.processQuery(envelopeFromFrame(parseBytes(query)[0])).kind, "drop");
     assertEquals(right.dh.outgoing.length, 0, "receipt without consent creates no DH reply");
@@ -831,42 +825,24 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     const response = right.dh.outgoing.pull()!;
     assertEquals(response.dest, issuer.pre);
     const reply = envelopeFromFrame(parseBytes(response.msg)[0]);
-    const unapproved = new Dhke({ hab: issuer, exc: left.exc, registryStore: left.store });
-    assertEquals(
-      unapproved.processReply({
-        serder: reply.serder,
-        diger: new Diger({ qb64: reply.serder.said! }),
-        route: Dhke.Route,
-        tsgs: reply.tsgs,
-      }).kind,
-      "unverified",
-    );
-    assertEquals(
-      issuer.mgr.getRegistryRoot(issuer.pre, rip.said!),
-      null,
-      "an unsolicited reply grants no root custody",
-    );
     yield* deliverPartial(left, response.msg, 0);
     assertEquals(left.dh.complete(grant.said!), false, "one reply signature cannot complete DH");
     yield* deliverPartial(left, response.msg, 1);
     assertEquals(left.dh.complete(grant.said!), true);
     assertEquals(right.dh.complete(grant.said!), true);
     assertThrows(() => right.dh.outstandingQuery(grant.said!), Error, "Only the issuer");
+    for (const { hab } of parties) assertEquals(hab.mgr.hasRegistryRoot(hab.pre, rip.said!), false, "candidates only");
+    // Another process goes on with the stored key and the stored query.
+    const restarted = new IndividualDhke({ hab: issuer, exc: left.exc, registryStore: left.store });
+    assertEquals([restarted.approve(grant.said!), restarted.complete(grant.said!)], [grant.said!, true]);
+    assertEquals(restarted.outstandingQuery(grant.said!), query);
+    left.dh.commit(grant.said!);
     const root = issuer.mgr.getRegistryRoot(issuer.pre, rip.said!)!;
-    assertExists(root);
-    assertEquals(issuee.mgr.getRegistryRoot(issuee.pre, rip.said!)!.qb64, root.qb64);
-    assertNotEquals(issuer.mgr.ks.rroots.get([issuer.pre, rip.said!])!.qb64, root.qb64);
+    for (const [, cipher] of issuer.mgr.ks.sroot.getTopItemIter()) assertNotEquals(cipher.qb64, root.qb64);
     assertEquals(new TextDecoder().decode(query).includes(root.qb64), false);
     assertEquals(new TextDecoder().decode(response.msg).includes(root.qb64), false);
-    // Another process lost the key behind the query, and a second query would be a second body for one round.
-    assertThrows(
-      () => new Dhke({ hab: issuer, exc: left.exc, registryStore: left.store }).approve(grant.said!),
-      Error,
-      "needs a new Grant",
-    );
-    assertEquals(issuer.mgr.getRegistryRoot(issuer.pre, rip.said!)!.qb64, root.qb64);
 
-    // DH creates custody only. Exact issued evidence finishes the original Grant, then Admit is separate.
+    // The keys alone issue nothing. Exact issued evidence finishes the original Grant, then Admit is separate.
     yield* call(() => assertRejects(() => run(() => left.dh.finish(grant.said!))));
     assertEquals(left.exc.complete(grant.said!), false, "DH alone does not issue the credential");
     const opening = makeBlindState({ salt: root.qb64, acdc: credential.said!, state: "issued" });
@@ -885,6 +861,7 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
       assertEquals(party.hby.db.erpy.get(grant.said!), null, "setup/issuance creates no Admit");
       assertEquals(party.store.head(rip.said!)!.qb64, bup.said!);
     }
+    assertEquals(issuee.mgr.getRegistryRoot(issuee.pre, rip.said!)!.qb64, root.qb64, "the update proved it");
     const admit = ipexExnBody(issuee.pre, "/ipex/admit", [], {
       prior: grant,
       message: "Accept issued credential",
@@ -924,7 +901,7 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
         const response = await handler(request);
         if (index === 1) {
           for (const frame of incoming) {
-            if (frame.body.ilk === "qry" && envelopeFromFrame(frame).serder.route === Dhke.Route) {
+            if (frame.body.ilk === "qry" && envelopeFromFrame(frame).serder.route === DHKE_ROUTE) {
               observedQueries.push(await collectPayload(framePayload(frame)));
             }
           }
@@ -997,7 +974,7 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     const recipientDeadline = recipient.runtime.exc.exchangeDeadline(body);
     assertExists(queryCache);
     assertEquals(
-      recipient.runtime.ipex!.dhke(recipient.hab).outgoing.length,
+      recipient.runtime.ipex!.individualDhke(recipient.hab).outgoing.length,
       0,
       "real query arrival cannot approve receiver setup",
     );
@@ -1112,7 +1089,7 @@ for (const keys of [1, 2]) {
           kram: { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } },
         });
         yield* ensure(() => runtime.close());
-        parties.push({ hby, hab, runtime, dh: runtime.ipex!.dhke(hab) });
+        parties.push({ hby, hab, runtime, dh: runtime.ipex!.individualDhke(hab) });
       }
       const [left, right] = parties;
       for (const wire of issuerHby.db.clonePreIter(issuer.pre, 0)) yield* right.runtime.reactor.processBytes(wire);
@@ -1139,7 +1116,7 @@ for (const keys of [1, 2]) {
       // The receiver's clock may only run ahead of the habitats' stamps, and a single key's window is short.
       skew += keys === 1 ? 50 : 11000;
       left.dh.approve(grant.said!);
-      const query = left.dh.start(grant.said!);
+      const query = left.dh.outstandingQuery(grant.said!);
       assertEstablishmentSignatures(parseBytes(query)[0], [issuer]);
       if (keys === 1) {
         const { size } = envelopeFromFrame(parseBytes(query)[0]).serder;
@@ -1167,24 +1144,24 @@ for (const keys of [1, 2]) {
           yield* right.runtime.reactor.processBytes(yield* call(() => collectPayload(framePayload(fragment))));
         }}
       assertEquals(right.dh.outgoing.length, 0, "no consent, no reply");
-      assertExists(right.hby.db.heldq.get([issuee.pre!, grant.said!]), "the accepted query is persisted");
+      const held = () => new DhkeRounds(right.hby.db).held(issuee.pre!, grant.said!);
+      assertEquals(held().map(({ kind }) => kind), ["authenticated"], "the accepted query is persisted");
       const resend = yield* right.runtime.protocol.dispatch(parseBytes(query)[0]);
       assertEquals(resend.decision, { kind: "accept" }, "an identical copy is a repeat, not a replay");
       assertEquals(right.hby.db.dhrd.get([issuee.pre!, grant.said!])!.replaced, 0, "and replaces nothing");
 
       // The owner is lost with its memory; the next one consents and still answers.
       right.runtime.ipex!.release(issuee.pre);
-      const reopened = right.runtime.ipex!.dhke(issuee);
+      const reopened = right.runtime.ipex!.individualDhke(issuee);
       assert(reopened !== right.dh);
       if (keys === 1) {
         // A successor is judged against the persisted query as it would be against the held one.
-        const heldKey = [issuee.pre!, grant.said!];
-        const held = right.hby.db.heldq.get(heldKey)!;
+        const [first] = held();
         const sealed = (pk: Record<string, string>, ageMs: number) =>
           parseBytes(issuer.endorse(
-            queryEvent(Dhke.Route, { x: grant.said!, pk }, {
+            queryEvent(DHKE_ROUTE, { x: grant.said!, pk }, {
               pre: issuer.pre,
-              replyRoute: Dhke.Route,
+              replyRoute: DHKE_ROUTE,
               pvrsn: Vrsn_2_0,
               kind: envelope.serder.kind,
               stamp: makeNowIso8601(new Date(Date.parse(envelope.serder.stamp!) - ageMs)),
@@ -1195,22 +1172,22 @@ for (const keys of [1, 2]) {
         const other = Object.fromEntries(registries.map(regid => [regid, generateKeyPair().publicKey]));
         const older = yield* right.runtime.protocol.dispatch(sealed(other, 20));
         assertEquals(older.decision, { kind: "drop", reason: "invalidQuery" }, "an older query replaces nothing");
-        assert(bytesEqual(right.hby.db.heldq.get(heldKey)!, held), "the persisted query is untouched");
+        assertEquals(held(), [first], "the persisted query is untouched");
         for (const lateness of [20, 40, 60]) {
           const later = yield* right.runtime.protocol.dispatch(sealed(other, -lateness));
           assertEquals(later.decision, { kind: "accept" }, "a later-dated query replaces the held one");
         }
-        const latest = right.hby.db.heldq.get(heldKey)!;
-        assert(!bytesEqual(latest, held));
+        const latest = held();
+        assert(latest.length === 1 && latest[0].id !== first.id);
         const fourth = yield* right.runtime.protocol.dispatch(sealed(other, -80));
         assertEquals(fourth.decision, { kind: "drop", reason: "invalidQuery" }, "three replacements are the limit");
-        assert(bytesEqual(right.hby.db.heldq.get(heldKey)!, latest));
+        assertEquals(held(), latest);
       }
       assertEquals(reopened.approve(grant.said!), grant.said!);
       const response = reopened.outgoing.pull();
       assertExists(response, "consent alone produces the reply from the persisted query");
       assertEquals(response.dest, issuer.pre);
-      assertEquals(right.hby.db.heldq.get([issuee.pre!, grant.said!]), null, "consumed once");
+      assertEquals(held(), [], "consumed once");
     });
   });
 }
@@ -1242,7 +1219,7 @@ Deno.test("identical copies of an accepted DH query are each answered with the o
         kram: { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } },
       });
       yield* ensure(() => runtime.close());
-      parties.push({ hby, hab, runtime, dh: runtime.ipex!.dhke(hab) });
+      parties.push({ hby, hab, runtime, dh: runtime.ipex!.individualDhke(hab) });
     }
     const [left, right] = parties;
     for (const wire of issuerHby.db.clonePreIter(issuer.pre, 0)) yield* right.runtime.reactor.processBytes(wire);
@@ -1269,7 +1246,7 @@ Deno.test("identical copies of an accepted DH query are each answered with the o
     skew += 50;
     left.dh.approve(grant.said!);
     right.dh.approve(grant.said!);
-    const query = left.dh.start(grant.said!);
+    const query = left.dh.outstandingQuery(grant.said!);
     const copy = () => envelopeFromFrame(parseBytes(query)[0]);
 
     // The first copy is answered once.
@@ -1279,9 +1256,8 @@ Deno.test("identical copies of an accepted DH query are each answered with the o
     assertEquals(answer.kin, "reply");
 
     // Each identical copy says that the issuer may lack the reply.
-    for (let i = 0; i < 20; i++) assertEquals(right.dh.processQuery(copy()), { kind: "accept" });
-    assertEquals(right.dh.outgoing.length, 20);
-    while (right.dh.outgoing.length) {
+    for (let i = 0; i < 3; i++) {
+      assertEquals(right.dh.processQuery(copy()), { kind: "accept" });
       assertEquals(right.dh.outgoing.pull()!.msg, answer.msg, "the stored reply, unchanged");
     }
 

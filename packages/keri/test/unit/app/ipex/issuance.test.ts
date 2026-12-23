@@ -6,13 +6,14 @@
  * exclusive-create write of the prepared Grant), so nothing of it is ported.
  */
 import { bytesEqual, Counter, parseBytes, Vrsn_2_0 } from "cesr-ts";
-import { run, sleep } from "effection";
+import { run } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import {
   abandonIssuance,
+  admitIssuance,
   approveIssuanceExchange,
   beginIssuance,
-  type IssuanceStatus,
+  deliverIssuanceAdmit,
   issuanceStatus,
   prepareIssuanceGrant,
   proposeIssuance,
@@ -21,7 +22,16 @@ import {
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { takeQueries } from "../../../support/requests.ts";
-import { deadlineOf, pastDeadline, pump, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
+import {
+  deadlineOf,
+  pastDeadline,
+  pump,
+  refuses,
+  route,
+  type Scenario,
+  scenario,
+  type Sent,
+} from "./issuance-fixtures.ts";
 
 const grantOptions = (s: Scenario, index = 0) => ({ recipient: s.holder.habs[index].pre!, message: "Issue" });
 const text = (msg: Uint8Array) => new TextDecoder().decode(msg);
@@ -38,7 +48,7 @@ function* settle(s: Scenario, ops: ReturnType<Scenario["owner"]>, grants: string
 
 /** The holder's explicit consent, which in these tests is the raw DH owner. */
 function holderApproves(s: Scenario, grant: string, index = 0) {
-  return s.holder.runtime.ipex!.dhke(s.holder.habs[index]).approve(grant);
+  return s.holder.runtime.ipex!.individualDhke(s.holder.habs[index]).approve(grant);
 }
 
 Deno.test("issuance completes: Grant, query, reply, anchored BUP, finish, proof support, done", async () => {
@@ -76,15 +86,10 @@ Deno.test("issuance completes: Grant, query, reply, anchored BUP, finish, proof 
     assertEquals(last.dest, s.holder.habs[0].pre);
     assert(!text(last.msg).includes("/ipex/grant"), "final message is proof support only");
     // The independent holder can finish the original Grant from what crossed the wire.
-    assertEquals((yield* s.holder.runtime.ipex!.dhke(s.holder.habs[0]).finish(grant)).kind, "accept");
+    assertEquals((yield* s.holder.runtime.ipex!.individualDhke(s.holder.habs[0]).finish(grant)).kind, "accept");
     const root = hab.mgr.getRegistryRoot(hab.pre!, credential.regid!)!;
     assertEquals(s.holder.habs[0].mgr.getRegistryRoot(s.holder.habs[0].pre!, credential.regid!)!.qb64, root.qb64);
     assertEquals(new Set(s.changes.map((c) => c.id)), new Set([grant]));
-    assertThrows(
-      () => s.issuer.runtime.ipex!.dhke(hab).complete(grant),
-      ValidationError,
-      "unavailable, terminated or expired",
-    );
   });
 });
 
@@ -151,7 +156,7 @@ Deno.test("a holder whose Grant support leaves out issuer KEL events asks once, 
     holderApproves(s, grant);
     yield* settle(s, ops, [grant]);
     assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "issued" });
-    assertEquals((yield* holder.runtime.ipex!.dhke(holder.habs[0]).finish(grant)).kind, "accept");
+    assertEquals((yield* holder.runtime.ipex!.individualDhke(holder.habs[0]).finish(grant)).kind, "accept");
     assert(holder.runtime.exc.complete(grant));
   });
 });
@@ -179,7 +184,7 @@ Deno.test("the proof support sent after proving carries only the anchoring event
       [`ixn:${sn + 1}`, "bup"],
       "later: exactly the anchoring interaction event and the registry update",
     );
-    assertEquals((yield* s.holder.runtime.ipex!.dhke(s.holder.habs[0]).finish(begun.grant)).kind, "accept");
+    assertEquals((yield* s.holder.runtime.ipex!.individualDhke(s.holder.habs[0]).finish(begun.grant)).kind, "accept");
   });
 });
 
@@ -227,7 +232,7 @@ Deno.test("issuing.py: a Grant past its original exchange deadline reads expired
     yield* ops.processOnce();
     assertEquals(issuanceStatus(ops, grant).state, "expired");
     assertEquals([s.log.length, hab.kever!.sn], [sent, sn]);
-    assertThrows(() => s.issuer.runtime.ipex!.dhke(hab).complete(grant), ValidationError);
+    assertThrows(() => s.issuer.runtime.ipex!.individualDhke(hab).complete(grant), ValidationError);
     yield* ops.processOnce();
     assertEquals(s.log.length, sent);
   });
@@ -248,7 +253,7 @@ Deno.test("a holder that never replies leaves the wait timed-out; abandon is loc
     assertEquals((yield* waitForIssuance(s.issuer.runtime.results, ops, grant, { timeoutMs: 150 })).outcome, "settled");
     yield* ops.processOnce();
     assertEquals(s.log.length, sent);
-    assertThrows(() => s.issuer.runtime.ipex!.dhke(hab).complete(grant), ValidationError);
+    assertThrows(() => s.issuer.runtime.ipex!.individualDhke(hab).complete(grant), ValidationError);
     abandonIssuance(ops, grant);
     assertEquals(
       issuanceStatus(ops, grant),
@@ -261,7 +266,7 @@ Deno.test("a holder that never replies leaves the wait timed-out; abandon is loc
 
 Deno.test("a failed delivery is retried with backoff and the issuance goes on once the transport recovers", async () => {
   await run(function*() {
-    const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0), hab = s.issuer.habs[0];
+    const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     s.fail.on = true;
     yield* ops.processOnce();
@@ -279,7 +284,7 @@ Deno.test("a failed delivery is retried with backoff and the issuance goes on on
 
 Deno.test("delivery failures last no longer than the Grant deadline: the issuance then reads expired", async () => {
   await run(function*() {
-    const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0), hab = s.issuer.habs[0];
+    const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     s.fail.on = true;
     yield* ops.processOnce();
@@ -303,93 +308,107 @@ Deno.test("begin derives the issuer from the Grant and refuses a repeat or anoth
   });
 });
 
-Deno.test("reload mid-exchange: interrupted; a new Grant replaces the holder's unused root once its old exchange is abandoned", async () => {
+Deno.test("an issuer restarted before the reply repeats its Grant and the same query, and takes the reply to it", async () => {
   await run(function*() {
     const s = yield* scenario(), ops = s.owner(), holderOps = s.holderOwner(), reg = yield* s.registry(0);
     const hab = s.issuer.habs[0], holderHab = s.holder.habs[0];
-    const first = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
+    const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     yield* ops.processOnce();
-    approveIssuanceExchange(holderOps, first.grant); // retains the root on replying
-    const lateReply = s.holder.runtime.ipex!.dhke(holderHab).outgoing.pull()!;
-    const firstRoot = holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!;
+    approveIssuanceExchange(holderOps, grant);
+    const lateReply = s.holder.runtime.ipex!.individualDhke(holderHab).outgoing.pull()!;
 
-    // Reload: ephemeral DH keys and the live table are gone; the protocol stores remain.
     s.issuer.runtime.ipex!.release(hab.pre!);
     const sent = s.log.length, sn = hab.kever!.sn, reloaded = s.owner();
-    assertEquals(issuanceStatus(reloaded, first.grant).state, "interrupted");
+    const read = issuanceStatus(reloaded, grant);
+    assertEquals(read.state === "active" && read.phase, "exchangingKeys");
     yield* reloaded.processOnce();
-    assertEquals(issuanceStatus(reloaded, first.grant).state, "interrupted");
-    assertEquals([s.log.length, hab.kever!.sn], [sent, sn], "no message sent, no KEL event signed");
-    try {
-      yield* s.issuer.runtime.reactor.processBytes(lateReply.msg); // the reply that was in flight
-    } catch { /* an unowned reply may surface as a routing error; either way it changes nothing */ }
-    assertEquals(hab.mgr.getRegistryRoot(hab.pre!, reg.regid), null);
-    assertEquals(issuanceStatus(reloaded, first.grant).state, "interrupted");
-
-    // A NEW Grant on the same registry begins on the issuer ...
-    const second = yield* proposeIssuance(reloaded, { credential: reg.credential(), options: grantOptions(s) });
-    yield* reloaded.processOnce();
-    assertEquals(issuanceStatus(reloaded, second.grant).state, "active");
-    // ... the holder's first exchange is still live there, so resuming it is preferred and the consent is refused ...
-    assertThrows(
-      () => approveIssuanceExchange(holderOps, second.grant),
-      ValidationError,
-      "Another live DH operation uses this registry",
-    );
-    // ... until the user abandons it: the root was never used, so the second exchange may replace it.
-    abandonIssuance(holderOps, first.grant, "superseded by a new Grant");
-    approveIssuanceExchange(holderOps, second.grant);
-    assert(holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64 !== firstRoot.qb64);
-    for (let i = 0; i < 40 && issuanceStatus(reloaded, second.grant).state === "active"; i++) {
+    const [again, query] = s.log.slice(sent);
+    assert(text(again.msg).includes("/ipex/grant"), "the peer may have seen nothing yet");
+    assert(bytesEqual(query.msg, s.log[1].msg), "the stored query, not a second one");
+    assertEquals(hab.kever!.sn, sn);
+    yield* s.issuer.runtime.reactor.processBytes(lateReply.msg);
+    for (let i = 0; i < 40 && issuanceStatus(reloaded, grant).state === "active"; i++) {
       yield* reloaded.processOnce();
       yield* holderOps.processOnce();
     }
-    assertEquals(issuanceStatus(reloaded, second.grant), { state: "done", role: "issuer", phase: "issued" });
-    const ready = issuanceStatus(holderOps, second.grant);
+    assertEquals(issuanceStatus(reloaded, grant), { state: "done", role: "issuer", phase: "issued" });
+    const ready = issuanceStatus(holderOps, grant);
     assertEquals(ready.state === "active" && [ready.phase, ready.needs], ["awaitingAdmitConsent", "admit"]);
-    assertEquals(
-      hab.mgr.getRegistryRoot(hab.pre!, reg.regid)!.qb64,
-      holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64,
-    );
-    assertEquals(s.holder.rgy.store.headEvent(reg.regid)!.ilk, "bup");
+    const [left, right] = [hab, holderHab].map((party) => party.mgr.getRegistryRoot(party.pre!, reg.regid)!.qb64);
+    assertEquals(left, right);
   });
 });
 
-Deno.test("reload after DH completed but before the anchor: interrupted, nothing signed; a new Grant replaces the unused root", async () => {
+Deno.test("an issuer restarted after the reply, before the anchor, anchors the update under its stored salt", async () => {
   await run(function*() {
     const s = yield* scenario(), ops = s.owner(), holderOps = s.holderOwner(), reg = yield* s.registry(0);
-    const hab = s.issuer.habs[0], holderHab = s.holder.habs[0];
-    const first = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
+    const hab = s.issuer.habs[0];
+    const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     yield* ops.processOnce();
-    approveIssuanceExchange(holderOps, first.grant);
-    yield* holderOps.processOnce(); // the reply reaches the issuer: DH is complete on both sides
-    const oldRoot = hab.mgr.getRegistryRoot(hab.pre!, reg.regid)!.qb64;
-    assert(oldRoot, "the issuer retained the root");
-    s.issuer.runtime.ipex!.release(hab.pre!); // reload before the next pass anchors
-    const sent = s.log.length, sn = hab.kever!.sn, reloaded = s.owner();
-    assertEquals(issuanceStatus(reloaded, first.grant).state, "interrupted");
+    approveIssuanceExchange(holderOps, grant);
+    yield* holderOps.processOnce(); // the reply reaches the issuer
+    s.issuer.runtime.ipex!.release(hab.pre!);
+    assertEquals(hab.mgr.getRegistryRoot(hab.pre!, reg.regid), null, "no root before staging");
+    const reloaded = s.owner(), read = issuanceStatus(reloaded, grant);
+    assertEquals(read.state === "active" && read.phase, "awaitingAnchor");
     yield* reloaded.processOnce();
-    assertEquals(issuanceStatus(reloaded, first.grant).state, "interrupted");
-    assertEquals([s.log.length, hab.kever!.sn], [sent, sn], "the anchor is not signed without its live authorisation");
-    assertEquals(s.issuer.rgy.store.headEvent(reg.regid)!.ilk, "rip");
+    yield* holderOps.processOnce();
+    assertEquals(issuanceStatus(reloaded, grant), { state: "done", role: "issuer", phase: "issued" });
+    assert(s.holder.runtime.exc.complete(grant));
+    const { ks } = hab.mgr;
+    assertEquals([...ks.scand.getTopItemIter()].length, 0, "the key and the candidate are gone");
+  });
+});
 
-    // A new Grant begins over the unused root; the old root stays until the new exchange retains its own.
-    const second = yield* proposeIssuance(reloaded, { credential: reg.credential(), options: grantOptions(s) });
-    assertEquals(hab.mgr.getRegistryRoot(hab.pre!, reg.regid)!.qb64, oldRoot);
+Deno.test("an issuer that anchored but ended before its proof support went out sends it once at the next start", async () => {
+  await run(function*() {
+    const s = yield* scenario(), holderOps = s.holderOwner(), reg = yield* s.registry(0), hab = s.issuer.habs[0];
+    let isDown = false;
+    const delivery = {
+      *deliver(sent: Sent) {
+        if (isDown) throw new Error("offline");
+        return yield* s.delivery(sent);
+      },
+    };
+    const ops = s.owner({ delivery });
+    const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
+    yield* ops.processOnce();
+    approveIssuanceExchange(holderOps, grant);
+    yield* holderOps.processOnce();
+    isDown = true;
+    yield* ops.processOnce();
+    assertEquals(s.issuer.rgy.store.headEvent(reg.regid)!.ilk, "bup");
+    assertEquals(s.holder.rgy.store.headEvent(reg.regid)!.ilk, "rip", "the support was lost with the process");
+    s.issuer.runtime.ipex!.release(hab.pre!);
+    const reloaded = s.owner();
     yield* reloaded.processOnce();
-    abandonIssuance(holderOps, first.grant, "superseded by a new Grant");
-    approveIssuanceExchange(holderOps, second.grant);
-    for (let i = 0; i < 40 && issuanceStatus(reloaded, second.grant).state === "active"; i++) {
-      yield* reloaded.processOnce();
+    const sent = s.log.length;
+    yield* reloaded.processOnce();
+    assertEquals(s.log.length, sent, "once for each start");
+    yield* holderOps.processOnce();
+    assert(s.holder.runtime.exc.complete(grant));
+  });
+});
+
+Deno.test("an issuer reads shared once it accepted the Admit, and unconfirmed when the exchange ended without one", async () => {
+  await run(function*() {
+    const s = yield* scenario(), ops = s.owner(), holderOps = s.holderOwner(), reg = yield* s.registry(0);
+    const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
+    yield* ops.processOnce();
+    approveIssuanceExchange(holderOps, grant);
+    for (let i = 0; i < 10 && !s.holder.runtime.exc.complete(grant); i++) {
       yield* holderOps.processOnce();
+      yield* ops.processOnce();
     }
-    assertEquals(issuanceStatus(reloaded, second.grant), { state: "done", role: "issuer", phase: "issued" });
-    const ready = issuanceStatus(holderOps, second.grant);
-    assertEquals(ready.state === "active" && [ready.phase, ready.needs], ["awaitingAdmitConsent", "admit"]);
-    const root = hab.mgr.getRegistryRoot(hab.pre!, reg.regid)!.qb64;
-    assert(root !== oldRoot, "the root was replaced");
-    assertEquals(holderHab.mgr.getRegistryRoot(holderHab.pre!, reg.regid)!.qb64, root);
-    assertEquals(s.holder.rgy.store.headEvent(reg.regid)!.ilk, "bup");
+    const admitted = yield* admitIssuance(holderOps.deps, grant), before = s.clock.skew;
+    assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "issued" });
+    s.clock.skew = pastDeadline(s.issuer, grant);
+    assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "unconfirmed" });
+    s.clock.skew = before;
+    yield* deliverIssuanceAdmit(holderOps.deps.delivery, admitted);
+    for (const read of [ops, s.owner()]) {
+      assertEquals(issuanceStatus(read, grant), { state: "done", role: "issuer", phase: "shared" });
+    }
   });
 });
 
@@ -427,7 +446,7 @@ Deno.test("two identifiers issue concurrently on one owner without crossing", as
     const s = yield* scenario(2), ops = s.owner();
     const regs = [yield* s.registry(0), yield* s.registry(1)];
     const grants: string[] = [];
-    for (const [i, hab] of s.issuer.habs.entries()) {
+    for (const i of s.issuer.habs.keys()) {
       grants.push(
         (yield* proposeIssuance(ops, { credential: regs[i].credential(), options: grantOptions(s, i) })).grant,
       );
@@ -440,6 +459,7 @@ Deno.test("two identifiers issue concurrently on one owner without crossing", as
       const [issuerHab, holderHab] = [s.issuer.habs[i], s.holder.habs[i]], other = s.issuer.habs[1 - i];
       assert(issuerHab.mgr.getRegistryRoot(issuerHab.pre!, regs[i].regid));
       assertEquals(other.mgr.getRegistryRoot(other.pre!, regs[i].regid), null, "the other identifier holds no root");
+      yield* s.holder.runtime.ipex!.individualDhke(holderHab).finish(grant);
       assertEquals(
         issuerHab.mgr.getRegistryRoot(issuerHab.pre!, regs[i].regid)!.qb64,
         holderHab.mgr.getRegistryRoot(holderHab.pre!, regs[i].regid)!.qb64,
@@ -484,7 +504,7 @@ Deno.test("a peer that took the query and lost it before consenting still answer
     const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     yield* ops.processOnce(); // Grant and query reach the holder, which retains the query for its consent
-    const holderDh = s.holder.runtime.ipex!.dhke(s.holder.habs[0]);
+    const holderDh = s.holder.runtime.ipex!.individualDhke(s.holder.habs[0]);
     holderDh.close(); // the process that held it ends: KRAM keeps the replay record, the persisted query stays
     holderApproves(s, grant);
     assertEquals(holderDh.outgoing.length, 1, "consent replays the persisted query without a resend");
