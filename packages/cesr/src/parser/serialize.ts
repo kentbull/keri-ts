@@ -169,17 +169,19 @@ export function nestedPayload(frame: CesrFrame, enclosing: Versionage, options: 
   const body = bodyBytes(frame, gvrsn, domain, true);
   // A selector inside the child wrapper cannot alter the following sibling's counter interpretation.
   const selector = sameVersion(enclosing, gvrsn) ? new Uint8Array() : qualify(Counter.makeGVC(gvrsn), "txt", domain);
-  // The enclosing counter bounds the child, so a node without evidence is just its body.
-  const attachments = attachmentContent(frame, options);
+  const content = attachmentContent(frame, options);
+  // The enclosing counter bounds what a child carries, so only a child that carries nothing gets its own group.
+  const attachments = content.size > 0 ? content : attachmentPayload(frame, options);
   // All child bytes are qualified, so enclosing counts are quadlets in text and triplets in binary.
+  const size = selector.length + body.length + attachments.size;
   const header = counter(
     "BodyWithAttachmentGroup",
-    (selector.length + body.length + attachments.size) / (domain === "txt" ? 4 : 3),
+    size / (domain === "txt" ? 4 : 3),
     enclosing,
     domain,
   );
   return {
-    size: header.length + selector.length + body.length + attachments.size,
+    size: header.length + size,
     /** Borrow descendant owners until the caller finishes or cancels this reader. */
     async *open(signal?: AbortSignal) {
       for (const bytes of [header, selector, body]) {
@@ -253,19 +255,29 @@ function attachmentContent(frame: CesrFrame, options: SerializeOptions): Payload
   };
 }
 
-/** Enclose one tree's attachments; children use their own body boundary without another wrapper. */
+/**
+ * Enclose one tree's attachments; children use their own body boundary without another wrapper.
+ *
+ * A frame that carries nothing gets a group with an empty ControllerIdxSigs, `-CAB-KAA` in v2 text, never `-CAA`.
+ * CESR and KERIpy `v2-spec` read either, but WebOfTrust KERIpy (81712fba) reads a counter inside every group it opens:
+ * an empty group makes it drop the rest of the stream. These are the bytes its own IPEX encoder writes.
+ */
 export function attachmentPayload(frame: CesrFrame, options: SerializeOptions = {}): Payload {
   const gvrsn = frameGenus(frame, options.gvrsn);
   const domain = options.domain ?? "txt";
   const content = attachmentContent(frame, options);
-  const header = counter("AttachmentGroup", content.size / (domain === "txt" ? 4 : 3), gvrsn, domain);
+  const filler = content.size > 0 ? new Uint8Array() : counter("ControllerIdxSigs", 0, gvrsn, domain);
+  const size = filler.length + content.size;
+  const header = counter("AttachmentGroup", size / (domain === "txt" ? 4 : 3), gvrsn, domain);
   return {
-    size: header.length + content.size,
+    size: header.length + size,
     /** The caller retains every owner until this complete attachment reader closes. */
     async *open(signal?: AbortSignal) {
-      for (const chunk of chunks(header)) {
-        signal?.throwIfAborted();
-        yield chunk;
+      for (const bytes of [header, filler]) {
+        for (const chunk of chunks(bytes)) {
+          signal?.throwIfAborted();
+          yield chunk;
+        }
       }
       yield* content.open(signal);
     },

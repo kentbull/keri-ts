@@ -555,7 +555,7 @@ Deno.test("CESR transport headers preserve authorization without replacing frame
         // Extra HTTP metadata cannot override the serializer's own attachment or routing fields.
         assertEquals(headers.get("Content-Type"), "application/cesr");
         assertEquals(headers.get("CESR-DESTINATION"), "actual-peer");
-        assertEquals(headers.get("CESR-ATTACHMENT"), "-VAA");
+        assertEquals(headers.get("CESR-ATTACHMENT"), "-VAB-AAA");
         return Promise.resolve(new Response(null, { status: 204 }));
       }),
       {

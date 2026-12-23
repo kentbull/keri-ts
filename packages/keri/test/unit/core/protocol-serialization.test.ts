@@ -1,10 +1,12 @@
 import { assertEquals, assertThrows } from "jsr:@std/assert";
 import {
+  collectPayload,
   concatBytes,
   Counter,
   CtrDexV1,
   CtrDexV2,
   Diger,
+  framePayload,
   Indexer,
   NumberPrimitive,
   parseBytes,
@@ -16,6 +18,7 @@ import {
   Vrsn_1_0,
   Vrsn_2_0,
 } from "../../../../cesr/mod.ts";
+import { regcept } from "../../../src/acdc/messaging.ts";
 import { TransIdxSigGroup } from "../../../src/core/dispatch.ts";
 import { ValidationError } from "../../../src/core/errors.ts";
 import { exchange } from "../../../src/core/exchange/protocol-exchanging.ts";
@@ -91,6 +94,15 @@ Deno.test("protocol messagize nested wrapping forces v2", () => {
   const counter = parseCounterFromText(message, Vrsn_2_0);
 
   assertEquals(counter.code, CtrDexV2.BodyWithAttachmentGroup);
+});
+
+Deno.test("a message without signatures ends as cesr-ts writes it", async () => {
+  const rip = regcept(SENDER);
+  const wire = messagize(rip, new Uint8Array(), { genusify: true, gvrsn: Vrsn_2_0 });
+  assertEquals(new TextDecoder().decode(wire.slice(-8)), "-CAB-KAA");
+  const [frame] = parseBytes(wire);
+  assertEquals(frame.attachments, []);
+  assertEquals(await collectPayload(framePayload(frame)), wire);
 });
 
 Deno.test("protocol messagize genusify prefixes a genus-version selector", () => {
