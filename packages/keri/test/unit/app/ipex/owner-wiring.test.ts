@@ -40,7 +40,7 @@ function stillClock(): ManualRuntimeClock {
 function* moved(
   kind: FactKind,
   routed: boolean,
-  arrange: (clock: ManualRuntimeClock) => Operation<Waiting>,
+  arrange: Arrange,
 ): Operation<boolean> {
   return yield* scoped(function*() {
     const clock = stillClock(), { runtime, operations, act, done } = yield* arrange(clock);
@@ -94,13 +94,16 @@ function lock({ mgr }: Hab): () => void {
   };
 }
 
-const cells: Record<string, (clock: ManualRuntimeClock) => Operation<Waiting>> = {
+type Arrange = (clock: ManualRuntimeClock) => Operation<Waiting>;
+
+/** The operation that waits for each kind of fact. */
+const cells: Partial<Record<FactKind, Arrange>> = {
   *escrowed(clock) {
     const { arrive, retain, waiting } = yield* grantAndRoot(clock);
     yield* retain();
     return { ...waiting, act: arrive };
   },
-  *root(clock) {
+  *registryRoot(clock) {
     const { arrive, retain, waiting } = yield* grantAndRoot(clock);
     yield* arrive();
     return { ...waiting, act: retain };
