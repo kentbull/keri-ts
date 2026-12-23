@@ -51,7 +51,10 @@ export interface OperationStores {
   derived?: DerivedUpdateStore;
   /** The embedder's credential inventory, from which presentation selects issued and held credentials. Without it only replies and `apply` can be presented. */
   views?: CredentialViews;
-  /** Receives workflow identities after commit (and KRAM refusals with their facts, from `HostReporter`); defaults to the runtime's Signaler when it has one. */
+  /**
+   * The one sink told of every change in this runtime: workflow identities after commit, and KRAM refusals with their
+   * facts. What it throws is logged and ends no worker. Defaults to the runtime's Signaler when it has one.
+   */
   changes?: ChangeSink;
 }
 
@@ -92,14 +95,17 @@ export interface OwnerParts {
   retry?: Readonly<RetryPolicy>;
   /** Milliseconds between issuer query resends; one second when absent. */
   queryResendMs?: number;
-  changes?: ChangeSink;
 }
 
-/** Construct the owners over their in-memory tables; the derivation store defaults to the registry database. */
+/**
+ * Construct the owners over their in-memory tables; the derivation store defaults to the registry database.
+ *
+ * @param stores What the embedder supplied, with `changes` replaced by the runtime's own sink, which does not throw.
+ */
 export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): ComposedOwners {
   const { hby, acdc, exc, protocol, reactor, postman, receiptor, ipex, clock, registryRoot, mux, counselor, owners } =
     parts;
-  const changes = stores.changes ?? parts.changes, delivery = posterDelivery(postman);
+  const { changes } = stores, delivery = posterDelivery(postman);
   const issuance: IssuanceDeps = {
     hby,
     rgy: acdc,

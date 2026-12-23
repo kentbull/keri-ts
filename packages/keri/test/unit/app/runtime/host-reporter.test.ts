@@ -1,6 +1,6 @@
 /** What a host is told about a message that was refused, and what a faulty sink costs. */
 import { run } from "effection";
-import { assertEquals, assertStrictEquals } from "jsr:@std/assert";
+import { assertEquals } from "jsr:@std/assert";
 import { Signaler } from "../../../../src/app/notifications/signaling.ts";
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import {
@@ -36,7 +36,6 @@ Deno.test("a refusal reaches the runtime's change sink in the pass that decided 
       operationStores: { changes },
     });
     try {
-      assertStrictEquals(runtime.changes, changes, "the injected operation sink is the runtime's sink");
       undelivered(runtime).append({ kind: "refused", refusal: refusal("ESaid") });
       yield* runtime.protocol.processEscrowsOnce();
       assertEquals(changes.changes, [{ kind: "kramRefused", id: "ESaid", refusal: refusal("ESaid") }]);
