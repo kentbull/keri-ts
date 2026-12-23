@@ -68,7 +68,7 @@ on 2026-10-20; main advanced to c7e74ad before final qualification. These supple
 | `1.2`   | GLEIF 1.2.17, `b8626e1d58770a4a480ea72a01acc5580278a9f2` | 3.13   | 0.6.21 | 1.7.5 | 4.3.1  |
 | `1.3`   | tag 1.3.6, `4ce4cc79e06653f77342be1bf604086b89b1f090`    | 3.13   | 0.6.19 | 1.7.5 | 4.3.1  |
 
-The `candidate` profile is `kentbull/keripy` `v2-spec` `7d28e6e536ffbdcb34c297cc5104f2e24f5ef5fb`
+The `candidate` profile is `kentbull/keripy` `v2-spec` `91670b674ab623c860f84c17c147ce50c2564d63`
 on Python 3.14 with LMDB 3.0.0, Falcon 4.4.0 and HIO `0.7.24+kentbull.2`. That HIO is not on PyPI, so
 the manifest's `hioSource` names the same `kentbull/hio` commit that KERIpy's `setup.py` pins.
 
