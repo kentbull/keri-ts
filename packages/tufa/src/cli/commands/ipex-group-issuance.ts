@@ -188,7 +188,8 @@ function* runGroupIssuance(
   if (isIssuer) {
     const head = runtime.acdc!.store.headEvent(registry)!;
     const custody = new RegistryCustody({ hby: runtime.hby, hab, registry: wallet.registry, store: ops.deps.derived });
-    wallet.recordIssued(origin as SerderACDC, head.said!, { blinder: custody.derivedOpening(head) });
+    // A member that signed the update did not author it, so it derives the opening from the root.
+    wallet.recordIssued(origin as SerderACDC, head.said!, { blinder: custody.issuedOpening(head, origin.said!) });
     const proposal = groupIssuanceProposals(ops, hab).find((item) => item.grant === grant);
     if (proposal?.proposer === member.pre) result.proof = yield* groupIssuanceProof(ops, grant);
   }
