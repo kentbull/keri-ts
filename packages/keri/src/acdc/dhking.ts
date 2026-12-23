@@ -25,7 +25,6 @@ import {
   Saider,
   SALT_SUITE_S1,
   Salter,
-  SealLast,
   type SerderKERI,
   unblindBlindState,
   Vrsn_2_0,
@@ -540,12 +539,9 @@ export class Dhke implements AuxiliaryQueryProcessor {
       }
       if (own) {
         if (!op.query) {
-          const tsgs = envelope.tsgs.filter(group => group.pre === this.hab.pre);
-          const lasts = envelope.ssgs.filter(group => group.pre === this.hab.pre);
+          // Members sign in one form and KRAM pools them into one establishment-named group: it goes out as it is.
           op.query = messagize(serder, {
-            tsgs,
-            sigers: tsgs.length ? [] : lasts.length ? lasts.flatMap(group => group.sigers) : envelope.sigers,
-            seal: !tsgs.length && lasts.length ? SealLast.fromTuple([lasts[0].prefixer]) : undefined,
+            tsgs: envelope.tsgs.filter(group => group.pre === this.hab.pre),
             gvrsn: Vrsn_2_0,
           });
         }

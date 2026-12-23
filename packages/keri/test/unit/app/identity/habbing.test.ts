@@ -47,6 +47,7 @@ import { genusFramed } from "../../../../src/core/genus-framing.ts";
 
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { Kevery } from "../../../../src/core/kel/eventing.ts";
+import { query as queryMessage, reply as replyMessage } from "../../../../src/core/protocol-eventing.ts";
 import { DISCARD_OUTPUT, QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { fetchStoredTsgs } from "../../../../src/core/routing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
@@ -2017,6 +2018,41 @@ Deno.test("Hab endorse emits v2 live counters when gvrsn is requested", async ()
       assertEquals(counter.code, CtrDexV2.AttachmentGroup);
     } finally {
       yield* hby.close();
+    }
+  });
+});
+
+Deno.test("Hab endorse keeps the last-establishment form on every existing query route and names the event on others", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    try {
+      const hab = hby.makeHab("alice");
+      const signed = (serder: SerderKERI, last?: boolean) =>
+        new TextDecoder().decode(hab.endorse(serder, { gvrsn: Vrsn_2_0, last }).slice(serder.size));
+      const signature = (serder: SerderKERI) => hab.sign(serder.raw, true)[0].qb64;
+      // Spelled out, not built with the serializer under test: the two exact attachments of a one-key inception.
+      const lastForm = (serder: SerderKERI) => `-CAj-YAi${hab.pre}-KAW${signature(serder)}`;
+      const establishmentForm = (serder: SerderKERI) =>
+        `-CAv-XAu${hab.pre}MAAA${hab.kever!.lastEst.d}-KAW${signature(serder)}`;
+      const queryOn = (route: string) => queryMessage(route, {}, { pre: hab.pre, version: Vrsn_2_0 });
+
+      const agentRoutes = ["logs", "ksn", "mbx", "tels", "tsn"];
+      const registryServiceRoutes = ["tels/publish", "tels/bulk", "tels/head", "regs"];
+      for (const route of [...agentRoutes, ...registryServiceRoutes]) {
+        const serder = queryOn(route);
+        assertEquals(signed(serder), lastForm(serder), route);
+        assertEquals(signed(serder, false), establishmentForm(serder), `${route}, overridden`);
+      }
+      for (const route of ["/ipex/dhke", "/ipex/unblind", "/some/extension"]) {
+        const serder = queryOn(route);
+        assertEquals(signed(serder), establishmentForm(serder), route);
+        assertEquals(signed(serder, true), lastForm(serder), `${route}, overridden`);
+      }
+      // Only a query is chosen by route: a reply that reuses a query's route is still an ordinary reply.
+      const answer = replyMessage("ksn", {}, { pre: hab.pre, pvrsn: Vrsn_2_0 });
+      assertEquals(signed(answer), establishmentForm(answer));
+    } finally {
+      yield* hby.close(true);
     }
   });
 });
