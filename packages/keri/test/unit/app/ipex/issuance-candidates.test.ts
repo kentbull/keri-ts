@@ -43,7 +43,7 @@ Deno.test("an event about someone else looks at none of the pending Grants", asy
       { kind: "kel", pre: "EStranger", said: "" },
       { kind: "receipt", pre: "EStranger", said: "" },
       { kind: "habitat", pre: "EStranger" },
-      { kind: "root", aid: "EStranger" },
+      { kind: "registryRoot", aid: "EStranger" },
       { kind: "registry", regk: "EStranger" },
       { kind: "exn", said: "EStranger" },
       { kind: "escrowed", family: "epse", id: "EStranger" },
@@ -72,7 +72,7 @@ Deno.test("an event about a party looks at every Grant between the parties, and 
       { kind: "kel", pre: holder.pre, said: "" },
       { kind: "receipt", pre: issuer.pre, said: "" },
       { kind: "habitat", pre: holder.pre },
-      { kind: "root", aid: holder.pre },
+      { kind: "registryRoot", aid: holder.pre },
       { kind: "signerHeld", pubs: [] },
       { kind: "started" },
     ];

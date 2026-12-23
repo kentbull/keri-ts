@@ -34,13 +34,20 @@ import type { RuntimeClock } from "../../../../src/app/runtime/runtime-clock.ts"
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { HUMAN_WAIT_MS, timestampDueMs } from "../../../../src/core/due.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
-import type { Fact } from "../../../../src/core/packets.ts";
+import type { FactKind } from "../../../../src/core/packets.ts";
 import { interact, reply as replyEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { Credentialer } from "../../../../src/vdr/credentialing.ts";
-import { composeRuntime, elapse, routeFacts, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
+import {
+  composeRuntime,
+  elapse,
+  routeFacts,
+  settle,
+  temporaryHabery,
+  wiringOnly,
+} from "../../../support/packet-runtime.ts";
 import type { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import {
   accept,
@@ -69,8 +76,6 @@ import {
   readDeps,
   receive,
 } from "../multisig/proposal-fixture.ts";
-
-type FactKind = Fact["kind"];
 
 /** A watch that is not reached, and the commit that reaches it. */
 interface Scene {
@@ -330,7 +335,7 @@ const scenes: Readonly<Record<WatchKind, readonly FactScene[]>> = {
     },
   }],
   delegation: [{
-    fact: "delegated",
+    fact: "delegationAdvanced",
     *arrange(world) {
       const { delegator, delegate, serder } = yield* delegationWaiting(world), { delegating: anchorer } = world.runtime;
       world.hby.db.dune.pin([delegate.pre, "0"], serder);
@@ -401,7 +406,7 @@ const scenes: Readonly<Record<WatchKind, readonly FactScene[]>> = {
     },
   }],
   keyStateNotice: [{
-    fact: "keyState",
+    fact: "keyStateNotice",
     *arrange(world) {
       const remote = yield* knownRemote(world);
       const notice = replyEvent(`/ksn/${remote.pre}`, remote.kever!.state().asDict());
@@ -572,7 +577,7 @@ const scenes: Readonly<Record<WatchKind, readonly FactScene[]>> = {
     },
   }],
   registryRoot: [{
-    fact: "root",
+    fact: "registryRoot",
     *arrange({ hby }) {
       const holder = hby.makeHab("holder").pre, { mgr } = hby;
       const registry = new Diger({ code: "E", raw: Diger.digest(b("root registry"), "E") }).qb64;
@@ -769,9 +774,9 @@ const scenes: Readonly<Record<WatchKind, readonly FactScene[]>> = {
 
 /** The runtime's own wiring of `fact`, cut down to the result watcher. */
 function wiringOf(runtime: AgentRuntime, fact: FactKind): FactWiring {
-  const receivers = factWiring(runtime)[fact]?.filter((receiver) => receiver === runtime.results.work) ?? [];
+  const receivers = factWiring(runtime)[fact].filter((receiver) => receiver === runtime.results.work);
   assertEquals(receivers.length, 1, `factWiring sends ${fact} to the result watcher`);
-  return { [fact]: receivers };
+  return wiringOnly({ [fact]: receivers });
 }
 
 /** Compose a world and hold its scene until the scope ends. */
@@ -800,7 +805,7 @@ function* waitedOn({ results }: AgentRuntime, watch: ResultWatch): Operation<() 
 function* settles({ fact, arrange }: FactScene, routed: boolean): Operation<boolean> {
   return yield* scoped(function*() {
     const { watch, act, runtime, isTransient } = yield* staged(arrange);
-    yield* routeFacts(runtime, routed ? wiringOf(runtime, fact) : {});
+    yield* routeFacts(runtime, routed ? wiringOf(runtime, fact) : wiringOnly());
     yield* spawn(() => runtime.results.watchDo());
     const isOver = yield* waitedOn(runtime, watch);
     assertEquals(isOver(), false, "the condition is false before the commit");

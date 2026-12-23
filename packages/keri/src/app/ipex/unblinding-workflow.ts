@@ -33,7 +33,7 @@ import { Unblind } from "../../acdc/unblinding.ts";
 import { dueMs, nextAfter, timestampDueMs } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { multiKeyQueryWindow, singleKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
-import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
+import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { timestampMicros } from "../../time/mod.ts";
 import type { Exchanger, ExchangeRouteHandler } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
@@ -119,7 +119,7 @@ export interface UnblindingDeps {
   readonly retry?: Readonly<RetryPolicy>;
   readonly changes?: ChangeSink;
   /** Input of the loop that runs the passes, told of every operation begun; absent when the caller runs them. */
-  readonly work?: PacketPort<WorkPacket>;
+  readonly owners?: Outlet<WorkPacket>;
 }
 
 /** One operation the user consented to or the discloser owes; exists only while its approval is live in memory. */
@@ -239,7 +239,7 @@ export class UnblindingOperations {
   begin(op: LiveUnblinding): void {
     this.settled.delete(unblindingKey(op.grant, op.role));
     this.live.set(unblindingKey(op.grant, op.role), op);
-    this.deps.work?.append({ kind: "begun" });
+    this.deps.owners?.append({ kind: "begun" });
   }
 
   /** Say that the operation on `grant` changed: to what waits in this runtime, then to the host's sink. */
@@ -370,7 +370,7 @@ export class UnblindingOperations {
           phase: "proving",
           outbox: new DeliveryOutbox(deps.retry),
           finished: false,
-          turn: new OperationTurn(deps.work),
+          turn: new OperationTurn(deps.owners),
         });
         this.changed(grant);
       }
@@ -707,7 +707,7 @@ function consent(
       phase: role === "requester" ? "awaitingReply" : "proving",
       outbox: new DeliveryOutbox(deps.retry),
       finished: false,
-      turn: new OperationTurn(deps.work),
+      turn: new OperationTurn(deps.owners),
     },
   };
 }

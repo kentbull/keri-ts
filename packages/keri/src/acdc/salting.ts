@@ -904,7 +904,7 @@ export interface RegistryRootWatch {
 /** The status is whether the root is retained. */
 export const REGISTRY_ROOT_WATCH: WatchRule<RegistryRootWatch, boolean> = {
   wakes: {
-    root: (fact, watch) => fact.aid === watch.holder,
+    registryRoot: (fact, watch) => fact.aid === watch.holder,
   },
   key: ({ registry }) => registry,
   read({ mgr, holder, registry }) {

@@ -736,7 +736,7 @@ export class Manager {
     if (!(root instanceof Salter) || root.code !== MtrDex.Salt_128) throw new Error("Registry root must be Salt128");
     const { aeid, encrypter, decrypter } = this.registryRootCrypto();
     const retained = this.ks.retainRegistryRoot(keys, root, aeid, encrypter, decrypter, overwrite);
-    if (retained) this.facts.send({ kind: "root", aid });
+    if (retained) this.facts.send({ kind: "registryRoot", aid });
     return retained;
   }
 

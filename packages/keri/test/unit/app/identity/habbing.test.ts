@@ -47,7 +47,7 @@ import { genusFramed } from "../../../../src/core/genus-framing.ts";
 
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { Kevery } from "../../../../src/core/kel/eventing.ts";
-import { DISCARD_REQUESTS, QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
+import { DISCARD_OUTPUT, QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { fetchStoredTsgs } from "../../../../src/core/routing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { exchangesThroughSend } from "../../../support/poster-substitution.ts";
@@ -1596,7 +1596,7 @@ Deno.test("a runtime's Kevery is not its Habery's, and only it asks for work to 
       assertStrictEquals(hby.kevery.local, true);
       assertStrictEquals(hby.kevery.lax, false);
       assertEquals(runtime.reactor.kvy === hby.kevery, false);
-      assertStrictEquals(hby.kevery.requests, DISCARD_REQUESTS);
+      assertStrictEquals(hby.kevery.requests, DISCARD_OUTPUT);
       const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
       try {
         const peer = remote.makeHab("peer");

@@ -95,6 +95,8 @@ input Decks of the workers that depend on it.
 1. Add the kind to `Fact` (`core/packets.ts`). It names one change of state and carries what identifies the item.
 2. Send it where the state is committed: the owner of the store calls `facts.send` after its commit, on a change only.
 3. Add its row to `factWiring` with the workers whose pass reads that state, and one comment line with the reason for each.
+   The table has a row for every kind, so a kind left out does not compile. A kind the bootstrap does not need gets an
+   empty row in `bootstrapping.ts`.
 4. Give each new cell its case in `fact-wiring.test.ts`: the waiting work moves when the fact is routed, and stays where it
    is when it is not.
 5. When a wait reads the state, name the fact in that watch's rule and add a scene to `watch-rules.test.ts`.

@@ -1,5 +1,5 @@
 /** What one kind of watch is: which facts can satisfy it, and how the store is read for it. */
-import type { Fact, PacketBatch, PacketOf } from "../../core/packets.ts";
+import type { FactKind, PacketBatch, PacketOf } from "../../core/packets.ts";
 
 /** What one look at the state behind a watch found. */
 export interface WatchReading<S> {
@@ -12,10 +12,10 @@ export interface WatchReading<S> {
 }
 
 /** For one kind of fact, whether this fact can satisfy `watch`. */
-export type FactTest<K extends Fact["kind"], W> = (fact: PacketOf<K>, watch: W) => boolean;
+export type FactTest<K extends FactKind, W> = (fact: PacketOf<K>, watch: W) => boolean;
 
 /** The facts that can satisfy a watch; a kind left out never makes the watcher look. */
-export type FactTests<W> = { readonly [K in Fact["kind"]]?: FactTest<K, W> };
+export type FactTests<W> = { readonly [K in FactKind]?: FactTest<K, W> };
 
 /**
  * The rule of one kind of watch. It stands beside the status it reads, and `result-watches.ts` lists every rule.

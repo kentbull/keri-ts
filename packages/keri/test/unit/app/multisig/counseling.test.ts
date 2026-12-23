@@ -36,7 +36,6 @@ import {
 import { remoteGroupMembers } from "../../../../src/app/multisig/multisig-messaging.ts";
 import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.ts";
 import type { AgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
-import type { FactWiring } from "../../../../src/app/runtime/fact-router.ts";
 import { LAST_ANSWER_WAIT_MS } from "../../../../src/app/runtime/human-wait.ts";
 import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
@@ -48,7 +47,7 @@ import { type Fact, PacketBatch } from "../../../../src/core/packets.ts";
 import { exchange } from "../../../../src/core/protocol-eventing.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { MemStoreOpener } from "../../../../src/db/core/memstore.ts";
-import { counted, elapse, routeStores, settle } from "../../../support/packet-runtime.ts";
+import { counted, elapse, routeStores, settle, wiringOnly } from "../../../support/packet-runtime.ts";
 import { waitsAreSent } from "../../../support/poster-substitution.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
@@ -1389,8 +1388,7 @@ Deno.test("an unapproved delegated group event ends in the Counselor and the Anc
     const querying = { enqueue() {} };
     const anchorer = new Anchorer(a.hby, postman, querying, null, http, clock);
     const c = new Counselor(a.hby, new FakeReceipting(a.hby, []), clock, undefined, { anchorer, querying });
-    const wiring = { delegated: [c.work], delegationEnded: [c.work] } as unknown as FactWiring;
-    yield* routeStores([a.hby.db.facts], wiring);
+    yield* routeStores([a.hby.db.facts], wiringOnly({ delegationAdvanced: [c.work], delegationEnded: [c.work] }));
     // The Counselor alone looks at the due time: the Anchorer's own last question is still open.
     c.start(dip);
     yield* c.processOnce();

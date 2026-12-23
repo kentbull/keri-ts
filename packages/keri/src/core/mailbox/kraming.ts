@@ -4,7 +4,7 @@ import type { Baser } from "../../db/basing.ts";
 import { makeNowIso8601, timestampMicros } from "../../time/mod.ts";
 import type { KeriDispatchEnvelope } from "../dispatch.ts";
 import { consoleLogger, type Logger } from "../logger.ts";
-import { DISCARD_REQUESTS, type KramRefused, QUERY_ANSWER_LIMIT_MS, type RequestPort } from "../requests.ts";
+import { DISCARD_OUTPUT, type KramRefused, type ProtocolOutlet, QUERY_ANSWER_LIMIT_MS } from "../requests.ts";
 import { type KramConfig, KramPolicy } from "./kram-policy.ts";
 import { KramPruner, type KramPruneResult } from "./kram-pruning.ts";
 import { type KramStageRefusal, stageKram } from "./kram-staging.ts";
@@ -26,16 +26,16 @@ export { DEFAULT_KRAM_CACHES, type KramConfig } from "./kram-policy.ts";
 /** Optional receiver intake returns ordinary decisions without owning parser input. */
 export class Kramer {
   /** Where the queries for missing sender state and the refusals the host is told of go. */
-  readonly requests: RequestPort;
+  readonly requests: ProtocolOutlet;
   private readonly policy: KramPolicy;
   private readonly pruner: KramPruner;
   private readonly now: () => number;
 
   constructor(
     readonly db: Baser,
-    { config = {}, requests = DISCARD_REQUESTS, now = Date.now }: {
+    { config = {}, requests = DISCARD_OUTPUT, now = Date.now }: {
       config?: KramConfig;
-      requests?: RequestPort;
+      requests?: ProtocolOutlet;
       now?: () => number;
     } = {},
     private readonly logger: Logger = consoleLogger,
@@ -64,7 +64,7 @@ export class Kramer {
       const q = result.sn === null ? {} : { s: result.sn.toString(16) };
       this.requests.append({
         kind: "ask",
-        request: { pre: result.sender, route: "logs", q, answerWithinMs: QUERY_ANSWER_LIMIT_MS },
+        query: { pre: result.sender, route: "logs", q, answerWithinMs: QUERY_ANSWER_LIMIT_MS },
       });
     }
     if (result.kind === "drop") {

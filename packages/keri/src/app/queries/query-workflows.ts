@@ -39,7 +39,7 @@ export interface QueryDeps {
 /**
  * Status of a query. `scope` says where the fact lives: `"process"` means it is
  * held only by the running {@link QueryRun} and is lost on restart or reload
- * (key-state completion rides the transient `keyState` fact, as no store
+ * (key-state completion rides the transient `keyStateNotice` fact, as no store
  * records that a notice came); `"durable"` means it was recomputed from stores
  * ({@link anchorQueryStatus}).
  */

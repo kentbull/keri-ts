@@ -1706,7 +1706,7 @@ Deno.test("a TEL event that does not verify or has a malformed s or ri is reject
 
 /** Take what `runtime`'s processors decided so far, and keep the queries. */
 function drainQueries(runtime: AgentRuntime): QueryRequest[] {
-  return takeAll(undelivered(runtime)).flatMap((packet) => packet.kind === "ask" ? [packet.request] : []);
+  return takeAll(undelivered(runtime)).flatMap((packet) => packet.kind === "ask" ? [packet.query] : []);
 }
 
 Deno.test("an anchorless TEL event from an unknown issuer asks once for the whole KEL and is accepted when it arrives", async () => {

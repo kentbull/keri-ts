@@ -38,10 +38,10 @@ import {
 import { RegStateRecord } from "../core/records.ts";
 import {
   askAll,
-  DISCARD_REQUESTS,
+  DISCARD_OUTPUT,
+  type ProtocolOutlet,
   QUERY_ANSWER_LIMIT_MS,
   type QueryRequest,
-  type RequestPort,
 } from "../core/requests.ts";
 import {
   acceptReplyDecision,
@@ -155,7 +155,7 @@ export interface TeveryOptions {
   local?: boolean;
   lax?: boolean;
   /** Where the queries for missing evidence and the answers go; dropped when absent. */
-  requests?: RequestPort;
+  requests?: ProtocolOutlet;
 }
 
 export interface TeverOptions extends Omit<TeveryOptions, "rvy" | "requests"> {
@@ -995,7 +995,7 @@ export class Tevery {
   readonly reger: Reger;
   readonly local: boolean;
   readonly lax: boolean;
-  readonly requests: RequestPort;
+  readonly requests: ProtocolOutlet;
 
   constructor(options: TeveryOptions) {
     this.rvy = options.rvy;
@@ -1003,7 +1003,7 @@ export class Tevery {
     this.reger = options.reger;
     this.local = options.local ?? false;
     this.lax = options.lax ?? true;
-    this.requests = options.requests ?? DISCARD_REQUESTS;
+    this.requests = options.requests ?? DISCARD_OUTPUT;
     this.reloadRegistryStates();
   }
 
@@ -1137,7 +1137,7 @@ export class Tevery {
     if (decision.kind === "accept") this.reger.facts.send({ kind: "registry", regk: decision.regk });
     if (decision.kind === "escrow" && decision.query) {
       // The event is now escrowed; ask the issuer's KEL holders for what its anchor needs.
-      this.requests.append({ kind: "ask", request: missingAnchorRequest(decision.query) });
+      this.requests.append({ kind: "ask", query: missingAnchorRequest(decision.query) });
     }
     return decision;
   }

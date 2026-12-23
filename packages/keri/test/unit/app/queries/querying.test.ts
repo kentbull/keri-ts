@@ -342,7 +342,7 @@ Deno.test("a noticer passes over notices about others and compares its own once 
     const sender = hby.makeHab("sender"), subject = remote.makeHab("subject");
     const runtime = yield* createAgentRuntime(hby, queryHttp([]), systemClock);
     const noticed = (hab: Hab) =>
-      hby.db.facts.send({ kind: "keyState", pre: hab.pre, aid: hab.pre, sn: 0, said: hab.kever!.said });
+      hby.db.facts.send({ kind: "keyStateNotice", pre: hab.pre, aid: hab.pre, sn: 0, said: hab.kever!.said });
     const noticing = () =>
       new KeyStateNoticer(hby.db, runtime.querying, runtime.results, subject.pre, { signer: sender.pre }).queryDo();
     yield* watchingRuntime(runtime);

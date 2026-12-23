@@ -8,7 +8,7 @@ import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Kevery, queryRequester } from "../../core/kel/eventing.ts";
 import { consoleLogger } from "../../core/logger.ts";
-import type { PacketPort, WorkPacket } from "../../core/packets.ts";
+import type { Outlet, WorkPacket } from "../../core/packets.ts";
 import type {
   AcknowledgeRequest,
   AnswerRequest,
@@ -111,9 +111,9 @@ function reportUnclaimedStream({ query }: StreamRequest): void {
  */
 export interface RequestOutlets {
   /** Input of the responder: receipts and answers that no connected requester claimed. */
-  readonly responses: PacketPort<AcknowledgeRequest | AnswerRequest>;
+  readonly responses: Outlet<AcknowledgeRequest | AnswerRequest>;
   /** Input of the query sender. */
-  readonly queries: PacketPort<AskRequest>;
+  readonly queries: Outlet<AskRequest>;
   /** Tells the host, at once. */
   readonly reports: HostReporter;
 }
@@ -255,7 +255,7 @@ export class ProtocolProcessor {
         const mailboxQueryAuthorized = !invalid && result.envelope.serder.route === "mbx"
           && kvy.isMailboxQueryAuthorized(queryEnvelopeFromDispatch(result.envelope));
         const refresh = self.relaying && !invalid ? relayRefreshQuery(self.exc.hby, result, mailboxAid ?? null) : null;
-        if (refresh) self.output.append({ kind: "ask", request: refresh });
+        if (refresh) self.output.append({ kind: "ask", query: refresh });
         // Publish this request's answer before optional escrows can suspend or change key state.
         self.publish();
         if (escrows) yield* self.advanceEscrows(self.now());

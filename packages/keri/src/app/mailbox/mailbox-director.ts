@@ -18,7 +18,7 @@ import { type Operation, spawn } from "npm:effection@^3.6.0";
 import { Deck } from "../../core/deck.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { MbxTopicCursor } from "../../core/mailbox/mailbox-topics.ts";
-import type { Fact, PacketPort, WorkPacket } from "../../core/packets.ts";
+import type { Fact, Outlet, WorkPacket } from "../../core/packets.ts";
 import type { Mailboxer } from "../../db/mailbox/mailboxing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
@@ -35,7 +35,7 @@ export interface MailboxDirectorOptions {
   /** Topics registered from the start. */
   topics?: readonly string[];
   /** The poller's input, told when the topics change. */
-  poller?: PacketPort<WorkPacket>;
+  poller?: Outlet<WorkPacket>;
   /** The runtime's clock, which limits idle streams. */
   clock?: RuntimeClock;
 }
@@ -77,7 +77,7 @@ export class MailboxDirector {
   private readonly streams = new Set<MailboxStream>();
   private readonly clock: RuntimeClock;
   /** Told when the topics to poll for change. */
-  private readonly poller: PacketPort<WorkPacket> | undefined;
+  private readonly poller: Outlet<WorkPacket> | undefined;
   /**
    * Terminal stream admission state.
    */

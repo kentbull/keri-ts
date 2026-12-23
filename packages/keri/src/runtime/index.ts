@@ -756,17 +756,17 @@ export {
   type AnswerRequest,
   type AskRequest,
   type DelegationReport,
-  DISCARD_REQUESTS,
+  DISCARD_OUTPUT,
   type HostReport,
   type KelQueryFields,
   type KramRefused,
+  type ProtocolOutlet,
   type ProtocolOutput,
   type ProtocolRequest,
   QUERY_ANSWER_LIMIT_MS,
   type QueryInstruction,
   type QueryRequest,
   type RefusedReport,
-  type RequestPort,
   type StreamRequest,
   type TelQueryFields,
 } from "../core/requests.ts";
@@ -1133,11 +1133,11 @@ export { waitOnClock } from "../app/runtime/workflow-contract.ts";
 export { earliest, nextAfter } from "../core/due.ts";
 export {
   type Fact,
+  type Nudge,
+  type Outlet,
   PacketBatch,
-  type PacketPort,
   type PolledPacket,
-  type PromptedPacket,
-  type Requested,
+  type PromptNudge,
   type WorkPacket,
   WorkPort,
 } from "../core/packets.ts";
@@ -1224,7 +1224,7 @@ export {
 export {
   type IpexAgreeOptions,
   type IpexApplyOptions,
-  type IpexCredentialFact,
+  type IpexCredential,
   type IpexExchangeStatus,
   ipexExchangeStatus,
   type IpexMessageOptions,

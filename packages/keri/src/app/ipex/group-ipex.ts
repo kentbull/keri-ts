@@ -31,7 +31,7 @@ import type { RegistryDisclosure } from "../../acdc/regeventing.ts";
 import type { Regery } from "../../acdc/registraring.ts";
 import { HUMAN_WAIT_MS, nextAfter } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
-import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
+import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import { type RegistryEventRef, registryEventStatus } from "../credentials/registry-settling.ts";
 import type { Poster } from "../delivery/forwarding.ts";
@@ -126,7 +126,7 @@ export interface GroupIpexDeps {
   /** Collaborators of a group registry update; a Grant that carries a presentation proof needs them. */
   readonly registry?: RegistryProposeDeps;
   /** Input of the loop that runs the passes, told of every operation begun; absent when the caller runs them. */
-  readonly work?: PacketPort<WorkPacket>;
+  readonly owners?: Outlet<WorkPacket>;
 }
 
 /**
@@ -417,9 +417,9 @@ export class GroupIpexOperations {
       retry: new RetryBackoff(),
       collect: "stored",
       abandonAt: this.deps.clock.now() + GROUP_IPEX_ABANDON_MS,
-      turn: new OperationTurn(this.deps.work),
+      turn: new OperationTurn(this.deps.owners),
     });
-    this.deps.work?.append({ kind: "begun" });
+    this.deps.owners?.append({ kind: "begun" });
     this.changed(said);
     return { said };
   }

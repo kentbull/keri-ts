@@ -58,7 +58,7 @@ function fakeDelegation() {
     yield* settle();
     completed.add(key(pre, 0));
     phases.delete(key(pre, 0));
-    results.work.append({ kind: "delegated", pre, said: pre });
+    results.work.append({ kind: "delegationAdvanced", pre, said: pre });
     yield* watcher;
   }
   return { collaborator, calls, hostAdvances };

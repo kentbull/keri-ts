@@ -1,7 +1,7 @@
 /**
  * The worker that removes expired KRAM cache rows.
  *
- * It sleeps until the earliest row can expire. A `staged` packet tells it when a new row will; a finished pass tells
+ * It sleeps until the earliest row can expire. A `kramStaged` packet tells it when a new row will; a finished pass tells
  * it about the rows it kept.
  */
 import type { Operation } from "npm:effection@^3.6.0";
@@ -16,7 +16,7 @@ import { runtimeTurn } from "./runtime-turn.ts";
 /**
  * Prune in bounded batches until halted, with a turn for the host after each.
  *
- * A `staged` packet only moves the alarm. A batch runs on a start, on its own `progressed`, or when a row is due.
+ * A `kramStaged` packet only moves the alarm. A batch runs on a start, on its own `progressed`, or when a row is due.
  *
  * @param kramer Owner of the cache.
  * @param work This worker's input Deck.
@@ -33,7 +33,7 @@ export function* kramPruneDo(
     yield* packetOrDue(clock, [work], dueAt);
     let asked = false;
     for (let packet = work.pull(); packet !== undefined; packet = work.pull()) {
-      if (packet.kind === "staged") {
+      if (packet.kind === "kramStaged") {
         staged = earliest(staged, packet.due);
         dueAt = earliest(dueAt, packet.due);
       } else asked = true;

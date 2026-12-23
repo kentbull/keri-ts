@@ -13,7 +13,7 @@ import {
   logEscrowDecision,
 } from "./kel/kever-decisions.ts";
 import { EndpointRecord, LocationRecord } from "./records.ts";
-import { askAll, DISCARD_REQUESTS, QUERY_ANSWER_LIMIT_MS, type QueryRequest, type RequestPort } from "./requests.ts";
+import { askAll, DISCARD_OUTPUT, type ProtocolOutlet, QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "./requests.ts";
 import { isRole } from "./roles.ts";
 import { readDater, readPrefixer, readUrl } from "./wire-fields.ts";
 
@@ -383,7 +383,7 @@ export class Revery {
   readonly db: Baser;
   readonly rtr: Router;
   /** Where the queries for missing signer state go. */
-  readonly requests: RequestPort;
+  readonly requests: ProtocolOutlet;
   readonly lax: boolean;
   readonly local: boolean;
 
@@ -396,12 +396,12 @@ export class Revery {
     db: Baser,
     {
       rtr,
-      requests = DISCARD_REQUESTS,
+      requests = DISCARD_OUTPUT,
       lax = true,
       local = false,
     }: {
       rtr?: Router;
-      requests?: RequestPort;
+      requests?: ProtocolOutlet;
       lax?: boolean;
       local?: boolean;
     } = {},

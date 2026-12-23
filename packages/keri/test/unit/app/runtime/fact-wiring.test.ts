@@ -33,7 +33,7 @@ import {
   createAgentRuntime,
   factWiring,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { connectFacts, factRouterDo, type FactWiring } from "../../../../src/app/runtime/fact-router.ts";
+import { connectFacts, factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
 import { kramPruneDo } from "../../../../src/app/runtime/kram-pruner.ts";
 import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
 import { Receiptor } from "../../../../src/app/witness/receipting.ts";
@@ -42,7 +42,7 @@ import { KeriDispatchEnvelope, TransIdxSigGroup } from "../../../../src/core/dis
 import { exchange as exchangeMessage } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { KramPolicy } from "../../../../src/core/mailbox/kram-policy.ts";
 import { stageKram } from "../../../../src/core/mailbox/kram-staging.ts";
-import type { Fact, PacketPort, WorkPacket } from "../../../../src/core/packets.ts";
+import type { Fact, FactKind, Outlet, WorkPacket } from "../../../../src/core/packets.ts";
 import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
@@ -60,6 +60,7 @@ import {
   keylessReply,
   settle,
   temporaryHabery,
+  wiringOnly,
 } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import {
@@ -81,7 +82,6 @@ import {
   type World,
 } from "../../../support/wiring-world.ts";
 
-type FactKind = Fact["kind"];
 type WorkerName =
   | "escrows"
   | "oobis"
@@ -606,7 +606,7 @@ const cells: Cell[] = [
     },
   },
   {
-    kind: "delegated",
+    kind: "delegationAdvanced",
     worker: "multisig",
     *arrange(world) {
       const { hby, runtime } = world;
@@ -907,7 +907,7 @@ const cells: Cell[] = [
 ];
 
 /** The input of `worker` among the receivers the runtime's own table gives `kind`. */
-function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): PacketPort<Fact> {
+function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): Outlet<Fact> {
   const inputs: Record<WorkerName, unknown> = {
     responder: runtime.respondant.work,
     escrows: runtime.protocol.work,
@@ -924,7 +924,7 @@ function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): 
     mail: runtime.mailboxDirector.mail,
     application: runtime.applicationWork,
   };
-  const receivers = factWiring(runtime)[kind] ?? [];
+  const receivers = factWiring(runtime)[kind];
   const input = receivers.find((receiver) => receiver === inputs[worker]);
   assert(input, `factWiring sends ${kind} to ${worker}`);
   return input;
@@ -978,7 +978,7 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
   try {
     const waiting = yield* cell.arrange(world);
     const input = wiredInput(runtime, cell.kind, cell.worker);
-    const wiring: FactWiring = routed ? { [cell.kind]: [input] } : {};
+    const wiring = wiringOnly(routed ? { [cell.kind]: [input] } : {});
     const facts = new Deck<Fact>();
     connectFacts(factPortsOf(runtime), facts);
     yield* spawn(() => factRouterDo(facts, wiring));
@@ -1029,7 +1029,7 @@ for (const cell of cells) {
   });
 }
 
-Deno.test("a staged fact alone arms the pruner for the staged message's expiry", async () => {
+Deno.test("a kramStaged fact alone arms the pruner for the staged message's expiry", async () => {
   await run(function*() {
     const receipt = "2026-10-13T12:00:02.000000+00:00";
     for (const routed of [true, false]) {
@@ -1038,9 +1038,9 @@ Deno.test("a staged fact alone arms the pruner for the staged message's expiry",
       const runtime = yield* createAgentRuntime(hby, new FakeRuntimeHttpClient(), clock, { kram: { enabled: true } });
       try {
         const facts = new Deck<Fact>();
-        const input = wiredInput(runtime, "staged", "kram");
+        const input = wiredInput(runtime, "kramStaged", "kram");
         connectFacts([hby.db.facts], facts);
-        yield* spawn(() => factRouterDo(facts, routed ? { staged: [input] } : {}));
+        yield* spawn(() => factRouterDo(facts, wiringOnly(routed ? { kramStaged: [input] } : {})));
         yield* spawn(() => kramPruneDo(runtime.protocol.kvy.kramer!, runtime.kramWork, clock));
         runtime.kramWork.append({ kind: "started" });
         yield* settle();

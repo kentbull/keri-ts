@@ -10,7 +10,7 @@ import type { Deck } from "../core/deck.ts";
 import { DatabaseNotOpenError, DatabaseOperationError, ValidationError } from "../core/errors.ts";
 import { consoleLogger } from "../core/logger.ts";
 import { type MissingAnchorQuery, missingAnchorQuery, missingAnchorRequest } from "../core/missing-anchor-query.ts";
-import { DISCARD_REQUESTS, type RequestPort } from "../core/requests.ts";
+import { DISCARD_OUTPUT, type ProtocolOutlet } from "../core/requests.ts";
 import type { Baser } from "../db/basing.ts";
 import {
   findRegistryAnchor,
@@ -50,7 +50,7 @@ export class RegistryEventer {
     readonly store: RegistryStore,
     public regk: string | null = null,
     /** Where missing-anchor queries go; dropped for a local issuer, whose own KEL holds every anchor. */
-    readonly requests: RequestPort = DISCARD_REQUESTS,
+    readonly requests: ProtocolOutlet = DISCARD_OUTPUT,
   ) {}
 
   /** Validated accepted head metadata; local construction may inspect it without duplicating acceptance checks. */
@@ -247,7 +247,7 @@ export class RegistryEventer {
     if (decision.kind === "accept") this.processQueued();
     // The escrow row is committed; ask the issuer's KEL holders for what the anchor needs.
     if (decision.kind === "escrow" && decision.query) {
-      this.requests.append({ kind: "ask", request: missingAnchorRequest(decision.query) });
+      this.requests.append({ kind: "ask", query: missingAnchorRequest(decision.query) });
     }
     return decision;
   }

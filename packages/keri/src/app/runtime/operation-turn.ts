@@ -1,5 +1,5 @@
 /** Who is stepping an operation: the owners loop or a caller running a pass of its own, never both. */
-import type { PacketPort, WorkPacket } from "../../core/packets.ts";
+import type { Outlet, WorkPacket } from "../../core/packets.ts";
 
 /**
  * The turn to step one live operation.
@@ -12,7 +12,7 @@ export class OperationTurn {
   private wasSkipped = false;
 
   /** @param work Input of the loop to tell; absent for an owner that runs under no loop. */
-  constructor(private readonly work: PacketPort<WorkPacket> | undefined) {}
+  constructor(private readonly work: Outlet<WorkPacket> | undefined) {}
 
   /** Take the turn, or note the skip and return false when another pass has it. */
   take(): boolean {

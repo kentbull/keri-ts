@@ -395,7 +395,7 @@ function* acdcV2Disclosure(
           return { said: prepared.exn.said, accepted: true, deliveries: [] as string[] };
         }
         // Its own owner: the wallet's views decide what may be disclosed, and the runtime's owner has none.
-        const work = new WorkPort(), ops = new PresentationOperations({ ...deps, work });
+        const work = new WorkPort(), ops = new PresentationOperations({ ...deps, owners: work });
         const { said } = yield* present(ops, request);
         // Delivery has no CLI deadline of its own: the transport outcome or the Grant's original deadline ends it.
         const { status } = yield* withRuntimeWorkers(runtime, { hab, pollMailbox: false }, function*() {

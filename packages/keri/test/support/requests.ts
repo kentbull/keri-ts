@@ -28,7 +28,7 @@ export function kindsOf(output: Iterable<ProtocolOutput>): string[] {
 
 /** The request that asks `request`, as processors publish it. */
 export function ask(request: QueryRequest): AskRequest {
-  return { kind: "ask", request };
+  return { kind: "ask", query: request };
 }
 
 /** Take the output up to its first answer, and return that; undefined when there is none. */

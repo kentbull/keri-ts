@@ -327,7 +327,7 @@ Protocol owners write within their transactions, and send facts and make request
 ([facts and requests](FACTS_AND_REQUESTS.md)). Composition gives each kind of request one consumer.
 Respondant builds every message of a response before it admits any to Poster, so a failure half way sends nothing.
 A key-state query waits through `runtime.results` for the first accepted notice about its subject, which selects a fixed
-catch-up target; accepted KEL state determines completion. The `keyState` fact is sent only for a validated, stored remote
+catch-up target; accepted KEL state determines completion. The `keyStateNotice` fact is sent only for a validated, stored remote
 KSN, never for ordinary KEL acceptance. A notice carries no correlation with the request.
 Network output runs in the concrete delivery operations. A pass consumes its initial extent, so newly appended
 work waits for the next pass.

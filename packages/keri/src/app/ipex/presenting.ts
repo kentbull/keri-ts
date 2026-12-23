@@ -50,7 +50,7 @@ import { type DerivedUpdateStore, RegistryCustody } from "../../acdc/custody.ts"
 import type { Regery } from "../../acdc/registraring.ts";
 import { dueMs, nextAfter } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
-import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
+import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { timestampMicros } from "../../time/mod.ts";
 import { registryEventRef } from "../credentials/registry-settling.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
@@ -144,7 +144,7 @@ export interface PresentationDeps {
   readonly derived?: DerivedUpdateStore;
   readonly changes?: ChangeSink;
   /** Input of the loop that runs the passes, told of every delivery queued; absent when the caller runs them. */
-  readonly work?: PacketPort<WorkPacket>;
+  readonly owners?: Outlet<WorkPacket>;
 }
 
 /** Body options of a selecting message, plus the presentation registry that carries a Grant's proof. */
@@ -562,9 +562,9 @@ function queue(ops: PresentationOperations, op: QueuedPresentation): void {
   const outbox = new DeliveryOutbox(ops.deps.retry);
   outbox.enqueue({ src: op.src ?? op.hab.pre!, dest: op.recipient, msg: op.wire });
   ops.settled.delete(op.said);
-  const turn = new OperationTurn(ops.deps.work);
+  const turn = new OperationTurn(ops.deps.owners);
   ops.live.set(op.said, { ...op, expires: timestampMicros(op.deadline), outbox, turn });
-  ops.deps.work?.append({ kind: "begun" });
+  ops.deps.owners?.append({ kind: "begun" });
 }
 
 /** The signed exchange of a local sender, with the verb its route names. */

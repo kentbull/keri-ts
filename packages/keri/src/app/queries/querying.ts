@@ -73,11 +73,11 @@ export interface KeyStateNoticeWatch {
 /** The status is the sequence number the first accepted notice names. */
 export const KEY_STATE_NOTICE_WATCH: WatchRule<KeyStateNoticeWatch, number | null> = {
   wakes: {
-    keyState: (fact, watch) => fact.pre === watch.pre,
+    keyStateNotice: (fact, watch) => fact.pre === watch.pre,
   },
   key: ({ pre }) => pre,
   read({ pre }, packets) {
-    const notice = packets?.of("keyState").find((fact) => fact.pre === pre);
+    const notice = packets?.of("keyStateNotice").find((fact) => fact.pre === pre);
     return { status: notice?.sn ?? null, isReached: notice !== undefined };
   },
 };

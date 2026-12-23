@@ -565,7 +565,7 @@ export function* createAgentRuntime(
       registryRoot,
       mux,
       counselor,
-      work: ownerWork,
+      owners: ownerWork,
       retry: options.operationRetry,
       queryResendMs: options.issuanceQueryResendMs,
       changes: signaler ? signalerChangeSink(signaler) : undefined,
@@ -942,7 +942,7 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     endRole: [oobis, query, poller, publisher, results],
     // results: a key-state query ends with the notice itself. Nobody else needs it: a notice is one attester's word, and
     // what it may let go on waits for the KEL to grow, which sends `kel`.
-    keyState: [results],
+    keyStateNotice: [results],
     // publisher: a delegated event is posted once its authorizing seal is stored.
     anchored: [publisher],
     // escrows: a pending exchange reads its prior and responses.
@@ -957,7 +957,7 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     registry: [escrows, ...tel, owners, results, application],
     // owners: a Grant whose exchange retained its root can be finished, and members are owed copies of the root.
     // results: a wait for the root of one registry.
-    root: [owners, results],
+    registryRoot: [owners, results],
     // escrows: a credential waiting on a chained one. results: waits for a credential to be saved.
     // application: so does a Grant whose credential came late.
     credential: [escrows, results, application],
@@ -977,11 +977,11 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     // Each has work parked until it can sign.
     signerHeld: [escrows, oobis, delegation, multisig, responder, query, poller, owners],
     // multisig: a group event waits for its delegation to finish. results: so does a wait for the delegation.
-    delegated: [multisig, results],
+    delegationAdvanced: [multisig, results],
     // multisig: a group event whose delegation ended unapproved ends with it. results: so does a wait for the delegation.
     delegationEnded: [multisig, results],
     // The pruner: a staged message sets its next expiry.
-    staged: [runtime.kramWork],
+    kramStaged: [runtime.kramWork],
     // The streams serving the topic send it on.
     mailStored: [runtime.mailboxDirector.mail],
     // Each kind below is the end or progress of one operation, which only waits depend on.

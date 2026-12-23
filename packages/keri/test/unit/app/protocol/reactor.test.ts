@@ -589,7 +589,7 @@ Deno.test("app/reactor - unverified `/ksn` replies stay recoverable through escr
       yield* reactor.processBytes(rotatedReply);
 
       assertEquals(remote.db.rpes.cnt(), 1);
-      assertEquals(outlets.queries.toArray().map(({ request }) => request.pre), [alice.pre]);
+      assertEquals(outlets.queries.toArray().map(({ query }) => query.pre), [alice.pre]);
     } finally {
       yield* remote.close(true);
       yield* source.close(true);

@@ -393,7 +393,7 @@ Deno.test("a holder given a grant without the issuer's KEL asks for it and accep
       yield* holderReactor.protocol.processEscrowsOnce();
       assertEquals(holderReger.saved.get([creder.said!]), null, "Credential waits on the missing KEL");
 
-      const asked = outlets.queries.toArray().map(({ request }) => request);
+      const asked = outlets.queries.toArray().map(({ query }) => query);
       assertEquals(asked.length, 1);
       const [query] = asked;
       assertEquals([query.pre, query.route], [issuer.pre, "logs"]);

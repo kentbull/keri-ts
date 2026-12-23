@@ -49,7 +49,7 @@ flowchart TD
 `ProtocolProcessor` is the one reader of its processors' output. It empties it before a dispatch or an escrow pass
 returns, and `RequestOutlets` names the three places it hands to. A protocol processor composed without a runtime
 (finite bootstrap, a test) passes `null` and drops what nobody claimed. A Habery's own `Kevery`, which processes local
-events, gets `DISCARD_REQUESTS`: a host does not receipt its own events, and nothing piles up.
+events, gets `DISCARD_OUTPUT`: a host does not receipt its own events, and nothing piles up.
 
 An escrow that lacks evidence only its own schema or application can supply asks nobody. Its state is stored, and the fact
 that supplies the evidence wakes it.
@@ -112,11 +112,11 @@ connection.
 Two things here have no limit on their number. Responses waiting for their signer are dropped only by age, after an hour,
 and a listener takes every connection. The runtime keeps no memory budgets, so a host that needs a cap puts it in front.
 
-## The `keyState` fact
+## The `keyStateNotice` fact
 
-`Kevery` sends `keyState` when it accepts an attester's `/ksn` notice, also one that repeats what is stored. It does not
-send it for ordinary KEL acceptance, which is `kel`. The only waiter is `KeyStateNoticer`, through the result watcher
-(`keyStateNotice`). No store can say that a notice arrived, so the packet itself is the evidence, and only notices
+`Kevery` sends `keyStateNotice` when it accepts an attester's `/ksn` notice, also one that repeats what is stored. It does not
+send it for ordinary KEL acceptance, which is `kel`. The only waiter is `KeyStateNoticer`, through the watch of the same
+name on the result watcher. No store can say that a notice arrived, so the packet itself is the evidence, and only notices
 accepted after the watch began count.
 
 ## Reports to the host

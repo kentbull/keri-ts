@@ -166,7 +166,7 @@ export function stageKram(
       db.xdt.pin(plan.xid, new Dater({ qb64: encodeDateTimeToDater(plan.record.xdt!) }));
     } else db.msgc.pin(key, plan.record);
     db.pmkm.pin(key, incoming.serder);
-    db.facts.send({ kind: "staged", due: kramExpiresAt(plan.record) });
+    db.facts.send({ kind: "kramStaged", due: kramExpiresAt(plan.record) });
     for (const sig of fresh.pool) db.pmks.add(key, sig);
     if (fresh.pool.length) {
       db.pmsk.pin(key, [

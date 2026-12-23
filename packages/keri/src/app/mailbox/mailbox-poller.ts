@@ -1,7 +1,7 @@
 /** Recipient mailbox polling: signed queries, awaited SSE intake and persisted cursor progression. */
 import { call, type Operation, race, scoped, spawn, type Task } from "npm:effection@^3.6.0";
 import { Deck } from "../../core/deck.ts";
-import { type PacketBatch, type PacketPort, type WorkPacket, WorkPort } from "../../core/packets.ts";
+import { type Outlet, type PacketBatch, type WorkPacket, WorkPort } from "../../core/packets.ts";
 import type { Relay } from "../delivery/relaying.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { localGroupsOf } from "../multisig/group-members.ts";
@@ -33,7 +33,7 @@ interface MailboxPollerOptions {
    */
   timeouts?: Partial<MailboxPollingTimeoutPolicy>;
   /** Told of each served poll and each 403; the runtime wires the KEL publisher's input. Omitted, nobody is told. */
-  polls?: PacketPort<WorkPacket>;
+  polls?: Outlet<WorkPacket>;
   /** Input of the poller's loop, when a component made before the poller already sends to it. */
   work?: WorkPort;
 }
@@ -103,7 +103,7 @@ export class MailboxPoller {
   /** Borrowed clock for this owner's actual network deadlines. */
   readonly clock: RuntimeClock;
   /** Told of served polls and 403s, for the KEL publisher; null when nobody is. */
-  readonly polls: PacketPort<WorkPacket> | null;
+  readonly polls: Outlet<WorkPacket> | null;
   /** Input of the loop that selects what to poll. */
   readonly work: WorkPort;
   /** The agent this runtime polls through (an edge), its only provider; null polls mailboxes and witnesses. */
