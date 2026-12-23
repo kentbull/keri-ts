@@ -162,8 +162,7 @@ class GroupIpexPeer(IpexPeer):
         old = (self.dh, self.unblind)
         self.hby.rtr.routes[:] = [route for route in self.hby.rtr.routes if route.resource not in old]
         self.doist.remove([self.resender])  # It serves the member's own Dhke, which the group's replaces.
-        # Goes when keri-ts groups take salt suite S0; until then their holders derive S1 only.
-        self.dh = Dhke(self.hab, self.exc, issuerSuite="S1")
+        self.dh = Dhke(self.hab, self.exc)
         self.resender = doing.doify(self.dh.resendDo)
         self.doist.extend([self.resender])
         self.unblind = Unblind(self.hab, self.exc, self.rgy, states=('issued', 'revoked', ''))
