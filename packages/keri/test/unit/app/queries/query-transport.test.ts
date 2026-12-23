@@ -193,7 +193,7 @@ Deno.test("query transport prepends KERIpy-style introduction before outbound qr
               yield* call(() => assertRejects(() => run(() => runtime.querying.deliverOnce()))),
               foreign,
             );
-            assertStrictEquals(runtime.querying.pending[0], pending);
+            assertEquals(runtime.querying.pending[0], { ...pending, signer: sender.pre });
             sender.query = function(...args) {
               const wire = sign.apply(this, args);
               signed.push(wire);

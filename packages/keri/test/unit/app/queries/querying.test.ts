@@ -240,6 +240,33 @@ Deno.test("a query without a signer or an endpoint to go to waits for both", asy
   });
 });
 
+Deno.test("a query keeps the only habitat there was when it was asked, although another is made while it waits", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const remote = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const asker = hby.makeHab("asker"), subject = remote.makeHab("subject");
+    const messages: Uint8Array[] = [];
+    const runtime = yield* createAgentRuntime(hby, queryHttp(messages), systemClock);
+    const { querying } = runtime;
+    try {
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, subject.pre, 0).message);
+      querying.work.append(ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: subject.pre, route: "logs", q: {} }));
+      yield* querying.deliverOnce();
+      assertEquals([querying.pending.length, messages.length], [1, 0], "its subject has no address yet");
+
+      hby.makeHab("later");
+      seedControllerEndpoint(hby, subject.pre);
+      yield* querying.deliverOnce();
+      assertEquals([querying.pending.length, messages.length], [0, 1]);
+      yield* call(() => assertQuerySigner(messages[0], asker));
+    } finally {
+      yield* runtime.close();
+      yield* remote.close(true);
+      yield* hby.close(true);
+    }
+  });
+});
+
 Deno.test("KeyStateNoticer upgrades to logs on ahead state and completes only after accepted catchup", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
@@ -448,7 +475,7 @@ Deno.test("query preparation preserves a failed head and limits delivery to its 
         throw fault;
       };
       assertStrictEquals(yield* call(() => assertRejects(() => run(() => inquisitor.deliverOnce()))), fault);
-      assertStrictEquals(inquisitor.pending[0], head);
+      assertEquals(inquisitor.pending, [{ ...head, signer: hab.pre }], "it is kept, with the signer it got when taken");
       hab.query = function(...args) {
         inquisitor.enqueue(request);
         return sign.apply(this, args);
@@ -658,8 +685,9 @@ Deno.test("a query that can never be addressed leaves the queue after a bounded 
       // A subject this store has no KEL for has no attester; any remote party can cause such requests.
       const unknown = "EBfdlu8R27Fbx-ehrqwImnK-8Cm79sqbAQ4MmvEAYqao";
       inquisitor.enqueue({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: unknown, route: "logs", q: {} });
-      const queued = inquisitor.pending[0];
       yield* inquisitor.deliverOnce();
+      const queued = inquisitor.pending[0];
+      assertEquals(queued.signer, signer.pre);
       clock.advance(UNSENDABLE_QUERY_LIMIT_MS - 1);
       yield* inquisitor.deliverOnce();
       assertStrictEquals(inquisitor.pending[0], queued, "the same record rotates until the bound");

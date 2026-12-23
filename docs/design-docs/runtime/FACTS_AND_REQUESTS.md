@@ -71,8 +71,10 @@ admitted to Poster.
 ### WitnessInquisitor
 
 It resolves the local signer and the remote attester, signs one query with its introduction, and joins its one transport
-attempt. An unavailable explicit signer stays unresolved; it never guesses among several habitats. A query that cannot be
-sent is dropped after 5 minutes. See [query and reply contracts](QUERY_REPLY.md).
+attempt. A request that names no signer gets the configured or sole local habitat when the sender takes it from its input,
+and keeps it whatever habitats are made while it waits. An unavailable explicit signer stays unresolved; it never guesses
+among several habitats. A query that cannot be sent is dropped after 5 minutes. See
+[query and reply contracts](QUERY_REPLY.md).
 
 ### Request answers
 
@@ -104,8 +106,8 @@ sent is dropped after 5 minutes. See [query and reply contracts](QUERY_REPLY.md)
 | TCP `logs` or `ksn` query in escrow  | on its reply Deck, for 30 s after the escrow decision                       |
 
 A TCP connection writes the answer to a frame before it runs the escrow pass that follows the frame. It closes the claim
-before it writes. When a habitat the answer needs cannot sign now, the connection gets nothing and the whole request goes
-to `Respondant`. The connection ends after 30 s without a received byte when no query waits, and after 30 s in which its
+before it writes. What a habitat cannot sign now goes to `Respondant`; the connection gets the rest, and nothing is
+made for both. The connection ends after 30 s without a received byte when no query waits, and after 30 s in which its
 peer took nothing of an answer; each 64 KiB the peer takes starts that time again. A peer that leaves ends only its own
 connection.
 
