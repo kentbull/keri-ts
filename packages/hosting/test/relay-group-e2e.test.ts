@@ -169,6 +169,8 @@ function* party(name: string): Operation<Party> {
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
     acdc: new Regery(hby, baser),
     kram: KRAM,
+    // The one salt suite a group derives under.
+    issuerSaltSuite: "S0",
   });
   yield* ensure(() => runtime.close());
   const hab = hby.makeHab(name);
