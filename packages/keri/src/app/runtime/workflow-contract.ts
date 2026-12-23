@@ -12,6 +12,7 @@
  * infrastructure failures throw.
  */
 import { action, type Operation } from "npm:effection@^3.6.0";
+import { consoleLogger } from "../../core/logger.ts";
 import type { KramRefused } from "../../core/requests.ts";
 import type { Signaler } from "../notifications/signaling.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
@@ -51,9 +52,9 @@ export interface KramRefusedChange {
 export type RuntimeChange = WorkflowChange | KramRefusedChange;
 
 /**
- * Receiver of changes. Owners publish after their commit and never depend on what the sink does with it; a
- * sink must not throw into a workflow. A workflow change is an identity to re-read; the one exception is
- * {@link KramRefusedChange}, which carries its facts.
+ * Receiver of changes. Owners publish after their commit and never depend on what the sink does with it. A sink
+ * must not throw into a workflow; a runtime wraps its host's sink in {@link GuardedSink}. A workflow change is an
+ * identity to re-read; the one exception is {@link KramRefusedChange}, which carries its facts.
  */
 export interface ChangeSink {
   push(change: RuntimeChange): void;
@@ -68,6 +69,23 @@ export interface ChangeSink {
 export type WaitResult<S, Timed extends object = { timeoutMs: number }> =
   | { readonly outcome: "settled"; readonly status: S }
   | ({ readonly outcome: "timed-out"; readonly status: S } & Readonly<Timed>);
+
+/**
+ * Hands each change to the host's sink, and logs what the sink throws: a host's mistake must not end a worker.
+ * `createAgentRuntime` wraps the host's sink once and gives this to every component that reports.
+ */
+export class GuardedSink implements ChangeSink {
+  /** @param sink The host's own sink. */
+  constructor(private readonly sink: ChangeSink) {}
+
+  push(change: RuntimeChange): void {
+    try {
+      this.sink.push(change);
+    } catch (error) {
+      consoleLogger.error("The host's change sink failed", { kind: change.kind, id: change.id, error });
+    }
+  }
+}
 
 /** In-memory sink that records changes in order. */
 export class MemoryChangeSink implements ChangeSink {
