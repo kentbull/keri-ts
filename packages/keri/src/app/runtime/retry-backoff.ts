@@ -32,6 +32,13 @@ export const DEFAULT_RETRY_POLICY: Readonly<RetryPolicy> = Object.freeze({
   boundMs: RETRY_BOUND_MS,
 });
 
+/** Retries of work that must eventually happen: 1 s doubling to 60 s. Its owners ignore the bound. */
+export const PERSISTENT_RETRY_POLICY: Readonly<RetryPolicy> = Object.freeze({
+  baseMs: 1_000,
+  maxMs: 60_000,
+  boundMs: 0,
+});
+
 /** Consecutive-failure counter with a next-attempt time; memory only. */
 export class RetryBackoff {
   /** Consecutive failures since the last success. */

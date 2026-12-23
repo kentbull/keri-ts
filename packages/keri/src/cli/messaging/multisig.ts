@@ -10,20 +10,15 @@
  *   (`approveGroupProposal`) and signs nothing else; see `group-join.ts`
  */
 import { Ilks, type ThresholdSith, type Versionage } from "cesr-ts";
-import { action, type Operation } from "npm:effection@^3.6.0";
-import { registryEventRef, registryEventStatus, settleRegistryEvent } from "../../app/credentials/registry-settling.ts";
+import type { Operation } from "npm:effection@^3.6.0";
 import {
-  telEventStatus,
-  waitForIssuedCredential,
-  waitForTelEvent,
-} from "../../app/credentials/tel-completion.ts";
+  registryEventRef,
+  settleRegistryEvent,
+  waitForRegistryEvent,
+} from "../../app/credentials/registry-settling.ts";
+import { telEventStatus, waitForIssuedCredential, waitForTelEvent } from "../../app/credentials/tel-completion.ts";
 import type { GroupRoleResult } from "../../app/identity/endpoint-roleing.ts";
-import {
-  endpointRoleAccepted,
-  isLocalGroupHab,
-  localGroupMember,
-  proposeGroupEndpointRole,
-} from "../../app/identity/endpoint-roleing.ts";
+import { isLocalGroupHab, localGroupMember, proposeGroupEndpointRole } from "../../app/identity/endpoint-roleing.ts";
 import type { Hab, Habery } from "../../app/identity/habbing.ts";
 import type { GroupEventRef } from "../../app/multisig/counseling.ts";
 import { MULTISIG_REV_ROUTE, MULTISIG_ROT_ROUTE, MULTISIG_VCP_ROUTE } from "../../app/multisig/grouping.ts";
@@ -39,7 +34,6 @@ import {
   proposeGroupRotation,
 } from "../../app/multisig/proposing.ts";
 import { type AgentRuntime } from "../../app/runtime/agent-runtime.ts";
-import { observeUntil } from "../../app/runtime/workflow-contract.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { isV2RegistryRoute } from "../../core/exchange/protocol-exchanging.ts";
 import type { KeyStateRecord } from "../../core/records.ts";
@@ -97,7 +91,7 @@ export interface MultisigJoinResult extends ApprovalResult {
  * rekeyed, as KERIpy `kli multisig rotate|join`. Runs while the command's
  * runtime worker delivers; every outcome is returned, none fails the rotation.
  */
-function* resealAfterRotation(
+export function* resealAfterRotation(
   hby: Habery,
   runtime: AgentRuntime,
   group: string,
@@ -107,12 +101,12 @@ function* resealAfterRotation(
   const replicating = runtime.rootReplicator, root = runtime.registryRoot;
   if (!hby.habs.get(group) || !replicating || !root) return [];
   replicating.prompt(group);
-  const results = yield* replicating.processOnce();
-  const lines = results.map(rootCopyLine);
-  // The runtime's loop may have sent a copy since the rotation cue prompted it, before this pass: such a copy reads
-  // from the sent marker as transmitted, so the report does not depend on which of the two sent first.
+  const { sends } = yield* replicating.processOnce({ awaitsOpen: true });
+  const lines = sends.map(rootCopyLine);
+  // The pass above waited for a copy the runtime's loop was still sending. One the loop sent before it reads from the
+  // sent marker as transmitted, so the report does not depend on which of the two sent it.
   const attempted = new Set(
-    results.filter(result => result.group === group).map(result => `${result.registry}/${result.recipient}`),
+    sends.filter(result => result.group === group).map(result => `${result.registry}/${result.recipient}`),
   );
   const sender = localGroupMember(hby, group).pre, from = new Date(since).toISOString();
   for (const [[, registry, recipient], marker] of [...hby.db.rrsn.getTopItemIter([group])]) {
@@ -279,7 +273,7 @@ export function* multisigInceptCommand(
       },
       counselInputs(hby, commandArgs.proxy, options.delpre !== undefined, group),
     );
-    const accepted = yield* waitForAcceptance(hby, runtime, sent.event, approvalDeadline(commandArgs));
+    const accepted = yield* waitForAcceptance(runtime, sent.event, approvalTimeoutMs(commandArgs));
     const delegationPhase = accepted ? yield* finishAcceptedEvent(hby, runtime, sent.event, commandArgs) : null;
     return { ...groupEventResult(hby, sent, accepted), delegationPhase };
   });
@@ -312,19 +306,21 @@ export function* multisigJoinCommand(
 
   return yield* withMultisigRuntime(commandArgs, name, function*({ hby, runtime }) {
     const since = runtime.clock.now();
-    const deadline = approvalDeadline(commandArgs);
+    const deadline = since + approvalTimeoutMs(commandArgs);
+    /** What is left of the approval budget, at least zero. */
+    const remainingMs = () => Math.max(0, deadline - runtime.clock.now());
     const joined = yield* joinProposal(approvalDeps(hby, runtime), {
       group: commandArgs.group,
       said: commandArgs.said,
       kind: commandArgs.kind,
-      deadline,
-      confirm: proposal => approvePrompt(commandArgs, proposal),
-      groupAlias: proposal => chooseGroupAlias(hby, commandArgs, proposal.group),
-      registryName: proposal => chooseRegistryName(commandArgs, proposal.embedded),
+      timeoutMs: remainingMs(),
+      confirm: (proposal) => approvePrompt(commandArgs, proposal),
+      groupAlias: (proposal) => chooseGroupAlias(hby, commandArgs, proposal.group),
+      registryName: (proposal) => chooseRegistryName(commandArgs, proposal.embedded),
       inputs: () => ({ fallbackAfterMs: 0 }),
     });
     if (!joined) {
-      const local = yield* completeLocalGroupEvent(hby, runtime, commandArgs, deadline, since);
+      const local = yield* completeLocalGroupEvent(hby, runtime, commandArgs, remainingMs(), since);
       if (!local) {
         throw new ValidationError("No matching stored multisig proposal was available to join.");
       }
@@ -335,10 +331,10 @@ export function* multisigJoinCommand(
       const { publication, reger } = runtime.vdr!;
       const tel = result.tel;
       if (result.route === MULTISIG_VCP_ROUTE || result.route === MULTISIG_REV_ROUTE) {
-        yield* waitForTelEvent({ publication }, tel.pre, tel.sn, { deadline });
+        yield* waitForTelEvent(runtime.results, { publication }, tel.pre, tel.sn, { timeoutMs: remainingMs() });
         result.accepted = reger.tels.getOn(tel.pre, tel.sn)?.qb64 === result.embedded;
       } else {
-        yield* waitForIssuedCredential({ publication }, tel.pre, { deadline });
+        yield* waitForIssuedCredential(runtime.results, { publication }, tel.pre, { timeoutMs: remainingMs() });
         result.accepted = reger.saved.get(tel.pre) !== null;
       }
       tel.publicationComplete = telEventStatus({ publication }, tel.pre, tel.sn).state === "complete";
@@ -346,7 +342,7 @@ export function* multisigJoinCommand(
     }
     if (isV2RegistryRoute(result.route)) {
       supplyWitnessAuths(hby, runtime, event, commandArgs);
-      result.accepted = yield* settleRegistryApproval(hby, runtime, result, deadline);
+      result.accepted = yield* settleRegistryApproval(hby, runtime, result, remainingMs());
       return result;
     }
     if (!event) return result;
@@ -392,7 +388,7 @@ export function* multisigInteractCommand(
       { fallbackAfterMs: 0 },
       commandArgs.version,
     );
-    const accepted = yield* waitForAcceptance(hby, runtime, sent.event, approvalDeadline(commandArgs));
+    const accepted = yield* waitForAcceptance(runtime, sent.event, approvalTimeoutMs(commandArgs));
     if (accepted) yield* finishAcceptedEvent(hby, runtime, sent.event, commandArgs);
     return groupEventResult(hby, sent, accepted);
   });
@@ -455,7 +451,7 @@ export function* multisigRotateCommand(
       },
       counselInputs(hby, commandArgs.proxy, !!hby.db.getKever(groupHab.pre!)?.delpre, group),
     );
-    const accepted = yield* waitForAcceptance(hby, runtime, sent.event, approvalDeadline(commandArgs));
+    const accepted = yield* waitForAcceptance(runtime, sent.event, approvalTimeoutMs(commandArgs));
     let delegationPhase: string | null = null;
     let rootCopies: RootCopyOutcome[] = [];
     if (accepted) {
@@ -505,14 +501,12 @@ export function* multisigRpyCommand(
       { eid, role, allow: commandArgs.allow },
     );
     // The reply is accepted when the other members' contributions reach this runtime.
-    const accepted = commandArgs.approvalTimeoutSeconds > 0
-      ? yield* observeUntil(() => endpointRoleAccepted(hby, groupHab.pre!, role, eid), {
-        timeoutMs: Math.max(0, approvalDeadline(commandArgs) - Date.now()),
-        pollMs: 250,
-      })
-      : result.accepted;
+    const { status } = yield* runtime.results.wait(
+      { kind: "endpointRole", db: hby.db, cid: groupHab.pre!, role, eid, want: "authorized" },
+      approvalTimeoutMs(commandArgs),
+    );
 
-    return { ...result, accepted };
+    return { ...result, accepted: status === "authorized" };
   });
 }
 
@@ -590,9 +584,14 @@ function mergeRotateOptions(args: MultisigRotateArgs): RotateFileOptions {
   return options;
 }
 
-/** Deadline of this command's approval wait, measured from when the wait starts. */
-function approvalDeadline(args: { approvalTimeoutSeconds: number }): number {
-  return Date.now() + args.approvalTimeoutSeconds * 1000;
+/** The approval budget a command was given. */
+interface ApprovalTimeout {
+  approvalTimeoutSeconds: number;
+}
+
+/** That budget in milliseconds. */
+function approvalTimeoutMs({ approvalTimeoutSeconds }: ApprovalTimeout): number {
+  return approvalTimeoutSeconds * 1000;
 }
 
 function proposeDeps(hby: Habery, runtime: AgentRuntime): GroupProposeDeps {
@@ -610,6 +609,7 @@ function approvalDeps(hby: Habery, runtime: AgentRuntime): JoinDeps {
     registryStore: runtime.acdc?.store ?? null,
     vdr: runtime.vdr,
     counselor: runtime.counselor,
+    results: runtime.results,
   };
 }
 
@@ -650,7 +650,7 @@ function* completeLocalGroupEvent(
   hby: Habery,
   runtime: AgentRuntime,
   args: MultisigJoinArgs,
-  deadline: number,
+  timeoutMs: number,
   since: number,
 ): Operation<MultisigJoinResult | null> {
   if (!args.group || args.said) return null;
@@ -662,7 +662,7 @@ function* completeLocalGroupEvent(
   const event = { pre: groupHab.pre, sn: serder.sn, said: serder.said };
   const delegated = serder.ilk === Ilks.dip || serder.ilk === Ilks.drt;
   runtime.counselor.start(event, counselInputs(hby, args.proxy, delegated, groupHab.pre));
-  const accepted = yield* waitForAcceptance(hby, runtime, event, deadline);
+  const accepted = yield* waitForAcceptance(runtime, event, timeoutMs);
   const result: ApprovalResult = {
     route,
     said: "",
@@ -752,7 +752,7 @@ function* settleRegistryApproval(
   hby: Habery,
   runtime: AgentRuntime,
   result: ApprovalResult,
-  deadline: number,
+  timeoutMs: number,
 ): Operation<boolean> {
   const store = runtime.acdc?.store, tel = store?.event(result.embedded);
   const anc = (hby.db.exns.get([result.said])?.sad?.a as { anc?: unknown } | undefined)?.anc;
@@ -760,12 +760,10 @@ function* settleRegistryApproval(
   const anchor = hby.db.getEvtSerder(result.group, anc);
   const ref = registryEventRef(tel, { pre: result.group, sn: anchor?.sn ?? 0, said: anc });
   const deps = { db: hby.db, store, protocol: runtime.protocol };
-  while (true) {
-    if (registryEventStatus(deps, ref).state === "accepted") return true;
-    if ((yield* settleRegistryEvent(deps, ref)).state === "accepted") return true;
-    if (Date.now() >= deadline) return false;
-    yield* sleep(Math.min(250, deadline - Date.now()));
-  }
+  // One pass at once; the runtime's escrow worker tries again when a fact says that something changed.
+  if ((yield* settleRegistryEvent(deps, ref)).state === "accepted") return true;
+  const { status } = yield* waitForRegistryEvent(runtime.results, deps, ref, { timeoutMs });
+  return status.state === "accepted";
 }
 
 /** Approval waits allow fractional seconds and zero, but never coerce absence or overflow a deadline. */
@@ -775,11 +773,4 @@ function nonNegativeNumber(value: unknown, fallback: number, label: string): num
     throw new ValidationError(`${label} must be a finite nonnegative duration.`);
   }
   return parsed;
-}
-
-function* sleep(ms: number): Operation<void> {
-  yield* action<void>((resolve) => {
-    const id = setTimeout(resolve, ms);
-    return () => clearTimeout(id);
-  });
 }

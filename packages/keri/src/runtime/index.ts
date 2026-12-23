@@ -9,8 +9,9 @@
  */
 // Host lifecycle, direct ingress and concrete I/O boundaries.
 export {
-  type CueOutcome,
   Respondant,
+  type ResponderPacket,
+  type ResponseRequest,
 } from "../app/delivery/respondant.ts";
 export {
   type AuxiliaryQueryProcessor,
@@ -27,11 +28,17 @@ export {
   type IntakeOptions,
   type ProtocolDispatchResult,
   ProtocolProcessor,
+  type RequestOutlets,
 } from "../app/protocol/protocol-processing.ts";
 export {
   Reactor,
 } from "../app/protocol/reactor.ts";
-export type { QueryReply } from "../app/queries/query-replies.ts";
+export {
+  eventKey,
+  QueryReplies,
+  type ReplyClaim,
+  type ReplyPacket,
+} from "../app/queries/query-replies.ts";
 export {
   abortable,
   rethrowCleanupFailure,
@@ -41,15 +48,13 @@ export {
   type AgentRuntimeOptions,
   createAgentRuntime,
   runAgentRuntime,
-  runAgentRuntimeUntil,
   runtimeOobiConverged,
+  type RuntimeWorkerOptions,
   settleMailboxPollBatch,
   settleRuntimeIngress,
 } from "../app/runtime/agent-runtime.ts";
-export {
-  cueDo,
-  processCuesOnce,
-} from "../app/runtime/cue-runtime.ts";
+export { HostReporter } from "../app/runtime/host-reporter.ts";
+export { NETWORK_ATTEMPT_LIMIT_MS, withinAttempt } from "../app/transport/attempt.ts";
 export {
   chunkBytes,
   collectBytes,
@@ -112,10 +117,10 @@ export {
   type DhkeApproval,
   type DhkeContext,
   type DhkeOutgoing,
-  type DhkeReplicate,
   generateKeyPair,
   grantTransactionId,
 } from "../acdc/dhking.ts";
+export { type RegistryRootWaitOptions, waitForRegistryRoot } from "../acdc/salting.ts";
 export {
   type PendingRootCopy,
   RegistryRoot,
@@ -156,11 +161,17 @@ export {
   type RegistryResult,
 } from "../app/credentials/credential-workflows.ts";
 export {
+  DELIVERY_WAIT_MS,
   Poster,
   type PosterEvent,
+  type PosterFailed,
   type PosterMsg,
   type PosterOutcome,
+  type PosterOutcomes,
+  type PosterSent,
   type PosterStream,
+  type PosterTimedOut,
+  type PosterWaitResult,
 } from "../app/delivery/forwarding.ts";
 export {
   assertRelay,
@@ -318,6 +329,8 @@ export { type IpexGraph, walkIpexGraph } from "../app/ipex/ipex-graph.ts";
 export type { DisclosurePlan } from "../app/ipex/ipex-graph.ts";
 export {
   approveStoredMultisigIpexWrappers,
+  collectGroupIpexApproval,
+  type GroupIpexApprovalDeps,
   prepareAcdcV2GroupIpex,
   publishInitialGroupIpex,
   requireAcdcV2GroupUse,
@@ -346,9 +359,8 @@ export {
 } from "../app/ipex/ipexing.ts";
 export { keepRawArrival, type RawArrival } from "../app/mailbox/agent-inbox.ts";
 export {
-  KEL_PUBLISHER_PACING,
-  KEL_PUBLISHER_SWEEP_TOCKS,
-  KEL_PUBLISHER_TOCK_MS,
+  type KelPassOptions,
+  type KelPassResult,
   type KelPublicationStatus,
   KelPublisher,
   type KelPublisherDeps,
@@ -411,6 +423,8 @@ export {
   type GroupEventRef,
   type GroupEventStatus,
   type GroupEventWait,
+  type GroupEventWaitOptions,
+  type GroupEventWant,
   type GroupReceipting,
   RECEIPT_BACKOFF_MS,
   waitForGroupEvent,
@@ -463,8 +477,12 @@ export {
   type GroupProposalFilter,
   type GroupProposalKind,
   type GroupProposalNeeds,
+  type GroupProposalOffer,
   type GroupProposalReadDeps,
+  type GroupProposalWaitOptions,
   listGroupProposals,
+  offeredGroupProposal,
+  waitForGroupProposal,
 } from "../app/multisig/proposals.ts";
 export {
   type CredentialProposeDeps,
@@ -501,13 +519,13 @@ export {
 export {
   Signal,
   Signaler,
+  type SignalerOptions,
 } from "../app/notifications/signaling.ts";
 export { RawRecord } from "../core/records.ts";
 
 export {
   type CredentialStateProvider,
   Verifier,
-  type VerifierCue,
   type VerifierDecision,
   type VerifierEscrowReason,
   type VerifierOptions,
@@ -524,12 +542,6 @@ export {
   type WitnessReceiptPostOptions,
   type WitnessReceiptPostResult,
 } from "../app/witness/http-endpoints.ts";
-export {
-  drainWitnessCues,
-  processWitnessIngress,
-  processWitnessIngressSource,
-  type WitnessIngressOptions,
-} from "../app/witness/ingress.ts";
 export { type WitnessReceiptEndpointResponse } from "../app/witness/receipt-client.ts";
 export {
   Receiptor,
@@ -540,6 +552,7 @@ export {
 export {
   registerWithWitness,
   type WitnessRegistration,
+  type WitnessRegistrationOptions,
   type WitnessRegistrationTarget,
 } from "../app/witness/registration.ts";
 export {
@@ -612,41 +625,13 @@ export {
 } from "../app/credentials/root-replicating.ts";
 export {
   type OwedCopyStatus,
+  type RootPassOptions,
+  type RootPassResult,
   RootReplicator,
   type RootReplicatorDeps,
   type RootReplicatorStatus,
 } from "../app/credentials/root-replicator.ts";
 export { publishPendingTel } from "../app/credentials/tel-publishing.ts";
-export {
-  type AgentCue,
-  type CredentialRevokedCue,
-  type CredentialSavedCue,
-  type EndRoleSavedCue,
-  type InvalidCue,
-  type KelQueryFields,
-  type KeyStateSavedCue,
-  type KramRefusedCue,
-  type MailboxPollCue,
-  type NoticeBadCloneFNCue,
-  type NoticeCue,
-  type OobiFailedCue,
-  type OobiQueuedCue,
-  type OobiResolvedCue,
-  type PartialSigUnescrowCue,
-  type ProofCue,
-  type QueryCue,
-  type QueryInstruction,
-  type QueryRequest,
-  type ReceiptCue,
-  type RemoteMemberedSigCue,
-  type ReplayCue,
-  type ReplyCue,
-  type RotatedCue,
-  type StreamCue,
-  type TelQueryCue,
-  type TransactionStateSavedCue,
-  type WitnessCue,
-} from "../core/cues.ts";
 export { Deck } from "../core/deck.ts";
 export type { KeriDispatchEnvelope, TransIdxSigGroup } from "../core/dispatch.ts";
 export {
@@ -765,6 +750,26 @@ export {
   WellKnownAuthN,
   type WellKnownAuthNShape,
 } from "../core/records.ts";
+export {
+  type AcknowledgeRequest,
+  type AnswerPart,
+  type AnswerRequest,
+  type AskRequest,
+  type DelegationReport,
+  DISCARD_REQUESTS,
+  type HostReport,
+  type KelQueryFields,
+  type KramRefused,
+  type ProtocolOutput,
+  type ProtocolRequest,
+  QUERY_ANSWER_LIMIT_MS,
+  type QueryInstruction,
+  type QueryRequest,
+  type RefusedReport,
+  type RequestPort,
+  type StreamRequest,
+  type TelQueryFields,
+} from "../core/requests.ts";
 export {
   type EndpointRole,
   EndpointRoles,
@@ -885,7 +890,6 @@ export {
   type OobiStatus,
   oobiStatus,
   type OobiStatusDeps,
-  type OobiWaitDeps,
   resolveOobi,
   type ResolveOobiOptions,
   waitForOobi,
@@ -895,9 +899,7 @@ export {
   anchorQueryStatus,
   beginAnchorQuery,
   beginKeyStateQuery,
-  type KeyStateQueryDeps,
   QUERY_TIMEOUT_MS,
-  type QueryAnchor,
   queryAnchor,
   type QueryDeps,
   queryKeyState,
@@ -908,11 +910,13 @@ export {
   type QueryWaitOptions,
   requireQueryRequester,
 } from "../app/queries/query-workflows.ts";
+export type { QueryAnchor } from "../app/queries/querying.ts";
+export { ResultWatcher } from "../app/runtime/result-watcher.ts";
+export type { ResultWatch, StatusOf, WatchKind } from "../app/runtime/result-watches.ts";
 export {
   type ChangeSink,
   type KramRefusedChange,
   MemoryChangeSink,
-  observeUntil,
   type RuntimeChange,
   signalerChangeSink,
   type WaitResult,
@@ -925,10 +929,11 @@ export {
   type IpexArrivalDeps,
   type IpexArrivalStatus,
   ipexArrivalStatus,
-  type IpexArrivalWaitDeps,
   type IpexBaseline,
   ipexBaseline,
   MailboxIntakeTally,
+  receiveIpex,
+  type ReceiveIpexOptions,
   settleStoredGrants,
   type StoredGrantSettleDeps,
   waitForIpexArrival,
@@ -939,7 +944,7 @@ export {
 export {
   abandonGroupIpex,
   approveGroupIpex,
-  GROUP_IPEX_COLLECT_MS,
+  GROUP_IPEX_ABANDON_MS,
   GROUP_IPEX_RETRY_BOUND_MS,
   type GroupIpexAfterInput,
   type GroupIpexBegun,
@@ -955,6 +960,7 @@ export {
   type GroupIpexStatus,
   groupIpexStatus,
   type GroupIpexWaitOptions,
+  type GroupIpexWant,
   proposeGroupAdmit,
   proposeGroupIpex,
   proposeGroupIpexAfter,
@@ -992,7 +998,6 @@ export {
   deliverIssuanceAdmit,
   type GrantDraft,
   ISSUANCE_RETRY_BOUND_MS,
-  ISSUANCE_SWEEP_MS,
   type IssuanceAdmit,
   type IssuanceBegun,
   type IssuanceDelivery,
@@ -1006,6 +1011,7 @@ export {
   type IssuanceStatus,
   issuanceStatus,
   type IssuanceWaitOptions,
+  type IssuanceWant,
   partyComplete,
   partyKey,
   type PendingGrant,
@@ -1057,6 +1063,7 @@ export {
   presentationStatus,
   type PresentationVerb,
   type PresentationWaitOptions,
+  type PresentationWant,
   proposeGroupNegotiation,
   proposeGroupPresentation,
   resendPresentation,
@@ -1110,18 +1117,35 @@ export {
   unblindingStatus,
   type UnblindingWaitOptions,
   waitForUnblinding,
+  waitForUnblindingBegun,
 } from "../app/ipex/unblinding-workflow.ts";
 
-// Fixed-tock doers.
-export { type DoerPacing, type DoerPass, doEvery } from "../app/runtime/doing.ts";
+// Packets and the loop of a worker that sleeps on them.
+export {
+  packetOrDue,
+  type PacketSource,
+  type PassResult,
+  waitUntil,
+  workerDo,
+  type WorkerPass,
+} from "../app/runtime/doing.ts";
+export { waitOnClock } from "../app/runtime/workflow-contract.ts";
+export { earliest, nextAfter } from "../core/due.ts";
+export {
+  type Fact,
+  PacketBatch,
+  type PacketPort,
+  type PolledPacket,
+  type PromptedPacket,
+  type Requested,
+  type WorkPacket,
+  WorkPort,
+} from "../core/packets.ts";
 
 // Operations owners composed by the runtime.
 export {
   type ComposedOwners,
   type OperationStores,
-  OWNER_PACING,
-  OWNER_SWEEP_TOCKS,
-  OWNER_TOCK_MS,
   type OwnerLoopParts,
   type RuntimeOperations,
 } from "../app/runtime/operation-owners.ts";
@@ -1136,7 +1160,6 @@ export {
   type DelegationApprovalReadDeps,
   type DelegationApprovalStatus,
   delegationApprovalStatus,
-  type DelegationApprovalWaitDeps,
   type DelegationApprovalWaitResult,
   type DelegationDismissDeps,
   type DelegationRequest,
@@ -1156,7 +1179,6 @@ export {
 
 // Library TEL completion status/waits and challenge respond/status/wait.
 export {
-  REGISTRY_WAIT_POLL_MS,
   type RegistryEventReadDeps,
   type RegistryEventRef,
   registryEventRef,

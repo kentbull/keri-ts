@@ -5,7 +5,7 @@
  *
  * `signer` means a locally controlled AID, `pre` is the queried subject and `src`
  * is an explicitly selected remote attester. Resolve/sign just before sending,
- * using accepted endpoint evidence. One worker owns the unsigned request Deck
+ * using accepted endpoint evidence. One worker owns the unsigned requests
  * and current network attempt; there is no retained signed retry backlog.
  *
  * With a relay (an edge runtime) every query is addressed and sent to the relay,
@@ -15,19 +15,22 @@
  */
 import { concatBytes } from "cesr-ts";
 import { call, type Operation, resource } from "npm:effection@^3.6.0";
-import type { QueryCue, QueryInstruction, QueryRequest } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import { consoleLogger } from "../../core/logger.ts";
+import type { WorkPacket } from "../../core/packets.ts";
+import type { AskRequest, QueryInstruction, QueryRequest } from "../../core/requests.ts";
 import { Roles } from "../../core/roles.ts";
 import { Schemes } from "../../core/schemes.ts";
 import { introduce } from "../delivery/introducing.ts";
 import { type Relay, relayEndpoint, relayRefusal } from "../delivery/relaying.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
-import { PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
+import { type ExpectedResponse, NO_RESPONSE } from "../transport/expected-response.ts";
 import { type HttpClient, isRequestableHttpUrl } from "../transport/http-client.ts";
 import { HTTPMessenger } from "../transport/http-messenger.ts";
 import { messengerUrl } from "../transport/messengering.ts";
@@ -37,18 +40,17 @@ import { TransportError } from "../transport/transport-error.ts";
 /** First eligible role used by KERIpy WitnessInquisitor before random endpoint selection. */
 const QUERY_ROLE_PRIORITY = [Roles.controller, Roles.agent, Roles.witness];
 
-/**
- * Delivery passes an ordinary request may rotate with a ready signer but no reachable attester before it is dropped:
- * about five minutes at the protocol tock. Any remote party can cause such requests (every unverified reply signed by
- * an unknown prefix yields a `query` cue), so without a bound they would rotate in the queue forever.
- */
-export const UNADDRESSED_QUERY_PASS_LIMIT = 9_600;
+/** How long a query that cannot be sent is kept: five minutes. */
+export const UNSENDABLE_QUERY_LIMIT_MS = 300_000;
 
-/**
- * A request as this sender queues it: a copy of the caller's request plus the delivery passes in which its signer could
- * sign but no attester could be addressed. The count lives on the queued record itself; nothing else tracks it.
- */
-type QueuedQueryRequest = QueryRequest & { unaddressedPasses: number };
+/** What the sender's input Deck carries: queries to send, and what may let a parked one be sent. */
+export type QuerySenderPacket = AskRequest | WorkPacket;
+
+/** An unsent request and when it first could not be sent, on the runtime clock. */
+interface UnsentQuery {
+  readonly request: QueryRequest;
+  unsendableSince: number | null;
+}
 
 /**
  * Copy only the owned query-body level without erasing its route/payload relationship.
@@ -69,16 +71,18 @@ function copyQuery(instruction: QueryInstruction): QueryInstruction {
 }
 
 /**
- * Identity of one unsigned request for duplicate detection: every field that changes what is signed or where it goes.
+ * Identity of one unsigned request for duplicate detection: every field that changes what is signed or where it goes. How
+ * long its asker waits is none of these, so a duplicate waits as long as the one already queued.
  *
  * @param request Queued or candidate request; query filters are strings and string-valued seal SADs.
+ * @param signer Who would sign it now.
  * @returns A canonical string equal for two requests exactly when they would produce the same query.
  */
-function requestKey(request: QueryRequest): string {
+function requestKey(request: QueryRequest, signer: string | undefined): string {
   return JSON.stringify([
     request.route,
     request.pre,
-    request.signer ?? null,
+    signer ?? null,
     request.src ?? null,
     request.wits ?? null,
     request.q,
@@ -194,13 +198,15 @@ interface QueryDelivery {
    * Remote attester AID carried to the messenger.
    */
   destination: string;
+  /** What must come back on the same connection when it is TCP. */
+  expects: ExpectedResponse;
 }
 
 /**
  * KERIpy-shaped query sender, independent from semantic query completion.
  *
  * Responsibilities:
- * - turn incomplete portable `query` cues into honest outbound `qry` wire
+ * - turn portable query requests into honest outbound `qry` wire
  *   packets when a local habitat and remote attester can be resolved
  * - capture signed requests and own their concrete, joined transport attempts
  *
@@ -226,11 +232,12 @@ export class WitnessInquisitor {
   private output?: AbortController;
   /** Joins active request/parser cleanup before owned queues are cleared. */
   private outputJoined?: Promise<void>;
-  /** Unsigned query instructions awaiting an available signer/endpoint. */
-  private readonly requests = new Deck<QueuedQueryRequest>();
-  /** Inspect deferred work without exposing queue mutation outside its owner. */
-  get pending(): Pick<Deck<QueryRequest>, "length" | "empty" | "peekHead"> {
-    return this.requests;
+  /** Unsigned query instructions taken from the input and not yet attempted, oldest first. */
+  private readonly queued: UnsentQuery[] = [];
+  /** The unsent requests, on the input, queued or parked; oldest first in each. */
+  get pending(): readonly QueryRequest[] {
+    const asked = this.work.toArray().flatMap((packet) => packet.kind === "ask" ? [packet.request] : []);
+    return [...this.unsent().map(({ request }) => request), ...asked];
   }
   /** Terminal admission state; closing stops production and delivery. */
   private closed = false;
@@ -238,6 +245,9 @@ export class WitnessInquisitor {
   private hab: Hab | null;
   /** The agent every query is addressed and sent to (an edge); null selects ordinary attesters. */
   readonly relay: Relay | null;
+
+  /** Requests the worker could not send, waiting for a packet that may change that. */
+  private readonly parked: UnsentQuery[] = [];
 
   /**
    * Bind actual protocol and I/O collaborators; acquire no store or network lifetime.
@@ -248,6 +258,7 @@ export class WitnessInquisitor {
    * @param clock Borrowed clock for transport deadlines; times are milliseconds.
    * @param relay The agent every query goes to; null selects attesters from accepted endpoint roles.
    * @param hab Optional default local signer; null requires an unambiguous sole habitat.
+   * @param work The worker's input. Composition makes it first, so a query asked before the worker starts is held.
    */
   constructor(
     hby: Habery,
@@ -256,6 +267,7 @@ export class WitnessInquisitor {
     clock: RuntimeClock,
     relay: Relay | null,
     hab: Hab | null = null,
+    readonly work: Deck<QuerySenderPacket> = new Deck<QuerySenderPacket>(),
   ) {
     if (protocol.kvy.db !== hby.db) throw new RangeError("Query protocol must use the same database");
     this.hby = hby;
@@ -273,6 +285,7 @@ export class WitnessInquisitor {
    */
   configure({ hab = null }: { hab?: Hab | null } = {}): void {
     this.hab = hab;
+    this.work.append({ kind: "configured" });
   }
 
   /** The explicitly configured default signer, or null when the sole local habitat is used. */
@@ -280,15 +293,19 @@ export class WitnessInquisitor {
     return this.hab?.pre ?? null;
   }
 
-  /** Whether a queued request names `signer` as its explicit signer. */
+  /** Whether `signer` signs an unsent request, by name or as the habitat used for one that names nobody. */
   hasRequestsSignedBy(signer: string): boolean {
-    for (const request of this.requests) if (request.signer === signer) return true;
-    return false;
+    return this.pending.some((request) => this.signerOf(request) === signer);
+  }
+
+  /** The local identifier that would sign `request` now; undefined when nothing says which. */
+  private signerOf(request: QueryRequest): string | undefined {
+    return request.signer ?? this.configuredHab()?.pre;
   }
 
   /** Deferred instructions and active sends are this sender's only pending work. */
   hasPendingWork(): boolean {
-    return !this.requests.empty || this.hasPendingDelivery;
+    return this.pending.length > 0 || this.hasPendingDelivery;
   }
 
   /**
@@ -299,44 +316,34 @@ export class WitnessInquisitor {
    */
   enqueue(request: QueryRequest): void {
     if (this.closed) throw new Error("Query sender is closed");
-    this.requests.append({
-      ...request,
-      ...copyQuery(request),
-      wits: request.wits ? [...request.wits] : undefined,
-      unaddressedPasses: 0,
-    });
+    const copy = { ...request, ...copyQuery(request), wits: request.wits ? [...request.wits] : undefined };
+    this.work.append({ kind: "ask", request: copy });
   }
 
   /**
-   * Admit a routed query cue for sender-owned resolution and one concrete transport attempt.
+   * Queue one asked query for the next pass.
    *
-   * @param cue Typed query cue; missing route/subject produces no request.
-   * @param hab Optional local signer hint when the cue has no explicit signer.
+   * A request that names no signer gets the configured or sole habitat of this moment as its signer, so a habitat made
+   * while it waits does not leave it without one. With no such habitat it stays open, and each pass looks again.
+   *
+   * A relaying host asks for each of the many edges it serves, so there a request identical to one still unsent is left
+   * out: same subject, route, filters, signer, attester and witness overrides. One already taken for delivery is no longer
+   * unsent, so a later one is queued.
    */
-  enqueueCue(cue: QueryCue, hab?: Hab | null): void {
-    if (this.closed) throw new Error("Query sender is closed");
-    if (!cue.route || !cue.pre) return;
-    const { kin: _, ...request } = cue;
-    const selected = { ...request, signer: request.signer ?? hab?.pre };
-    this.enqueue(selected);
+  private admit(request: QueryRequest): void {
+    if (this.protocol.relaying && this.isUnsent(request)) return;
+    const signer = this.signerOf(request);
+    this.queued.push({ request: { ...request, signer }, unsendableSince: null });
   }
 
-  /**
-   * Admit a routed query cue unless an identical request is already queued: same subject, route, filters, signer,
-   * attester and witness overrides, with the signer resolved as {@link enqueueCue} resolves it. A relaying host's cue
-   * router uses this, so the queries of the many edges it serves about one subject leave one request queued; a request
-   * already taken for delivery is no longer queued, so a later cue queues the next one.
-   *
-   * @param cue Typed query cue; missing route/subject produces no request.
-   * @param hab Optional local signer hint when the cue has no explicit signer.
-   */
-  enqueueCueOnce(cue: QueryCue, hab?: Hab | null): void {
-    if (this.closed) throw new Error("Query sender is closed");
-    if (!cue.route || !cue.pre) return;
-    const { kin: _, ...request } = cue;
-    const key = requestKey({ ...request, signer: request.signer ?? hab?.pre });
-    for (const queued of this.requests) if (requestKey(queued) === key) return;
-    this.enqueueCue(cue, hab);
+  /** The requests taken from the input and not yet attempted. */
+  private unsent(): UnsentQuery[] {
+    return [...this.queued, ...this.parked];
+  }
+
+  private isUnsent(request: QueryRequest): boolean {
+    const key = requestKey(request, this.signerOf(request));
+    return this.unsent().some((unsent) => requestKey(unsent.request, this.signerOf(unsent.request)) === key);
   }
 
   /** Include actual query I/O in convergence; pending instructions have their own queue. */
@@ -351,7 +358,7 @@ export class WitnessInquisitor {
    * Calling during an active pass or after close performs no work.
    */
   *deliverOnce(): Operation<void> {
-    const failure = yield* this.deliveryPass();
+    const failure = yield* this.deliveryPass(false);
     if (failure) throw failure;
   }
 
@@ -361,7 +368,7 @@ export class WitnessInquisitor {
    * signing failures stay outside that catch even when they use the same error
    * type; joined-scope teardown failures also escape background reporting.
    */
-  private deliveryPass(): Operation<TransportError | CesrHttpRefusal | undefined> {
+  private deliveryPass(park: boolean): Operation<TransportError | CesrHttpRefusal | undefined> {
     // deno-lint-ignore no-this-alias -- The operation owns one finite output pass.
     const self = this;
     return call(function*() {
@@ -380,28 +387,20 @@ export class WitnessInquisitor {
           complete();
         }
       });
-      const count = self.requests.length;
+      self.takePackets();
+      const count = self.queued.length;
       for (let index = 0; index < count && !self.closed; index++) {
-        const request = self.requests.peekHead();
-        if (!request) break;
-        const packet = self.prepareRequest(request);
-        self.requests.pull();
+        const unsent = self.queued[0];
+        if (!unsent) break;
+        const packet = self.prepareRequest(unsent.request);
+        self.queued.shift();
         if (!packet) {
-          // A signer that cannot sign yet, or a relay not yet usable, is local state that waits; a ready signer with no
-          // reachable attester counts toward the bound.
-          if (!self.relay && self.configuredHab(request.signer)?.canSign()) request.unaddressedPasses++;
-          if (request.unaddressedPasses >= UNADDRESSED_QUERY_PASS_LIMIT) {
-            consoleLogger.warn(
-              `Dropping ${request.route} query for ${request.pre}: no reachable attester after ${request.unaddressedPasses} passes.`,
-            );
-          } else {
-            self.requests.append(request);
-          }
+          self.keepUnsendable(unsent, park);
           continue;
         }
         active.signal.throwIfAborted();
         try {
-          yield* call(() => self.postQueryMessage(packet, active));
+          yield* withinAttempt(self.clock, self.http, (limited) => self.postQueryMessage(packet, active, limited));
         } catch (error) {
           if (!(error instanceof TransportError || error instanceof CesrHttpRefusal)) throw error;
           return error;
@@ -411,24 +410,42 @@ export class WitnessInquisitor {
     });
   }
 
+  /** Park or requeue a request that cannot be sent now, or drop it when it has waited too long. */
+  private keepUnsendable(unsent: UnsentQuery, park: boolean): void {
+    unsent.unsendableSince ??= this.clock.now();
+    if (this.expired(unsent)) return;
+    if (park) this.parked.push(unsent);
+    else this.queued.push(unsent);
+  }
+
+  /** Whether a request has been unsendable for {@link UNSENDABLE_QUERY_LIMIT_MS}; says so when it has. */
+  private expired({ request, unsendableSince }: UnsentQuery): boolean {
+    if (unsendableSince === null) return false;
+    if (this.clock.now() - unsendableSince < UNSENDABLE_QUERY_LIMIT_MS) return false;
+    consoleLogger.warn(`Dropping ${request.route} query for ${request.pre}: it could not be sent in time.`);
+    return true;
+  }
+
   /**
    * Use ordinary POST delivery for HTTP, draining successful bytes without
    * parsing them. The independent mailbox/direct receiver accepts HTTP replies.
-   * TCP explicitly enables same-connection reply processing before completion.
+   * A TCP attester answers on the same connection. The attempt fails when it does not in the time the packet states.
    *
    * @param delivery Retained signed packet including introduction and destination.
    * @param controller Sender attempt cancellation; its signal covers response parsing and cleanup.
+   * @param http Client of this attempt, which ends when it makes no progress.
    */
   private *postQueryMessage(
     delivery: QueryDelivery,
     controller: AbortController,
+    http: HttpClient,
   ): Operation<void> {
     // Only this attempt owns signed bytes; failed attempts are never automatically resubmitted.
-    const http = this.http, clock = this.clock;
+    const clock = this.clock;
     if (new URL(delivery.url).protocol === "tcp:") {
       yield* requireTcpDialer(http).messenger(delivery.url, clock, this.protocol).send(delivery.body, {
         signal: controller.signal,
-        replies: true,
+        expects: delivery.expects,
         local: true,
       });
       return;
@@ -447,7 +464,9 @@ export class WitnessInquisitor {
     this.closed = true;
     this.output?.abort();
     if (this.outputJoined) yield* call(() => this.outputJoined!);
-    this.requests.clear();
+    this.work.clear();
+    this.queued.length = 0;
+    this.parked.length = 0;
   }
 
   /**
@@ -455,16 +474,37 @@ export class WitnessInquisitor {
    * failure once, then continue remaining requests on a later turn. Unexpected
    * preparation/cleanup faults terminate the worker. Caller cancellation joins
    * the current attempt; it does not close the borrowed state or HTTP service.
+   *
+   * A request that cannot be sent is parked and tried again when a packet says key state, a location, an end role,
+   * a habitat or the default signer changed, or a signer was held. With nothing queued the only timer is the earliest
+   * parked request's expiry. A `started` packet of its own gives requests an earlier run left parked one try.
    */
-  *deliverDo(tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
+  *deliverDo(): Operation<never> {
+    this.work.append({ kind: "started" });
+    let dueAt: number | null = null;
     while (true) {
-      // Fixed tock: a pass only when a request is queued; a request waits at most `tockMs` to start.
-      if (!this.requests.empty) {
-        const failure = yield* this.deliveryPass();
-        if (failure) consoleLogger.warn("Query delivery failed", failure);
+      yield* packetOrDue(this.clock, [this.work], dueAt);
+      const failure = yield* this.deliveryPass(true);
+      if (failure) {
+        consoleLogger.warn("Query delivery failed", failure);
+        // The pass stopped at the failure; the requests behind it have not been tried.
+        if (this.queued.length > 0) this.work.append({ kind: "progressed" });
       }
-      yield* waitOnClock(this.clock, tockMs);
+      const expiries = this.parked.map(({ unsendableSince }) => unsendableSince! + UNSENDABLE_QUERY_LIMIT_MS);
+      dueAt = expiries.length ? Math.min(...expiries) : null;
+      yield* runtimeTurn();
     }
+  }
+
+  /** Empty the input: queue what it asks for, behind the parked requests that something in it may let be sent. */
+  private takePackets(): void {
+    const packets = this.work.toArray();
+    this.work.clear();
+    const waiting = this.parked.splice(0).filter((unsent) => !this.expired(unsent));
+    const isWorthRetrying = packets.some(({ kind }) => kind !== "ask" && kind !== "progressed");
+    if (isWorthRetrying) this.queued.unshift(...waiting);
+    else this.parked.push(...waiting);
+    for (const packet of packets) if (packet.kind === "ask") this.admit(packet.request);
   }
 
   /**
@@ -515,7 +555,8 @@ export class WitnessInquisitor {
     const { destination, url } = selected;
     const message = hab.query(request.pre, destination, copyQuery(request));
     const intro = introduce(hab, destination);
-    return { url, body: concatBytes(intro, message), destination };
+    const expects: ExpectedResponse = { kind: "query", query: request, withinMs: request.answerWithinMs };
+    return { url, body: concatBytes(intro, message), destination, expects };
   }
 
   /**
@@ -532,7 +573,13 @@ export class WitnessInquisitor {
     if (relayRefusal(this.hby, relay, hab.pre)) return null;
     const endpoint = relayEndpoint(this.hby, relay)!;
     const message = hab.query(request.pre, relay.aid, copyQuery(request));
-    return { url: endpoint.url, body: concatBytes(introduce(hab, relay.aid), message), destination: relay.aid };
+    return {
+      url: endpoint.url,
+      body: concatBytes(introduce(hab, relay.aid), message),
+      destination: relay.aid,
+      // The relay puts its answer into this edge's mailbox.
+      expects: NO_RESPONSE,
+    };
   }
 
   /**

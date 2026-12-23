@@ -343,16 +343,19 @@ export function* grantToGroup(g: WeightZeroGroup, steps: GrantSteps = {}): Opera
   yield* until(() => !!edge.runtime.exc.retainedInput(grant, { pending: true }), "the edge member to hold the Grant");
   if (steps.beforeConsent) yield* steps.beforeConsent(grant);
   approveGroupIssuanceExchange(edge.runtime.operations!.issuance, grant, coordinator.said!);
-  const edgeWaiting = yield* waitForIssuance(edge.runtime.operations!.issuance, grant, {
+  const edgeWaiting = yield* waitForIssuance(edge.runtime.results, edge.runtime.operations!.issuance, grant, {
     timeoutMs: BUDGET_MS,
-    until: (status) => status.state !== "active" || status.needs === "admit",
+    want: "admit",
   });
   assertEquals(
     [edgeWaiting.status.state, (edgeWaiting.status as { needs?: string }).needs],
     ["active", "admit"],
     JSON.stringify(edgeWaiting.status),
   );
-  assertEquals((yield* waitForIssuance(issuance, grant, { timeoutMs: BUDGET_MS })).status.state, "done");
+  assertEquals(
+    (yield* waitForIssuance(issuer.runtime.results, issuance, grant, { timeoutMs: BUDGET_MS })).status.state,
+    "done",
+  );
 
   // --- (d) the Admit completes on the edge member's signature alone ---
   const proposed = yield* proposeGroupAdmit(edge.runtime.operations!.groupIpex, {
@@ -362,7 +365,8 @@ export function* grantToGroup(g: WeightZeroGroup, steps: GrantSteps = {}): Opera
   });
   const admit = proposed.said;
   assertEquals(
-    (yield* waitForGroupIpex(edge.runtime.operations!.groupIpex, admit, { timeoutMs: BUDGET_MS })).status,
+    (yield* waitForGroupIpex(edge.runtime.results, edge.runtime.operations!.groupIpex, admit, { timeoutMs: BUDGET_MS }))
+      .status,
     { state: "done", phase: "accepted" },
     "the Admit completes without the weight-0 member's signature",
   );
@@ -401,14 +405,14 @@ export function* grantToGroup(g: WeightZeroGroup, steps: GrantSteps = {}): Opera
   yield* until(() => !!custodian.hab.mgr.getRegistryRoot(group, regk), "the custodian to retain its root copy");
   assertEquals(custodian.hab.mgr.getRegistryRoot(group, regk)?.qb64, root.qb64);
   // The group completed the key exchange without the weight-0 member, so it is too late for it to consent. Its
-  // runtime follows the lead's final proof on its own, signing nothing; meanwhile it reads active, never interrupted.
+  // runtime follows the lead's final proof as soon as it is stored, signing nothing; it never reads interrupted.
   if (steps.follow) yield* steps.follow(grant);
   else {
     const during = issuanceStatus(custodian.runtime.operations!.issuance, grant);
-    assertEquals(during.state, "active", JSON.stringify(during));
-    const followed = yield* waitForIssuance(custodian.runtime.operations!.issuance, grant, {
+    assert(["active", "done"].includes(during.state), JSON.stringify(during));
+    const followed = yield* waitForIssuance(custodian.runtime.results, custodian.runtime.operations!.issuance, grant, {
       timeoutMs: BUDGET_MS,
-      until: (status) => status.state !== "active" || status.needs === "admit",
+      want: "admit",
     });
     // Once the Grant is accepted the custodian also takes the group's Admit, which the edge member's signature
     // completes, so its issuance may already read admitted.

@@ -71,7 +71,7 @@ async function backendDelete(boot: string, path: string): Promise<number> {
 Deno.test("boot service: the sweep reclaims an expired session's resources and unblocks a restart", async () => {
   const folder = await Deno.makeTempDir({ prefix: "tufa-boot-cleanup-" });
   const http = new FlakyDeletes();
-  const provider = await startProvider(folder, { SESSION_TTL_SECONDS: "2", CLEANUP_INTERVAL_SECONDS: "0.2" }, {
+  const provider = await startProvider(folder, { SESSION_TTL_SECONDS: "2" }, {
     http,
   });
   const store = await wallet(provider.url);

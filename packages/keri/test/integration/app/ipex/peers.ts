@@ -9,7 +9,7 @@ import {
 import { createWalletBaser } from "@keri-ts/wallet/lmdb";
 import { oobiTerminalState } from "../../../../src/app/bootstrap/oobiery.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
-import { runAgentRuntimeUntil } from "../../../../src/app/runtime/agent-runtime.ts";
+
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { collectBytes } from "../../../../src/app/transport/byte-source.ts";
 import {
@@ -62,6 +62,7 @@ import { messageAttachmentGroups, messagize } from "../../../../src/core/protoco
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { loadNests } from "../../../../src/db/exchange/exchange-nests.ts";
+import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 import {
   createInteropContext,
   type InteropContext,

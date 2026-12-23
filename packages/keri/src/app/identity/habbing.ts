@@ -34,8 +34,6 @@ import {
   Vrsn_2_0,
 } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
-import type { AgentCue, QueryInstruction } from "../../core/cues.ts";
-import { Deck } from "../../core/deck.ts";
 import { TransIdxSigGroup } from "../../core/dispatch.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Kevery } from "../../core/kel/eventing.ts";
@@ -51,6 +49,7 @@ import {
 } from "../../core/protocol-eventing.ts";
 import { messagize } from "../../core/protocol-serialization.ts";
 import { HabitatRecord } from "../../core/records.ts";
+import type { QueryInstruction } from "../../core/requests.ts";
 import { type Role, Roles } from "../../core/roles.ts";
 import { BasicReplyRouteHandler, Revery, Router } from "../../core/routing.ts";
 import { type Scheme, Schemes } from "../../core/schemes.ts";
@@ -485,7 +484,7 @@ export class Hab {
    * has no contribution). A group answers through its local member's contribution.
    *
    * Background loops read it before they sign and skip a habitat that cannot sign yet; a later `Manager.hold` lets
-   * the habitat act on the next tock.
+   * the habitat act at once.
    */
   canSign(): boolean {
     const keys = this.signingKeys();
@@ -1414,51 +1413,6 @@ export class Hab {
   replyToOobi(aid: string, role?: Role | string, eids: string[] = []): Uint8Array {
     return concatMessages([...this.replyToOobiMessages(aid, role, eids)]);
   }
-
-  /**
-   * Yield signed wire messages for one finite cue pass, like KERIpy's BaseHab.
-   *
-   * A Deck is consumed through its initial extent. Other iterables are copied to
-   * a local Deck, so callers can borrow an array while retaining their source.
-   * Query, stream, and notification ownership stays with the caller; only
-   * complete query instructions produce wire output here.
-   *
-   * @param cues Deck to consume through its initial extent, or borrowed iterable copied into a local Deck.
-   * @returns A synchronous generator of signed wire messages, not delivery outcomes.
-   * @throws Signing/replay construction failures propagate; a supplied Deck head is already pulled when construction begins.
-   */
-  *processCuesIter(
-    cues: Deck<AgentCue> | Iterable<AgentCue>,
-  ): Generator<Uint8Array> {
-    const queue = cues instanceof Deck ? cues : new Deck(cues);
-    const count = queue.length;
-    for (let index = 0; index < count; index++) {
-      const cue = queue.pull();
-      if (!cue) continue;
-      switch (cue.kin) {
-        case "receipt":
-          yield this.receipt(cue.serder);
-          break;
-        case "witness":
-          yield this.witness(cue.serder);
-          break;
-        case "replay":
-          yield* cue.msgs;
-          break;
-        case "reply":
-          yield cue.serder ? this.endorse(cue.serder) : this.reply(
-            `${cue.route}/${this.pre}`,
-            cue.data.asDict(),
-          );
-          break;
-        case "query":
-          if (cue.route && cue.pre && cue.src && (cue.signer === undefined || cue.signer === this.pre)) {
-            yield this.query(cue.pre, cue.src, cue);
-          }
-          break;
-      }
-    }
-  }
 }
 
 /**
@@ -1573,8 +1527,8 @@ export class Signator {
  *   `Baser.kevers`
  * - `Hab.kever` resolves that accepted-state cache instead of reconstructing a
  *   thin projection ad hoc
- * - `Habery.kevery` owns a separate local cue deck from the runtime-owned cue
- *   deck created by `createAgentRuntime()`
+ * - `Habery.kevery` and `Habery.rvy` accept this host's own messages and ask nobody for anything; the processors a
+ *   runtime composes send their requests to its workers
  *
  * Current `keri-ts` differences:
  * - readonly compatibility opens may intentionally skip config processing and
@@ -1632,17 +1586,14 @@ export class Habery {
     this.mgr = mgr;
     this.cf = cf;
     this.rtr = new Router();
-    const localCues = new Deck<AgentCue>();
     this.rvy = new Revery(this.db, {
       rtr: this.rtr,
-      cues: localCues,
       lax: false,
       local: true,
     });
     this.replyRoutes = new BasicReplyRouteHandler(this.rvy);
     this.replyRoutes.registerReplyRoutes(this.rtr);
     this.kevery = new Kevery(this.db, {
-      cues: localCues,
       lax: false,
       local: true,
       rvy: this.rvy,
@@ -1785,9 +1736,11 @@ export class Habery {
       const date = conf.dt;
       for (const url of [...iurls, ...durls]) {
         this.db.oobis.pin(url, { date, state: "queued" });
+        this.db.facts.send({ kind: "oobi", url, table: "oobis" });
       }
       for (const url of wurls) {
         this.db.woobi.pin(url, { date, state: "queued" });
+        this.db.facts.send({ kind: "oobi", url, table: "woobi" });
       }
     }
   }
@@ -1827,6 +1780,7 @@ export class Habery {
     );
     hab.makeSigned(args);
     this.habs.set(hab.pre, hab);
+    this.db.facts.send({ kind: "habitat", pre: hab.pre! });
     return hab;
   }
 
@@ -1847,6 +1801,7 @@ export class Habery {
     hab.make(args);
     if (!hab.pre) throw new Error("Hab creation failed");
     this.habs.set(hab.pre, hab);
+    this.db.facts.send({ kind: "habitat", pre: hab.pre });
     hab.reconfigure();
     return hab;
   }
@@ -1964,6 +1919,8 @@ export class Habery {
       this.markAcceptedGroupHab(pre);
       this.habs.set(pre, hab);
     }
+    // Only here: the earlier `set` is provisional and a rejected event rolls it back.
+    this.db.facts.send({ kind: "habitat", pre });
 
     return {
       hab,
@@ -2068,6 +2025,7 @@ export class Habery {
       this.markAcceptedGroupHab(pre);
     }
     this.habs.set(pre, hab);
+    this.db.facts.send({ kind: "habitat", pre });
     if (replacing && !this.readonly) {
       // The stored lists must follow accepted state, whatever lists the caller passed.
       this.alignGroupMembers(pre);
@@ -2121,6 +2079,7 @@ export class Habery {
     this.ks.pinSmids(pre, this.groupMemberTuples(smids));
     this.ks.pinRmids(pre, this.groupMemberTuples(rmids));
     this.markAcceptedGroupHab(pre);
+    this.db.facts.send({ kind: "habitat", pre });
   }
 
   /**
@@ -2446,6 +2405,7 @@ export class Habery {
     );
     hab.reconfigure();
     this.habs.set(pre, hab);
+    this.db.facts.send({ kind: "habitat", pre });
     return hab;
   }
 
@@ -2492,6 +2452,7 @@ export class Habery {
 
     this.db.prefixes.delete(pre);
     this.habs.delete(pre);
+    this.db.facts.send({ kind: "habitat", pre });
     const deferred = this.deferredReconfigure.indexOf(pre);
     if (deferred >= 0) this.deferredReconfigure.splice(deferred, 1);
     return { pre, name, domain: record.domain, keys: deleted, released };

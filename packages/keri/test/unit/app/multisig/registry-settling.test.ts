@@ -20,8 +20,9 @@ Deno.test("a registry event moves from awaiting-anchor to accepted as the anchor
       const wires: Uint8Array[] = [];
       const proposing = depsFor(p.left, p.receiver, []);
       exchangesThroughStream(p.receiver.postman);
-      p.receiver.postman.sendStream =
-        ((evt: { msgs: Uint8Array[] }) => (wires.push(...evt.msgs), { ...evt, kin: "stream" })) as never;
+      p.receiver.postman.sendStream = ((
+        evt: { msgs: Uint8Array[] },
+      ) => (wires.push(...evt.msgs), { ...evt, kin: "stream", outcomes: null })) as never;
       const proposed = yield* proposeRegistryEvent(
         proposing,
         p.group,
@@ -34,7 +35,7 @@ Deno.test("a registry event moves from awaiting-anchor to accepted as the anchor
       assertEquals(proposed.accepted, false);
 
       // An expired wait is a returned value carrying the status read at return.
-      const waited = yield* waitForRegistryEvent(deps, ref, { deadline: Date.now() + 20 });
+      const waited = yield* waitForRegistryEvent(p.receiver.results, deps, ref, { timeoutMs: 20 });
       assertEquals(waited.outcome, "timed-out");
       assertEquals(waited.status, { state: "awaiting-anchor" });
 
@@ -56,7 +57,7 @@ Deno.test("a registry event moves from awaiting-anchor to accepted as the anchor
       const settled = yield* settleRegistryEvent(deps, ref);
       assertEquals(settled, { state: "accepted" });
       assertEquals(yield* settleRegistryEvent(deps, ref), { state: "accepted" });
-      const after = yield* waitForRegistryEvent(deps, ref, { deadline: Date.now() + 1000 });
+      const after = yield* waitForRegistryEvent(p.receiver.results, deps, ref, { timeoutMs: 1000 });
       assertEquals(after.outcome, "settled");
     });
   });

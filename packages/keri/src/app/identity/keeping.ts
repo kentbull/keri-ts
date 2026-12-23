@@ -21,6 +21,7 @@ import {
 } from "cesr-ts";
 import { b, ParserError } from "cesr-ts";
 import { ValidationError } from "../../core/errors.ts";
+import { FactPort } from "../../core/packets.ts";
 import { Keeper, type PrePrm, type PrePrmShape, type PreSit, type PreSitShape, PubLot } from "../../db/keeping.ts";
 
 /**
@@ -495,6 +496,8 @@ export class Manager {
    * Never written to the Keeper and never consulted by `Keeper` rows.
    */
   private readonly held = new Map<string, Signer>();
+  /** What was held here that a worker may wait on. The runtime's fact router is its only reader. */
+  readonly facts = new FactPort();
 
   constructor(args: ManagerArgs) {
     // Before any default pin below can write over lost state.
@@ -684,6 +687,7 @@ export class Manager {
     this.encrypter = encrypter;
     this.decrypter = decrypter;
     this._seed = seed;
+    this.facts.send({ kind: "signerHeld", pubs: [] });
   }
 
   /** Require full canonical keys for a write; local ownership is the calling operation's responsibility. */
@@ -731,7 +735,9 @@ export class Manager {
     const keys = this.registryRootKeys(aid, regid);
     if (!(root instanceof Salter) || root.code !== MtrDex.Salt_128) throw new Error("Registry root must be Salt128");
     const { aeid, encrypter, decrypter } = this.registryRootCrypto();
-    return this.ks.retainRegistryRoot(keys, root, aeid, encrypter, decrypter, overwrite);
+    const retained = this.ks.retainRegistryRoot(keys, root, aeid, encrypter, decrypter, overwrite);
+    if (retained) this.facts.send({ kind: "root", aid });
+    return retained;
   }
 
   /**
@@ -787,6 +793,7 @@ export class Manager {
       batch.set(signer.verfer.qb64, signer);
     }
     for (const [pub, signer] of batch) this.held.set(pub, signer);
+    if (batch.size > 0) this.facts.send({ kind: "signerHeld", pubs: [...batch.keys()] });
   }
 
   /**
@@ -1728,6 +1735,7 @@ export class Manager {
     }
 
     void dcode; // digers are derived at replay/rotation time; keeper state stores next pubs.
+    this.facts.send({ kind: "signerHeld", pubs: verferies.flat().map((verfer) => verfer.qb64) });
     return [ipre, verferies];
   }
 

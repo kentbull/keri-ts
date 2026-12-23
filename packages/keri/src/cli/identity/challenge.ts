@@ -47,7 +47,6 @@ interface ChallengeVerifyArgs {
   out?: string;
   timeout: number;
   compat?: boolean;
-  pollDelayMs: number;
 }
 
 /** Implement `tufa challenge generate`. */
@@ -140,7 +139,6 @@ export function* challengeVerifyCommand(
     out: parseStringOption(args.out, "out"),
     timeout: parseNumberOption(args.timeout, "timeout") ?? 10,
     compat: parseBooleanOption(args.compat, "compat"),
-    pollDelayMs: parseNumberOption(args.pollDelayMs, "pollDelayMs") ?? 250,
   };
 
   if (!commandArgs.name) {
@@ -148,9 +146,6 @@ export function* challengeVerifyCommand(
   }
   if (commandArgs.timeout < 0 || !Number.isFinite(commandArgs.timeout * 1000)) {
     throw new ValidationError("timeout must be finite and nonnegative seconds.");
-  }
-  if (commandArgs.pollDelayMs <= 0) {
-    throw new ValidationError("pollDelayMs must be positive.");
   }
   const out = normalizeOutput(commandArgs.out);
   if (!commandArgs.signer) {
@@ -186,17 +181,15 @@ export function* challengeVerifyCommand(
         );
       }
 
-      runtime.mailboxDirector.topics.clear();
-      runtime.mailboxDirector.registerTopic("/challenge");
+      runtime.mailboxDirector.setTopics(["/challenge"]);
       const timeoutMs = commandArgs.timeout * 1000;
-      const pollDelayMs = commandArgs.pollDelayMs;
       let status = challengeStatus(hby, signer, words);
 
       if (status.state === "waiting" && timeoutMs > 0) {
         const waited = yield* withRuntimeWorkers(
           runtime,
           {},
-          () => waitForChallengeResponse(hby, signer, words, { timeoutMs, pollMs: pollDelayMs }),
+          () => waitForChallengeResponse(runtime.results, hby, signer, words, { timeoutMs }),
         );
         status = waited.status;
       }

@@ -34,6 +34,7 @@ import {
   Schemes,
   systemClock,
 } from "keri-ts/runtime";
+import { undelivered } from "../../../keri/test/support/requests.ts";
 import { createObservationBaser, Observer } from "../../../observer/mod.ts";
 import { framed, kel, serveTls, wrongCertificate } from "../../../observer/test/fixtures/service.ts";
 import { startStaticHttpHost } from "../verifier/fixtures.ts";
@@ -524,9 +525,12 @@ Deno.test("ACDC workflow: tufa issuer -> holder -> verifier with revoke webhook"
           http,
           options,
         );
-        const beforeInspection = { sourceQueries, cues: receiver.cues.length, counts: cues.getCounts() };
+        const beforeInspection = { sourceQueries, requests: undelivered(receiver).length, counts: cues.getCounts() };
         const historical = acdcV2.inspectHistorical(exn.said!);
-        assertEquals({ sourceQueries, cues: receiver.cues.length, counts: cues.getCounts() }, beforeInspection);
+        assertEquals(
+          { sourceQueries, requests: undelivered(receiver).length, counts: cues.getCounts() },
+          beforeInspection,
+        );
         assertEquals(historical.credential!.sad, partial.sad);
         for (
           const [endpoint, timeout, expected] of [
@@ -556,9 +560,8 @@ Deno.test("ACDC workflow: tufa issuer -> holder -> verifier with revoke webhook"
             receiver.vdr!.reger,
             cues,
             receiver.protocol,
-            receiver.cues,
             http,
-            () => now,
+            { ...systemClock, now: () => now },
             {},
             { hook: `${hook.origin}/hook`, acdcV2 },
           );
@@ -718,7 +721,48 @@ Deno.test("ACDC workflow: tufa issuer -> holder -> verifier with revoke webhook"
           assertEquals(yield* observer.pullOnce(observerHab), 1);
           assertEquals((yield* acdcV2.verifyCurrent(grant.said!)).kind, operator === "OR" ? "issued" : "refused");
           assertEquals((yield* agent().processOnce()).webhooksSent, operator === "OR" ? 1 : 0);
+          const failed = cues.evidenceFailures().find((failure) => failure.grant === grant.said);
+          assertEquals(failed?.reason, operator === "OR" ? undefined : "chainRefused");
         }
+        // One alternative was revoked, and the other's registry shows only its inception yet: its issuance may still come.
+        const lateRip = yield* author.incept("acdc-v2-late", issuer.pre),
+          lateReg = author.registry("acdc-v2-late", issuer.pre);
+        const late = author.create(lateReg, { attribute: { name: "late authority" } });
+        const goneRip = yield* author.incept("acdc-v2-gone", issuer.pre),
+          goneReg = author.registry("acdc-v2-gone", issuer.pre);
+        const gone = author.create(goneReg, { attribute: { name: "former authority" } });
+        const goneIssued = yield* author.issue(goneReg, gone, { public: true });
+        const early = [source.acdc!.store.cloneTel(lateRip.said!), source.acdc!.store.cloneTel(goneRip.said!)];
+        const either = author.create(reg, {
+          attribute: { operator: "either" },
+          edge: { d: "", o: "OR", late: { n: late.said, o: "NI2I" }, gone: { n: gone.said, o: "NI2I" } },
+        });
+        const eitherIssued = yield* author.issue(reg, either, { public: true });
+        yield* author.revoke(goneReg, gone.said!, { public: true });
+        assertEquals(yield* observer.pullOnce(observerHab), 1);
+        const lateIssued = yield* author.issue(lateReg, late, { public: true });
+        yield* receiver.reactor.processBytes(concatBytes(publicEvidence(), ...early));
+        const schemaOf = (creder: typeof late) => (creder.schema as { $id: string }).$id;
+        const eitherGrant = ipexExnBody(holder.pre, "/ipex/grant", [either, late, gone], {
+          recipient: verifierPre,
+          message: "either",
+          plan: [
+            [schemaOf(either), "/", []],
+            [schemaOf(late), "/e/late/_/", []],
+            [schemaOf(gone), "/e/gone/_/", []],
+          ],
+        });
+        const eitherFrame = parseBytes(holder.endorse(eitherGrant, { gvrsn: Vrsn_2_0, genusify: true }))[0];
+        eitherFrame.nests = [
+          parseBytes(framed(either, source.acdc!.store.publicOpening(eitherIssued.update)!))[0],
+          parseBytes(framed(late, source.acdc!.store.publicOpening(lateIssued.update)!))[0],
+          parseBytes(framed(gone, source.acdc!.store.publicOpening(goneIssued.update)!))[0],
+        ];
+        yield* receiver.reactor.processBytes(yield* call(() => collectPayload(framePayload(eitherFrame))));
+        assertEquals(receiver.exc.complete(eitherGrant.said!), true);
+        assertEquals((yield* acdcV2.verifyCurrent(eitherGrant.said!)).kind, "missing");
+        assertEquals(yield* observer.pullOnce(observerHab), 1);
+        assertEquals((yield* acdcV2.verifyCurrent(eitherGrant.said!)).kind, "issued");
         now += 16000;
         assertEquals((yield* acdcV2.verifyCurrent(exn.said!)).kind, "missing");
       } finally {

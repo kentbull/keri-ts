@@ -16,12 +16,14 @@ import {
 } from "../../../../src/app/ipex/issuance.ts";
 import { admitAndDeliver, receiveIssuance } from "../../../../src/app/ipex/receive-issuance.ts";
 import { KramRefusedError } from "../../../../src/core/errors.ts";
+import { watchingRuntime } from "../../../support/packet-runtime.ts";
 import { deadlineOf, pastDeadline, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 /** The issuer has begun a fresh issuance to the holder and its Grant and query are on the way. */
 function* begun(s: Scenario) {
   const issuerOps = s.owner(), holderOps = s.holderOwner(), reg = yield* s.registry(0);
   const [issuerHab, holderHab] = [s.issuer.habs[0], s.holder.habs[0]];
+  yield* watchingRuntime(s.holder.runtime);
   const { grant } = yield* proposeIssuance(issuerOps, {
     credential: reg.credential(),
     options: { recipient: holderHab.pre!, message: "Issue" },
@@ -43,7 +45,7 @@ Deno.test("receiveIssuance approves, waits, admits, runs the host step before de
     const s = yield* scenario(), { issuerOps, holderOps, grant, holderHab } = yield* begun(s);
     const order: string[] = [];
     const task = yield* spawn(() =>
-      receiveIssuance(holderOps, {
+      receiveIssuance(s.holder.runtime.results, holderOps, {
         grant,
         message: "Accepted",
         timeoutMs: 5000,
@@ -66,17 +68,19 @@ Deno.test("receiveIssuance approves, waits, admits, runs the host step before de
 Deno.test("receiveIssuance times out with the status it read, and calling again resumes the same exchange", async () => {
   await run(function*() {
     const s = yield* scenario(), { issuerOps, holderOps, grant, holderHab } = yield* begun(s);
-    const first = yield* receiveIssuance(holderOps, { grant, timeoutMs: 20 });
+    const first = yield* receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 20 });
     assert(first.outcome === "timed-out");
     assertEquals(first.timeoutMs, 20);
     assertEquals(first.status.state, "active");
-    const resumed = yield* spawn(() => receiveIssuance(holderOps, { grant, timeoutMs: 5000 }));
+    const resumed = yield* spawn(() =>
+      receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 5000 })
+    );
     yield* drive(issuerOps, holderOps, () => issuanceStatus(holderOps, grant).state !== "active", 60);
     const second = yield* resumed;
     assert(second.outcome === "admitted");
     assertEquals(second.delivery.state, "delivered");
     // Admitted already: a third call reports it and does not sign or send again.
-    const third = yield* receiveIssuance(holderOps, { grant, timeoutMs: 20 });
+    const third = yield* receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 20 });
     assert(third.outcome === "admitted");
     assertEquals([third.admit, third.admitted, third.delivery.state], [second.admit, undefined, "undelivered"]);
   });
@@ -85,10 +89,10 @@ Deno.test("receiveIssuance times out with the status it read, and calling again 
 Deno.test("receiveIssuance reports an exchange that ended", async () => {
   await run(function*() {
     const s = yield* scenario(), { holderOps, grant, holderHab } = yield* begun(s);
-    const timedOut = yield* receiveIssuance(holderOps, { grant, timeoutMs: 20 });
+    const timedOut = yield* receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 20 });
     assert(timedOut.outcome === "timed-out");
     abandonIssuance(holderOps, grant, "changed my mind");
-    const ended = yield* receiveIssuance(holderOps, { grant, timeoutMs: 20 });
+    const ended = yield* receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 20 });
     assert(ended.outcome === "ended");
     assertEquals(ended.status.state, "abandoned");
   });
@@ -103,7 +107,7 @@ Deno.test("receive after escrow ejection throws KramRefusedError", async () => {
     assertEquals(s.holder.hby.db.epse.get([grant]), null);
     let refused: unknown;
     try {
-      yield* receiveIssuance(holderOps, { grant, timeoutMs: 20 });
+      yield* receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 20 });
     } catch (error) {
       refused = error;
     }

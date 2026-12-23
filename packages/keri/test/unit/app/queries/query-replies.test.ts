@@ -1,85 +1,69 @@
 import { assertEquals, assertStrictEquals } from "jsr:@std/assert";
-import { QueryReplies } from "../../../../src/app/queries/query-replies.ts";
-import type { AgentCue, ReplayCue, ReplyCue } from "../../../../src/core/cues.ts";
+import { MtrDex, Signer } from "../../../../../cesr/mod.ts";
+import { eventKey, queryKey, QueryReplies, type ReplyPacket } from "../../../../src/app/queries/query-replies.ts";
 import { Deck } from "../../../../src/core/deck.ts";
-import { reply as replyEvent } from "../../../../src/core/protocol-eventing.ts";
-import { state as registryState, vcstate as credentialState } from "../../../../src/core/protocol-vdr-eventing.ts";
+import { incept } from "../../../../src/core/protocol-eventing.ts";
+import type { AcknowledgeRequest } from "../../../../src/core/requests.ts";
+import { replayOf } from "../../../support/requests.ts";
 
-/** Complete owned TSN records exercise the actual reply contract and pair lifetime. */
-function tsnPair(querySaid: string, dest = "recipient", src?: string): [ReplyCue, ReplyCue] {
-  return [
-    {
-      kin: "reply",
-      querySaid,
-      dest,
-      src,
-      route: "/tsn/registry",
-      data: registryState("issuer", "registry", 0, "registry", "vcp"),
-    },
-    {
-      kin: "reply",
-      querySaid,
-      dest,
-      src,
-      route: "/tsn/credential",
-      data: credentialState("credential", "credential-event", 0, "registry", "iss", { s: 0, d: "anchor" }),
-    },
+Deno.test("a claimed answer goes to every requester of its key and to no other reader", () => {
+  const replies = new QueryReplies();
+  const first = new Deck<ReplyPacket>(), duplicate = new Deck<ReplyPacket>(), second = new Deck<ReplyPacket>();
+  const claims = [
+    replies.claim(queryKey("query-a", "asker"), first),
+    replies.claim(queryKey("query-a", "asker"), duplicate),
+    replies.claim(queryKey("query-b", "asker"), second),
   ];
-}
-
-Deno.test("query reply reservations isolate interleaved results from the background cue deck", () => {
-  const replies = new QueryReplies(new Deck());
-  const first = replies.reserve("query-a");
-  const duplicate = replies.reserve("query-a");
-  const second = replies.reserve("query-b");
-  const replay: ReplayCue = { kin: "replay", querySaid: "query-a", msgs: [new Uint8Array([1])] };
-  const other: ReplayCue = { kin: "replay", querySaid: "query-b", msgs: [new Uint8Array([2])] };
-  const background: ReplayCue = { kin: "replay", msgs: [new Uint8Array([3])] };
-  const cues = new Deck<AgentCue>([other, background, replay, replay]);
-  assertEquals(first.ready, false);
-  // A background turn can drain its own cue after reservation capture without stealing either response.
-  replies.capture(cues);
-  assertEquals([...cues], [background]);
-  assertEquals(first.ready, true);
-  assertStrictEquals(first.takeAll()?.cues[0], replay);
-  assertStrictEquals(duplicate.takeAll()?.cues[0], replay);
-  assertStrictEquals(second.takeAll()?.cues[0], other);
-  // Duplicate arrivals occupy one slot and fanout shares the same replay byte reference.
-  assertEquals(first.takeAll()?.cues[0], undefined);
-  first.close();
-  duplicate.close();
-  second.close();
+  const replay = replayOf([new Uint8Array([1])], { query: "query-a" });
+  const other = replayOf([new Uint8Array([2])], { query: "query-b" });
+  const unclaimed = replayOf([new Uint8Array([3])], { query: "query-c" });
+  assertEquals([other, unclaimed, replay].map((answer) => replies.answer(answer)), [true, false, true]);
+  assertStrictEquals(first.pull(), replay);
+  assertStrictEquals(duplicate.pull(), replay);
+  assertStrictEquals(second.pull(), other);
+  assertEquals([first.empty, duplicate.empty, second.empty], [true, true, true]);
+  for (const claim of claims) claim.close();
+  assertEquals(replies.size, 0);
 });
 
-Deno.test("query reply cancellation returns later results to background delivery", () => {
-  const replies = new QueryReplies(new Deck());
-  const pending = replies.reserve("query-a");
-  pending.close();
-  pending.close();
-  const next = replies.reserve("query-b");
-  const cue: ReplayCue = { kin: "replay", querySaid: "query-a", msgs: [new Uint8Array([1])] };
-  const cues = new Deck<AgentCue>([cue]);
-  // Cancellation relinquishes ownership: later results resume normal background delivery.
-  replies.capture(cues);
-  assertStrictEquals(cues.pull(), cue);
-  next.close();
+Deno.test("a closed claim leaves nothing behind and takes no later answer", () => {
+  const replies = new QueryReplies();
+  const abandoned = new Deck<ReplyPacket>(), next = new Deck<ReplyPacket>();
+  const claim = replies.claim(queryKey("query-a", "asker"), abandoned);
+  claim.close();
+  assertEquals(replies.size, 0);
+  const answer = replayOf([new Uint8Array([1])], { query: "query-a" });
+  assertEquals(replies.answer(answer), false);
+  assertEquals(abandoned.empty, true);
+  // A repeated close cannot give up a later requester's claim on the same key.
+  const later = replies.claim(queryKey("query-a", "asker"), next);
+  claim.close();
+  assertEquals(replies.answer(answer), true);
+  assertStrictEquals(next.pull(), answer);
+  later.close();
 });
 
-Deno.test("TSN pairs share ordinary records across matching requests", () => {
-  const cues = new Deck<AgentCue>(), replies = new QueryReplies(new Deck());
-  const first = replies.reserve("tsn"), duplicate = replies.reserve("tsn");
-  const [registry, credential] = tsnPair("tsn");
-  const background: ReplyCue = { kin: "reply", serder: replyEvent("/background", {}) };
-  cues.extend([background, registry, credential, credential]);
-  replies.capture(cues);
-  assertEquals([...cues], [background]);
-  assertEquals(first.takeAll()?.cues, [registry, credential]);
-  assertEquals(duplicate.takeAll()?.cues, [registry, credential]);
-  first.close();
-  duplicate.close();
-  const next = replies.reserve("tsn");
-  cues.push(registry);
-  replies.capture(cues);
-  assertEquals(next.takeAll()?.cues, [registry], "A registry-only result is not credential acceptance");
-  next.close();
+Deno.test("an event's receipts are one packet, claimed by its controller and SAID and not by its query", () => {
+  const replies = new QueryReplies();
+  const reply = new Deck<ReplyPacket>();
+  const signer = Signer.random({ code: MtrDex.Ed25519_Seed });
+  const event = incept([signer.verfer.qb64], { code: signer.verfer.code });
+  const { pre, said } = event;
+  const owed: AcknowledgeRequest = { kind: "acknowledge", serder: event, receipt: true, witness: "witness" };
+  const asQuery = replies.claim(queryKey(said!), new Deck<ReplyPacket>());
+  assertEquals(replies.answer(owed), false);
+  const asEvent = replies.claim(eventKey(pre!, said!), reply);
+  assertEquals(replies.answer(owed), true);
+  assertEquals(reply.toArray(), [owed]);
+  asQuery.close();
+  asEvent.close();
+});
+
+Deno.test("an answer addressed to another requester of the same query is not claimed", () => {
+  const replies = new QueryReplies();
+  const reply = new Deck<ReplyPacket>();
+  const claim = replies.claim(queryKey("query-a", "stranger"), reply);
+  assertEquals(replies.answer(replayOf([new Uint8Array([1])], { query: "query-a" })), false);
+  assertEquals(reply.empty, true);
+  claim.close();
 });

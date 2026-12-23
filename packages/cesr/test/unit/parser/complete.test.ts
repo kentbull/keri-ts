@@ -1,7 +1,7 @@
 import { assertEquals, assertExists, assertThrows } from "jsr:@std/assert";
 import { b, concatBytes } from "../../../src/core/bytes.ts";
 import { ShortageError } from "../../../src/core/errors.ts";
-import { parseBytes } from "../../../src/parser/complete.ts";
+import { parseBytes, parseFirst } from "../../../src/parser/complete.ts";
 import { Counter } from "../../../src/primitives/base/counter.ts";
 import { Texter } from "../../../src/primitives/values/texter.ts";
 import { CtrDexV1 } from "../../../src/tables/counter-codex.ts";
@@ -39,4 +39,12 @@ Deno.test("complete input parsing accepts large backing buffers and transfers or
 
 Deno.test("complete input rejects a truncated trailing counter", () => {
   assertThrows(() => parseBytes(b(frame(b("first")) + frame(b("second")) + "-A")), ShortageError);
+});
+
+Deno.test("the first message is decoded alone, and a cut inside it is a shortage", () => {
+  const first = b(frame(b("first"))), input = concatBytes(first, b("not CESR"));
+  const { frames, consumed } = parseFirst(input);
+  assertEquals([frames.length, consumed], [1, first.length], "what follows is not looked at");
+  assertEquals(concatBytes(...frames[0].essrs!.map((part) => part.raw)), b("first"));
+  assertThrows(() => parseFirst(first.subarray(0, -1)), ShortageError);
 });

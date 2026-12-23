@@ -2,6 +2,7 @@ import { oobiTerminalState } from "../../../src/app/bootstrap/oobiery.ts";
 import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
 import { systemClock } from "../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../src/app/transport/http-client.ts";
+import { Deck } from "../../../src/core/deck.ts";
 /** Independent KERIpy/TS credential processors exchange signed graphs through KRAM. */
 
 import { createProtocolHandler } from "@keri-ts/hosting";
@@ -13,16 +14,13 @@ import { fromFileUrl } from "jsr:@std/path/from-file-url";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../src/app/identity/habbing.ts";
 import { ipexExnBody } from "../../../src/app/ipex/ipex-building.ts";
 import { consumeMailboxSse } from "../../../src/app/mailbox/mailbox-sse.ts";
-import {
-  type AgentRuntime,
-  createAgentRuntime,
-  runAgentRuntimeUntil,
-} from "../../../src/app/runtime/agent-runtime.ts";
+import { type AgentRuntime, createAgentRuntime } from "../../../src/app/runtime/agent-runtime.ts";
 import { requestFrame } from "../../../src/app/transport/cesr-egress.ts";
 import { WitnessReceiptor } from "../../../src/app/witness/receipting.ts";
 import { query, reply } from "../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../src/core/protocol-serialization.ts";
 import { loadNests } from "../../../src/db/exchange/exchange-nests.ts";
+import { runAgentRuntimeUntil } from "../../support/converging.ts";
 import {
   createInteropContext,
   parseFixtureAnswer,
@@ -290,9 +288,9 @@ for (const tsDiscloser of [true, false]) {
                               dest: py.pre,
                               topic: "/credential",
                               msg: wire,
-                            }, { notify: true });
-                            const outcome = yield* postman.wait(evt);
-                            if (outcome.kin === "failed") throw outcome.error;
+                            }, new Deck());
+                            const outcome = yield* postman.wait(evt.outcomes!, 30_000);
+                            if (outcome.kin !== "sent") throw outcome.error;
                             return outcome;
                           });
                           assertEquals(delivery.deliveries, [mailboxUrl]);

@@ -8,9 +8,11 @@ import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
-import { processWitnessIngress } from "../../../../src/app/witness/ingress.ts";
 import { DatabaseOperationError } from "../../../../src/core/errors.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { failureOf } from "../../../support/packet-runtime.ts";
+import { ask, takeQueries } from "../../../support/requests.ts";
 
 /** Concatenate complete signed messages into one input stream. */
 function stream(...messages: Uint8Array[]): Uint8Array {
@@ -58,7 +60,7 @@ Deno.test("witness ingress processes messages after an unknown reply route", asy
     const runtime = yield* createAgentRuntime(hby, new NodeHttpClient(), systemClock);
     try {
       const hab = hby.makeHab("sender");
-      yield* processWitnessIngress(runtime, hab, sandwich(hab));
+      yield* runtime.reactor.processBytes(sandwich(hab), { local: true, escrows: true });
       assertBothLocations(hby, hab);
     } finally {
       yield* hby.close(true);
@@ -100,6 +102,28 @@ Deno.test("infrastructure failures still propagate from ingress", async () => {
         assertRejects(() => run(() => reactor.processBytes(bytes)), DatabaseOperationError, "storage unavailable")
       );
     } finally {
+      yield* hby.close(true);
+    }
+  });
+});
+
+Deno.test("what an escrow pass asked for is handed out although the pass fails", async () => {
+  await run(function*() {
+    const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const runtime = yield* createAgentRuntime(hby, new NodeHttpClient(), systemClock);
+    try {
+      const hab = hby.makeHab("sender");
+      const owed = ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: hab.pre, route: "logs", q: {} });
+      runtime.exc.processEscrows = function*() {
+        runtime.exc.requests.append(owed);
+        throw new Error("handler failed");
+      };
+      const location = hab.makeLocScheme("http://127.0.0.1:5642/", hab.pre, "http");
+      const failure = yield* failureOf(() => runtime.reactor.processBytes(location, { escrows: true }));
+      assertEquals(failure.message, "handler failed");
+      assertEquals(takeQueries(runtime), [owed.request]);
+    } finally {
+      yield* runtime.close();
       yield* hby.close(true);
     }
   });

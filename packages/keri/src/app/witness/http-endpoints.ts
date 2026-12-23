@@ -1,12 +1,13 @@
 /** Witness HTTP semantic policies for receipts, log queries and endorsed key state; adapters format decisions. */
 import { Ilks, type SerderKERI } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
+import { Deck } from "../../core/deck.ts";
 import { receipt as receiptEvent, reply as replyEvent } from "../../core/protocol-eventing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import { type Hab } from "../identity/habbing.ts";
+import { eventKey, type ReplyPacket } from "../queries/query-replies.ts";
 import type { AgentRuntime } from "../runtime/agent-runtime.ts";
 import { inspectCesrRequest } from "../transport/cesr-http.ts";
-import { processWitnessIngress } from "./ingress.ts";
 import {
   buildEndpointDetachedReceiptMessage,
   buildWitnessReceiptMessage,
@@ -73,7 +74,15 @@ export interface WitnessReceiptPostOptions {
   local?: boolean;
 }
 
-/** Handle the synchronous witness receipt POST policy. */
+/**
+ * Handle the synchronous witness receipt POST policy.
+ *
+ * The response is the event's receipt, computed from accepted state, so the request claims the receipt its event
+ * owes and discards it once it has made its own: the responder would send the controller a second copy. A request that
+ * makes none, because it failed, was cancelled or its witness cannot sign now, leaves the claimed receipt to the
+ * responder. Everything else the request releases, such as another event from escrow, is answered by the background
+ * workers.
+ */
 export function* witnessReceiptPost(
   runtime: AgentRuntime,
   serviceHab: Hab,
@@ -98,21 +107,28 @@ export function* witnessReceiptPost(
     };
   }
 
-  yield* processWitnessIngress(runtime, serviceHab, bytes, {
-    local,
-    deliver: false,
-  });
-  const eligibility = witnessReceiptEligibility(serviceHab, serder);
-  if (eligibility.kind === "reject") {
-    return { kind: "reject", status: 400, message: eligibility.message };
-  }
-  if (eligibility.kind === "escrow") {
-    return { kind: "escrow", status: 202 };
+  const claimed = new Deck<ReplyPacket>();
+  const claim = serder.pre && serder.said
+    ? runtime.replies.claim(eventKey(serder.pre, serder.said), claimed)
+    : null;
+  let receipt: Uint8Array;
+  try {
+    yield* runtime.reactor.processBytes(bytes, { local, escrows: true });
+    const eligibility = witnessReceiptEligibility(serviceHab, serder);
+    if (eligibility.kind === "reject") {
+      return { kind: "reject", status: 400, message: eligibility.message };
+    }
+    if (eligibility.kind === "escrow") {
+      return { kind: "escrow", status: 202 };
+    }
+    receipt = serviceHab.receipt(eligibility.accepted);
+    claimed.clear();
+  } finally {
+    claim?.close();
+    runtime.respondant.oweUnused(claimed);
   }
 
-  const inspected = inspectReceiptMessage(
-    serviceHab.receipt(eligibility.accepted),
-  );
+  const inspected = inspectReceiptMessage(receipt);
   const body = buildEndpointDetachedReceiptMessage(inspected.serder, {
     wigers: inspected.wigers,
     cigars: inspected.cigars,

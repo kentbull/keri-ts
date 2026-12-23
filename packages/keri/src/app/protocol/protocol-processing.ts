@@ -1,22 +1,32 @@
 /** Shared protocol mutations and publication, independent of byte-input and network lifetimes. */
-import type { CesrFrame } from "cesr-ts";
+import { type CesrFrame, Ilks } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
 import type { RegistryObserver } from "../../acdc/observing.ts";
-import type { AgentCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
+import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
-import { Kevery } from "../../core/kel/eventing.ts";
+import { Kevery, queryRequester } from "../../core/kel/eventing.ts";
 import { consoleLogger } from "../../core/logger.ts";
+import type { PacketPort, WorkPacket } from "../../core/packets.ts";
+import type {
+  AcknowledgeRequest,
+  AnswerRequest,
+  AskRequest,
+  ProtocolOutput,
+  StreamRequest,
+} from "../../core/requests.ts";
 import { BasicReplyRouteHandler, Revery } from "../../core/routing.ts";
 import type { Tevery } from "../../vdr/eventing.ts";
 import type { Verifier } from "../credentials/verifying.ts";
 import { Exchanger } from "../exchanges/exchanging.ts";
 import type { Habery } from "../identity/habbing.ts";
-import { QueryReplies } from "../queries/query-replies.ts";
-import { relayRefreshCue } from "../queries/relay-refresh.ts";
-import { type DoerPacing, doEveryOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { eventKey, queryKey, QueryReplies } from "../queries/query-replies.ts";
+import { relayRefreshQuery } from "../queries/relay-refresh.ts";
+import { packetOrDue } from "../runtime/doing.ts";
+import type { HostReporter } from "../runtime/host-reporter.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import {
   type AuxiliaryQueryProcessor,
   dispatchEnvelope,
@@ -25,12 +35,6 @@ import {
   hasUnsupportedNests,
   queryEnvelopeFromDispatch,
 } from "./parsering.ts";
-
-/**
- * Wait after every escrow pass, as KERIpy's Doist cycle (`tock` 0.03125 s, app/directing.py) paces its `escrowDo`,
- * which runs one full pass per cycle. A pass is never skipped or shortened; this is the time others get between passes.
- */
-export const ESCROW_TOCK_MS = 31.25;
 
 /** Protocol choices any input may make for a frame; input owners separately own cancellation and parsing. */
 export interface IntakeOptions {
@@ -94,32 +98,57 @@ function invalidMessage(envelope: KeriDispatchEnvelope, detail: string): Dispatc
   return { envelope, decision: { kind: "drop", reason: "invalidMessage", detail } };
 }
 
+const EVENT_ILKS: readonly string[] = [Ilks.icp, Ilks.dip, Ilks.rot, Ilks.drt, Ilks.ixn];
+
+/** Say that a mailbox stream was authorized for a query whose requester cannot take one; only an HTTP response can. */
+function reportUnclaimedStream({ query }: StreamRequest): void {
+  consoleLogger.warn(`Dropping the mailbox stream for query ${query}: no connected request asked for it.`);
+}
+
+/**
+ * Who does the work a protocol processor decides on. Each kind has one consumer, and each input holds what it is given
+ * from the moment composition makes it, whether or not its worker runs yet.
+ */
+export interface RequestOutlets {
+  /** Input of the responder: receipts and answers that no connected requester claimed. */
+  readonly responses: PacketPort<AcknowledgeRequest | AnswerRequest>;
+  /** Input of the query sender. */
+  readonly queries: PacketPort<AskRequest>;
+  /** Tells the host, at once. */
+  readonly reports: HostReporter;
+}
+
 /**
  * Dispatch to synchronous semantic owners and publish their committed output.
  *
  * KERIpy supplies parsers with concrete Kevery/Revery/Exchanger owners. Domain
  * writers decide and commit without suspension; exchange durability and application
  * handlers run in their input's operation. Independent inputs and escrow scans may
- * progress during that I/O. This owner captures query replies before application delivery
+ * progress during that I/O. This owner answers claimed requests before application delivery
  * and registers shared semantic routes once; it owns no lock, input queue or transport.
  */
 export class ProtocolProcessor {
+  /** Input of the escrow worker. */
+  readonly work = new Deck<WorkPacket>();
+
   /**
    * Bind long-lived semantic owners and register their reply routes exactly once.
    *
    * @param kvy Shared KEL owner for semantic reply routes, KRAM policy and escrow recovery.
-   * @param rvy Shared reply verifier bound to the same database and private cue flow.
+   * @param rvy Shared reply verifier bound to the same database and output.
    * @param exc Shared exchange owner with application handlers already configured.
    * @param tvy Borrowed legacy TEL owner, or null without VDR support.
    * @param vry Borrowed credential verifier, or null without that capability.
    * @param registry Borrowed public v2 registry intake and escrow owner, or null.
-   * @param protocolCues Private semantic-output Deck; distinct from application cues.
-   * @param cues Application output Deck consumed by the composed cue router.
-   * @param replies Shared live request correlations captured before application publication.
+   * @param output The Deck all these processors put their requests and reports on; only this class reads it.
+   * @param outlets Who does what no connected requester claimed; null drops it, for a composition without workers.
+   * @param replies The requests in flight that take their own answer, served before anyone else.
    * @param qvy Optional caller-owned auxiliary query receiver; owns its authorization and lifecycle.
    * @param relaying Whether this domain is a relaying host's (the agent side of relay mode): a served sender's query
-   *   about a remote subject then also publishes the host's own refresh query cue (see `relayRefreshCue`).
-   * @throws TypeError for inconsistent stores or cue bindings.
+   *   about a remote subject then also asks the host's own refresh query (see `relayRefreshQuery`).
+   * @param now The clock an escrow pass run outside {@link ProtocolProcessor.escrowDo} judges deadlines by; a runtime
+   *   passes its own, so inline passes and the worker agree.
+   * @throws TypeError for inconsistent stores or outputs.
    */
   constructor(
     /** Long-lived KEL processor (kvy), used for semantic reply routes and escrow recovery. */
@@ -134,21 +163,22 @@ export class ProtocolProcessor {
     readonly vry: Verifier | null,
     /** Public v2 registry intake; local alias management remains with Regery. */
     readonly registry: RegistryObserver | null,
-    /** Private output from semantic handlers, captured before application publication. */
-    private readonly protocolCues: Deck<AgentCue>,
-    /** Ordinary application cues; the composed cue router is the consumer. */
-    readonly cues: Deck<AgentCue>,
-    /** Shared live request correlations; each requesting connection owns its slots. */
+    /** Output of the semantic owners, emptied after each dispatch and escrow pass. */
+    private readonly output: Deck<ProtocolOutput>,
+    /** Consumers of the work nobody connected claimed. */
+    private readonly outlets: RequestOutlets | null,
+    /** Claims of the requests in flight; each requester reads only the reply Deck it brought. */
     readonly replies: QueryReplies,
     readonly qvy?: AuxiliaryQueryProcessor,
     /** Relaying host: served senders' queries about remote subjects refresh this host's own view of them. */
     readonly relaying: boolean = false,
+    private readonly now: () => number = Date.now,
   ) {
-    if (
-      protocolCues === cues || kvy.cues !== protocolCues || rvy.cues !== protocolCues
-      || exc.cues !== protocolCues || kvy.db !== rvy.db || exc.hby.db !== kvy.db || kvy.rvy !== rvy
-    ) {
-      throw new TypeError("Protocol processors require one store and a distinct shared protocol cue flow");
+    const writers = [kvy, rvy, exc, ...(tvy ? [tvy] : [])];
+    const sharesOutput = writers.every(({ requests }) => requests === output);
+    const sharesStore = kvy.db === rvy.db && exc.hby.db === kvy.db && kvy.rvy === rvy;
+    if (!sharesOutput || !sharesStore) {
+      throw new TypeError("Protocol processors require one store and one shared output");
     }
     new BasicReplyRouteHandler(rvy).registerReplyRoutes(rvy.rtr);
     kvy.registerReplyRoutes(rvy.rtr);
@@ -156,23 +186,24 @@ export class ProtocolProcessor {
   }
 
   /**
-   * Construct an input-owned Kevery with identical store, policy and cue bindings; register no routes.
+   * Construct an input-owned Kevery with identical store, policy and output; register no routes.
    *
-   * @returns A new input-specific Kevery sharing accepted state, policy, Revery and the private cue Deck.
+   * @returns A new input-specific Kevery sharing accepted state, policy, Revery and the output.
    */
   makeKevery(): Kevery {
     return new Kevery(this.kvy.db, {
-      cues: this.protocolCues,
+      requests: this.output,
       rvy: this.rvy,
       local: this.kvy.local,
       lax: this.kvy.lax,
       kramer: this.kvy.kramer,
+      now: this.kvy.now,
       messagePolicy: { allowList: this.kvy.allowList, denyList: this.kvy.denyList },
     });
   }
 
   /**
-   * Process one frame and publish its committed protocol cues before returning decision data.
+   * Process one frame and publish what it committed before returning decision data.
    *
    * @param frame Complete hydrated frame whose evidence remains valid for this operation.
    * @param options Local intake policy, hosted mailbox provenance, whether to advance escrows, and whether the frame is
@@ -188,8 +219,8 @@ export class ProtocolProcessor {
     { local = this.kvy.local, mailboxAid, escrows = false, retained = false }: DispatchOptions = {},
     kvy: Kevery = this.kvy,
   ): Operation<ProtocolDispatchResult> {
-    // A short-lived input processor must publish into this owner's private cue flow.
-    if (kvy.db !== this.kvy.db || kvy.cues !== this.protocolCues || kvy.rvy !== this.rvy) {
+    // A short-lived input processor must publish into this owner's output.
+    if (kvy.db !== this.kvy.db || kvy.requests !== this.output || kvy.rvy !== this.rvy) {
       throw new TypeError("Kevery belongs to another protocol processing domain");
     }
     // deno-lint-ignore no-this-alias -- Generator callbacks have no lexical this.
@@ -223,100 +254,153 @@ export class ProtocolProcessor {
         }
         const mailboxQueryAuthorized = !invalid && result.envelope.serder.route === "mbx"
           && kvy.isMailboxQueryAuthorized(queryEnvelopeFromDispatch(result.envelope));
-        // Published with this query's own cues; the cue router hands it to this host's querier.
-        const refresh = self.relaying && !invalid ? relayRefreshCue(self.exc.hby, result, mailboxAid ?? null) : null;
-        if (refresh) self.protocolCues.push(refresh);
-        // Capture this request's facts before optional escrows can suspend or change key state.
-        self.publishCues();
-        if (escrows) yield* self.advanceEscrows();
+        const refresh = self.relaying && !invalid ? relayRefreshQuery(self.exc.hby, result, mailboxAid ?? null) : null;
+        if (refresh) self.output.append({ kind: "ask", request: refresh });
+        // Publish this request's answer before optional escrows can suspend or change key state.
+        self.publish();
+        if (escrows) yield* self.advanceEscrows(self.now());
         return { ...result, mailboxQueryAuthorized };
       } finally {
-        self.publishCues();
+        self.publish();
       }
     });
   }
 
-  /** Capture direct replies before handing ordinary protocol records to the application consumer. */
-  private publishCues(): void {
-    this.replies.capture(this.protocolCues);
-    while (!this.protocolCues.empty) this.cues.push(this.protocolCues.pull()!);
+  /**
+   * The key to claim the answer to `frame` with, before it is dispatched: a query's answer, or the receipts of an event.
+   *
+   * @returns Null for a message that has no answer, or whose requester cannot be told.
+   */
+  requestKey(frame: CesrFrame): string | null {
+    const { ilk, said, ked } = frame.body;
+    if (!ilk || !said) return null;
+    if (ilk === Ilks.qry) {
+      const requester = hasUnsupportedNests(frame) ? null : this.requesterOf(envelopeFromFrame(frame));
+      return requester === null ? null : queryKey(said, requester);
+    }
+    const pre = ked?.i;
+    return EVENT_ILKS.includes(ilk) && typeof pre === "string" ? eventKey(pre, said) : null;
+  }
+
+  /**
+   * Who the answer to a query that is not dispatched yet will be addressed to.
+   *
+   * KRAM accepts a query only as its sender's, in whichever attachment group the sender's signatures came, and rewrites
+   * them for dispatch. So for a query KRAM will judge, the sender is the requester and the attachments do not say it yet.
+   */
+  private requesterOf(envelope: KeriDispatchEnvelope): string | null {
+    const { serder } = envelope;
+    const kramer = this.kvy.kramer;
+    const isJudgedByKram = serder.pvrsn.major >= 2 && kramer !== undefined && !kramer.exempts(serder);
+    return isJudgedByKram ? serder.pre : queryRequester(queryEnvelopeFromDispatch(envelope));
+  }
+
+  /** Hand everything on the output to its one consumer, in order; a connected requester comes before a worker. */
+  private publish(): void {
+    for (let packet = this.output.pull(); packet !== undefined; packet = this.output.pull()) {
+      switch (packet.kind) {
+        case "refused":
+        case "delegationRequest":
+          this.outlets?.reports.report(packet);
+          break;
+        case "ask":
+          this.outlets?.queries.append(packet);
+          break;
+        case "stream":
+          if (!this.replies.answer(packet)) reportUnclaimedStream(packet);
+          break;
+        case "acknowledge":
+        case "answer":
+          if (!this.replies.answer(packet)) this.outlets?.responses.append(packet);
+          break;
+      }
+    }
   }
 
   /** Advance configured escrow owners; each scan joins its own I/O and handler cleanup. */
-  *processEscrowsOnce(): Operation<void> {
+  *processEscrowsOnce(nowMs: number = this.now()): Operation<number | null> {
     try {
-      yield* this.advanceEscrows();
+      return yield* this.advanceEscrows(nowMs);
     } finally {
-      this.publishCues();
+      this.publish();
     }
   }
 
   /**
-   * Retry only KEL/reply dependencies and publish their committed cues.
+   * Retry only KEL/reply dependencies and publish what they committed.
    *
    * Finite introduction bootstrap needs these synchronous owners, without
    * advancing unrelated exchange, credential or registry application work.
    * Full host escrow processing retains its existing family/publication order.
    */
-  processKelReplyEscrowsOnce(): void {
+  processKelReplyEscrowsOnce(nowMs: number = this.now()): number | null {
     try {
-      this.advanceKelReplyEscrows();
+      return this.advanceKelReplyEscrows(nowMs);
     } finally {
-      this.publishCues();
+      this.publish();
     }
   }
 
   /** Shared synchronous KEL/reply retry unit; the invoking composition owns publication. */
-  private advanceKelReplyEscrows(): void {
-    this.kvy.processEscrows();
-    this.rvy.processEscrowReply();
+  private advanceKelReplyEscrows(nowMs: number): number | null {
+    return earliest(this.kvy.processEscrows(nowMs), this.rvy.processEscrowReply(nowMs));
   }
 
   /** Publish synchronous escrow facts before progressing asynchronous EXN recovery. */
-  private *advanceEscrows(): Operation<void> {
-    this.kvy.kramer?.prune();
-    this.advanceKelReplyEscrows();
-    this.tvy?.processEscrows();
-    this.vry?.processEscrows();
+  private *advanceEscrows(nowMs: number): Operation<number | null> {
+    const kelReply = this.advanceKelReplyEscrows(nowMs);
+    const tel = this.tvy?.processEscrows(nowMs) ?? null;
+    const credential = this.vry?.processEscrows(nowMs) ?? null;
     this.registry?.processAllEscrows();
-    this.publishCues();
-    yield* this.exc.processEscrows();
+    this.publish();
+    const exchange = yield* this.exc.processEscrows();
+    return earliest(kelReply, tel, credential, exchange);
   }
 
   /**
-   * Continuous escrow doer for the long-lived runtime host.
+   * Retry every escrow when something it waits on is committed, until halted.
    *
    * KERIpy correspondence:
    * - mirrors the dedicated `escrowDo` loop rather than folding escrow
    *   processing into parser ingress
+   * - KERIpy runs one full pass per Doist cycle, whether or not anything changed; a pass here has a reason
    *
-   * A pass is a function of the store and of time, so this is a {@link doEveryOnWrite} doer: a pass on tock 0,
-   * after any store write, and every `pacing.idleTocks` tocks for what only time releases (timeouts, KRAM
-   * windows). Data-driven work waits at most one tock.
+   * A pass runs on a packet, or at the earliest expiry or re-ask time the last pass reported; with neither it sleeps.
+   * Composition sends `started` so that rows already stored get a pass.
    */
-  *escrowDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
-    // Escrows live in the KEL store and, for TEL and registry work, in the registry stores; a write to any of them
-    // runs the next tock's pass.
-    const stores = [this.kvy.db, this.tvy?.reger, this.registry?.store.baser].filter((store) => !!store);
-    const written = {
-      get writeActivity() {
-        return stores.reduce((sum, store) => sum + store.writeActivity, 0);
-      },
-    };
-    return yield* doEveryOnWrite(clock, pacing, written, () => this.processEscrowsOnce());
+  *escrowDo(clock: RuntimeClock = systemClock): Operation<never> {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(clock, [this.work], dueAt);
+      this.work.clear();
+      dueAt = yield* this.processEscrowsOnce(clock.now());
+      yield* runtimeTurn();
+    }
+  }
+
+  /** {@link ProtocolProcessor.escrowDo} for KEL and reply escrows alone, for a finite introduction bootstrap. */
+  *kelReplyEscrowDo(clock: RuntimeClock = systemClock): Operation<never> {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(clock, [this.work], dueAt);
+      this.work.clear();
+      dueAt = this.processKelReplyEscrowsOnce(clock.now());
+      yield* runtimeTurn();
+    }
   }
 }
 
 /**
  * Compose minimal KEL/reply/exchange intake over an existing Habery; acquire no stores or workers.
+ * It has no workers to do what it decides on, so receipts, answers and queries nobody claims are dropped.
  *
  * @param hby Borrowed local habitat collection and accepted-state database.
  * @returns A minimal KEL/reply/exchange processor with no registry owners or running workers.
  */
 export function createProtocolProcessor(hby: Habery): ProtocolProcessor {
-  const cues = new Deck<AgentCue>(), protocolCues = new Deck<AgentCue>();
-  const rvy = new Revery(hby.db, { cues: protocolCues });
-  const kvy = new Kevery(hby.db, { cues: protocolCues, rvy });
-  const exc = new Exchanger(hby, { cues: protocolCues });
-  return new ProtocolProcessor(kvy, rvy, exc, null, null, null, protocolCues, cues, new QueryReplies(cues));
+  const output = new Deck<ProtocolOutput>();
+  const rvy = new Revery(hby.db, { requests: output });
+  const kvy = new Kevery(hby.db, { requests: output, rvy });
+  const exc = new Exchanger(hby, { requests: output });
+  return new ProtocolProcessor(kvy, rvy, exc, null, null, null, output, null, new QueryReplies());
 }

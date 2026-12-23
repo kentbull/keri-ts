@@ -1,5 +1,5 @@
 import { startServer } from "@keri-ts/hosting";
-import { run, sleep, spawn } from "effection";
+import { run, spawn } from "effection";
 import { assertEquals, assertExists } from "jsr:@std/assert";
 import { beginOobi, oobiStatus, resolveOobi, waitForOobi } from "../../../../src/app/bootstrap/oobi-resolving.ts";
 import type { Habery } from "../../../../src/app/identity/habbing.ts";
@@ -9,13 +9,14 @@ import {
   runAgentRuntime,
   settleRuntimeIngress,
 } from "../../../../src/app/runtime/agent-runtime.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
-import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { withRuntimeWorkers } from "../../../../src/cli/common/runtime-workers.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { waitForServer, waitForTaskHalt } from "../../../effection-http.ts";
 import { reserveTcpPort } from "../../../http-test-support.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 Deno.test("resolveOobi reports resolved, failed and timed-out states from the Oobiery records", async () => {
   const sourceDir = await Deno.makeTempDir({ prefix: "oobi-resolving-src-" });
@@ -59,13 +60,13 @@ Deno.test("resolveOobi reports resolved, failed and timed-out states from the Oo
             assertEquals(oobiStatus(target, "http://127.0.0.1:1/never"), { state: "pending" });
 
             // Zero budget expires before any worker turn can finish the job.
-            const timedOut = yield* resolveOobi(deps, url, { timeoutMs: 0 });
+            const timedOut = yield* resolveOobi(targetRuntime.results, deps, url, { timeoutMs: 0 });
             assertEquals(timedOut, { outcome: "timed-out", status: { state: "pending" }, timeoutMs: 0 });
 
             const resolved = yield* withRuntimeWorkers(
               targetRuntime,
               { pollMailbox: false },
-              () => resolveOobi(deps, url, { alias: "src" }),
+              () => resolveOobi(targetRuntime.results, deps, url, { alias: "src" }),
             );
             assertEquals(resolved.outcome, "settled");
             assertEquals(resolved.status.state, "resolved");
@@ -79,7 +80,7 @@ Deno.test("resolveOobi reports resolved, failed and timed-out states from the Oo
             const failed = yield* withRuntimeWorkers(
               targetRuntime,
               { pollMailbox: false },
-              () => resolveOobi(deps, deadUrl),
+              () => resolveOobi(targetRuntime.results, deps, deadUrl),
             );
             assertEquals(failed.outcome, "settled");
             if (failed.status.state !== "failed") throw new Error("unreachable");
@@ -124,25 +125,24 @@ Deno.test("waitForOobi only observes: it ends on the host-recorded terminal row 
       return Reflect.get(target, prop, receiver);
     },
   }) as unknown as Habery["db"];
-  const sink = new MemoryChangeSink();
-  const deps = { db, changes: sink };
+  const deps = { db };
   const url = "http://127.0.0.1:1/oobi/Eabc/controller";
 
-  assertEquals(await run(() => waitForOobi(deps, url, { timeoutMs: 20 })), {
+  const silent = new ResultWatcher(systemClock);
+  assertEquals(await run(() => waitForOobi(silent, deps, url, { timeoutMs: 20 })), {
     outcome: "timed-out",
     status: { state: "pending" },
     timeoutMs: 20,
   });
-  assertEquals(sink.changes, []);
 
   const result = await run(function*() {
-    yield* spawn(function*() {
-      yield* sleep(5);
-      rows.set(url, { state: "resolved" });
-    });
-    return yield* waitForOobi(deps, url, { timeoutMs: 1000 });
+    const results = yield* watching([]);
+    const wait = yield* spawn(() => waitForOobi(results, deps, url, { timeoutMs: 60_000 }));
+    yield* settle();
+    rows.set(url, { state: "resolved" });
+    results.work.append({ kind: "oobiEnded", url });
+    return yield* wait;
   });
   assertEquals(result.outcome, "settled");
   assertEquals(result.status.state, "resolved");
-  assertEquals(sink.changes, [{ kind: "oobi", id: url }]);
 });

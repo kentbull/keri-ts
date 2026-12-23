@@ -119,12 +119,14 @@ export function* vcRegistryInceptCommand(
     const group = isLocalGroupHab(hby, hab);
     const signer = group ? localGroupMember(hby, hab.pre) : hab;
     return yield* withRuntimeWorkers(runtime, { hab: signer, pollMailbox: group }, function*() {
-      const deadline = Date.now() + timeout * 1000;
+      const deadline = runtime.clock.now() + timeout * 1000;
       const options = { registryName: vcArgs.registryName!, estOnly: vcArgs.estOnly, usage: vcArgs.usage };
       const created = group
         ? yield* proposeCredentialRegistry(proposeDeps(rgy, runtime), hab, options, GROUP_INPUTS)
         : yield* inceptCredentialRegistry(rgy, runtime.reactor, runtime.postman, hab, options);
-      const waited = yield* waitForTelEvent(rgy, created.registry!, 0, { deadline });
+      const waited = yield* waitForTelEvent(runtime.results, rgy, created.registry!, 0, {
+        timeoutMs: remainingMs(runtime, deadline),
+      });
       created.publicationComplete = waited.outcome === "settled";
       // Report the accepted state the wait ended with; sending the proposal is not acceptance.
       if (created.group) {
@@ -190,12 +192,14 @@ export function* vcCreateCommand(args: Record<string, unknown>): Operation<Issue
     const group = isLocalGroupHab(hby, issuer);
     const signer = group ? localGroupMember(hby, issuer.pre) : issuer;
     const result = yield* withRuntimeWorkers(runtime, { hab: signer, pollMailbox: group }, function*() {
-      const deadline = Date.now() + timeout * 1000;
+      const deadline = runtime.clock.now() + timeout * 1000;
       const options = { registryName: vcArgs.registryName!, schema: schema!, recipient, data, edges, rules };
       const created = group
         ? yield* proposeCredentialIssue(proposeDeps(rgy, runtime), options, GROUP_INPUTS)
         : yield* createCredential(rgy, runtime.reactor, runtime.postman, options);
-      yield* waitForIssuedCredential(rgy, created.creder.said!, { deadline });
+      yield* waitForIssuedCredential(runtime.results, rgy, created.creder.said!, {
+        timeoutMs: remainingMs(runtime, deadline),
+      });
       const saved = rgy.reger.saved.get(created.creder.said!) !== null;
       created.publicationComplete = rgy.publication.complete(created.creder.said!);
       if (saved) created.status = "accept";
@@ -268,10 +272,10 @@ export function* vcImportCommand(args: Record<string, unknown>): Operation<void>
   };
   yield* withVcRuntime(vcArgs, function*({ runtime, reger }) {
     const result = yield* importCredentialStream(
+      runtime.results,
       runtime.protocol,
       reger,
       readBytes(vcArgs.inPath),
-      runtime.clock,
       vcArgs.settlementTimeoutMs,
     );
     console.log(JSON.stringify(result));
@@ -313,12 +317,14 @@ export function* vcRevokeCommand(args: Record<string, unknown>): Operation<Crede
     const group = isLocalGroupHab(hby, registry.hab);
     const signer = group ? localGroupMember(hby, registry.hab.pre) : registry.hab;
     const result = yield* withRuntimeWorkers(runtime, { hab: signer, pollMailbox: group }, function*() {
-      const deadline = Date.now() + timeout * 1000;
+      const deadline = runtime.clock.now() + timeout * 1000;
       const options = { registryName: vcArgs.registryName!, credentialSaid: vcArgs.said! };
       const revoked = group
         ? yield* proposeCredentialRevocation(proposeDeps(rgy, runtime), options, GROUP_INPUTS)
         : yield* revokeCredential(rgy, runtime.reactor, runtime.postman, options);
-      const waited = yield* waitForTelEvent(rgy, revoked.said, 1, { deadline });
+      const waited = yield* waitForTelEvent(runtime.results, rgy, revoked.said, 1, {
+        timeoutMs: remainingMs(runtime, deadline),
+      });
       revoked.publicationComplete = waited.outcome === "settled";
       revoked.accepted = reger.tels.getOn(revoked.said, 1)?.qb64 === revoked.tel;
       if (revoked.accepted) revoked.status = "accept";
@@ -500,6 +506,11 @@ function requireNonEmpty(value: string | undefined, label: string): void {
   if (!value) {
     throw new ValidationError(`${label} is required and cannot be empty.`);
   }
+}
+
+/** What is left until `deadline` on the runtime's clock, at least zero. */
+function remainingMs({ clock }: AgentRuntime, deadline: number): number {
+  return Math.max(0, deadline - clock.now());
 }
 
 /** Publication waits accept explicit zero/fractions and reject malformed or overflowing values before opening storage. */

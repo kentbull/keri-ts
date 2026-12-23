@@ -28,6 +28,13 @@ export function localGroupMember(hby: Habery, groupPre: string): Hab {
   return member;
 }
 
+/** The local groups whose recorded local member is `member`. */
+export function localGroupsOf(hby: Habery, member: string): string[] {
+  const groups: string[] = [];
+  for (const { pre } of hby.habs.values()) if (pre && hby.db.getHab(pre)?.mid === member) groups.push(pre);
+  return groups;
+}
+
 /** Find the member's latest accepted single-key contribution to the supplied group keys. */
 export function latestGroupContribution(
   db: Baser,

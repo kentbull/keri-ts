@@ -146,6 +146,7 @@ Deno.test("tufa/dws - static artifacts resolve through the Tufa HTTP artifact ro
         resolverRuntime.vdr!,
         resolverRuntime.reactor,
         resolverRuntime.http,
+        resolverRuntime.clock,
         {
           did,
           // Native HTTPS header failure falls back to this actual local HTTP artifact host.

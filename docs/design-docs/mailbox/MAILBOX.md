@@ -54,15 +54,12 @@ unmodified upstream witness hosting.
 ## Retrieval
 
 The recipient sends a signed `qry` route mbx. Kevery verifies requester identity
-and current signing threshold before producing a stream cue. Tufa rechecks the
-exact envelope and correlates the accepted cue by query SAID, then verifies the
+and current signing threshold before permitting the stream. The HTTP request claims
+that permission by query SAID and requester and rechecks the exact envelope, then verifies the
 addressed provider authorization before SSE opens. See [read authorization](READ_AUTHORIZATION.md), which also says who may read a group's mailbox.
 
-MailboxDirector owns correlation/provider reads; MailboxPoller owns remote
-polling and recipient cursors. Correlations use an ordinary Deck of stream cues.
-Matching removes the selected record while preserving unmatched order. Shutdown
-joins active reads before clearing remaining correlations. Cue records have no
-policy identity or retained-byte/item credit. SSE output reads one stored record per
+MailboxDirector owns provider reads; MailboxPoller owns remote
+polling and recipient cursors. Shutdown joins active reads. SSE output reads one stored record per
 HTTP demand. Input awaits each complete event's consumer; unfinished EOF/timeout
 events leave cursor progress retryable. No unsolicited provider push is implied.
 

@@ -7,7 +7,7 @@ RUNTIME_IMAGE="${DID_WEBS_TS_RUNTIME_IMAGE:-${IMAGE_NAMESPACE}/did-webs-ts-tufa}
 INTEROP_IMAGE="${DID_WEBS_TS_INTEROP_IMAGE:-${IMAGE_NAMESPACE}/did-webs-ts-interop}"
 TAG="${DID_WEBS_TS_TAG:-$(git rev-parse --short HEAD)}"
 DOCKERFILE="${DID_WEBS_TS_DOCKERFILE:-docker/did-webs-ts/Dockerfile}"
-NODE_IMAGE_TAG="${DID_WEBS_TS_NODE_IMAGE_TAG:-25.9.0-bookworm-slim}"
+NODE_IMAGE_TAG="${DID_WEBS_TS_NODE_IMAGE_TAG:-24.24.0-bookworm-slim}"
 
 build_image() {
   local target="$1"

@@ -39,15 +39,32 @@ export function httpClient(respond: (url: string, init: HttpRequestInit) => Resp
   };
 }
 
-/** Advance the wall-clock samples used by admission/expiry; these finite tests run no host timers. */
+/** One armed timer of a {@link manualClock}. */
+interface ManualTimer {
+  dueAt: number;
+  callback: () => void;
+}
+
+/** A clock that moves, and fires its timers in the order they are due, only when the test advances it. */
 export function manualClock(epoch: number) {
   let now = epoch;
+  const timers = new Set<ManualTimer>();
+  const isDue = (timer: ManualTimer) => timer.dueAt <= now;
+  const byDue = (one: ManualTimer, other: ManualTimer) => one.dueAt - other.dueAt;
   return {
     now: () => now,
     advance(ms: number) {
       now += ms;
+      for (const timer of [...timers].filter(isDue).sort(byDue)) {
+        timers.delete(timer);
+        timer.callback();
+      }
     },
-    setTimeout: (callback: () => void, ms: number) => setTimeout(callback, ms),
-    clearTimeout: (timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>),
+    setTimeout(callback: () => void, ms: number) {
+      const timer = { dueAt: now + ms, callback };
+      timers.add(timer);
+      return timer;
+    },
+    clearTimeout: (timer: unknown) => void timers.delete(timer as ManualTimer),
   };
 }

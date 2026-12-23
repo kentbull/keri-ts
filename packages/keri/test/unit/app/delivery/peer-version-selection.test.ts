@@ -12,8 +12,10 @@ import {
 } from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { Roles } from "../../../../src/core/roles.ts";
+import { outcomeOf } from "../../../support/poster-outcomes.ts";
 
 type Version = typeof Vrsn_1_0;
 
@@ -63,10 +65,8 @@ function* send(fixture: Fixture, sender: Hab, recipient: Hab) {
   const worker = yield* spawn(() => postman.deliverDo());
   try {
     const message = sender.query(recipient.pre, sender.pre, { route: "logs", q: { s: "0" } });
-    const evt = postman.send({ src: sender.pre, dest: recipient.pre, msg: message, topic: "credential" }, {
-      notify: true,
-    });
-    return yield* postman.wait(evt);
+    const evt = postman.send({ src: sender.pre, dest: recipient.pre, msg: message, topic: "credential" }, new Deck());
+    return yield* outcomeOf(postman, evt);
   } finally {
     yield* worker.halt();
   }

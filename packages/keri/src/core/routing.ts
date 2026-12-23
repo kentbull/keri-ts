@@ -1,10 +1,9 @@
 import { Cigar, Dater, Diger, NumberPrimitive, Prefixer, SerderKERI, Siger } from "cesr-ts";
 import { Baser } from "../db/basing.ts";
 import { timestampMicros } from "../time/mod.ts";
-import type { AgentCue } from "./cues.ts";
-import type { QueryCue } from "./cues.ts";
-import { Deck } from "./deck.ts";
+import { AskSchedule } from "./ask-schedule.ts";
 import { type DispatchOrdinal, type KeriDispatchEnvelope, TransIdxSigGroup } from "./dispatch.ts";
+import { earliest } from "./due.ts";
 import { ValidationError } from "./errors.ts";
 import {
   acceptEscrow,
@@ -14,6 +13,7 @@ import {
   logEscrowDecision,
 } from "./kel/kever-decisions.ts";
 import { EndpointRecord, LocationRecord } from "./records.ts";
+import { askAll, DISCARD_REQUESTS, QUERY_ANSWER_LIMIT_MS, type QueryRequest, type RequestPort } from "./requests.ts";
 import { isRole } from "./roles.ts";
 import { readDater, readPrefixer, readUrl } from "./wire-fields.ts";
 
@@ -64,14 +64,14 @@ export type ReplyProof =
   );
 
 /**
- * Plain proof effects and queries discovered without writes or cue ownership.
+ * Plain proof effects and queries discovered without writes or sending anything.
  * Consume in the same synchronous owner turn; do not suspend or mutate borrowed
  * proof material between evaluation and persistence.
  */
 export type ReplyPlan =
   & {
     escrows: ReadonlyArray<Parameters<Revery["escrowReply"]>[0]>;
-    cues: readonly QueryCue[];
+    queries: readonly QueryRequest[];
   }
   & (
     | (ReplyAccept & { accepted: ReplyProof; previous: Diger | null })
@@ -366,8 +366,7 @@ export class Router {
  * - apply BADA acceptance rules against existing accepted reply state
  * - persist accepted reply artifacts into `sdts.`, `rpys.`, `scgs.`, `ssgs.`
  * - escrow partially verifiable transferable replies into `rpes.`
- * - emit `query` cues when missing signer state blocks verification
- * - emit an `endRoleSaved` cue after an accepted `/end/role` reply commits (TypeScript-only; KERIpy has no consumer)
+ * - ask for it when missing signer state blocks verification
  *
  * Current `keri-ts` differences:
  * - only the Gate E bootstrap reply families are currently routed
@@ -375,38 +374,41 @@ export class Router {
  *   slice does not yet implement the full KERIpy own-attachment policy matrix
  */
 export class Revery {
+  /** When the queries for each waiting reply were last scheduled, by reply SAID. */
+  private readonly asks = new AskSchedule();
+  private passNow: number | null = null;
+
   static readonly TimeoutRPE = 3600_000;
 
   readonly db: Baser;
   readonly rtr: Router;
-  readonly cues: Deck<AgentCue>;
+  /** Where the queries for missing signer state go. */
+  readonly requests: RequestPort;
   readonly lax: boolean;
   readonly local: boolean;
 
   /**
    * Create one reply verifier bound to one `Baser` and optional shared router.
    *
-   * The same `cues` deck should be shared with the surrounding runtime so
-   * missing-signer queries and later reply-driven work flow through the same
-   * cue loop as KEL events.
+   * `requests` is the output of the protocol processor it belongs to; without one, what it asks for is dropped.
    */
   constructor(
     db: Baser,
     {
       rtr,
-      cues,
+      requests = DISCARD_REQUESTS,
       lax = true,
       local = false,
     }: {
       rtr?: Router;
-      cues?: Deck<AgentCue>;
+      requests?: RequestPort;
       lax?: boolean;
       local?: boolean;
     } = {},
   ) {
     this.db = db;
     this.rtr = rtr ?? new Router();
-    this.cues = cues ?? new Deck();
+    this.requests = requests;
     this.lax = lax;
     this.local = local;
   }
@@ -431,12 +433,30 @@ export class Revery {
     /** Borrowed exact reply evidence, including BSQ/BSS for the Unblind owner. */
     attachments?: KeriDispatchEnvelope;
   }): ReplyProcessDecision {
-    // Missing signer groups can each request state; the accepted route may also emit one cue.
+    // Missing signer groups can each request state; the accepted route may also ask one query.
     if (!args.serder.verify()) {
       throw new ValidationError(
         `Invalid said for reply msg=${JSON.stringify(args.serder.ked)}.`,
       );
     }
+    const decision = this.dispatchReply(args);
+    if (decision.kind === "unverified") {
+      this.db.facts.send({ kind: "escrowed", family: "rpes", id: args.serder.said! });
+    }
+    return decision;
+  }
+
+  /**
+   * Run one verified reply through its route, for an arrival and for an escrow retry alike.
+   *
+   * It does not say that the reply is waiting: a retry that says so would wake the worker that retried it.
+   */
+  private dispatchReply(args: {
+    serder: SerderKERI;
+    cigars?: Cigar[];
+    tsgs?: TransIdxSigGroup[];
+    attachments?: KeriDispatchEnvelope;
+  }): ReplyProcessDecision {
     const said = args.serder.said;
     if (!said) {
       throw new ValidationError("Reply message is missing SAID.");
@@ -478,12 +498,12 @@ export class Revery {
     const plan = this.decideReply(args);
 
     this.writeReply(plan);
-    if (plan.cues.length) this.cues.extend(plan.cues);
+    this.ask(args.saider.qb64, plan.queries);
     if (plan.kind === "accept") return acceptReplyDecision();
     return { kind: plan.kind, reason: plan.reason, message: plan.message };
   }
 
-  /** Persist a plain proof plan before the caller publishes its cues. */
+  /** Persist a plain proof plan before the caller asks its queries. */
   writeReply(plan: ReplyPlan): void {
     for (const escrow of plan.escrows) this.escrowReply(escrow);
     if (plan.kind === "accept") {
@@ -495,7 +515,7 @@ export class Revery {
   /** Evaluate ordered proof groups with a virtual escrow view before any durable reply effects. */
   decideReply(args: Parameters<Revery["acceptReply"]>[0]): ReplyPlan {
     const escrows: Array<Parameters<Revery["escrowReply"]>[0]> = [];
-    const cues: QueryCue[] = [];
+    const queries: QueryRequest[] = [];
     // Same-call groups see the last staged pin exactly as they previously saw the durable write.
     const staged = new Map<string, Parameters<Revery["escrowReply"]>[0]>();
     const groupKey = (pre: string, snh: string, said: string) => `${pre}.${snh}.${said}`;
@@ -530,7 +550,7 @@ export class Revery {
         kind: "accept",
         previous: args.retainPrevious ? null : args.osaider ?? null,
         escrows,
-        cues,
+        queries,
         accepted: { kind: "nontransferable", serder: args.serder, saider: args.saider, dater, cigar },
       };
     }
@@ -565,7 +585,7 @@ export class Revery {
           diger: tsg.diger,
           sigers: [...tsg.sigers],
         });
-        cues.push({ kin: "query", pre: tsg.pre, route: "logs", q: {} });
+        queries.push({ pre: tsg.pre, route: "logs", q: {}, answerWithinMs: QUERY_ANSWER_LIMIT_MS });
         continue;
       }
 
@@ -630,7 +650,7 @@ export class Revery {
           kind: "accept",
           previous: args.retainPrevious ? null : args.osaider ?? null,
           escrows,
-          cues,
+          queries,
           accepted: {
             kind: "transferable",
             serder: args.serder,
@@ -658,7 +678,7 @@ export class Revery {
 
     return {
       escrows,
-      cues,
+      queries,
       kind: "unverified",
       reason: args.externalEscrow && pending ? "proofPending" : "notAccepted",
       message: `Reply ${args.saider.qb64} at route ${args.route} was not accepted.`,
@@ -788,27 +808,77 @@ export class Revery {
    * - replay the reply through normal verification
    * - remove the escrow row on `accept` and `drop`, keep it on `keep`
    */
-  processEscrowReply(): void {
-    for (const [keys, diger] of this.db.rpes.getTopItemIter()) {
-      const route = keys[0];
-      if (!route) {
-        continue;
-      }
-      const decision = this.reprocessEscrowedReply(diger);
-      switch (decision.kind) {
-        case "accept":
-          this.db.rpes.rem([route], diger);
-          break;
-        case "drop": {
-          const removed = this.db.rpes.rem([route], diger);
-          this.removeReply(diger);
-          if (removed) logEscrowDecision(`Revery RPE said=${diger.qb64} route=${route}`, decision);
-          break;
+  processEscrowReply(nowMs: number = Date.now()): number | null {
+    let next: number | null = null;
+    this.beginPass(nowMs);
+    try {
+      for (const [keys, diger] of this.db.rpes.getTopItemIter()) {
+        const route = keys[0];
+        if (!route) {
+          continue;
         }
-        case "keep":
-          break;
+        const decision = this.reprocessEscrowedReply(diger);
+        switch (decision.kind) {
+          case "accept":
+            this.db.rpes.rem([route], diger);
+            this.asks.forget(diger.qb64);
+            break;
+          case "drop": {
+            const removed = this.db.rpes.rem([route], diger);
+            this.removeReply(diger);
+            this.asks.forget(diger.qb64);
+            if (removed) logEscrowDecision(`Revery RPE said=${diger.qb64} route=${route}`, decision);
+            break;
+          }
+          case "keep":
+            next = earliest(next, this.replyExpiry(diger), this.askAt(diger.qb64));
+            break;
+        }
       }
+    } finally {
+      this.endPass();
     }
+    return next;
+  }
+
+  /** When a waiting reply goes stale, from its signed date; null when the date is gone. */
+  private replyExpiry(diger: Diger): number | null {
+    const dater = this.db.sdts.get([diger.qb64]);
+    return dater ? new Date(dater.dts).getTime() + Revery.TimeoutRPE : null;
+  }
+
+  /** Judge asks and expiries against `nowMs` until {@link Revery.endPass}. */
+  beginPass(nowMs: number): void {
+    this.passNow = nowMs;
+  }
+
+  /** Leave the escrow pass; later asks come from arrivals. */
+  endPass(): void {
+    this.passNow = null;
+  }
+
+  /** When the queries for one waiting reply are due again, or null when none is scheduled. */
+  askAt(said: string): number | null {
+    return this.asks.askAt(said, this.passNow);
+  }
+
+  /** Stop scheduling a reply that was accepted, dropped or expired outside {@link Revery.processEscrowReply}. */
+  forgetAsk(said: string): void {
+    this.asks.forget(said);
+  }
+
+  /**
+   * Queue the queries that look for a waiting reply's signer, unless they were queued recently; see
+   * {@link AskSchedule}. An arrival asks at once, and the wait starts at the first pass, so only the pass clock is
+   * ever compared with it.
+   */
+  ask(said: string, queries: readonly QueryRequest[]): void {
+    if (this.passNow !== null) {
+      askAll(this.requests, this.asks.retried(said, queries, this.passNow));
+      return;
+    }
+    this.asks.arrived(said, queries, null);
+    askAll(this.requests, queries);
   }
 
   /**
@@ -848,11 +918,11 @@ export class Revery {
         `Missing reply escrow artifacts at said=${diger.qb64}: dater=${!!dater}, serder=${!!serder}, tsgs=${tsgs.length}.`,
       );
     }
-    if (Date.now() - new Date(dater.dts).getTime() > Revery.TimeoutRPE) {
+    if ((this.passNow ?? Date.now()) >= new Date(dater.dts).getTime() + Revery.TimeoutRPE) {
       return dropEscrow("stale", `Stale reply escrow at said=${diger.qb64}, route=${serder.route ?? "<unknown>"}.`);
     }
     try {
-      const decision = this.processReply({ serder, tsgs });
+      const decision = this.dispatchReply({ serder, tsgs });
       if (decision.kind === "unverified") {
         return keepEscrow("unverifiedReply", `${decision.message} (said=${diger.qb64}, route=${serder.route})`);
       }
@@ -912,6 +982,8 @@ export class BasicReplyRouteHandler {
     this.rvy.db.eans.pin(keys, saider);
     const existing = this.rvy.db.ends.get(keys);
     this.rvy.db.ends.pin(keys, new EndpointRecord({ ...existing?.asDict(), allowed }));
+    // An identical reply is accepted again; saying so would restart whoever fetched it.
+    if (existing?.allowed !== allowed) this.rvy.db.facts.send({ kind: "endRole", cid: keys[0] });
   }
 
   /**
@@ -925,6 +997,8 @@ export class BasicReplyRouteHandler {
     this.rvy.db.lans.pin(keys, saider);
     const existing = this.rvy.db.locs.get(keys);
     this.rvy.db.locs.pin(keys, new LocationRecord({ ...existing?.asDict(), url }));
+    // An identical reply is accepted again; saying so would restart whoever fetched it.
+    if (existing?.url !== url) this.rvy.db.facts.send({ kind: "location", eid: keys[0] });
   }
 
   /**
@@ -935,8 +1009,7 @@ export class BasicReplyRouteHandler {
    * - derives the BADA route base `/end/role`
    * - applies same-SAID idempotence before acceptance
    * - evaluates proof and updates proof/`eans.`/`ends.` in its own transaction
-   * - publishes queries, then an `endRoleSaved` cue for an accepted reply, only after that commit; caller-owned
-   *   writers are refused
+   * - publishes queries only after that commit; caller-owned writers are refused
    */
   processReplyEndRole(args: {
     serder: SerderKERI;
@@ -977,7 +1050,7 @@ export class BasicReplyRouteHandler {
       throw new Error("Endpoint handler must own the reply transaction; process replies outside caller-owned writers");
     }
 
-    let queryCues: readonly QueryCue[] = [];
+    let queries: readonly QueryRequest[] = [];
 
     const decision = this.rvy.db.transaction(() => {
       let osaider = this.rvy.db.eans.get(keys);
@@ -991,7 +1064,7 @@ export class BasicReplyRouteHandler {
         cigars: args.cigars,
         tsgs: args.tsgs,
       });
-      queryCues = plan.cues;
+      queries = plan.queries;
       this.rvy.writeReply(plan);
       if (plan.kind === "unverified") {
         return unverifiedReplyDecision(`Unverified end role reply = ${args.serder.said} role = ${role}`);
@@ -999,8 +1072,7 @@ export class BasicReplyRouteHandler {
       this.updateEnd(keys, args.diger, allowed);
       return acceptReplyDecision();
     });
-    if (queryCues.length) this.rvy.cues.extend(queryCues);
-    if (decision.kind === "accept") this.rvy.cues.push({ kin: "endRoleSaved", cid, role, eid, allowed });
+    this.rvy.ask(args.diger.qb64, queries);
     return decision;
   }
 
@@ -1054,7 +1126,7 @@ export class BasicReplyRouteHandler {
       throw new Error("Endpoint handler must own the reply transaction; process replies outside caller-owned writers");
     }
 
-    let queryCues: readonly QueryCue[] = [];
+    let queries: readonly QueryRequest[] = [];
 
     const decision = this.rvy.db.transaction(() => {
       let osaider = this.rvy.db.lans.get(keys);
@@ -1068,7 +1140,7 @@ export class BasicReplyRouteHandler {
         cigars: args.cigars,
         tsgs: args.tsgs,
       });
-      queryCues = plan.cues;
+      queries = plan.queries;
       this.rvy.writeReply(plan);
       if (plan.kind === "unverified") {
         return unverifiedReplyDecision(`Unverified loc scheme reply URL=${url} SAID=${args.serder.said}`);
@@ -1076,7 +1148,7 @@ export class BasicReplyRouteHandler {
       this.updateLoc(keys, args.diger, url);
       return acceptReplyDecision();
     });
-    if (queryCues.length) this.rvy.cues.extend(queryCues);
+    this.rvy.ask(args.diger.qb64, queries);
     return decision;
   }
 }

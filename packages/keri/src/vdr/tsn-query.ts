@@ -1,17 +1,14 @@
-import type { ReplyCue } from "../core/cues.ts";
 import type { QueryEnvelope } from "../core/kel/eventing.ts";
+import type { AnswerRequest, StatePart } from "../core/requests.ts";
 import type { Tever } from "./eventing.ts";
-
-type RegistryReply = Extract<ReplyCue, { route: "/tsn/registry" }>;
-type CredentialReply = Extract<ReplyCue, { route: "/tsn/credential" }>;
 
 /** Internal TSN production outcome; missing credentials retain the registry response. */
 export type TsnQueryResult =
-  | { kind: "reply"; replies: readonly [RegistryReply] | readonly [RegistryReply, CredentialReply] }
+  | { kind: "reply"; answer: AnswerRequest }
   | { kind: "unavailable" }
   | { kind: "drop"; reason: "unsupportedRoute" | "missingAuthentication" | "invalidQuery" };
 
-/** Prepare at most two legacy TSN replies without publishing cues.
+/** Prepare one answer of at most two legacy TSN replies, the registry's before the credential's, without sending it.
  * Requester material selects the destination, as in 714; it does not verify the query.
  * Receiving these records still requires independent BADA, trust and accepted TEL checks.
  * Storage/invariant failures propagate. State helpers retain their existing read limits.
@@ -25,7 +22,7 @@ export function prepareTsnQuery(
   if (!dest) return { kind: "drop", reason: "missingAuthentication" };
   const query = serder.ked?.q;
   if (
-    !query || typeof query !== "object" || Array.isArray(query)
+    !serder.said || !query || typeof query !== "object" || Array.isArray(query)
     || !("ri" in query) || typeof query.ri !== "string" || !query.ri
     || !("i" in query) || typeof query.i !== "string"
   ) {
@@ -33,20 +30,10 @@ export function prepareTsnQuery(
   }
   const tever = tevers.get(query.ri);
   if (!tever) return { kind: "unavailable" };
-  const querySaid = serder.said ?? undefined;
-  const registry: RegistryReply = {
-    kin: "reply",
-    route: "/tsn/registry",
-    data: tever.state(),
-    dest,
-    querySaid,
-  };
-  if (!query.i) return { kind: "reply", replies: [registry] };
   // 714 processQuery passes nonexistent vcpre=; use the actual vcState(vci) helper.
-  const credential = tever.vcState(query.i);
-  if (!credential) return { kind: "reply", replies: [registry] };
-  return {
-    kind: "reply",
-    replies: [registry, { kin: "reply", route: "/tsn/credential", data: credential, dest, querySaid }],
-  };
+  const credential = query.i ? tever.vcState(query.i) : null;
+  const parts: StatePart[] = [{ form: "state", route: "/tsn/registry", data: tever.state() }];
+  if (credential) parts.push({ form: "state", route: "/tsn/credential", data: credential });
+  const src = "src" in query && typeof query.src === "string" ? query.src : null;
+  return { kind: "reply", answer: { kind: "answer", query: serder.said, src, dest, topic: "/reply", parts } };
 }

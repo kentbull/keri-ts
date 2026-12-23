@@ -139,7 +139,7 @@ export interface CredentialExportResult {
 /** Pin a JSON schema body into the local schema table. */
 export function pinSchemaBytes(hby: Habery, raw: Uint8Array): string {
   const schemer = new Schemer({ raw });
-  hby.db.schema.pin(schemer.said, schemer);
+  hby.db.pinSchema(schemer);
   return schemer.said;
 }
 
@@ -496,7 +496,6 @@ function registerRegistry(
         hab,
         reger: rgy.reger,
         tvy: rgy.tvy,
-        cues: rgy.cues,
         regk,
         estOnly: options.estOnly,
       }),

@@ -11,6 +11,9 @@ import {
   waitForIpexArrival,
 } from "../../../../src/app/mailbox/ipex-arrival.ts";
 import type { MailboxPollBatch } from "../../../../src/app/mailbox/mailbox-poller.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 /** Durable-state fake: only the two stores the status read touches. */
 function fakeStores() {
@@ -79,25 +82,19 @@ Deno.test("MailboxIntakeTally counts settled batches and releases on failure", a
 Deno.test("waitForIpexArrival only observes: the host's own work makes state arrive, and a timeout is a value", async () => {
   const { exns, deps, exn } = fakeStores();
   const baseline = ipexBaseline(deps);
-  let settles = 0;
-  const waitDeps = {
-    ...deps,
-    settle: function*() {
-      settles++;
-    },
-  };
-
-  const timedOut = await run(() => waitForIpexArrival(waitDeps, baseline, { timeoutMs: 30, pollMs: 5 }));
+  const timedOut = await run(() =>
+    waitForIpexArrival(new ResultWatcher(systemClock), deps, baseline, { timeoutMs: 30 })
+  );
   assertEquals(timedOut.outcome, "timed-out");
   assertEquals(timedOut.status.state, "waiting");
-  assertEquals(settles > 0, true, "the host settle hook runs before each read");
 
   const settled = await run(function*() {
-    yield* spawn(function*() {
-      yield* sleep(10);
-      exns.push(exn("Egrant", "/ipex/grant"));
-    });
-    return yield* waitForIpexArrival(deps, baseline, { timeoutMs: 1000, pollMs: 5 });
+    const results = yield* watching([]);
+    const wait = yield* spawn(() => waitForIpexArrival(results, deps, baseline, { timeoutMs: 60_000 }));
+    yield* settle();
+    exns.push(exn("Egrant", "/ipex/grant"));
+    results.work.append({ kind: "exn", said: "Egrant" });
+    return yield* wait;
   });
   assertEquals(settled.outcome, "settled");
   assertEquals(settled.status.ipex.map((message) => message.said), ["Egrant"]);

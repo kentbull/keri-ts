@@ -12,25 +12,26 @@
  *
  * Signing, publication and the Counselor hand-off belong to `approveGroupProposal`.
  */
-import { type Operation, sleep } from "npm:effection@^3.6.0";
-import type { Habery } from "../../app/identity/habbing.ts";
+import type { Operation } from "npm:effection@^3.6.0";
 import {
   approveGroupProposal,
   dismissGroupProposal,
-  findGroupProposal,
   type GroupApprovalChoices,
   type GroupApprovalDeps,
   type GroupApprovalResult,
   type GroupProposal,
-  listGroupProposals,
+  waitForGroupProposal,
 } from "../../app/multisig/proposals.ts";
 import type { Notifier } from "../../app/notifications/notifying.ts";
+import type { ResultWatcher } from "../../app/runtime/result-watcher.ts";
 import { ValidationError } from "../../core/errors.ts";
 
 /** Approval collaborators with a notice store that can also be cleared of the joined proposal. */
-export type JoinDeps = Omit<GroupApprovalDeps, "notifier"> & {
+export interface JoinDeps extends Omit<GroupApprovalDeps, "notifier"> {
   readonly notifier: Pick<Notifier, "list" | "remove"> | null;
-};
+  /** The runtime's result watcher, whose clock limits the search. */
+  readonly results: ResultWatcher;
+}
 
 /** What the user is asked, and what a host-chosen answer carries into the approval. */
 export interface JoinPrompts {
@@ -52,8 +53,8 @@ export interface JoinOptions extends JoinPrompts {
   said?: string;
   /** Approve only a proposal of this kind (`bup`, `ixn`, ...); other pending proposals are left alone. */
   kind?: string;
-  /** Epoch milliseconds after which an empty search gives up. */
-  deadline: number;
+  /** How long to wait for a proposal that can be approved; zero looks at what is stored. */
+  timeoutMs: number;
 }
 
 /** The proposal that was approved and what approval did. */
@@ -62,66 +63,48 @@ export interface JoinedProposal {
   result: GroupApprovalResult;
 }
 
-/** Group prefix for a joined group's prefix or alias; undefined for a name not yet used. */
-function joinedGroup(hby: Habery, group: string | undefined): string | undefined {
-  return group === undefined ? undefined : (hby.habByName(group) ?? hby.habs.get(group))?.pre ?? undefined;
-}
-
-/** Candidates for one pass, oldest first. */
-function candidates(deps: JoinDeps, { said, group, kind }: JoinOptions): GroupProposal[] {
-  const wanted = joinedGroup(deps.hby, group);
-  if (said !== undefined) {
-    const proposal = findGroupProposal(deps, said);
-    if (proposal && kind !== undefined && proposal.kind !== kind) {
-      throw new ValidationError(`Multisig exchange ${said} is a ${proposal.kind} proposal, not ${kind}.`);
-    }
-    if (proposal && wanted !== undefined && proposal.group !== wanted) {
-      throw new ValidationError(`Multisig exchange ${said} belongs to group ${proposal.group}, not ${wanted}.`);
-    }
-    return proposal ? [proposal] : [];
-  }
-  return listGroupProposals(deps, wanted === undefined ? {} : { group: wanted })
-    .filter(proposal => proposal.local === "unapproved" && (kind === undefined || proposal.kind === kind));
-}
-
 /**
- * Approve the first proposal the user consents to, polling stored proposals until
- * the deadline. A declined proposal is not offered again by this call. Returns
+ * Approve the first proposal the user consents to, waiting for one to be stored until
+ * the budget expires. A declined proposal is not offered again by this call. Returns
  * null when nothing was approved; the host owns the runtime that delivers new
  * proposals while this waits.
  */
 export function* joinProposal(deps: JoinDeps, options: JoinOptions): Operation<JoinedProposal | null> {
-  if (!deps.notifier && options.said === undefined) {
+  const { results } = deps, { said, group, kind } = options;
+  if (!deps.notifier && said === undefined) {
     throw new ValidationError("Multisig join requires notification storage or an explicit exchange SAID.");
   }
-  const skipped = new Set<string>();
+  const skipped = new Set<string>(), offer = { said, group, kind, skipped };
+  const deadline = results.clock.now() + options.timeoutMs;
   while (true) {
-    for (const proposal of candidates(deps, options)) {
-      if (skipped.has(proposal.said)) continue;
-      // An explicit proposal already approved here is replayed without asking again.
-      if (proposal.local !== "approved" && !options.confirm(proposal)) {
-        skipped.add(proposal.said);
-        continue;
-      }
-      const choices: GroupApprovalChoices = { ...options.inputs(proposal) };
-      if (proposal.needs.groupAlias) choices.groupAlias = options.groupAlias(proposal);
-      if (proposal.needs.registryName) choices.registryName = options.registryName(proposal);
-      let result: GroupApprovalResult;
-      try {
-        result = yield* approveGroupProposal(deps, proposal.said, choices);
-      } catch (error) {
-        // A proposal that cannot be approved never hides a later one; an explicit SAID reports why.
-        if (options.said === undefined && error instanceof ValidationError) {
-          skipped.add(proposal.said);
-          continue;
-        }
-        throw error;
-      }
+    const timeoutMs = Math.max(0, deadline - results.clock.now());
+    const { status: proposal } = yield* waitForGroupProposal(results, deps, offer, { timeoutMs });
+    if (!proposal) return null;
+    const result = yield* approveOffered(deps, options, proposal);
+    if (result) {
       dismissGroupProposal(deps, proposal.said);
       return { proposal, result };
     }
-    const remaining = options.deadline - Date.now();
-    if (remaining <= 0) return null;
-    yield* sleep(Math.min(250, remaining));
+    skipped.add(proposal.said);
+  }
+}
+
+/** Ask for one proposal and approve it. Null when the user declined, or when it cannot be approved and was not named. */
+function* approveOffered(
+  deps: JoinDeps,
+  options: JoinOptions,
+  proposal: GroupProposal,
+): Operation<GroupApprovalResult | null> {
+  // An explicit proposal already approved here is replayed without asking again.
+  if (proposal.local !== "approved" && !options.confirm(proposal)) return null;
+  const choices: GroupApprovalChoices = { ...options.inputs(proposal) };
+  if (proposal.needs.groupAlias) choices.groupAlias = options.groupAlias(proposal);
+  if (proposal.needs.registryName) choices.registryName = options.registryName(proposal);
+  try {
+    return yield* approveGroupProposal(deps, proposal.said, choices);
+  } catch (error) {
+    // A proposal that cannot be approved never hides a later one; an explicit SAID reports why.
+    if (options.said === undefined && error instanceof ValidationError) return null;
+    throw error;
   }
 }

@@ -14,8 +14,6 @@ import type { Operation } from "effection";
 import { parseBooleanOption, parseStringOption, withRuntimeWorkers } from "keri-ts/cli";
 import { dgKey } from "keri-ts/db";
 import {
-  type AgentCue,
-  Deck,
   type Habery,
   queryAnchor,
   queryKeyState,
@@ -59,8 +57,7 @@ function externalStateLines(hby: Habery, pre: string): string[] {
 /**
  * Query current key state, or an exact event seal from --anchor, for --prefix.
  * --alias selects a member/single-controller requester, not an uncoordinated
- * group contribution; it is not the queried subject. Wire the
- * command-owned cue Deck before workers can emit a reply, and return final display
+ * group contribution; it is not the queried subject. Return the final display
  * only after the shared resource owner closes. A close failure therefore prevents
  * final success output even if the accepted-state predicate already passed.
  *
@@ -96,15 +93,11 @@ export function* queryCommand(args: Record<string, unknown>): Operation<void> {
     function*({ hby, runtime, hab }) {
       requireQueryRequester(hby, hab);
       console.log(anchor ? `Checking for anchor ${JSON.stringify(anchor)}...` : "Checking for updates...");
-      const queryCues = new Deck<AgentCue>();
-      const deps = { hby, querying: runtime.querying };
+      const deps = { hby, querying: runtime.querying, results: runtime.results };
       const outcome = yield* withRuntimeWorkers(
         runtime,
-        { hab, queryCues: anchor ? undefined : queryCues },
-        () =>
-          anchor
-            ? queryAnchor(deps, { hab, prefix, anchor })
-            : queryKeyState({ ...deps, cues: queryCues }, { hab, prefix }),
+        { hab },
+        () => anchor ? queryAnchor(deps, { hab, prefix, anchor }) : queryKeyState(deps, { hab, prefix }),
       );
       if (outcome.outcome === "timed-out") {
         throw new ValidationError(`Query timed out before accepted evidence satisfied ${prefix}.`);

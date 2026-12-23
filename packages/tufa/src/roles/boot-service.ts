@@ -10,11 +10,11 @@
  * registrar and observer backends only through their private admin APIs
  * (`operator/kfboot/service-admin.ts`), so Python and TypeScript backends mix freely.
  *
- * Session cleanup follows kf-boot's sweeper (`expiring.py`, `sweeping.py`): sessions expire
- * on access and on a periodic sweep, and every expired, failed or cancelled session has its
- * witnesses and watcher deleted on the backends before `resources_cleaned_at` releases the
- * account AID for a new start. A failed teardown keeps the session pending and is retried on
- * the next sweep.
+ * Session cleanup does what kf-boot's sweeper does (`expiring.py`, `sweeping.py`), at the times the
+ * sessions hold: a session expires when its lease ends, and every expired, failed or cancelled session
+ * has its witnesses and watcher deleted on the backends before `resources_cleaned_at` releases the
+ * account AID for a new start. A failed teardown keeps the session pending and is tried again after
+ * 5 seconds, doubling to 300.
  *
  * Python-only by justification (no local, Locksmith or Tufa consumer): per-IP admission
  * and quotas, account tiers beyond the default trial/org mapping, the durable cleanup-task
@@ -34,7 +34,7 @@ import {
   SerderKERI,
   Vrsn_2_0,
 } from "cesr-ts";
-import { call, type Operation, run, sleep, spawn, type Task } from "effection";
+import { call, type Operation, run, spawn, type Task } from "effection";
 import { createHabery } from "keri-ts/db/lmdb";
 import {
   acceptedEventReplayMessage,
@@ -42,14 +42,18 @@ import {
   collectBytes,
   consoleLogger,
   createAgentRuntime,
+  Deck,
+  earliest,
   exchange,
   type Hab,
   type Habery,
   type HttpClient,
+  packetOrDue,
   requestBytes,
   runAgentRuntime,
   systemClock,
   ValidationError,
+  type WorkPacket,
 } from "keri-ts/runtime";
 import { NodeHttpClient } from "keri-ts/runtime/node";
 import { readFileSync } from "node:fs";
@@ -67,11 +71,14 @@ import {
   BootServiceBaser,
   BootServiceStore,
   makeResource,
+  needsCleanup,
   nowIso,
   OperationKinds,
   OperationStates,
   ResourceRecord,
   resourceToApi,
+  retryDelaySeconds,
+  sessionDueAt,
   type SessionRecord,
   SessionStates,
   TERMINAL_SESSION_STATES,
@@ -142,10 +149,8 @@ export interface BootServiceConfig {
   accountTtlSeconds: number;
   bootApiTimeoutSeconds: number;
   operationFailureMaxAttempts: number;
-  /** Run the periodic session cleanup sweep (`cleanup_runner_enabled`). */
+  /** Reclaim closed sessions' backend resources (`cleanup_runner_enabled`). */
   cleanupRunnerEnabled: boolean;
-  /** Seconds between sweeps; 0 disables the sweep (`cleanup_interval_seconds`). */
-  cleanupIntervalSeconds: number;
   registrar: RegistryBackend | null;
   observer: RegistryBackend | null;
 }
@@ -262,6 +267,13 @@ export function bootServiceConfig(values: Readonly<Record<string, string | undef
     if (fallback === undefined) throw new ValidationError(`Missing environment variable KF_BOOT_${name}`);
     return fallback;
   };
+  // `0` used to turn the cleanup off. Ignoring it now would delete resources its operator meant to keep.
+  if (values.CLEANUP_INTERVAL_SECONDS !== undefined) {
+    throw new ValidationError(
+      "KF_BOOT_CLEANUP_INTERVAL_SECONDS and --cleanup-interval were removed: cleanup now runs when a session ends. "
+        + "Remove the setting; to keep cleanup off, set KF_BOOT_CLEANUP_RUNNER_ENABLED=false or --cleanup-runner false.",
+    );
+  }
   const host = get("HOST", "127.0.0.1");
   const port = parseInteger("PORT", get("PORT", "9723"));
   const onboardingPath = normalizeUrl(get("ONBOARDING_PATH", "/onboarding")) || "/onboarding";
@@ -313,7 +325,6 @@ export function bootServiceConfig(values: Readonly<Record<string, string | undef
       get("OPERATION_FAILURE_MAX_ATTEMPTS", "10"),
     ),
     cleanupRunnerEnabled: parseBool(get("CLEANUP_RUNNER_ENABLED", "true"), true),
-    cleanupIntervalSeconds: parseNumber("CLEANUP_INTERVAL_SECONDS", get("CLEANUP_INTERVAL_SECONDS", "60")),
     registrar: registryFromEnv("REGISTRAR", get),
     observer: registryFromEnv("OBSERVER", get),
   };
@@ -326,9 +337,6 @@ export function bootServiceConfig(values: Readonly<Record<string, string | undef
   }
   if (config.operationFailureMaxAttempts <= 0) {
     throw new ValidationError("operation_failure_max_attempts must be greater than 0.");
-  }
-  if (config.cleanupIntervalSeconds < 0) {
-    throw new ValidationError("cleanup_interval_seconds must be greater than or equal to 0.");
   }
   if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new ValidationError("Invalid KF_BOOT_PORT.");
   return config;
@@ -411,13 +419,6 @@ type RouteHandler = (sender: string, payload: Record<string, unknown>) => void;
 
 /** Reply or refusal recorded by a route for the surface request that delivered its exn. */
 type RouteOutcome = { reply: Uint8Array } | { error: BootRefusal };
-
-/** Closed session states whose hosted resources the cleanup sweep reclaims. */
-const CLEANUP_SESSION_STATES: ReadonlySet<string> = new Set([
-  SessionStates.expired,
-  SessionStates.failed,
-  SessionStates.cancelled,
-]);
 
 /** Signals a retryable or terminal backend failure to the operation worker. */
 function bootError(message: string, status: number | null): BootApiError {
@@ -1339,48 +1340,47 @@ export class BootService {
 
   // Operation worker (`operating.py`)
 
-  /** The periodic cleanup sweep is configured to run (`CleanupState.expected_running`). */
+  /** The worker is configured to reclaim closed sessions (`CleanupState.expected_running`). */
   get cleanupExpected(): boolean {
-    return this.config.cleanupRunnerEnabled && this.config.cleanupIntervalSeconds > 0;
+    return this.config.cleanupRunnerEnabled;
   }
 
-  /** The worker loop is running the periodic cleanup sweep (`CleanupState.is_running`). */
+  /** The worker loop is running and reclaims closed sessions (`CleanupState.is_running`). */
   private cleanupRunning = false;
 
   /**
-   * Drive due operations and the periodic session cleanup sweep until halted; claimed work
-   * from a previous process is requeued first.
+   * Drive due operations and reclaim closed sessions until halted; claimed work from a previous process is requeued
+   * first. It sleeps until an operation is added, a session is written, or the earliest time one of them holds:
+   * an operation's `due_at`, an open session's lease, a failed teardown's next try.
    *
-   * Operations and sweeps share this one loop, so a teardown never interleaves with a
+   * Operations and teardowns share this one loop, so a teardown never interleaves with a
    * provisioning allocation for the same session.
    */
-  *work(intervalMs = 50): Operation<void> {
+  *work(): Operation<void> {
     this.store.requeueClaimedOperations();
-    let nextSweep = 0;
+    const work = new Deck<WorkPacket>([{ kind: "started" }]);
+    this.store.work.connect(work);
     this.cleanupRunning = this.cleanupExpected;
     try {
+      let dueAt: number | null = null;
       while (true) {
+        yield* packetOrDue(this.runtime.clock, [work], dueAt);
+        work.clear();
         let operation: BootOperationRecord | null;
         while ((operation = this.store.claimDueOperation())) yield* this.process(operation);
-        if (this.cleanupExpected && Date.now() >= nextSweep) {
-          try {
-            yield* this.sweepSessions();
-          } catch (error) {
-            console.error("Periodic cleanup sweep failed unexpectedly", error);
-          }
-          nextSweep = Date.now() + this.config.cleanupIntervalSeconds * 1000;
-        }
-        yield* sleep(intervalMs);
+        if (this.cleanupExpected) yield* this.sweepSessions();
+        dueAt = earliest(this.store.nextOperationDue(), this.cleanupExpected ? this.store.nextSessionDue() : null);
       }
     } finally {
+      this.store.work.disconnect();
       this.cleanupRunning = false;
     }
   }
 
   /**
-   * One cleanup sweep (`Expirer.sweepDo` session phases): expire open sessions past their
-   * lease, then tear down every closed session whose resources are not yet reclaimed.
-   * A teardown failure is recorded on the session and retried on the next sweep.
+   * Expire open sessions past their lease, then tear down every closed session whose resources are not yet
+   * reclaimed (`Expirer.sweepDo` session phases). A failed teardown is recorded on the session with the time of its
+   * next try.
    *
    * @returns Counts of sessions expired and cleaned in this sweep.
    */
@@ -1393,17 +1393,17 @@ export class BootService {
         this.markSessionExpired(session);
         results.sessions_expired++;
       }
-      if (!CLEANUP_SESSION_STATES.has(session.state) || session.resources_cleaned_at) continue;
+      const dueAt = sessionDueAt(session);
+      if (!needsCleanup(session) || (dueAt !== null && dueAt > Date.now())) continue;
       try {
         yield* this.cleanupSession(session);
         results.sessions_cleaned++;
       } catch (error) {
-        if (!(error instanceof BootApiError)) throw error;
-        const current = this.store.getSession(id) ?? session;
-        current.failure_reason = `Cleanup failed after expiry: ${error.message}`;
-        current.updated_at = nowIso();
-        this.store.saveSession(current);
-        console.warn(`Session cleanup failed for session ${id}: ${error.message}`);
+        // Whatever went wrong, the session keeps its next try and the others go on.
+        const reason = error instanceof Error ? error.message : String(error);
+        this.store.postponeCleanup(this.store.getSession(id) ?? session, `Cleanup failed after expiry: ${reason}`);
+        if (error instanceof BootApiError) console.warn(`Session cleanup failed for session ${id}: ${reason}`);
+        else console.error(`Session cleanup failed unexpectedly for session ${id}`, error);
       }
     }
     return results;
@@ -1486,7 +1486,7 @@ export class BootService {
         this.store.failOperation(operation.operation_id, error.message, status === null ? {} : { status_code: status });
         return;
       }
-      const delay = Math.min(5 * 2 ** Math.max(operation.attempt_count - 1, 0), 300);
+      const delay = retryDelaySeconds(operation.attempt_count);
       this.store.rescheduleOperation(operation.operation_id, nowIso(Date.now() + delay * 1000), error.message);
     }
   }

@@ -25,11 +25,11 @@
  *
  * Automatic, inside `processOnce`: sending a member's own proposal, authenticating the Grant, approving DH once
  * the Grant is authenticated, the custodian's evidence, query and reply traffic, wrapper intake, finishing the
- * Grant and the proof broadcast to the other members. Root copies are not sent here: the DH completion cue
+ * Grant and the proof broadcast to the other members. Root copies are not sent here: the DH completion record
  * feeds the runtime's `RootReplicator`, which sends exactly one copy per member.
  *
- * Automatic follow: on its slow sweep of the pending exchange escrow the owner begins the proof-only follow, in either
- * role, of each pending group Grant inside its deadline that this member has no live, ended or complete operation for
+ * Automatic follow: when a proof or a pending Grant arrives the owner begins the proof-only follow, in either role, of
+ * each pending group Grant inside its deadline that this member has no live, ended or complete operation for
  * and whose custodian's final proof is stored ({@link storedGroupProof}). The proof exists only after the key exchange
  * finished, so the follow never takes the place of a member whose signature is still wanted; until the proof or a root
  * copy is stored the member reads `awaitingExchangeConsent` and consents as usual. A member holding a root copy or the
@@ -39,7 +39,7 @@
  * `awaitingExchangeConsent` for a pending Grant it holds no root for and consents again with the same call;
  * its signatures are deterministic, so consenting twice produces the same bytes. A custodian that reloaded
  * after retaining its root resumes when the stores allow it ({@link deriveGroupCustody}). A follow signs nothing, so
- * the first sweep after a reload begins it again from the stored proof.
+ * the first pass after a reload begins it again from the stored proof.
  */
 import {
   bytesEqual,
@@ -59,7 +59,7 @@ import { RegistryCustody } from "../../acdc/custody.ts";
 import { Dhke, grantTransactionId } from "../../acdc/dhking.ts";
 import { ThresholdQueryResend } from "../../acdc/query-resend.ts";
 import { vet } from "../../acdc/regeventing.ts";
-import { RegistryRoot } from "../../acdc/salting.ts";
+import { copiedRoots } from "../../acdc/salting.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Kever } from "../../core/kel/kever.ts";
 import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
@@ -70,7 +70,6 @@ import {
   type RegistryEventRef,
   registryEventRef,
   registryEventStatus,
-  settleRegistryEvent,
 } from "../credentials/registry-settling.ts";
 import type { Exchanger, ExchangeRouteHandler } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
@@ -94,6 +93,7 @@ import {
 } from "../multisig/grouping.ts";
 import { remoteGroupMembers } from "../multisig/multisig-messaging.ts";
 import { proposeRegistryEvent, type RegistryProposeDeps } from "../multisig/proposing.ts";
+import { storedWrappers, type WrapperLook } from "../multisig/stored-wrappers.ts";
 import { envelopeFromFrame } from "../protocol/parsering.ts";
 import { exchangeWire, type IssuanceGrantOptions, type ProofSupportMark } from "./ipex-discloser.ts";
 import { acceptedRegistryEvidence, isIssuanceOrigin } from "./ipex-node-authentication.ts";
@@ -108,8 +108,6 @@ import {
   partyComplete,
 } from "./issuance.ts";
 
-/** Milliseconds between scans of the stored wrappers for the final proof. */
-const PROOF_SCAN_MS = 1000;
 /** How many of the group's latest accepted events {@link deriveGroupCustody} considers as coordinators. */
 const GROUP_COORDINATOR_SEARCH = 16;
 const ALLOWED_CHILD_FACTORS = ["TransIdxSigGroups", "TransLastIdxSigGroups", "ControllerIdxSigs"];
@@ -324,8 +322,13 @@ export function deriveGroupCustody(deps: CustodyDeps, hab: Hab, grant: string): 
 
 /** The registries a retained Grant discloses credentials of. */
 function disclosedRegistries(exc: Exchanger, grant: string): Set<string> {
+  return registriesOf(exc.retainedInput(grant)?.nests ?? []);
+}
+
+/** The registries of the credentials in `nests`. */
+export function registriesOf(nests: readonly CesrFrame[]): Set<string> {
   const registries = new Set<string>();
-  for (const nest of exc.retainedInput(grant)?.nests ?? []) {
+  for (const nest of nests) {
     const rd = nest.body.ked?.rd;
     if (typeof rd === "string") registries.add(rd);
   }
@@ -351,21 +354,39 @@ function electingCoordinator(hby: Habery, group: string, member: string): GroupC
  * exchange finished and the registry update was accepted, so once it is stored no member's signature is still wanted
  * for this issuance. The sender names the custodian exactly, which a root copy cannot (any member holding a root
  * sends copies). Null when no such proof is stored. A pure read of the stored exchanges.
+ *
+ * @param look `stored` when the worker starts, so a proof whose process ended before indexing it is found.
  */
-export function storedGroupProof(deps: CustodyDeps, hab: Hab, grant: string): GroupElection | null {
+export function storedGroupProof(
+  deps: CustodyDeps,
+  hab: Hab,
+  grant: string,
+  look: WrapperLook = "indexed",
+): GroupElection | null {
   const { hby } = deps;
   if (!isLocalGroupHab(hby, hab) || !hab.kever) return null;
   const member = localGroupMember(hby, hab.pre!).pre, signing = groupSigningMembers(hby, hab.pre!);
-  for (const [, parent] of hby.db.exns.getTopItemIter()) {
-    const attrs = parent.sad?.a as Record<string, unknown> | undefined;
-    if (
-      parent.route !== MULTISIG_IPEX_PROOF_ROUTE || attrs?.gid !== hab.pre || attrs?.grant !== grant
-      || !parent.pre || parent.pre === member || !signing.includes(parent.pre)
-    ) continue;
+  for (const parent of proofWrappers(hby, hab.pre!, grant, look)) {
+    if (!parent.pre || parent.pre === member || !signing.includes(parent.pre)) continue;
     const coordinator = electingCoordinator(hby, hab.pre!, parent.pre);
     if (coordinator) return { coordinator, custodian: parent.pre, lead: false };
   }
   return null;
+}
+
+/** The stored `/multisig/ipex-proof` wrappers for one Grant of `group`, from any sender. */
+function proofWrappers(hby: Habery, group: string, grant: string, look: WrapperLook): SerderKERI[] {
+  return storedWrappers(hby.db, grant, look).filter((wrapper) => {
+    const attrs = wrapper.sad?.a as Record<string, unknown> | undefined;
+    return provenGrant(wrapper) === grant && attrs?.gid === group;
+  });
+}
+
+/** The Grant a stored `/multisig/ipex-proof` wrapper completes; null when `wrapper` is not one. */
+export function provenGrant(wrapper: SerderKERI | null): string | null {
+  const attrs = wrapper?.sad?.a as Record<string, unknown> | undefined;
+  const isProof = wrapper?.route === MULTISIG_IPEX_PROOF_ROUTE && typeof attrs?.grant === "string";
+  return isProof ? attrs.grant as string : null;
 }
 
 /**
@@ -384,12 +405,7 @@ export function awaitsGroupProof(deps: CustodyDeps, hab: Hab, grant: string): bo
 
 /** Whether `member` was sent a `/registry/root` copy of the group's root for any of `registries`. */
 function receivedRootCopy(hby: Habery, group: string, member: string, registries: ReadonlySet<string>): boolean {
-  for (const [, copy] of hby.db.exns.getTopItemIter()) {
-    if (copy.route !== RegistryRoot.Route || copy.pre === member || copy.sad?.ri !== member) continue;
-    const data = copy.sad?.a as { gid?: string; rd?: string } | undefined;
-    if (data?.gid === group && typeof data.rd === "string" && registries.has(data.rd)) return true;
-  }
-  return false;
+  return !copiedRoots(hby, group, member).isDisjointFrom(registries);
 }
 
 /**
@@ -633,7 +649,7 @@ export function* followGroupIssuanceProof(
   const sender = sent ? deps.hby.habs.get(sent) : undefined;
   const role: IssuanceRole = sender && isLocalGroupHab(deps.hby, sender) ? "issuer" : "holder";
   const begun = beginGroupProofFollow(ops, said, role, options.coordinator);
-  // Stored for the follow's next scan, whether it began now or earlier.
+  // Stored for the follow's next look, whether it began now or earlier.
   if (options.proof) yield* deps.reactor.processBytes(options.proof);
   return begun;
 }
@@ -641,7 +657,7 @@ export function* followGroupIssuanceProof(
 /**
  * Begin `role`'s proof-only follow of the pending group Grant `said` under `coordinator` (default the group's latest
  * establishment event). Signs nothing. Idempotent: when that party's follow is already live, or its side of the Grant
- * is already complete, returns the Grant and its transaction and begins nothing. The owner's sweep and
+ * is already complete, returns the Grant and its transaction and begins nothing. The owner's passes and
  * {@link followGroupIssuanceProof} both begin follows here.
  *
  * @throws ValidationError for a Grant that is not pending for a local group, one whose live operation is a consent,
@@ -680,19 +696,12 @@ export function* groupIssuanceProof(ops: IssuanceOperations, said: string): Oper
     throw new ValidationError("Only the custodian of an accepted group Grant has its public proof");
   }
   const group = localGroup(deps, retained.serder.pre), member = localGroupMember(deps.hby, group.pre!);
-  for (const [, parent] of deps.hby.db.exns.getTopItemIter()) {
-    const attrs = parent.sad?.a as Record<string, unknown> | undefined;
-    if (
-      parent.route === MULTISIG_IPEX_PROOF_ROUTE && parent.pre === member.pre && attrs?.gid === group.pre
-      && attrs?.grant === said
-    ) {
-      return concatBytes(
-        discloser.proofSupport(yield* nodeStream(retained.nests), group),
-        yield* storedBytes(deps.exc, parent.said!),
-      );
-    }
-  }
-  throw new ValidationError("The custodian has not published the proof of this group Grant");
+  const own = proofWrappers(deps.hby, group.pre!, said, "stored").find((parent) => parent.pre === member.pre);
+  if (!own) throw new ValidationError("The custodian has not published the proof of this group Grant");
+  return concatBytes(
+    discloser.proofSupport(yield* nodeStream(retained.nests), group),
+    yield* storedBytes(deps.exc, own.said!),
+  );
 }
 
 /** How a group issuance starts: consent from a proposal, only following the proof, or resumed after a restart. */
@@ -725,7 +734,10 @@ export class GroupIssuance {
   frozen?: Uint8Array;
   /** The frozen threshold query and its resend schedule; a group cannot re-date it (`Dhke.requery` refuses groups). */
   readonly resend = new ThresholdQueryResend();
-  nextProofScan = 0;
+  /** Where the next step looks for the custodian's proof; null when there is no reason to look. */
+  proofLook: WrapperLook | null = "stored";
+  /** What {@link takeProof} waits for, by the ids packets name: a proof of the Grant, or an update of its registries. */
+  readonly provenBy: ReadonlySet<string>;
   /** The custodian's registry update, once proposed. */
   registryUpdate?: RegistryEventRef;
   /** Proposal wrapper this member still owes the other members. */
@@ -747,6 +759,12 @@ export class GroupIssuance {
     this.proposal = start.proposal;
     this.anchor = start.anchor;
     this.approved = this.mode === "resumed";
+    this.provenBy = new Set([this.said, ...registriesOf(nodes)]);
+  }
+
+  /** Look for the custodian's proof in the next step that may take one: it, or what it proves, may have arrived. */
+  expectProof(): void {
+    this.proofLook ??= "indexed";
   }
 
   /** SAID of the Grant. */
@@ -875,8 +893,9 @@ function* acceptProof(deps: IssuanceDeps, g: GroupIssuance, proof: Uint8Array): 
     || JSON.stringify(parent.body.sad!.a) !== JSON.stringify({ gid: hab.pre, grant })
     || parent.nests?.length !== 1 || !child
   ) throw new ValidationError("Proof wrapper is outside the selected group issuance");
-  // The core /multisig/ipex-proof route authenticates the wrapper and indexes it without replay.
-  yield* deps.reactor.processBytes(proof);
+  // The core /multisig/ipex-proof route authenticates the wrapper and indexes it without replay. A stored one is not
+  // taken in again: that repeats its `exn` fact, which is what brings the owner here.
+  if (!deps.exc.verifyAccepted(parent.body.said!, MULTISIG_IPEX_PROOF_ROUTE)) yield* deps.reactor.processBytes(proof);
   if (!deps.exc.verifyAccepted(parent.body.said!, MULTISIG_IPEX_PROOF_ROUTE)) {
     throw new ValidationError("Group proof wrapper is not authenticated");
   }
@@ -915,17 +934,13 @@ function* acceptProof(deps: IssuanceDeps, g: GroupIssuance, proof: Uint8Array): 
   return deps.exc.complete(grant);
 }
 
-/** Take a stored final proof into the operation, scanned at most once a second. True once the Grant is accepted. */
-function* scanProof(deps: IssuanceDeps, g: GroupIssuance): Operation<boolean> {
-  const now = deps.clock.now();
-  if (now < g.nextProofScan) return false;
-  g.nextProofScan = now + PROOF_SCAN_MS;
-  for (const [, parent] of [...deps.hby.db.exns.getTopItemIter()]) {
-    const attrs = parent.sad?.a as Record<string, unknown> | undefined;
-    if (
-      parent.route !== MULTISIG_IPEX_PROOF_ROUTE || parent.pre !== g.party.custodian
-      || attrs?.gid !== g.party.group.pre || attrs?.grant !== g.said
-    ) continue;
+/** Take a stored final proof into the operation, if there is a reason to look. True once the Grant is accepted. */
+function* takeProof(deps: IssuanceDeps, g: GroupIssuance): Operation<boolean> {
+  if (g.proofLook === null) return false;
+  const wrappers = proofWrappers(deps.hby, g.party.group.pre!, g.said, g.proofLook);
+  g.proofLook = null;
+  for (const parent of wrappers) {
+    if (parent.pre !== g.party.custodian) continue;
     if (yield* acceptProof(deps, g, yield* storedBytes(deps.exc, parent.said!))) return true;
   }
   return false;
@@ -967,7 +982,7 @@ export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation
     g.started = true;
     if (g.mode !== "proofOnly") recover(deps, g);
   }
-  if (g.mode === "proofOnly") return yield* scanProof(deps, g);
+  if (g.mode === "proofOnly") return yield* takeProof(deps, g);
   if (!g.approved) {
     if (
       !deps.exc.pendingGrant(grant, { xid, sender: g.grant.pre!, recipient: g.grant.sad!.ri as string })
@@ -996,7 +1011,7 @@ export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation
       yield* broadcast(yield* party.wrap(child, MULTISIG_QRY_ROUTE));
     }
   }
-  if (!lead && (g.contributed || !issuer) && (yield* scanProof(deps, g))) return true;
+  if (!lead && (g.contributed || !issuer) && (yield* takeProof(deps, g))) return true;
   if (!(issuer && !lead && g.contributed)) {
     for (const [said, item] of [...g.pending]) {
       if (g.seen.has(said)) {
@@ -1024,6 +1039,7 @@ export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation
       if (issuer && !lead) break;
     }
   }
+  dh.answerHeld(xid);
   while (dh.outgoing.length) {
     const message = dh.outgoing.pull()!;
     if (message.kin === "sign") {
@@ -1036,15 +1052,16 @@ export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation
   }
   // The unchanged query is resent with backoff while the holder can still accept it; the operation keeps waiting
   // for the holder past that, to its own deadline.
+  op.exchanged = dh.complete(xid);
   const now = deps.clock.now(), base = deps.queryResendMs ?? ISSUANCE_QUERY_RESEND_MS;
   if (
     g.resend.ready(now) && g.resend.fresh(now, multiKeyQueryWindow(deps.hby.db, Dhke.Route))
-    && !dh.complete(xid)
+    && !op.exchanged
   ) {
     yield* send(g.grant.sad!.ri as string, g.resend.query!, "credential");
     g.resend.sent(now, base);
   }
-  if (!lead || !dh.complete(xid)) return false;
+  if (!lead || !op.exchanged) return false;
   const { rgy, receiptor, derived, hby } = deps, registry = op.registry;
   if (issuer) {
     if (!g.registryUpdate && rgy.store.headEvent(registry)?.ilk === "rip") {
@@ -1060,10 +1077,9 @@ export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation
       g.registryUpdate = registryEventRef(staged.event, proposed.event);
     }
     if (g.registryUpdate) {
-      const read = { db: hby.db, store: rgy.store, protocol: deps.protocol };
-      if (registryEventStatus(read, g.registryUpdate).state !== "accepted") {
-        if ((yield* settleRegistryEvent(read, g.registryUpdate)).state !== "accepted") return false;
-      }
+      // The escrow worker accepts the update; the `registry` fact it sends brings the operation back here.
+      const read = { db: hby.db, store: rgy.store };
+      if (registryEventStatus(read, g.registryUpdate).state !== "accepted") return false;
     }
   } else if (rgy.store.headEvent(registry)?.ilk !== "bup") return false;
   ops.setPhase(op, "proving");

@@ -39,13 +39,12 @@ import {
 } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
   approveGroupIpex,
-  GROUP_IPEX_COLLECT_MS,
   groupIpexProposals,
   groupIpexStatus,
   waitForGroupIpex,
 } from "../../../../src/app/ipex/group-ipex.ts";
 import { followGroupIssuanceProof } from "../../../../src/app/ipex/group-issuance.ts";
-import { ISSUANCE_SWEEP_MS, IssuanceOperations, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
+import { IssuanceOperations, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
 import { proposeGroupNegotiation } from "../../../../src/app/ipex/presenting.ts";
 import { groupSigningMembers } from "../../../../src/app/multisig/group-members.ts";
 import { proposeGroupRotation } from "../../../../src/app/multisig/proposing.ts";
@@ -53,14 +52,16 @@ import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.
 import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { type RuntimeClock, systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
 import { isKramLateReason } from "../../../../src/core/mailbox/kram-time.ts";
+import { PacketBatch, type WorkPacket } from "../../../../src/core/packets.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
+import { counted } from "../../../support/packet-runtime.ts";
 import { refuses, saidsOf } from "./issuance-fixtures.ts";
 import {
   assertCustodianHolds,
@@ -101,10 +102,10 @@ Deno.test("a member that is expected to contribute is not followed automatically
     const { edge, custodian } = g;
     yield* grantToGroup(g, {
       *beforeConsent(grant) {
-        // Every owner sweeps the pending Grants after both members hold this one. The edge member is the elected
+        // Every owner looks at the pending Grant when it is stored. The edge member is the elected
         // custodian, whose keys and signature the exchange needs, and no member holds a proof or a root copy yet, so
         // neither is followed: each still reads that its consent is wanted.
-        yield* sleep(ISSUANCE_SWEEP_MS + 1_000);
+        yield* sleep(500);
         for (const side of [edge, custodian]) {
           const ops = side.runtime.operations!.issuance;
           assertEquals(ops.liveOf(grant), undefined, `${side.name} has no operation it did not consent to`);
@@ -146,6 +147,50 @@ Deno.test("an automatic follow resumes after a reload", async () => {
   });
 });
 
+Deno.test("a pending group Grant is looked at again only for what it waits for, and at start past the index", async () => {
+  await run(function*() {
+    const g = yield* weightZeroGroup(false);
+    const { custodian, edge, issuer, group } = g, { db } = custodian.hby;
+    yield* grantToGroup(g, {
+      *beforeConsent() {
+        yield* g.hosts[2].halt();
+      },
+      *follow(grant) {
+        // The process ended after storing the proof and before indexing it.
+        const [proof] = db.meids.get([grant]);
+        assertExists(proof, "the custodian indexed the proof");
+        db.meids.rem([grant]);
+        const reloaded = new IssuanceOperations(custodian.runtime.operations!.issuance.deps);
+        const considered = counted(reloaded, "consider");
+        /** How many times a pass over one packet looks at the Grant. */
+        function* looksOn(packet: WorkPacket): Operation<number> {
+          const before = considered();
+          yield* reloaded.processOnce(new PacketBatch([packet]));
+          return considered() - before;
+        }
+        assertEquals(yield* looksOn({ kind: "escrowed", family: "epse", id: grant }), 1);
+        const unrelated: WorkPacket[] = [
+          { kind: "kel", pre: "EStranger", said: "" },
+          { kind: "registry", regk: "EStranger" },
+          { kind: "exn", said: "EStranger" },
+        ];
+        for (const packet of unrelated) assertEquals(yield* looksOn(packet), 0, `an unrelated ${packet.kind}`);
+        const related: WorkPacket[] = [
+          { kind: "kel", pre: group, said: "" },
+          { kind: "kel", pre: edge.member.pre!, said: "" },
+          { kind: "receipt", pre: issuer.hab.pre!, said: "" },
+          { kind: "exn", said: proof.qb64 },
+        ];
+        for (const packet of related) assertEquals(yield* looksOn(packet), 1, `a related ${packet.kind}`);
+        assertFalse(custodian.runtime.exc.complete(grant), "the index does not name the proof");
+        yield* reloaded.processOnce(new PacketBatch([{ kind: "started" }]));
+        assert(custodian.runtime.exc.complete(grant), "the owner that starts follows the unindexed proof");
+      },
+    });
+    for (const task of g.hosts) yield* task.halt();
+  });
+});
+
 Deno.test("an explicit follow after the automatic one changes nothing", async () => {
   await run(function*() {
     const g = yield* weightZeroGroup(false);
@@ -180,7 +225,7 @@ Deno.test("a group member that did not sign accepts a completed group message", 
     const { issuer, edge, custodian } = g;
     const said = yield* proposeApply(g, edge);
     const edgeOps = edge.runtime.operations!.groupIpex, custodianOps = custodian.runtime.operations!.groupIpex;
-    assertEquals((yield* waitForGroupIpex(edgeOps, said, { timeoutMs: BUDGET_MS })).status, {
+    assertEquals((yield* waitForGroupIpex(edge.runtime.results, edgeOps, said, { timeoutMs: BUDGET_MS })).status, {
       state: "done",
       phase: "accepted",
     }, "the edge member's signature alone completes the Apply");
@@ -207,7 +252,7 @@ Deno.test("a member does not accept a group message below threshold", async () =
     const said = yield* proposeApply(g, custodian);
     const edgeOps = edge.runtime.operations!.groupIpex, custodianOps = custodian.runtime.operations!.groupIpex;
     yield* until(() => edge.hby.db.meids.get([said]).length > 0, "the edge member to index the weight-0 proposal");
-    yield* sleep(GROUP_IPEX_COLLECT_MS * 4);
+    yield* sleep(500);
     assertFalse(edge.runtime.exc.complete(said), "a proposal below the threshold is not accepted");
     assertEquals(groupIpexStatus(edgeOps, said), { state: "active", phase: "awaitingConsent", needs: "approve" });
     assertFalse(custodian.runtime.exc.complete(said), "the proposer's own weight-0 signature does not complete it");
@@ -215,8 +260,8 @@ Deno.test("a member does not accept a group message below threshold", async () =
     assertFalse(issuer.runtime.exc.complete(said));
     // The edge member's consent adds the weight; then every member holds it and the lead delivers it.
     yield* approveGroupIpex(edgeOps, said);
-    for (const ops of [edgeOps, custodianOps]) {
-      assertEquals((yield* waitForGroupIpex(ops, said, { timeoutMs: BUDGET_MS })).status, {
+    for (const [{ runtime }, ops] of [[edge, edgeOps], [custodian, custodianOps]] as const) {
+      assertEquals((yield* waitForGroupIpex(runtime.results, ops, said, { timeoutMs: BUDGET_MS })).status, {
         state: "done",
         phase: "accepted",
       });
@@ -400,6 +445,8 @@ const LATE_MS = 3_600_000;
 interface LateReceiver {
   hby: Habery;
   runtime: AgentRuntime;
+  /** What the host was told. */
+  changes: MemoryChangeSink;
 }
 
 /** One disclosure exported from the edge member's store and imported into a late receiver. */
@@ -424,9 +471,11 @@ function* lateReceiver(): Operation<LateReceiver> {
     setTimeout: systemClock.setTimeout,
     clearTimeout: systemClock.clearTimeout,
   };
+  const changes = new MemoryChangeSink();
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
     acdc: new Regery(hby, baser),
     kram: KRAM,
+    operationStores: { changes },
   });
   yield* ensure(function*() {
     yield* runtime.close();
@@ -434,7 +483,7 @@ function* lateReceiver(): Operation<LateReceiver> {
     yield* baser.close(true);
   });
   assertExists(runtime.notifier, "the receiver keeps notices");
-  return { hby, runtime };
+  return { hby, runtime, changes };
 }
 
 /** A retained import that accepted everything and saved no credential. */
@@ -446,7 +495,7 @@ const SHORT_TIMEOUT_MS = 50;
 /** Import `bytes` into `receiver` through the finite credential importer. */
 function* imports(receiver: LateReceiver, bytes: Uint8Array, timeoutMs?: number): Operation<CredentialImportResult> {
   const { runtime } = receiver;
-  return yield* importCredentialStream(runtime.protocol, runtime.vdr!.reger, bytes, runtime.clock, timeoutMs);
+  return yield* importCredentialStream(runtime.results, runtime.protocol, runtime.vdr!.reger, bytes, timeoutMs);
 }
 
 /** Grant to the group, export the disclosure from the edge member's store and import it into a late receiver. */
@@ -496,17 +545,16 @@ Deno.test("network intake still refuses the same stale Grant", async () => {
     const g = yield* weightZeroGroup(false);
     const { grant, admit, regk } = yield* grantToGroup(g);
     const stream = yield* exported(g.edge, g.edge.hab, grant);
-    const { runtime } = yield* lateReceiver();
+    const { runtime, changes } = yield* lateReceiver();
     yield* runtime.reactor.processBytes(stream);
     // The KELs and the TEL are not KRAM's concern and are accepted; the exchanges are refused as late.
     assertEquals(runtime.acdc!.store.headEvent(regk)?.said, g.edge.runtime.acdc!.store.headEvent(regk)?.said);
     assertFalse(runtime.exc.complete(grant), "ordinary intake refuses the stale Grant");
     assertFalse(runtime.exc.complete(admit), "and its Admit");
     assertEquals(runtime.hby.db.epse.get([grant]), null, "nothing is escrowed for it");
-    const cues: AgentCue[] = [];
-    while (!runtime.cues.empty) cues.push(runtime.cues.pull()!);
-    const refused = cues.find((cue) => cue.kin === "kramRefused" && cue.said === grant);
-    assert(refused?.kin === "kramRefused" && isKramLateReason(refused.reason), "KRAM refuses the Grant as late");
+    const refusals = changes.changes.flatMap((change) => change.kind === "kramRefused" ? [change.refusal] : []);
+    const refused = refusals.find(({ said }) => said === grant);
+    assert(refused && isKramLateReason(refused.reason), "KRAM refuses the Grant as late");
     for (const task of g.hosts) yield* task.halt();
   });
 });

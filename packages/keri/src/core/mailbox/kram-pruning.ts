@@ -4,6 +4,7 @@ import type { Baser } from "../../db/basing.ts";
 import type { Table } from "../../db/core/dber.ts";
 import { removeKramFactors } from "../../db/mailbox/kram-factors.ts";
 import { timestampMicros } from "../../time/mod.ts";
+import { earliest } from "../due.ts";
 import { consoleLogger, type Logger } from "../logger.ts";
 import { TxnMsgCacheRecord } from "../records.ts";
 import type { KramPolicy } from "./kram-policy.ts";
@@ -18,6 +19,20 @@ export interface KramPruneResult {
   /** Expired messages that were still waiting for more multi-signature proof. */
   partials: number;
   passComplete: boolean;
+  /** When a pass completes, the earliest expiry among the rows it kept (epoch milliseconds); otherwise null. */
+  nextExpiry: number | null;
+}
+
+/** A stored KRAM cache row. */
+export type KramCacheRecord = Parameters<typeof kramCacheValues>[0];
+
+/** The first millisecond at which a cache row has expired. */
+export function kramExpiresAt(record: KramCacheRecord): number {
+  const values = kramCacheValues(record);
+  const last = record instanceof TxnMsgCacheRecord
+    ? timestampMicros(record.xdt)! + BigInt(values.pxl) * 1000n
+    : timestampMicros(values.mdt)! + (BigInt(values.d) + BigInt(values.pml)) * 1000n;
+  return Number(last / 1000n) + 1;
 }
 /** One finite physical-key range; no LMDB iterator survives a read. */
 interface Scan {
@@ -31,6 +46,8 @@ export class KramPruner {
   private bound: Table | null = null;
   private phase = 0;
   private scans: Scan[] = [{}, {}, {}];
+  /** Earliest expiry among the rows the pass in progress has kept. */
+  private nextExpiry: number | null = null;
   private orphan?: { xid: string; physical: Uint8Array; scan: Scan; version: number };
 
   constructor(readonly db: Baser, readonly policy: KramPolicy, private readonly logger: Logger = consoleLogger) {
@@ -66,7 +83,7 @@ export class KramPruner {
   }
 
   /** Inclusive cache inequalities retain K2 precision instead of truncating fractional milliseconds. */
-  private expired(record: Parameters<typeof kramCacheValues>[0], when: bigint): boolean {
+  private expired(record: KramCacheRecord, when: bigint): boolean {
     const values = kramCacheValues(record);
     if (record instanceof TxnMsgCacheRecord) {
       const opener = timestampMicros(record.xdt)!;
@@ -94,6 +111,7 @@ export class KramPruner {
       openers: 0,
       partials: 0,
       passComplete: false,
+      nextExpiry: null,
     };
     if (!this.db.opened) throw new Error("KRAM pruning database is closed");
     if (this.bound !== this.db.msgc.sdb) {
@@ -101,6 +119,7 @@ export class KramPruner {
       this.phase = 0;
       this.scans = [{}, {}, {}];
       this.orphan = undefined;
+      this.nextExpiry = null;
     }
     this.policy.reconcile();
     this.db.refreshRead();
@@ -114,6 +133,7 @@ export class KramPruner {
         const keys = this.keys(physical, this.phase + 2), table = this.phase ? this.db.tmsc : this.db.msgc;
         // Most rows are not expired: a plain read says so, and only an expired one opens a writer, which re-checks.
         const seen = table.get(keys);
+        if (seen && !this.expired(seen, when)) this.nextExpiry = earliest(this.nextExpiry, kramExpiresAt(seen));
         const partial = !seen || !this.expired(seen, when) ? null : this.db.transaction(() => {
           const record = table.get(keys);
           if (!record || !this.expired(record, when)) return null;
@@ -137,6 +157,8 @@ export class KramPruner {
           this.phase = 0;
           this.scans = [{}, {}, {}];
           result.passComplete = true;
+          result.nextExpiry = this.nextExpiry;
+          this.nextExpiry = null;
           return result;
         }
         const [xid] = this.keys(physical, 1);

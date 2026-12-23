@@ -3,18 +3,19 @@
  *
  * Library workflows follow one shape: `begin*` is an explicit operation that
  * returns after local commit, `*Status` is a pure synchronous read, and
- * `waitFor*` only observes. A wait never starts runtime workers: a host that
+ * `waitFor*` only observes: it hands the runtime's result watcher (`result-watcher.ts`)
+ * a typed watch and sleeps on the reply. A wait never starts runtime workers: a host that
  * already runs a runtime must not get a second poller and escrow loop. One-shot
  * hosts such as the CLI run the runtime around the wait themselves
  * (`cli/common/runtime-workers.ts`). Remote and time-driven outcomes, including
  * an expired wait, are returned values; only caller-contract, invariant and
  * infrastructure failures throw.
  */
-import { action, type Operation, sleep } from "npm:effection@^3.6.0";
-import type { KramRefusedCue } from "../../core/cues.ts";
+import { action, type Operation } from "npm:effection@^3.6.0";
+import { consoleLogger } from "../../core/logger.ts";
+import type { KramRefused } from "../../core/requests.ts";
 import type { Signaler } from "../notifications/signaling.ts";
-import { type RuntimeClock, systemClock } from "./runtime-clock.ts";
-import { runtimeTurn } from "./runtime-turn.ts";
+import type { RuntimeClock } from "./runtime-clock.ts";
 
 /** Workflow families that publish changes. */
 export type WorkflowKind =
@@ -44,16 +45,16 @@ export interface WorkflowChange {
 export interface KramRefusedChange {
   kind: "kramRefused";
   id: string;
-  refusal: KramRefusedCue;
+  refusal: KramRefused;
 }
 
 /** Everything a {@link ChangeSink} receives. */
 export type RuntimeChange = WorkflowChange | KramRefusedChange;
 
 /**
- * Receiver of changes. Owners publish after their commit and never depend on what the sink does with it; a
- * sink must not throw into a workflow. A workflow change is an identity to re-read; the one exception is
- * {@link KramRefusedChange}, which carries its facts.
+ * Receiver of changes. Owners publish after their commit and never depend on what the sink does with it. A sink
+ * must not throw into a workflow; a runtime wraps its host's sink in {@link GuardedSink}. A workflow change is an
+ * identity to re-read; the one exception is {@link KramRefusedChange}, which carries its facts.
  */
 export interface ChangeSink {
   push(change: RuntimeChange): void;
@@ -68,6 +69,23 @@ export interface ChangeSink {
 export type WaitResult<S, Timed extends object = { timeoutMs: number }> =
   | { readonly outcome: "settled"; readonly status: S }
   | ({ readonly outcome: "timed-out"; readonly status: S } & Readonly<Timed>);
+
+/**
+ * Hands each change to the host's sink, and logs what the sink throws: a host's mistake must not end a worker.
+ * `createAgentRuntime` wraps the host's sink once and gives this to every component that reports.
+ */
+export class GuardedSink implements ChangeSink {
+  /** @param sink The host's own sink. */
+  constructor(private readonly sink: ChangeSink) {}
+
+  push(change: RuntimeChange): void {
+    try {
+      this.sink.push(change);
+    } catch (error) {
+      consoleLogger.error("The host's change sink failed", { kind: change.kind, id: change.id, error });
+    }
+  }
+}
 
 /** In-memory sink that records changes in order. */
 export class MemoryChangeSink implements ChangeSink {
@@ -98,33 +116,6 @@ export function signalerChangeSink(signaler: Pick<Signaler, "push">): ChangeSink
       }
     },
   };
-}
-
-/**
- * Observe-only wait: poll `done`, yielding to the scheduler between checks,
- * until it holds or the deadline passes. Starts no worker and has no effects of
- * its own.
- *
- * @param done Synchronous status read; checked before the first yield.
- * @param pollMs Elapsed milliseconds between checks. Omitted: yield one scheduler turn.
- * @returns True when `done` held, false when `timeoutMs` elapsed first.
- */
-export function* observeUntil(
-  done: () => boolean,
-  { timeoutMs, clock = systemClock, pollMs }: {
-    timeoutMs: number;
-    clock?: Pick<RuntimeClock, "now">;
-    pollMs?: number;
-  },
-): Operation<boolean> {
-  const deadline = clock.now() + timeoutMs;
-  while (!done()) {
-    const remaining = deadline - clock.now();
-    if (remaining <= 0) return false;
-    if (pollMs === undefined) yield* runtimeTurn();
-    else yield* sleep(Math.min(pollMs, remaining));
-  }
-  return true;
 }
 
 /**

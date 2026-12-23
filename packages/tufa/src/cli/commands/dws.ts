@@ -73,6 +73,8 @@ export function* dwsResolverCommand(args: Record<string, unknown>): Operation<vo
   try {
     yield* startServer(port, consoleLogger, runtime, {
       hostname: commandArgs.listenHost ?? "127.0.0.1",
+      // It runs no workers, so nothing would answer a message posted here.
+      readOnly: true,
       hostedPrefixes: commandArgs.hostedPrefixes,
       dwsStaticFilesDir: commandArgs.staticFilesDir,
       dwsDidPath: commandArgs.didPath,

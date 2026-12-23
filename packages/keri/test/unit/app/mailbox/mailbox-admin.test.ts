@@ -1,5 +1,5 @@
 import { concatBytes } from "cesr-ts";
-import { call, type Operation, run } from "effection";
+import { call, type Operation, run, spawn } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import type { Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
@@ -13,7 +13,10 @@ import {
 } from "../../../../src/app/mailbox/mailbox-admin.ts";
 import { createProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
-import type { HttpClient, HttpRequestInit, HttpResponse } from "../../../../src/app/transport/http-client.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
+import { httpClient } from "../../../support/http-client.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 const MAILBOX = `E${"MailboxProvider".padEnd(43, "A")}`;
 const PROVIDER_URL = "http://mailbox.test:7723/base/";
@@ -25,28 +28,15 @@ interface Recorded {
   body: Uint8Array;
 }
 
-/** Fetch-only HttpClient: no TCP, no node: modules; answers with scripted statuses. */
+/** An HTTP client without TCP that records each request and answers with scripted statuses. */
 function fakeHttp(statuses: number[], requests: Recorded[]): HttpClient {
-  return {
-    *request(url: string, init: HttpRequestInit = {}): Operation<HttpResponse> {
-      const body = init.body instanceof ArrayBuffer
-        ? new Uint8Array(init.body)
-        : typeof init.body === "string"
-        ? new TextEncoder().encode(init.body)
-        : (init.body ?? new Uint8Array());
-      requests.push({ url, method: init.method, headers: new Headers(init.headers), body });
-      const status = statuses.shift() ?? 200;
-      return {
-        status,
-        ok: status >= 200 && status < 300,
-        headers: new Headers(),
-        body: new TextEncoder().encode(status < 300 ? "" : `refused ${status}`),
-      };
-    },
-    open() {
-      throw new Error("streaming is not used by mailbox administration");
-    },
-  };
+  return httpClient(async (url, init = {}) => {
+    const request = new Request(url, init);
+    const body = new Uint8Array(await request.arrayBuffer());
+    requests.push({ url, method: init.method, headers: new Headers(init.headers), body });
+    const status = statuses.shift() ?? 200;
+    return new Response(status < 300 ? "" : `refused ${status}`, { status });
+  });
 }
 
 function* withDeps(
@@ -58,7 +48,11 @@ function* withDeps(
     const protocol = createProtocolProcessor(hby);
     const requests: Recorded[] = [];
     hby.db.locs.pin([MAILBOX, "http"], { url: PROVIDER_URL });
-    yield* use({ hby, http: fakeHttp(statuses, requests), reactor: new Reactor(protocol), protocol }, hby, requests);
+    yield* use(
+      { hby, http: fakeHttp(statuses, requests), clock: systemClock, reactor: new Reactor(protocol), protocol },
+      hby,
+      requests,
+    );
   } finally {
     yield* hby.close(true);
   }
@@ -155,21 +149,24 @@ Deno.test("a mailbox without an accepted location is refused before any request"
   });
 });
 
-Deno.test("waitForMailboxState returns a timed-out value without throwing and settles when state arrives", async () => {
-  const absent = { mailbox: MAILBOX, state: "absent" } as const;
-  const timedOut = await run(() =>
-    waitForMailboxState(() => absent, { want: "authorized", deadline: Date.now() + 20, pollMs: 5 })
-  );
-  assertEquals(timedOut, { outcome: "timed-out", status: absent });
+Deno.test("waitForMailboxState returns a timed-out value without throwing and settles when the role is accepted", async () => {
+  await run(function*() {
+    yield* withDeps([200], function*(deps, hby) {
+      const hab = hby.makeHab("controller", undefined, {}), results = yield* watching([hby.db.facts]);
+      const absent = { mailbox: MAILBOX, state: "absent" } as const;
+      assertEquals(yield* waitForMailboxState(results, deps, hab.pre, MAILBOX, { want: "authorized", timeoutMs: 20 }), {
+        outcome: "timed-out",
+        status: absent,
+        timeoutMs: 20,
+      });
 
-  let reads = 0;
-  const settled = await run(() =>
-    waitForMailboxState(
-      () => ++reads < 3 ? absent : { mailbox: MAILBOX, state: "authorized" },
-      { want: "authorized", deadline: Date.now() + 5_000, pollMs: 1 },
-    )
-  );
-  assertEquals(settled, { outcome: "settled", status: { mailbox: MAILBOX, state: "authorized" } });
+      const wanted = { want: "authorized", timeoutMs: 60_000 } as const;
+      const wait = yield* spawn(() => waitForMailboxState(results, deps, hab.pre, MAILBOX, wanted));
+      yield* settle();
+      yield* addMailbox(deps, hab, MAILBOX);
+      assertEquals(yield* wait, { outcome: "settled", status: { mailbox: MAILBOX, state: "authorized" } });
+    });
+  });
 });
 
 /** Run an operation expected to throw a message containing `text`. */

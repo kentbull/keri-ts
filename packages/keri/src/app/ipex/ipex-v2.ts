@@ -75,7 +75,7 @@ function single(value: unknown, type: "boolean" | "string"): value is [unknown] 
 function samePlan(a: DisclosurePlan, b: DisclosurePlan): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
-/** The workflow owns a proof dependency cue and retry; no child is published here. */
+/** The workflow owns a proof dependency and its retry; no child is published here. */
 function missing(reason: string): ExchangeRouteVerification {
   return { kind: "escrow", reason };
 }

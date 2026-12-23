@@ -14,9 +14,9 @@ its existing minimum attachment genus derived from the signed body.
 
 `Kever` decides validity; `Kevery` routes, persists escrows, handles duplicates and
 applies post-acceptance effects. Kever has no queue dependency: decision-carried
-cue descriptions are data, and processing/publication stays with Kevery.
-Baser prepares and writes accepted-event row/FEL metadata; Kevery turns clone
-order anomalies into cues and owns write/commit/publication sequencing.
+queries are data, and processing/publication stays with Kevery.
+Baser prepares and writes accepted-event row/FEL metadata; Kevery logs clone
+order anomalies and owns write/commit/publication sequencing.
 Baser.acceptedEventWitnesses owns accepted receipt cohort lookup for Kevery,
 Hab and witness HTTP flows. Confirm accepted membership, then follow the event's
 prior digests to its governing establishment and read its wits rows, including
@@ -40,12 +40,12 @@ Attachment and KEL refusals carry their typed reason/code, message and actual
 escrow instruction, not open diagnostic slots. Invalid-prefix messages retain the
 caught parser detail; local habitat adapters forward the message alone.
 Local inception/interaction uses the same acceptance path as remote events.
-Kevery builds finalized first-seen/date, clone and acceptance cues before accepted
-writes; duplicate and escrow cues are ordinary records as well.
+Kevery builds finalized first-seen/date, and the one `acknowledge` before accepted
+writes.
 Baser logging checks the prospective FEL tail before writes. Kevery.processEvent
 owns one native writer through decision and durable effects, then
-publishes live state/cues after commit. Plain EventMetadata carries log coordinates,
-cues and accepted cache state; it has no executable decision lifecycle. The owner
+publishes live state, facts and requests after commit. Plain EventMetadata carries log coordinates,
+and accepted cache state; it has no executable decision lifecycle. The owner
 explicitly sequences writes and publication. Queues carry no capacity or byte credit.
 processEvent refuses a caller-owned native writer before evaluation;
 its own successful commit is the publication boundary. The unused public
@@ -54,8 +54,8 @@ writer. Pure decideEvent remains an inspection seam. Accepted-prefix/state
 publication follows admission; locally prepared group membership is application
 intent established before validation, not a claim of accepted or witnessed state. Default event escrow promotion uses the same
 owning writer, including bucket movement/removal before post-commit publication;
-same-bucket retries do not rewrite rows or emit additional cues.
-Unexpected infrastructure failure after writes is not a durable rollback or cue
+same-bucket retries do not rewrite rows or ask again before the schedule says so.
+Unexpected infrastructure failure after writes is not a durable rollback or request
 recovery guarantee. Producers publish ordinary Deck records after owning writes;
 there is no queue-capacity accounting or synthetic retention protocol.
 Transactional reply handlers retain plain query records across commit;
@@ -65,7 +65,9 @@ KEL live/retried queries hold their concrete output batch before replay source-s
 repair. Failed capture construction cannot repair `aess`.
 
 `states.` is durable key-state authority; `kels.`/`fels.`/`dtss.` retain event
-history. Habery.habs and db.kevers are caches. Query/event routing must use
+history. An escrow writes `dtss` only when it is absent and with this store's time, never the
+sender's, so nothing replaces the first-seen time of an accepted event. KEL event escrows
+have no expiry yet; `delegables` ends after 7 days (`Kevery.TimeoutDelegables`; KERIpy defines 1200 s and never applies it). Habery.habs and db.kevers are caches. Query/event routing must use
 `db.getKever` read-through after reopen. KEL membership alone is not a duplicate
 when durable state trails the replayed event; repair state before short-circuiting.
 Weighted kt/nt behavior uses Tholder.satisfy, never numeric shortcuts.
@@ -143,8 +145,8 @@ Resource refusals propagate through RPE replay without deleting its durable row.
 Endpoint reply handlers derive their store from Revery. Each owns evaluation,
 proof replacement and authorization/location pointer/projection writes in one
 transaction, then publishes queries. Refuse caller-owned writers before effects;
-a failed replacement preserves prior proof and publishes no cues.
-KSN publishes query records before keyStateSaved on shared or distinct Decks.
+a failed replacement preserves prior proof and sends nothing.
+KSN acceptance asks for a missing signer first, then sends `keyState`.
 Validate semantic correspondence before applying new proofs. Unverified replies
 still apply their existing escrow/query effects. Revery.decideReply returns plain
 ReplyPlan data with required accepted proof and complete signature alternatives.
@@ -174,7 +176,7 @@ projects only those known fields; it does not imply full TSN semantic acceptance
 The receiver still requires an empty or complete authenticated registry seal.
 Credential notice decoding narrows unknown fields into an owned required record;
 its seal type distinguishes empty from complete. Registry and credential builders
-retain required outer fields through Tever and TSN cue production; serialized
+retain required outer fields through Tever and TSN answers; serialized
 maps are made only at the wire boundary. Keep registry-first/credential-second
 tuple types and fresh owned state arrays. Do not run raw TEL state through the
 stricter TSN validation merely to obtain a type. Compare
@@ -182,12 +184,12 @@ known fields and reuse the checked timestamp, without asserted hydration or
 non-null recovery. Event kinds must be actual strings: String coercion can route
 a signed array-valued kind into dependency escrow before correspondence checks.
 TEL recovery must preserve credential `i` separately from the queried issuer.
-TSN cue-to-wire routes require the signing attester suffix; actual 714 emits bare
+TSN reply routes require the signing attester suffix; actual 714 emits bare
 routes. HTTP pair capture and success do not replace independent receiver proofs.
 Credential TSN admission matches its own current TEL/registry/anchor record; accepted
 revocation cannot be overwritten by a newly signed old issuance notice. Actual 714
 accepts forged anchor metadata and old issuance state, intentional TS refusals.
-Credential receiving holds query batches and admits actual dependency/state cues
+Credential receiving holds query batches and admits actual dependency queries
 before proof/Broker effects, using the same exact family membership invariant.
 Busy refusal must preserve dependency indexes and prior accepted proof.
 

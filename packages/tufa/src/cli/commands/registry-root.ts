@@ -26,7 +26,7 @@ import {
   Prefixer,
   Vrsn_2_0,
 } from "cesr-ts";
-import { action, call, type Operation, scoped, spawn } from "effection";
+import { call, type Operation, scoped, spawn } from "effection";
 import {
   parseBooleanOption,
   parseNumberOption,
@@ -48,8 +48,8 @@ import {
   type RootCopyResult,
   RootUnverified,
   runAgentRuntime,
-  type RuntimeClock,
   ValidationError,
+  waitForRegistryRoot,
 } from "keri-ts/runtime";
 import { withHabAndAgentRuntime } from "../support/context.ts";
 import { writeJsonLine } from "../support/rendering.ts";
@@ -72,14 +72,6 @@ export interface RegistryRootOptions {
   listen: boolean;
   messages: readonly string[];
   timeoutMs: number;
-}
-
-/** Wait using the runtime's timer owner; cancellation releases the timer. */
-function* wait(clock: RuntimeClock, milliseconds: number): Operation<void> {
-  yield* action<void>(resolve => {
-    const timer = clock.setTimeout(resolve, milliseconds);
-    return () => clock.clearTimeout(timer);
-  });
 }
 
 /** Read exactly one counted held BSQ/BSS, preserving each primitive's qualified bytes. */
@@ -177,10 +169,11 @@ function* send(context: Replication, options: RegistryRootOptions): Operation<vo
   } else if (prepared.length) {
     const delivering = yield* spawn(() => runtime.postman.deliverDo());
     try {
-      // One copy per call keeps the per-copy deadline and stops at the first failure, before any output.
+      // One copy per call applies the command's deadline to each and stops at the first failure, before any output.
       for (const copy of prepared) {
         check(context);
-        const [outcome] = yield* deliverRegistryRoots(runtime.postman, member.pre!, [copy]);
+        const remainingMs = Math.max(0, context.deadline - runtime.clock.now());
+        const [outcome] = yield* deliverRegistryRoots(runtime.postman, member.pre!, [copy], remainingMs);
         if (outcome.kin === "failed") throw outcome.error;
       }
     } finally {
@@ -211,10 +204,9 @@ function* receive(context: Replication, options: RegistryRootOptions): Operation
     const host = yield* spawn(() => runAgentRuntime(runtime, { hab: member, pollMailbox: true }));
     try {
       writeJsonLine({ registry: options.registry, phase: "listening" });
-      while (!retained(context, options.registry!)) {
-        check(context);
-        yield* wait(runtime.clock, 50);
-      }
+      const timeoutMs = Math.max(0, context.deadline - runtime.clock.now());
+      yield* waitForRegistryRoot(runtime.results, runtime.hby, hab.pre!, options.registry!, { timeoutMs });
+      check(context);
     } finally {
       yield* host.halt();
     }
@@ -243,7 +235,7 @@ function* receive(context: Replication, options: RegistryRootOptions): Operation
 
 /**
  * The `root_copy` lines of a group command's copies to the other members, once the runtime's replicator has
- * sent them. The runtime owns the one `RootReplicator`: its loop already sends what the DH completion cue
+ * sent them. The runtime owns the one `RootReplicator`: its loop already sends what the DH completion record
  * owes while the command runs, so this prompts the group, runs the replicator's passes for what remains
  * (under the command's own `timeoutMs` budget, hosting Poster delivery for them only) and reads each copy's
  * outcome back from the state the replicator keeps, never sending a copy twice. A copy the loop sent earlier
@@ -269,7 +261,11 @@ export function* sendRootCopies(
     yield* spawn(() => runtime.postman.deliverDo());
     replicator.prompt(gid);
     for (let pass = 0; pass <= wanted.length; pass++) {
-      for (const result of yield* replicator.processOnce({ timeoutMs: Math.max(stop - runtime.clock.now(), 0) })) {
+      const { sends } = yield* replicator.processOnce({
+        timeoutMs: Math.max(stop - runtime.clock.now(), 0),
+        awaitsOpen: true,
+      });
+      for (const result of sends) {
         if (result.group === gid) attempted.set(id(result), result);
       }
       if (wanted.every(copy => sent(copy) || attempted.has(id(copy))) || runtime.clock.now() >= stop) break;

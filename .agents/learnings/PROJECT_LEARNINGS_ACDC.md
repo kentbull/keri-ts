@@ -112,21 +112,21 @@ autonomous legacy TEL signing/hosting and backed-registry application authoring.
 Keep externally received backed TEL verification, canonical proof tables, historical
 cohorts and observer escrows; do not restore an active producer to support them.
 Tevery owns the synchronous Reger writer, using a private admission candidate from
-accepted storage. Tever retains no input policy/cue Deck; Tevery supplies policy
-and publishes cache changes/revocation cues after commit. Caller-owned writers
+accepted storage. Tever retains no input policy or output; Tevery supplies policy
+and publishes cache changes, facts and requests after commit. Caller-owned writers
 are refused so an outer rollback cannot invalidate already-published live state.
 Tevery also owns registry/credential TSN routes, independent reply admission and
 Broker dependency retries. Record-only validators do not import processors.
 Broker keys endorsement proofs by numeric establishment ordinal, matching both
 Python references; primitive wrappers are not version selectors. The compatibility
 inventory's COMP-12 owns this storage convention and its cross-version limits.
-Revocation evidence persists before its ordinary cue is published. Storage or
+Revocation evidence persists before its `credential` fact is sent. Storage or
 publication failures retain their exact identity through router catches. TSN
 pairs are appended in registry/credential order; captured replay stays lazy.
 Verifier owns cached schemas, registry/schema/chain dependencies and saved indexes;
-direct revoked saves and revoked-chain rejection are distinct. Publish ordinary
-dependency/saved cues after writes. Registry/schema cues follow new escrow
-membership; chain retries emit again. Storage failure preserves the retry family.
+direct revoked saves and revoked-chain rejection are distinct. A saved credential is the
+`credential` fact, sent after the write; nobody is asked for a missing registry, schema or chain, and the fact that
+brings it wakes the escrow. Storage failure preserves the retry family.
 Escrow ejection warnings belong after actual owner removal/commit and include the
 message identity and refusal detail. Acceptance cleanup, dependency migration and
 EXN `preserveEscrow` are not rejection ejections; unexpected failures propagate.
@@ -276,7 +276,7 @@ pass `registryRoots: "refuse"` (`RouteRefuser`, nothing persisted). Never regist
 `newcomers` derives the prior roster from the accepted KEL; `rekeyed` adds continuing members with a changed key.
 `prepare` derives each registry's `td` hint (held opening, else an ACDC nested at any depth in a stored exchange,
 including a Grant inside a signed `/multisig/exn`) and self-checks it before sealing; `--acdc` overrides, `""` sends
-none, `hinted` refuses. Automatic copies are derived, not queued: `RootReplicator` owes every other current member a copy of each held root unless `Baser.rrsn.` (group, registry, recipient -> sealed-to public key, time; written when the Poster reports sent, never a root) already shows one for the member's current contributing key, so new and rekeyed members are re-sealed after a rotation and a crash before the send is recovered by the next pass. The Dhke completion cue (end of `ipex grant --issue`, or of holder group `ipex setup`) only prompts a pass; failures back off in process memory and show in `status()`. CLI sites that build a private replicator share the marker and send through `send`/`processOnce`. Failures are `root_copy` lines naming `tufa vc registry root send`
+none, `hinted` refuses. Automatic copies are derived, not queued: `RootReplicator` owes every other current member a copy of each held root unless `Baser.rrsn.` (group, registry, recipient -> sealed-to public key, time; written when the Poster reports sent, never a root) already shows one for the member's current contributing key, so new and rekeyed members are re-sealed after a rotation and a crash before the send is recovered by the next pass. The `root` packet of a retained root only says where to look; failures back off in process memory and show in `status()`. CLI sites that build a private replicator share the marker and send through `send`/`processOnce`. Failures are `root_copy` lines naming `tufa vc registry root send`
 and never fail the command. Tufa `vc registry root send|receive|newcomers` mirror kli; `receive` is an optional drain (`--message`, `--listen --registry`, reconcile plus one escrow retry, `retained` output). `@keri-ts/multisync/v2` remains a separate explicit-
 roster selector; missing custody never starts fresh DH.
 `deliverRegistryRoots` sends prepared copies through Poster with one sent/failed outcome per copy
@@ -347,9 +347,9 @@ from stored inception. Exact seal/quorum authentication does not establish globa
 registry freshness. Source couples/triples remain unsigned per-intake hints:
 reject resolvable false locators before writes or duplicate success, but never
 persist their conditions or prevent a later clean replay.
-An event first entering the anchor escrow of a known issuer publishes one issuer-KEL `logs` query cue
+An event first entering the anchor escrow of a known issuer asks once for the issuer's KEL with a `logs` query
 (`missingAnchorQuery`: `fn` one past the accepted sn, `s` the highest source-seal sn when one is supplied) to the
-observer's cue flow after commit; retries and repeats never ask, and an update for an unknown registry has no issuer to ask.
+observer's output after commit; retries and repeats never ask, and an update for an unknown registry has no issuer to ask.
 Duplicate replay is read-only and cannot move the head backward. Missing anchors
 precede ordering escrow; unsafe numeric storage ordinals require explicit refusal.
 Retry arbitrates anchored siblings as a set, using earliest anchor then digest
@@ -442,10 +442,14 @@ Verifier work comes from accepted grants, saved credentials and TEL state, not
 Notifier visibility. Webhook retries/acks live in a separate sidecar, not Reger.
 Bounded runs rescan persisted revocation state; issuance ack cannot suppress a
 revocation, and rack prevents repeated revocation delivery. Verifier run sends;
-hook demo is only a sample receiver. VerifierAgent takes a required epoch-millisecond
-now function: local issuance/revocation Daters, webhook headers and expiry all use
-it. Credential/TEL timestamps remain source evidence. Expiry is strictly greater
-than the configured window and ready sending still precedes post-refusal expiry.
+hook demo is only a sample receiver. VerifierAgent takes a required RuntimeClock:
+local issuance/revocation Daters, webhook headers, expiry and the webhook attempt limit all use it. Credential/TEL timestamps remain source evidence.
+Only a queued row that lacks evidence expires. A refused webhook, and Grant evidence that did not verify yet, are tried
+again after 1 s doubling to 5 minutes, with the due time in the sidecar's `retries.` table. Each has a
+window from its first failure, whose end is a due time too: `webhookWindowMs` (24 hours) and `evidenceWindowMs` (1 hour,
+KERIpy's credential escrow timeout). A webhook that fails then moves to the `dead.` table, and a Grant whose evidence
+fails then to `fevd.`; both are history for reports. A later Grant for the same credential starts anew.
+A credential revoked before its presentation was delivered is reported as revoked and never as issued.
 
 ACDC v2 verifier work uses the exact retained authenticated Grant view, with Grant-keyed
 rows in the existing cue sidecar. Historical inspection is read-only and uses the
@@ -456,6 +460,10 @@ states. Known revoked far nodes remain Boolean False; opaque/malformed/missing
 material cannot authorize use. Public source openings are current proof inputs,
 never fuller credential-view substitution. Failed ready webhooks recheck standing
 before another attempt; source observation never proves global latest state.
+A `refused` verdict is final, so its Grant ends in `fevd.` at once; whatever later evidence can cure is `missing`
+(a registry with only its inception too) or a validator's refusal, and has the evidence window. A due revocation
+webhook without a current observation is a failed try, so it ends in `dead.`. A delivered Grant is only watched for its
+revocation.
 Verifier observation URL/age/deadline belong in its existing application JSON config.
 It borrows `runtime.http` with ordinary HTTPS certificate/hostname trust, refuses
 redirects and clears its finite request timer. Only its own deadline or transport

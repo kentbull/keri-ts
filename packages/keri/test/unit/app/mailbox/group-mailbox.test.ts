@@ -17,7 +17,8 @@ Deno.test("proposeGroupMailbox proposes the role to the other member and complet
       assertEquals(sent.accepted, false, "one of two signatures does not authorize the mailbox");
       assertEquals(mailboxStatus(s.left, s.group, mailbox).state, "absent");
 
-      const deps = { hby: s.left, http: {} as never, reactor: s.runtime.reactor, protocol: s.runtime.protocol };
+      const { clock, reactor, protocol } = s.runtime;
+      const deps = { hby: s.left, http: {} as never, clock, reactor, protocol };
       yield* call(() =>
         assertRejects(
           () => run(() => completeGroupMailbox(deps, group, mailbox)),

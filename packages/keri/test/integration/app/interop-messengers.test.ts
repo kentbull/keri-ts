@@ -8,6 +8,7 @@ import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
 import { createAgentRuntime, settleMailboxPollBatch } from "../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../src/app/runtime/runtime-clock.ts";
 import { isNativeCesrFrame } from "../../../src/app/transport/cesr-egress.ts";
+import { NO_RESPONSE } from "../../../src/app/transport/expected-response.ts";
 import { HTTPMessenger } from "../../../src/app/transport/http-messenger.ts";
 import { HTTPStreamMessenger } from "../../../src/app/transport/http-stream-messenger.ts";
 import { messengerFrom, streamMessengerFrom } from "../../../src/app/transport/messengering.ts";
@@ -243,7 +244,9 @@ Deno.test("signed mailbox queries retrieve and accept Python replies across refe
         const recipient = hby.makeHab("recipient", undefined, { version: Vrsn_1_0 });
         try {
           const inception = acceptedEventReplayMessage(hby, recipient.pre, 0, Vrsn_1_0).message;
-          yield* messengerFrom(witness.pre, { http: witness.httpOrigin }, http, systemClock).send(inception);
+          yield* messengerFrom(witness.pre, { http: witness.httpOrigin }, http, systemClock).send(inception, {
+            expects: NO_RESPONSE,
+          });
           yield* call(async () => {
             const deadline = Date.now() + 20_000;
             let accepted: string[] | undefined;
@@ -267,8 +270,7 @@ Deno.test("signed mailbox queries retrieve and accept Python replies across refe
           // These are recipient-owned endpoint choices, never seeded foreign accepted evidence.
           hby.db.locs.pin([witness.pre, "http"], { url: witness.httpOrigin });
           hby.db.ends.pin([recipient.pre, Roles.mailbox, witness.pre], { allowed: true });
-          runtime.mailboxDirector.topics.clear();
-          runtime.mailboxDirector.registerTopic("/reply");
+          runtime.mailboxDirector.setTopics(["/reply"]);
           const received: Uint8Array[] = [];
           const worker = yield* spawn(() =>
             runtime.mailboxPoller.pollDo(function*(batch) {

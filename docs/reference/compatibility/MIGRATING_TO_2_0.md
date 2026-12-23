@@ -78,11 +78,10 @@ The processor borrows a v2 `RegistryObserver`, not a registry-authoring manager.
 
 `runtime.poster` is now `runtime.postman`. `Hab.processCuesIter` yields
 `Uint8Array`, `Hab.interpretCue` and root/runtime `CueEmission`/`CueEmissionKind`
-are removed, and `ReplayCue.messages` becomes `msgs`. Respondant takes
-`(hby, postman)` and publishes via `enqueueCue`/`enqueueMsgs`; it no longer owns
-reply streams, independent workers or `openReply`/`enqueueReply`. Witness ingress
-and `drainWitnessCues` return completion rather than emission arrays; the input
-source helper no longer takes an emission callback.
+are removed, and `ReplayCue.messages` becomes `msgs`. Respondant is a worker: it takes
+`(hby, postman, clock)`, is given work with `owe(cue)` and runs as `respondDo`; it no
+longer owns reply streams or `openReply`/`enqueueReply`. A host dispatches witness input
+as it does any other, with `runtime.protocol.dispatch(frame, { local: true, escrows: true })`.
 
 Update concrete constructors with their actual dependencies: Oobiery takes
 Habery, protocol, Revery, HTTP and cues; Anchorer/Receiptor/WitnessReceiptor take
@@ -97,8 +96,8 @@ stores from a subordinate operation.
 Poster is the queued output owner. Build signed EXNs with `createExchangeMessage`
 and enqueue signed bytes with `postman.send({ src, dest, topic, msg })` or a finite
 `sendStream({ src, dest, topic, msgs })`. Run/join `deliverDo` independently, normally
-through `runAgentRuntime`. To observe one admission, request `{ notify: true }`
-and await `wait(evt)`. Its sent/failed outcome includes actual partial deliveries;
+through `runAgentRuntime`. To observe an admission, pass your own Deck as the second
+argument and await `wait(outcomes, timeoutMs)`. Its sent/failed outcome includes actual partial deliveries;
 it does not mean participant approval, group acceptance or a delivery ack.
 Unobserved failures are diagnosed without retaining a retry backlog.
 
@@ -110,7 +109,7 @@ helpers are removed, as are `ExchangeSendResult`, `RawCesrSendResult`,
 its addressing field is `dest`, not `recipient`.
 
 `HTTPMessenger(url, http, { destination, headers })` sends ordinary messages.
-`TCPMessenger(url, clock, protocol?)` needs protocol only for duplex replies.
+`TCPMessenger(url, clock, protocol?)` processes TCP answers with `protocol` and discards them without it.
 Use `messengerFrom` for ordinary delivery, or `streamMessengerFrom` for a prepared
 finite stream. Ordinary `sendSource` sends constituent messages; HTTP stream
 `send()` sends one opaque PUT. The peer must support that PUT contract.

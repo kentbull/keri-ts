@@ -572,7 +572,6 @@ Deno.test("nested IPEX between two Haberies retains missing issuer evidence for 
       assertEquals(sending.verifyAccepted(grant.said!, "/ipex/grant"), true);
       yield* receiving.processEscrows();
       yield* receiving.processEscrows();
-      assertEquals([...receiving.cues].filter((cue) => cue.kin === "proof").length, 1);
       assertEquals(notifier.list().length, 3);
       yield* left.db.reopen();
       yield* call(() => learn(left, fixture.wires[0]));
@@ -617,7 +616,6 @@ Deno.test("nested IPEX between two Haberies retains missing issuer evidence for 
       assertEquals(receiving.verifyAccepted(grant.said!, "/ipex/offer"), false, "inspection binds the exact route");
       const retained = left.db.enst.get(grant.said!);
       const before = [
-        receiving.cues.toArray(),
         notifier.list().length,
         left.db.exchangeMeta.get(grant.said!),
         left.db.erpy.get(agree.said!),
@@ -627,7 +625,6 @@ Deno.test("nested IPEX between two Haberies retains missing issuer evidence for 
       for (let i = 0; i < 2; i++) assertEquals(receiving.verifyAccepted(grant.said!, "/ipex/grant"), true);
       assertEquals(
         [
-          receiving.cues.toArray(),
           notifier.list().length,
           left.db.exchangeMeta.get(grant.said!),
           left.db.erpy.get(agree.said!),
@@ -783,10 +780,9 @@ Deno.test("IPEX fresh-registry Grant keeps authenticated pending scope and origi
       const transactionIds = () =>
         [hby.db.env!, store.baser.env!].map(env => (env.getStats() as { lastTxnId: number }).lastTxnId);
       const pending = (said = grant.said!, selected = scope) => {
-        const before = transactionIds(), cues = runtime.exc.cues.toArray();
+        const before = transactionIds();
         const result = runtime.exc.pendingGrant(said, selected);
         assertEquals(transactionIds(), before, "context lookup changes neither KEL/exchange nor registry stores");
-        assertEquals(runtime.exc.cues.toArray(), cues, "context lookup emits no recovery or protocol cues");
         return result;
       };
       assertEquals(pending(), null, "schema escrow is not an authenticated pending issuance context");
@@ -995,10 +991,9 @@ Deno.test("IPEX presentation proofs bind the grant at an exact Issuee-sealed TEL
       const context = (said = grant.said!, selected = scope) => {
         const transactions = () =>
           [hby.db.env!, store.baser.env!].map(env => (env.getStats() as { lastTxnId: number }).lastTxnId);
-        const before = transactions(), cues = runtime.exc.cues.toArray(), nests = hby.db.enst.get(said);
+        const before = transactions(), nests = hby.db.enst.get(said);
         const result = runtime.exc.presentationContext(said, selected);
         assertEquals(transactions(), before, "presentation inspection writes neither exchange nor TEL state");
-        assertEquals(runtime.exc.cues.toArray(), cues);
         assertEquals(hby.db.enst.get(said), nests, "inspection preserves the exact retained disclosure");
         assertEquals(runtime.exc.exchangeDeadline(grant), originalDeadline);
         return result;
@@ -1314,7 +1309,7 @@ Deno.test("IPEX presentation proofs bind the grant at an exact Issuee-sealed TEL
           "duplicate contradiction wins before an unmatched target dependency in either order",
         );
       }
-      const retained = hby.db.enst.get(grant.said!), cues = runtime.exc.cues.toArray();
+      const retained = hby.db.enst.get(grant.said!);
       yield* store.baser.reopen();
       yield* hby.db.reopen();
       for (let i = 0; i < 2; i++) {
@@ -1322,7 +1317,6 @@ Deno.test("IPEX presentation proofs bind the grant at an exact Issuee-sealed TEL
         assertEquals(runtime.exc.verifyAccepted(grant.said!, "/ipex/grant"), false);
       }
       assertEquals(hby.db.enst.get(grant.said!), retained);
-      assertEquals(runtime.exc.cues.toArray(), cues);
       assertEquals(hby.db.exchangeMeta.get(grant.said!)?.receiverTime, receipt);
       // Registered aggregate entries do not declare Issuee presentation registries.
       const aggregate = acdcmap(issuer.pre, {

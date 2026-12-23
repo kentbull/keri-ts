@@ -15,14 +15,14 @@ import { approveGroupProposal } from "../../../../src/app/multisig/proposals.ts"
 import { proposeRegistryEvent } from "../../../../src/app/multisig/proposing.ts";
 import { Reactor } from "../../../../src/app/protocol/reactor.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
-import { exchangesThroughSend, exchangesThroughStream } from "../../../support/poster-substitution.ts";
+import { exchangesThroughSend, exchangesThroughStream, waitsAreSent } from "../../../support/poster-substitution.ts";
 import { depsFor, type Pair, pair, ripProposal } from "./registry-fixture.ts";
 
 /** Record what a runtime publishes as a stream, without delivering it. */
 function capture(runtime: Pair["receiver"], sink: Uint8Array[]) {
   exchangesThroughStream(runtime.postman);
   runtime.postman.sendStream =
-    ((evt: { msgs: Uint8Array[] }) => (sink.push(...evt.msgs), { ...evt, kin: "msg" })) as never;
+    ((evt: { msgs: Uint8Array[] }) => (sink.push(...evt.msgs), { ...evt, kin: "msg", outcomes: null })) as never;
 }
 
 Deno.test("a registry proposal resumes its anchor from recorded signatures after a crash", async () => {
@@ -115,10 +115,8 @@ Deno.test("approveGroupProposal approves iss and rev after the registry exists",
     yield* pair("1", function*(p) {
       const wires: Uint8Array[] = [];
       exchangesThroughSend(p.receiver.postman);
-      p.receiver.postman.send = evt => (wires.push(evt.msg), { ...evt, kin: "msg" });
-      p.receiver.postman.wait = function*(evt) {
-        return { kin: "sent", evt, deliveries: ["peer"] };
-      };
+      p.receiver.postman.send = evt => (wires.push(evt.msg), { ...evt, kin: "msg", outcomes: null });
+      waitsAreSent(p.receiver.postman, "peer");
       const schema = new Schemer({ sed: { type: "object" } });
       for (const hby of [p.left, p.right]) hby.db.schema.pin(schema.said, schema);
       yield* inceptCredentialRegistry(p.receiver.vdr!, p.receiver.reactor, p.receiver.postman, p.group, {

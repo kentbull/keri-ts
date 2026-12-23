@@ -224,8 +224,8 @@ Deno.test("optional KRAM returns combined evidence after retiring acceptance", a
         assertEquals(decision, { kind: "drop", reason: "replay" });
       }
       now += 120000;
-      yield* runtime.protocol.processEscrowsOnce();
-      assertEquals(hby.db.msgc.get(key), null, "ordinary escrow scheduling advances finite pruning");
+      runtime.reactor.kvy.kramer!.prune(); // the KRAM pruning worker's pass
+      assertEquals(hby.db.msgc.get(key), null, "a later pruning pass advances finite pruning");
 
       // The same real threshold fragments reach each semantic owner as one complete sender group.
       const received: KeriDispatchEnvelope[] = [];

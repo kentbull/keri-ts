@@ -12,12 +12,10 @@ import {
   createAgentRuntime,
   enqueueOobi,
   runAgentRuntime,
-  runAgentRuntimeUntil,
   runtimeOobiConverged,
   runtimePendingState,
   settleRuntimeIngress,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
@@ -37,6 +35,7 @@ import { EndpointRoles } from "../../../../src/core/roles.ts";
 
 import { waitForServer, waitForTaskHalt } from "../../../effection-http.ts";
 import { reserveTcpPort } from "../../../http-test-support.ts";
+import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 import { testCLICommand } from "../../../utils.ts";
 
 const textDecoder = new TextDecoder();
@@ -360,7 +359,7 @@ Deno.test("well-known auth converges through rmfa and wkas with honest pending s
         assertEquals(runtimePendingState(runtime).authInFlight, true);
         assertEquals(runtimeOobiConverged(runtime, wellKnownUrl), false);
         yield* runtime.authenticator.processOnce();
-        yield* processCuesOnce(runtime);
+        runtime.respondant.respondOnce(); // the receipt owed for the controller's inception
         assertEquals(hby.db.rmfa.get(wellKnownUrl)?.state, "resolved");
         assertEquals(hasWellKnownAuth(runtime.hby.db, wellKnownUrl), true);
         assertEquals(
@@ -402,6 +401,7 @@ Deno.test("well-known auth converges through rmfa and wkas with honest pending s
               ),
             );
           }),
+          systemClock,
         );
         hby.db.mfa.pin(cleanupUrl, { cid: pre, state: "auth-pending" });
         const task = run(() => auth.processOnce());
@@ -1109,7 +1109,7 @@ Deno.test("reply-based `/oobi/controller` JSON fans out child OOBIs through moob
           oobiTerminalState(runtime.hby.db, parentUrl).status,
           "resolved",
         );
-        yield* processCuesOnce(runtime);
+        runtime.respondant.respondOnce(); // the receipts owed for the events the children brought
         assertEquals(runtimeOobiConverged(runtime, parentUrl), true);
       } finally {
         yield* hby.close();
@@ -1250,7 +1250,7 @@ Deno.test("reply-based `/oobi/witness` JSON fans out child OOBIs through moobi",
           oobiTerminalState(runtime.hby.db, parentUrl).status,
           "resolved",
         );
-        yield* processCuesOnce(runtime);
+        runtime.respondant.respondOnce(); // the receipts owed for the events the children brought
         assertEquals(runtimeOobiConverged(runtime, parentUrl), true);
       } finally {
         yield* hby.close();

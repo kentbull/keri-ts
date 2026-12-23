@@ -21,6 +21,13 @@ def selected_profiles(argv=None):
     return (selected,) if selected else profiles
 
 
+def hio_requirement(profile):
+    """Name the source of an hio that is not on PyPI; pip accepts that URL only as a direct requirement."""
+    name = profile["hioDistribution"]
+    source = profile.get("hioSource")
+    return f"{name} @ {source}" if source else f'{name}=={profile["hio"]}'
+
+
 def main():
     """Keep each reference's source, interpreter and dependencies independent."""
     selected = selected_profiles()
@@ -44,8 +51,7 @@ def main():
         venv = cache / f'{profile["commit"]}-venv'
         run(python, "-m", "venv", str(venv))
         interpreter = str(venv / "bin/python")
-        run(interpreter, "-m", "pip", "install", "-e", str(root),
-            f'{profile["hioDistribution"]}=={profile["hio"]}',
+        run(interpreter, "-m", "pip", "install", "-e", str(root), hio_requirement(profile),
             f'lmdb=={profile["lmdb"]}', f'falcon=={profile["falcon"]}')
         env = {**os.environ, "KERIPY_INTEROP_PROFILE": name,
                "KERIPY_INTEROP_ROOT": str(root), "KERIPY_INTEROP_PYTHON": interpreter,
