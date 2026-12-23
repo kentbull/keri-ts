@@ -36,7 +36,7 @@ import {
 import { remoteGroupMembers } from "../../../../src/app/multisig/multisig-messaging.ts";
 import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.ts";
 import type { AgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
-import { LAST_ANSWER_WAIT_MS } from "../../../../src/app/runtime/human-wait.ts";
+import { LAST_ANSWER_WAIT_MS, LastAsks } from "../../../../src/app/runtime/human-wait.ts";
 import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
@@ -849,29 +849,25 @@ Deno.test("joinGroupHab replaces a local member that left the accepted key state
 
     // Live operations: one bound to the old member (as party member or as frozen custodian), one of another group.
     const held = new Set(["old-member", "old-custodian", "other-group", "unblind-old", "unblind-other"]);
-    const party = (group: string, member: string, custodian: string) => ({
-      group: { pre: group },
-      member: { pre: member },
-      custodian,
-    });
     const issuance = Object.create(IssuanceOperations.prototype) as IssuanceOperations;
     const live = new Map<string, unknown>();
     for (
-      const [grant, row, who] of [
-        ["Gmember", "old-member", party(gid, a.hab.pre!, b.hab.pre!)],
-        ["Gcustodian", "old-custodian", party(gid, fresh.pre!, a.hab.pre!)],
-        ["Gother", "other-group", party("Eother", a.hab.pre!, a.hab.pre!)],
+      const [grant, row, [group, member, custodian]] of [
+        ["Gmember", "old-member", [gid, a.hab.pre!, b.hab.pre!]],
+        ["Gcustodian", "old-custodian", [gid, fresh.pre!, a.hab.pre!]],
+        ["Gother", "other-group", ["Eother", a.hab.pre!, a.hab.pre!]],
       ] as const
     ) {
       live.set(partyKey(grant, "holder"), {
         grant,
         role: "holder",
-        group: { party: who },
+        hab: { pre: group },
+        group: {},
+        dh: { member: { pre: member }, round: () => ({ custodian }), end: (xid: string) => held.delete(xid) },
         xid: row,
       });
     }
-    const dhkes = { groupDhke: () => ({ abandon: (xid: string) => held.delete(xid) }) };
-    Object.assign(issuance, { live, ended: new Map(), deps: { hby: a.hby, dhkes } });
+    Object.assign(issuance, { live, ended: new Map(), lastAsks: new LastAsks(systemClock), deps: { hby: a.hby } });
     const unblinding = Object.create(UnblindingOperations.prototype) as UnblindingOperations;
     const unblinds = new Map<string, unknown>();
     for (
@@ -1608,7 +1604,7 @@ function storedMemberReplicator(hby: Habery): RootReplicator {
     throw new RootDeferred("no hint evidence in this test");
   };
   return new RootReplicator({
-    root: { ...root, contributor: () => "K", prepare } as unknown as RegistryRoot,
+    root: { ...root, sealedAt: () => "K", signedWithSalts: () => false, prepare } as unknown as RegistryRoot,
     postman: {} as Poster,
     clock: new ManualRuntimeClock(0),
   });
@@ -1807,7 +1803,14 @@ Deno.test("root copies re-derive for the new sender", async () => {
     const prepare = () => {
       throw new RootDeferred("no hint evidence in this test");
     };
-    const root = { hby: a.hby, held: () => ["Eregistry"], members: () => everyone, contributor: () => "K", prepare };
+    const root = {
+      hby: a.hby,
+      held: () => ["Eregistry"],
+      members: () => everyone,
+      sealedAt: () => "K",
+      prepare,
+      signedWithSalts: () => false,
+    };
     const replicator = new RootReplicator({
       root: root as unknown as RegistryRoot,
       postman: {} as Poster,

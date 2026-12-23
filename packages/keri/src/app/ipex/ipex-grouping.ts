@@ -71,6 +71,7 @@ import { abortable } from "../runtime/abortable.ts";
 import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { WatchRule } from "../runtime/watch-rule.ts";
 import { collectBytes } from "../transport/byte-source.ts";
+import { awaitsRoot } from "./group-root.ts";
 import {
   credentialGrantReady,
   credentialPresentationSupportMessages,
@@ -214,6 +215,7 @@ export function* prepareAcdcV2GroupIpex(
         typeof embedded.sad!.p !== "string"
         || acdcV2GrantUse(hby, protocol.exc, protocol.registry?.store ?? null, embedded.sad!.p) !== true
       ) return null;
+      if (awaitsRoot(hby, group, hby.db.exns.get([embedded.sad!.p])!)) return null;
     }
   }
   const establishment = group.kever!, sigers = prior ? prior.sigers : group.sign(embedded.raw, true);

@@ -172,7 +172,7 @@ export class ProtocolProcessor {
     readonly qvy?: AuxiliaryQueryProcessor,
     /** Relaying host: served senders' queries about remote subjects refresh this host's own view of them. */
     readonly relaying: boolean = false,
-    private readonly now: () => number = Date.now,
+    readonly now: () => number = Date.now,
   ) {
     const writers = [kvy, rvy, exc, ...(tvy ? [tvy] : [])];
     const sharesOutput = writers.every(({ requests }) => requests === output);

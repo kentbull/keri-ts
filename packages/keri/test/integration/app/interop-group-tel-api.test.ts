@@ -533,7 +533,8 @@ Deno.test({
             attribute: { d: "", i: holderGroup.pre, rd: presentation.said!, role: "mixed group holder" },
           });
           const issued = makeBlindState({ acdc: credential.said!, state: "issued", sn: 1n });
-          const issuance = yield* registry(0, acdcBlindate(rip.said!, rip.said!, issued.d.nonce, { sn: 1 }));
+          // With its opening: the KERIpy member sends no salts, and a keri-ts member signs no update it cannot read.
+          const issuance = yield* registry(0, acdcBlindate(rip.said!, rip.said!, issued.d.nonce, { sn: 1 }), issued);
           issuer.wallet.recordIssued(credential, issuance.said!, { blinder: issued });
           assertEquals(holder.wallet.inventory().held.length, 0);
           const openingFile = `${ctx.home}/issued-opening.cesr`;
@@ -606,6 +607,7 @@ Deno.test({
             const update = yield* registry(
               1,
               acdcBlindate(presentation.said!, presentationHead, opening.d.nonce, { sn: presentationSn }),
+              opening,
             );
             presentationHead = update.said!;
             const anchor = holderGroup.kever!.serder;

@@ -183,6 +183,8 @@ export function* weightZeroGroup(nonTransferableEdge: boolean): Operation<Weight
     const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
       acdc: new Regery(hby, baser),
       kram: KRAM,
+      // The one salt suite a group derives under; the issuer is an individual.
+      issuerSaltSuite: "S0",
     });
     let member: Hab;
     if (name === "edge" && nonTransferableEdge) {
@@ -321,7 +323,7 @@ export function* issuerRevokes(g: WeightZeroGroup, granted: Granted): Operation<
  * complete on the edge member's signature alone.
  */
 export function* grantToGroup(g: WeightZeroGroup, steps: GrantSteps = {}): Operation<Granted> {
-  const { issuer, edge, custodian, group, coordinator, arrivals } = g;
+  const { issuer, edge, custodian, group, arrivals } = g;
   const author = issuerAuthor(g);
   yield* author.incept("issued", issuer.hab.pre!);
   const registry = author.registry("issued", issuer.hab.pre!);
@@ -342,7 +344,7 @@ export function* grantToGroup(g: WeightZeroGroup, steps: GrantSteps = {}): Opera
   // Only the edge member consents to DH; the custodian never consents to anything.
   yield* until(() => !!edge.runtime.exc.retainedInput(grant, { pending: true }), "the edge member to hold the Grant");
   if (steps.beforeConsent) yield* steps.beforeConsent(grant);
-  approveGroupIssuanceExchange(edge.runtime.operations!.issuance, grant, coordinator.said!);
+  approveGroupIssuanceExchange(edge.runtime.operations!.issuance, grant);
   const edgeWaiting = yield* waitForIssuance(edge.runtime.results, edge.runtime.operations!.issuance, grant, {
     timeoutMs: BUDGET_MS,
     want: "admit",

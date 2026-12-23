@@ -34,6 +34,7 @@ import type { Poster } from "../delivery/forwarding.ts";
 import type { Hab, Habery, MakeGroupHabArgs } from "../identity/habbing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
+import { saltsFor } from "./blind-approval.ts";
 import type { CounselInputs, Counselor, GroupEventRef } from "./counseling.ts";
 import { groupSigningMembers, localGroupMember, uniqueMembers } from "./group-members.ts";
 import { MULTISIG_ICP_ROUTE, MULTISIG_IXN_ROUTE, MULTISIG_ROT_ROUTE } from "./grouping.ts";
@@ -189,7 +190,11 @@ export interface RegistryEventResult extends ApprovalResult {
  * that seals it, process this member's own contribution, hand the anchor to the
  * Counselor and publish the proposal. The proposer's contribution is also its
  * approval. Returns without waiting; the anchor's progress is
- * `counselor.status(result.event)`. A `bup` needs its `opening`.
+ * `counselor.status(result.event)`.
+ *
+ * An update whose state is public brings its `opening`. Without one it is a blinded update of a registry whose root this
+ * member holds: the first one brings the root to every signing member, sealed. Proposing it again seals the root to the
+ * keys the members have then.
  *
  * @throws ValidationError for a group that is not joined and accepted, or a TEL event the group cannot propose.
  */
@@ -201,7 +206,9 @@ export function* proposeRegistryEvent(
   inputs?: CounselInputs,
 ): Operation<RegistryEventResult> {
   const { hby } = deps;
-  const approval = yield* approveAcdcV2Registry(hby, deps.protocol, group, event, { opening, resume: true });
+  const isBlinded = event.ilk === "bup" && !opening;
+  const salts = isBlinded && deps.registryStore ? saltsFor(hby, deps.registryStore, group.pre, event) : null;
+  const approval = yield* approveAcdcV2Registry(hby, deps.protocol, group, event, { opening, salts, resume: true });
   const anchorSaid = (approval[0].sad?.a as { anc?: string } | undefined)?.anc;
   const anchor = anchorSaid ? hby.db.getEvtSerder(group.pre, anchorSaid) : null;
   if (!anchor || anchor.sn === null) throw new ValidationError("Registry proposal lost its group anchor.");

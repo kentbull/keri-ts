@@ -3,6 +3,7 @@ import { Diger, Kinds, parseBytes, Vrsn_2_0 } from "cesr-ts";
 import { ensure, run, sleep, spawn } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { DHKE_ROUTE } from "../../../../src/acdc/dhke-wire.ts";
+import type { Dhke } from "../../../../src/acdc/dhking.ts";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import { Unblind } from "../../../../src/acdc/unblinding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
@@ -13,7 +14,7 @@ import {
   createAgentRuntime,
   runAgentRuntime,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import type { DhkeOwner, IpexAuxiliaries } from "../../../../src/app/runtime/ipex-auxiliaries.ts";
+import type { IpexAuxiliaries } from "../../../../src/app/runtime/ipex-auxiliaries.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
@@ -63,7 +64,7 @@ const frame = (remote: Hab, route: string, xid: string) =>
   ))[0];
 
 /** Replace an owner's query entry so the test sees exactly which owner a query reached. */
-function spyQueries(owner: DhkeOwner | Unblind, tag: string, seen: string[]) {
+function spyQueries(owner: Dhke | Unblind, tag: string, seen: string[]) {
   owner.processQuery = () => {
     seen.push(tag);
     return { kind: "accept" };
@@ -295,21 +296,19 @@ Deno.test("a stale owner is replaced when the Habery's identifier object differs
   });
 });
 
-Deno.test("a local group's own contribution is routed to the group's DH owner, so KRAM can pool it", async () => {
+Deno.test("a local group's own contribution is routed to the group's Unblind owner, so KRAM can pool it", async () => {
   await run(function*() {
     const w = yield* world();
     const { runtime, group } = w.alice, ipex = runtime.protocol.qvy!;
-    assertEquals(owned(runtime), []);
-    const own = query(DHKE_ROUTE, { x: "any-xid", pk: {} }, {
+    const own = query(Unblind.Route, { x: "any-xid", pk: {} }, {
       pre: group!.pre!,
-      replyRoute: DHKE_ROUTE,
+      replyRoute: Unblind.Route,
       pvrsn: Vrsn_2_0,
       kind: Kinds.json,
     });
     assert(ipex.claims!(own));
-    assertEquals(owned(runtime), [group!.pre]);
     // A message from a non-local sender without stored state is not claimed.
-    assertEquals(ipex.claims!(envelopeFromFrame(frame(w.bob.hab, DHKE_ROUTE, "any-xid")).serder), false);
+    assertEquals(ipex.claims!(envelopeFromFrame(frame(w.bob.hab, Unblind.Route, "any-xid")).serder), false);
   });
 });
 

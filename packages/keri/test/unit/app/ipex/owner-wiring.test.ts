@@ -30,9 +30,9 @@ interface Waiting {
   done: () => boolean;
 }
 
-/** A clock a KRAM receiver accepts fresh stamps by: it runs a little ahead of the messages' own. */
+/** A clock a KRAM receiver accepts fresh stamps by for four seconds: it runs ahead of the messages' own. */
 function stillClock(): ManualRuntimeClock {
-  return new ManualRuntimeClock(Date.now() + 1_000);
+  return new ManualRuntimeClock(Date.now() + 3_000);
 }
 
 /** Whether the owners, run alone with only `kind` routed (or nothing), move the work after the action. */
@@ -55,21 +55,39 @@ function* moved(
   });
 }
 
+/** An individual holder that consented and then ended: its successor goes on once the Grant is stored again. */
+function* consented(clock: ManualRuntimeClock) {
+  const s = yield* scenarioOn(clock), { runtime, hby } = s.holder, { holderOps, grant, holder } = yield* opened(s);
+  approveIssuanceExchange(holderOps, grant);
+  runtime.ipex!.release(holder.pre);
+  const issuance = s.holderOwner({ owners: runtime.ownerWork });
+  const waiting = {
+    runtime,
+    operations: { ...runtime.operations!, issuance },
+    done: () => issuance.liveOf(grant, "holder") !== undefined,
+  };
+  return { db: hby.db, grant, granted: s.log[0].msg, waiting };
+}
+
 /**
- * A group holder that replied and then ended: its successor finishes the Grant once it finds the Grant and the root the
- * exchange retained. An individual waits for neither, because its stored round names both.
+ * A holder group whose issuer anchored its update, while the local member did not consent: it accepts the Grant once
+ * another member sends it the root.
  */
-function* repliedGroup(clock: ManualRuntimeClock) {
-  const s = yield* scenarioOn(clock), group = yield* groupHolder(s), { runtime, hby } = s.holder;
-  const { reg, grant } = yield* opened(s), dh = runtime.ipex!.groupDhke(group), custodian = s.holder.habs[1].pre;
-  dh.approve(grant, { coordinator: { sn: group.kever!.sn, said: group.kever!.said }, custodian });
-  yield* runtime.reactor.processBytes(dh.outgoing.pull()!.msg, { local: true });
-  const root = group.mgr.getRegistryRoot(group.pre, reg.regid)!, granted = s.log[0].msg;
+function* updatedGroup(clock: ManualRuntimeClock) {
+  const s = yield* scenarioOn(clock), group = yield* groupHolder(s), { runtime } = s.holder;
+  const { issuerOps, reg, grant } = yield* opened(s), dh = runtime.ipex!.dhke(group);
+  // Another member's part of the exchange, which this member's store does not show.
+  const before = runtime.hby.db.dhrd.get([group.pre, grant])!;
+  dh.approve(grant);
+  const { wire } = dh.proposeReply(grant)!;
+  yield* s.issuer.runtime.reactor.processBytes(new TextEncoder().encode(wire));
+  for (let pass = 0; pass < 3; pass++) yield* issuerOps.processOnce();
+  assertEquals(runtime.acdc!.store.headEvent(reg.regid)?.ilk, "bup");
+  runtime.hby.db.dhrd.pin([group.pre, grant], before);
   runtime.ipex!.release(group.pre);
-  // The runtime's own operations: a group's need collaborators that a test's owner lacks.
-  const operations = runtime.operations!;
-  const waiting = { runtime, operations, done: () => operations.issuance.liveOf(grant, "holder") !== undefined };
-  return { db: hby.db, group, regid: reg.regid, grant, root, granted, waiting };
+  const [issuer] = s.issuer.habs, root = issuer.mgr.getRegistryRoot(issuer.pre, reg.regid)!;
+  const waiting = { runtime, operations: runtime.operations!, done: () => runtime.exc.complete(grant) };
+  return { group, regid: reg.regid, root, waiting };
 }
 
 /** Take the keeper's decryption away, as before its passcode is entered; the returned call enters it. */
@@ -88,7 +106,7 @@ type Arrange = (clock: ManualRuntimeClock) => Operation<Waiting>;
 /** The operation that waits for each kind of fact. */
 const cells: Partial<Record<FactKind, Arrange>> = {
   *escrowed(clock) {
-    const { db, grant, granted, waiting } = yield* repliedGroup(clock), { runtime } = waiting;
+    const { db, grant, granted, waiting } = yield* consented(clock), { runtime } = waiting;
     // As if the Grant had not come yet.
     const { pre } = db.epse.get([grant])!;
     db.epse.rem([grant]);
@@ -101,8 +119,7 @@ const cells: Partial<Record<FactKind, Arrange>> = {
     };
   },
   *registryRoot(clock) {
-    const { group, regid, root, waiting } = yield* repliedGroup(clock);
-    group.mgr.ks.rroots.rem([group.pre, regid]);
+    const { group, regid, root, waiting } = yield* updatedGroup(clock);
     return {
       ...waiting,
       *act() {

@@ -212,20 +212,19 @@ recipient's separate approval; unchanged-query retry accommodates delayed consen
 without renewing the original cache/Grant lifetime. Only completed DH supplies
 custody to WalletAuthor for a real anchored issued BUP. Both sides finish the
 same Grant; held inventory still requires a separate explicit wallet Admit.
-Finite callers abandon operation state on every exit; optional prepared files
-do not imply persistent DH restart support. Group issuance uses exact accepted
-coordinator/custodian selection and ordinary member signatures. Issuer contributors
-return after their DH query contribution, before separately approving the exact
-BUP with multisig join. Elected issuers return a public proof artifact for explicit
-post-join consumption; recipient members stay live through reply and proof delivery.
+Finite callers abandon their operation when their time runs out; a crash does not
+end a round, and the next runtime goes on. Issuer members stay until the update is
+accepted; the proposer returns a public proof artifact for members that took no part.
 Rootless proof intake preserves original issuer factors, node bodies and far-node
 attachments and adds only the fresh origin's issued opening. The normal Exchanger
 writer rechecks the original pending deadline after serialization. Local partial
 Grant consent starts that deadline before waiting for the remaining signatures.
-Group DH freezes its accepted coordinator's custodian and ordinary threshold;
-only that member retains the scalar-derived root, while other members contribute
-ordinary signatures to the exact proposal. Issuance completion then sends that
-root to the other members (see `RegistryRoot` below); Admit stays explicit. `Unblind` uses exact held ordinary or bound
+A group's blinded update is proposed with `salts`, the salt sealed to every current
+key of every member (`acdc/salt-sealing.ts`), and never with its opening. A member
+signs only an update a salt it opened reproduces, and keeps the root first; so a
+threshold can read the update before it is anchored. A copy over `/registry/root`
+is kept only when it explains every anchored update. Admit stays explicit and waits
+for the root (`awaitingRoot`). `Unblind` uses exact held ordinary or bound
 openings, or derives ordinary openings from the existing Keeper root using an
 explicit application state vocabulary. It never derives a bound proof or sends a
 root. Public query BUPs must form a fully anchored contiguous suffix before any
@@ -261,12 +260,12 @@ ordinary group signature thresholds gate peer delivery. Delivery election uses
 the completed auxiliary message's accepted signing keys, independently of any DH
 custodian. `RegistryRoot` (KERIpy local profile `/registry/root`) replicates existing roots
 as one bare v2 ESSR `exn` per (recipient, registry), signed by the sending member's
-individual AID, `a={essr,gid,rd}`, sealed to the recipient's current first key.
-Authorization is KEL/TEL only: current signing member recipient, historical
+individual AID, `a={essr,gid,rd}`, with one box for each current key of the recipient.
+Authorization is KEL/TEL only: current signing or rotation member as recipient, historical
 member/issuer/issuer-group sender. `verify` (inside the Exchanger writer, read-only)
 hard-refuses what can never be retained, stores copies that only lack local state,
 and ignores stored SAIDs; KRAM exempts the route by default. Acceptance is
-automatic (KERIpy #168): `handle` escrows in `rrpe` (SAID -> escrow time, no timeout) and
+automatic (KERIpy #168): `handle` escrows in `rrpe` (SAID -> escrow time, 7 days) and
 attempts at once; `processEscrows`, driven by `Exchanger.processEscrows`, retries.
 RootUnverified/RootDeferred/locked Keeper keep until retained or refused;
 other ValidationErrors drop (including a root conflicting with the retained one); one note only on new retention; `receive` is manual retry.
@@ -281,8 +280,7 @@ and never fail the command. Tufa `vc registry root send|receive|newcomers` mirro
 roster selector; missing custody never starts fresh DH.
 `deliverRegistryRoots` sends prepared copies through Poster with one sent/failed outcome per copy
 (sent means transmitted). `groupElectedMember` is KERIpy `GroupHab.elected` (current signing members
-only); `RegistryRoot.witnesser` stays KERIpy `witnesser` (local member, no roster filter), DH custody
-rechecks its frozen choice without reelecting, and revocation's anchor lead matches any historical member key.
+only); `RegistryRoot.witnesser` stays KERIpy `witnesser` (local member, no roster filter), and revocation's anchor lead matches any historical member key.
 WalletAuthor composes the existing v2 Regery, finite builders and Receiptor.
 BUP staging is not acceptance: success and issued inventory require the exact
 accepted TEL event after the sealing KEL's verified witness quorum. Explicit retries

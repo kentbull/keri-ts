@@ -32,6 +32,9 @@ The [wallet developer guide](../docs/design-docs/runtime/WALLET_LIBRARY_GUIDE.md
 `openWebWallet` surface, entry points, known 2.2.0 limits and the Worker-hosting note; the
 [2.1 migration](../docs/reference/compatibility/MIGRATING_FROM_2_1.md) lists removed and changed APIs.
 
+A group's key exchange is the individual's round with signatures added: read signatures from stored
+wrappers, give each member its own delivery queue, and let the anchored update say which secret counts.
+
 ## Read by subject
 
 - [CESR](learnings/PROJECT_LEARNINGS_CESR.md): parsing, framing and primitives.

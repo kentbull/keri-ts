@@ -31,10 +31,10 @@ export interface Pair {
   sender: AgentRuntime;
 }
 
-/** Two joined and accepted members of one group, each with a runtime. */
-export function* pair(threshold: string, body: (p: Pair) => Operation<void>): Operation<void> {
-  const left = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-  const right = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+/** Two joined and accepted members of one group, each with a runtime. `bran` encrypts both Keepers. */
+export function* pair(threshold: string, body: (p: Pair) => Operation<void>, bran?: string): Operation<void> {
+  const left = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true, bran });
+  const right = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true, bran });
   try {
     const alice = left.makeHab("alice");
     const bob = right.makeHab("bob");

@@ -1,6 +1,7 @@
 import { type Versionage, WireParseError } from "cesr-ts";
 import { call, ensure, type Operation, resource, spawn, suspend, type Task } from "npm:effection@^3.6.0";
 import type { AcdcWalkPolicy } from "../../acdc/chaining.ts";
+import { DHKE_ROUTE } from "../../acdc/dhke-wire.ts";
 import { RegistryObserver } from "../../acdc/observing.ts";
 import { createRegery as createAcdcRegery, type Regery as AcdcRegery } from "../../acdc/registraring.ts";
 import { RegistryRoot } from "../../acdc/salting.ts";
@@ -52,6 +53,7 @@ import {
 import { mailboxerOptionsForHabery } from "../mailbox/mailboxing.ts";
 import { mailboxTopicForRoute } from "../mailbox/topic-routing.ts";
 import { Counselor } from "../multisig/counseling.ts";
+import { DHKE_WRAPPER_ROUTES, DhkeWrapperHandler } from "../multisig/dhke-wrappers.ts";
 import { groupEventForwarding } from "../multisig/event-forwarding.ts";
 import { loadMultisigHandlers, type Multiplexor } from "../multisig/grouping.ts";
 import { noterOptionsForHabery, Notifier } from "../notifications/notifying.ts";
@@ -247,8 +249,8 @@ export interface AgentRuntimeOptions {
   parkedLimits?: Partial<ParkedLimits>;
   /**
    * The salt suite an individual identifier of this host derives under when it issues over `/ipex/dhke`; `S1` when absent
-   * (`DEFAULT_ISSUER_SUITE`). Upstream KERIpy holders open only `S0`. A keri-ts holder tries both, so nothing has to be
-   * agreed. A round goes on under the suite it derived with when the host changes this.
+   * (`DEFAULT_ISSUER_SUITE`). Upstream KERIpy holders open only `S0`. An individual keri-ts holder tries both; a group
+   * derives only `S0`, on either side, so an issuer to a group has to use it. A round goes on under the suite it derived with when the host changes this.
    */
   issuerSaltSuite?: SaltSuiteName;
   /** Milliseconds before the first repeat of an individual issuer's DH query, which then backs off; one second when absent. */
@@ -479,6 +481,8 @@ export function* createAgentRuntime(
   loadDelegationHandlers(hby, exc, notifier);
   loadOobiHandlers(hby, exc, notifier, options.relaying === true);
   const mux = loadMultisigHandlers(hby, exc, { notifier, registry: protocol.registry, messageKevery: protocol.kvy });
+  // The members sign their group's DH messages in the issuance owner; intake only checks and indexes the wrappers.
+  for (const route of DHKE_WRAPPER_ROUTES) mux.addChildHandler(route, DHKE_ROUTE, new DhkeWrapperHandler(hby, route));
   loadIpexHandlers(hby, exc, {
     notifier,
     registry: acdc?.store ?? null,
@@ -488,7 +492,7 @@ export function* createAgentRuntime(
   const acceptsRootCopies = options.registryRoots !== "refuse";
   let registryRoot: RegistryRoot | null = null;
   if (acceptsRootCopies && acdc) {
-    registryRoot = new RegistryRoot(hby, acdc, notifier, changes);
+    registryRoot = new RegistryRoot(hby, acdc, notifier, changes, now);
     exc.addHandler(registryRoot);
   }
   const mailboxDirector = yield* resource<MailboxDirector>(function*(provide) {

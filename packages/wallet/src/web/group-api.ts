@@ -31,13 +31,13 @@ import {
   dismissGroupProposal,
   findGroupProposal,
   type GroupDelivery,
+  groupElectedMember,
   type GroupEventRef,
   type GroupEventStatus,
   type GroupIpexEndState,
   groupIpexProposals,
   type GroupIpexStatus,
   groupIpexStatus,
-  groupIssuanceElection,
   groupIssuanceProposals,
   type GroupNegotiationInput,
   type GroupProposal,
@@ -467,6 +467,13 @@ function counselInputs(hby: Habery, { fallbackAfterMs, proxy }: GroupCounsel): C
     throw new ValidationError(`Delegation proxy ${proxy} is not a local identifier with key state.`);
   }
   return { ...(fallbackAfterMs === undefined ? {} : { fallbackAfterMs }), ...(proxyHab ? { proxy: proxyHab } : {}) };
+}
+
+/** The member the group's latest establishment event elects, which every member derives alike. */
+function electedMember(hby: Habery, hab: Hab): string {
+  const { s: sn, d: said } = hab.kever!.lastEst, elected = groupElectedMember(hby, hab.pre!, { sn, said });
+  if (elected === null) throw new ValidationError("The group elects no member; name the proposer.");
+  return elected;
 }
 
 /**
@@ -924,19 +931,14 @@ export class GroupCredentials {
   }
 
   /**
-   * Begin a group issuance as the elected custodian: the group's registry `registry` (see `groups.inceptRegistry`)
-   * issues `credential`, and the other issuer members consent through `proposals.approve`. Waits for the exchange.
-   * The runtime proposes the registry update; the other members approve it as a `bup` proposal.
+   * Begin a group issuance: the group's registry `registry` (see `groups.inceptRegistry`) issues `credential`, and the
+   * other issuer members consent once, through `proposals.approve`. This member exchanges the keys for the group. Waits
+   * until the members' runtimes signed and anchored the registry update, for which no person is asked again.
    */
   async issue(hab: Hab, options: GroupIssueOptions): Promise<GroupIssueOutcome> {
     const { hby, runtime, wallet } = this.#scope.parts;
     const ops = runtime.operations?.issuance;
     if (!ops) throw new ValidationError("This wallet's runtime has no issuance owner.");
-    if (!groupIssuanceElection(ops, hab.pre!).lead) {
-      throw new ValidationError(
-        "Only the group's elected custodian begins an issuance; the other issuer members consent through proposals.approve.",
-      );
-    }
     const recipient = options.recipient ?? options.credential.issuee;
     if (!recipient) throw new ValidationError("A recipient or an issuee is required.");
     const registry = runtime.acdc?.registryByName(options.registry);
@@ -1039,9 +1041,7 @@ export class GroupCredentials {
     if (!requester && input?.pre !== hab.pre) {
       throw new ValidationError("The group is neither party of that Grant.");
     }
-    const issuance = runtime.operations?.issuance;
-    if (!proposer && !issuance) throw new ValidationError("This wallet's runtime has no issuance owner.");
-    const lead = proposer ?? groupIssuanceElection(issuance!, hab.pre!).custodian;
+    const lead = proposer ?? electedMember(this.#scope.parts.hby, hab);
     return await this.#scope.go(function*() {
       // The group's own party: the disclosee requests, the discloser answers; each reads and waits as itself.
       const role = requester ? "requester" as const : "responder" as const;

@@ -85,9 +85,9 @@ export interface OwnerParts {
   ipex: IpexAuxiliaries;
   clock: RuntimeClock;
   registryRoot: RegistryRoot | null;
-  /** Delegates the DH wrappers of group issuance; one owner per runtime registers. */
+  /** Delegates the wrappers of a group's Unblind messages; one owner per runtime registers. */
   mux: Multiplexor;
-  /** Counsels the group anchor of a custodian's registry update. */
+  /** Counsels the group anchor of a group's registry update. */
   counselor: Counselor;
   /** Input of the owners' loop; the owners tell it what they begin. */
   owners: WorkPort;
@@ -121,7 +121,7 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
     retry: parts.retry,
     queryResendMs: parts.queryResendMs,
     owners,
-    group: { mux, registry: { hby, protocol, postman, counselor, registryStore: acdc.store } },
+    group: { registry: { hby, protocol, postman, counselor, registryStore: acdc.store } },
   };
   const operations: RuntimeOperations = {
     issuance: new IssuanceOperations(issuance),

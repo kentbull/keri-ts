@@ -9,7 +9,7 @@
  * `isith ["1","0"]`, `nsith "1"`, toad 0, no witnesses. The edge member and the group each authorize the agent as
  * `mailbox`. The issuer and the verifier each run their own runtime and endpoint and deliver directly.
  *
- * Setup that is not under test is done in-process: the group's inception and its coordinator event (an accepted
+ * Setup that is not under test is done in-process: the group's inception and one more group event (an accepted
  * group event electing the edge member as lead) are dispatched into the edge's and the agent's stores directly.
  * Everything after that travels over HTTP. The edge's HTTP client records every request that reaches it; the relay
  * guard sits outside that client, so a request to another origin would fail before it is recorded (and fail the step
@@ -169,6 +169,8 @@ function* party(name: string): Operation<Party> {
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
     acdc: new Regery(hby, baser),
     kram: KRAM,
+    // The one salt suite a group derives under.
+    issuerSaltSuite: "S0",
   });
   yield* ensure(() => runtime.close());
   const hab = hby.makeHab(name);
@@ -417,7 +419,7 @@ function* edgeThroughAgent(): Operation<Observed> {
     "the edge member's own mailbox holds no second copy of the Grant",
   );
   assertExists(edgeHby.db.tops.get([group, agent.pre!]), "the edge polled the group's mailbox at the agent");
-  approveGroupIssuanceExchange(edge.operations!.issuance, grant, coordinator.said!);
+  approveGroupIssuanceExchange(edge.operations!.issuance, grant);
   const edgeWaiting = yield* waitForIssuance(edge.results, edge.operations!.issuance, grant, {
     timeoutMs: BUDGET_MS,
     want: "admit",

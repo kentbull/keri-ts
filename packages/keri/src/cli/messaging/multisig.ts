@@ -111,7 +111,7 @@ export function* resealAfterRotation(
   const sender = localGroupMember(hby, group).pre, from = new Date(since).toISOString();
   for (const [[, registry, recipient], marker] of [...hby.db.rrsn.getTopItemIter([group])]) {
     if (attempted.has(`${registry}/${recipient}`) || marker.dt < from) continue;
-    if (marker.key !== root.contributor(group, recipient!)) continue;
+    if (marker.at !== root.sealedAt(recipient!)) continue;
     lines.push({
       phase: "root_copy",
       gid: group,

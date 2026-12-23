@@ -4,7 +4,7 @@
  * remote member over the wire, and both sides of the Grant must run in that one Habery.
  */
 import { createProtocolHandler } from "@keri-ts/hosting";
-import { Diger, NumberPrimitive, parseBytes, Prefixer, type SerderACDC, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
+import { Diger, NumberPrimitive, parseBytes, Prefixer, type SerderACDC, Vrsn_2_0 } from "cesr-ts";
 import { call, ensure, type Operation, run, sleep, spawn } from "effection";
 import { assertEquals, assertExists } from "jsr:@std/assert";
 import { acdcmap } from "../../../../src/acdc/messaging.ts";
@@ -40,7 +40,6 @@ import { interact, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
-import { approvePending } from "../multisig/approve-pending.ts";
 
 const KRAM = { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } } as const;
 const BUDGET_MS = 60_000;
@@ -152,7 +151,6 @@ Deno.test("one Habery holding a member of the issuer group and a member of the h
         habs.flatMap((hab) => hab.sign(body.raw, true)),
       );
     };
-    // eslint
     const registry = x.runtime.acdc!.makeRegistry("group-derived", issuers.pre!);
     const rip = registry.store.event(registry.regk!)!;
     const anchor = interact(issuers.pre!, issuers.kever!.said, issuers.kever!.sn + 1, [{
@@ -226,13 +224,6 @@ Deno.test("one Habery holding a member of the issuer group and a member of the h
     assertEquals(issuanceStatus(issuanceOf(x), grant, { role: "holder" }).state, "active");
     approveGroupIssuanceExchange(issuanceOf(x), grant);
     assertEquals(issuanceStatus(issuanceOf(x), grant, { role: "issuer" }).role, "issuer");
-    // The issuer member approves the registry update the custodian proposes.
-    let bup: SerderKERI | undefined;
-    yield* until(() => {
-      bup = [...y.hby.db.exns.getTopItemIter()].map(([, body]) => body).find((body) => body.route === "/multisig/bup");
-      return !!bup;
-    }, "the registry update proposal to reach the issuer member");
-    assertExists(yield* approvePending(y.hby, y.runtime, { said: bup!.said!, registryName: "group-derived" }));
     for (const [site, role] of [[x, "issuer"], [y, "issuer"], [x, "holder"], [z, "holder"]] as const) {
       const waited = yield* waitForIssuance(site.runtime.results, issuanceOf(site), grant, {
         timeoutMs: BUDGET_MS,

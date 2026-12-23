@@ -25,16 +25,10 @@
  * to it.
  *
  * The last two drive a full group IPEX issuance with DH through the installed
- * CLIs only, once with each implementation as the elected DH custodian (the
- * member holding signing index 0 of the group inception, the coordinator). The
- * custodian's member proposes the group registry RIP and the other approves it
- * with `multisig join`; the custodian proposes the Grant with `ipex grant
- * --issue --proposal-output`, the other member approves that exact proposal and
- * contributes its DH query signature with its own `ipex grant`, then approves
- * the BUP with `multisig join`; an individual holder on the custodian's
- * implementation completes DH and admits. Issuance completion alone sends the
- * root copy, and the other member, on the other implementation, retains the
- * identical root from its mailbox.
+ * CLIs only, once with a member of each implementation as the one that proposes
+ * the registry and the Grant. Its update carries the root sealed to the other
+ * member, so no copy is sent. They wait for a KERIpy that writes and reads the
+ * field `salts` ({@link MIXED_GROUPS_WAIT}).
  */
 import { makeBlindState, MtrDex, parseBytes, Salter, SerderACDC, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
 import { call, type Operation, run } from "effection";
@@ -1042,6 +1036,12 @@ function proposedGrant(proposal: Uint8Array): string {
   return (wrapper.nests![0].body as SerderKERI).said!;
 }
 
+/**
+ * The pinned KERIpy neither puts `salts` in `/multisig/bup` and `/multisig/rpy` nor reads them, so its member and a
+ * keri-ts member cannot sign each other's blinded update. Turn this off when the pin has them.
+ */
+const MIXED_GROUPS_WAIT = true;
+
 function rootCopies(output: string) {
   return results(output).filter(line => line.phase === "root_copy").map(item => [
     item.sender,
@@ -1052,262 +1052,259 @@ function rootCopies(output: string) {
   ]);
 }
 
-Deno.test("Interop registry root: a mixed group issues with DH through the CLIs and the Tufa custodian's root copy reaches the KERIpy member", () =>
-  withMixedGroup(async group => {
-    const { headDirPath } = group;
-    await enableLiveKram(group);
-    // Group registry: the Tufa member proposes the RIP, the KERIpy member approves its exact anchor.
-    await finish("group registry inception", [
-      start(
-        "tufa vc registry incept",
+Deno.test({
+  name:
+    "Interop registry root: a mixed group issues with DH through the CLIs when its Tufa member proposes, and both members read the root",
+  ignore: MIXED_GROUPS_WAIT,
+  fn: () =>
+    withMixedGroup(async group => {
+      const { headDirPath } = group;
+      await enableLiveKram(group);
+      // Group registry: the Tufa member proposes the RIP, the KERIpy member approves its exact anchor.
+      await finish("group registry inception", [
+        start(
+          "tufa vc registry incept",
+          runTufaWithTimeout(
+            [
+              ...["vc", "registry", "incept", "--acdc-v2", ...group.tufaStore, "--alias", "group"],
+              ...["--registry-name", "issuer-fresh", "--usage", "group reader", "--timeout", "90"],
+            ],
+            group.ctx.env,
+            group.ctx.repoRoot,
+            120_000,
+          ),
+        ),
+        start(
+          "kli multisig join (RIP)",
+          runCmdWithTimeout(
+            group.ctx.kliCommand,
+            ["multisig", "join", ...group.kliStore, ...group.versions, "--group", "group", "--auto"],
+            group.ctx.env,
+            120_000,
+          ),
+        ),
+      ]);
+      const holder = await makeHolder(group, "tufa");
+      const bodyFile = `${headDirPath}/body.cesr`;
+      await tufaRun(group, "tufa vc create --prepare", [
+        ...["vc", "create", "--acdc-v2", "--prepare", ...group.tufaStore, "--alias", "group"],
+        ...[
+          "--registry-name",
+          "issuer-fresh",
+          "--recipient",
+          holder.pre,
+          "--data",
+          "{\"role\":\"group reader\"}",
+        ],
+        ...["--out", bodyFile],
+      ]);
+      const body = new SerderACDC({ raw: await Deno.readFile(bodyFile) });
+      const registry = body.regid!;
+      const coordinator = await coordinatorEvent(group);
+      const recipient = ["--recipient", holder.pre];
+      const selection = [...recipient, "--coordinator", coordinator, "--custodian", group.tsPre];
+      const proposal = `${headDirPath}/proposal.cesr`;
+
+      // The Tufa member proposes the Grant; the KERIpy member approves it and contributes to DH.
+      const lead = start(
+        "tufa ipex grant --issue (proposer)",
         runTufaWithTimeout(
           [
-            ...["vc", "registry", "incept", "--acdc-v2", ...group.tufaStore, "--alias", "group"],
-            ...["--registry-name", "issuer-fresh", "--usage", "group reader", "--timeout", "90"],
+            ...["ipex", "grant", "--issue", ...group.tufaStore, "--alias", "group", "--credential", bodyFile],
+            ...recipient,
+            ...["--proposal-output", proposal, "--timeout", "240"],
           ],
           group.ctx.env,
           group.ctx.repoRoot,
+          260_000,
+        ),
+      );
+      const grant = proposedGrant(await written(proposal, lead));
+      const contributor = start(
+        "kli ipex grant --proposal (contributor)",
+        runCmdWithTimeout(
+          group.ctx.kliCommand,
+          [
+            ...["ipex", "grant", ...group.kliStore, ...group.versions, "--alias", "group", "--credential", bodyFile],
+            ...selection,
+            ...["--issue", "--deliver", "--proposal", proposal, "--consent-lifetime", "120", "--timeout", "90"],
+          ],
+          group.ctx.env,
           120_000,
         ),
-      ),
-      start(
-        "kli multisig join (RIP)",
+      );
+      await finish("KERIpy contribution", [contributor]).catch(async error => {
+        await finish("Tufa proposer", [lead]).catch(lead => console.error(String(lead)));
+        throw error;
+      });
+      const contributed = results((await contributor.result).stdout);
+      assertEquals(contributed.some(line => line.phase === "contributed"), true, JSON.stringify(contributed));
+
+      // The Issuee drains the delivered Grant, then explicitly approves DH; the KERIpy member separately approves the BUP.
+      await tufaRun(group, "tufa holder poll", [
+        "ipex",
+        "poll",
+        ...holder.store,
+        "--alias",
+        "holder",
+        "--timeout",
+        "8",
+      ]);
+      const setup = start(
+        "tufa ipex setup (holder)",
+        runTufaWithTimeout(
+          ["ipex", "setup", ...holder.store, "--alias", "holder", "--said", grant, "--timeout", "150"],
+          group.ctx.env,
+          group.ctx.repoRoot,
+          170_000,
+        ),
+      );
+      const bup = start(
+        "kli multisig join (BUP)",
         runCmdWithTimeout(
           group.ctx.kliCommand,
           ["multisig", "join", ...group.kliStore, ...group.versions, "--group", "group", "--auto"],
           group.ctx.env,
-          120_000,
+          170_000,
         ),
-      ),
-    ]);
-    const holder = await makeHolder(group, "tufa");
-    const bodyFile = `${headDirPath}/body.cesr`;
-    await tufaRun(group, "tufa vc create --prepare", [
-      ...["vc", "create", "--acdc-v2", "--prepare", ...group.tufaStore, "--alias", "group"],
-      ...[
-        "--registry-name",
-        "issuer-fresh",
-        "--recipient",
-        holder.pre,
-        "--data",
-        "{\"role\":\"group reader\"}",
-      ],
-      ...["--out", bodyFile],
-    ]);
-    const body = new SerderACDC({ raw: await Deno.readFile(bodyFile) });
-    const registry = body.regid!;
-    const coordinator = await coordinatorEvent(group);
-    const selection = ["--recipient", holder.pre, "--coordinator", coordinator, "--custodian", group.tsPre];
-    const proposal = `${headDirPath}/proposal.cesr`;
+      );
+      const [issued, approved] = await finish("group DH issuance", [lead, bup, setup]);
+      assertEquals(approved.stdout.includes("Approve exact BUP anchor") || approved.stdout.includes(registry), true);
+      const outcome = results(issued.stdout).find(line => line.registryIssued === true)!;
+      assertEquals([outcome.grant, outcome.registry], [grant, registry], issued.stdout);
+      assertEquals(rootCopies(issued.stdout), [], "the update brought the root");
+      const held = await peer(group.ctx, [
+        ...["root", "--name", group.kli.name, "--base", group.kli.base, "--gid", group.group, "--registry", registry],
+      ]);
 
-    // The elected Tufa custodian proposes the Grant; the KERIpy member approves it and contributes to DH.
-    const lead = start(
-      "tufa ipex grant --issue (custodian)",
-      runTufaWithTimeout(
-        [
-          ...["ipex", "grant", "--issue", ...group.tufaStore, "--alias", "group", "--credential", bodyFile],
-          ...selection,
-          ...["--proposal-output", proposal, "--timeout", "240"],
+      // The Issuee admits the issued credential.
+      const admitted = results(
+        (await tufaRun(group, "tufa ipex admit (holder)", [
+          ...["ipex", "admit", "--acdc-v2", "--consent", ...holder.store, "--alias", "holder", "--said", grant],
+        ], 90_000)).stdout,
+      ).at(-1)!;
+      assertExists(admitted);
+
+      const root = await withTufaStore(group.tufa, group.headDirPath, function*(hby) {
+        return hby.mgr.getRegistryRoot(group.group, registry)?.qb64;
+      });
+      assertExists(root);
+      assertEquals(held.root, root);
+    }),
+});
+
+Deno.test({
+  name:
+    "Interop registry root: a mixed group issues with DH through the CLIs when its KERIpy member proposes, and both members read the root",
+  ignore: MIXED_GROUPS_WAIT,
+  fn: () =>
+    withMixedGroup(async group => {
+      const { headDirPath } = group;
+      await enableLiveKram(group);
+      // Group registry: the KERIpy member proposes the RIP, the Tufa member approves its exact anchor.
+      const [, ripJoined] = await finish("group registry inception", [
+        start(
+          "kli vc registry incept",
+          runCmdWithTimeout(
+            group.ctx.kliCommand,
+            [
+              ...["vc", "registry", "incept", ...group.kliStore, ...group.versions, "--alias", "group"],
+              ...["--registry-name", "issuer-fresh", "--usage", "group reader"],
+            ],
+            group.ctx.env,
+            120_000,
+          ),
+        ),
+        start(
+          "tufa multisig join (RIP)",
+          runTufaWithTimeout(
+            [
+              ...["multisig", "join", ...group.tufaStore, "--group", "group", "--auto", "--kind", "rip"],
+              ...["--approval-timeout", "90", "--receipt-endpoint"],
+            ],
+            group.ctx.env,
+            group.ctx.repoRoot,
+            120_000,
+          ),
+        ),
+      ]);
+      // The join converged the RIP anchor's witness receipts, so the Tufa member's own TEL accepted the RIP.
+      assertEquals(results(ripJoined.stdout).at(-1)!.accepted, true, ripJoined.stdout);
+      const holder = await makeHolder(group, "kli");
+      const bodyFile = `${headDirPath}/body.cesr`;
+      await kliRun(group, "kli vc create --output", [
+        ...[
+          "vc",
+          "create",
+          ...group.kliStore,
+          ...group.versions,
+          "--alias",
+          "group",
+          "--registry-name",
+          "issuer-fresh",
         ],
-        group.ctx.env,
-        group.ctx.repoRoot,
-        260_000,
-      ),
-    );
-    const grant = proposedGrant(await written(proposal, lead));
-    const contributor = start(
-      "kli ipex grant --proposal (contributor)",
-      runCmdWithTimeout(
-        group.ctx.kliCommand,
-        [
-          ...["ipex", "grant", ...group.kliStore, ...group.versions, "--alias", "group", "--credential", bodyFile],
-          ...selection,
-          ...["--issue", "--deliver", "--proposal", proposal, "--consent-lifetime", "120", "--timeout", "90"],
-        ],
-        group.ctx.env,
-        120_000,
-      ),
-    );
-    await finish("KERIpy contribution", [contributor]).catch(async error => {
-      await finish("Tufa custodian", [lead]).catch(lead => console.error(String(lead)));
-      throw error;
-    });
-    const contributed = results((await contributor.result).stdout);
-    assertEquals(contributed.some(line => line.phase === "contributed"), true, JSON.stringify(contributed));
+        ...["--recipient", holder.pre, "--data", "{\"role\":\"group reader\"}", "--output", bodyFile],
+      ]);
+      const body = new SerderACDC({ raw: await Deno.readFile(bodyFile) });
+      const registry = body.regid!;
+      const coordinator = await coordinatorEvent(group);
+      const selection = ["--recipient", holder.pre, "--coordinator", coordinator, "--custodian", group.kliPre];
+      const proposal = `${headDirPath}/proposal.cesr`, grantFile = `${headDirPath}/grant.cesr`;
 
-    // The Issuee drains the delivered Grant, then explicitly approves DH; the KERIpy member separately approves the BUP.
-    await tufaRun(group, "tufa holder poll", ["ipex", "poll", ...holder.store, "--alias", "holder", "--timeout", "8"]);
-    const setup = start(
-      "tufa ipex setup (holder)",
-      runTufaWithTimeout(
-        ["ipex", "setup", ...holder.store, "--alias", "holder", "--said", grant, "--timeout", "150"],
-        group.ctx.env,
-        group.ctx.repoRoot,
-        170_000,
-      ),
-    );
-    const bup = start(
-      "kli multisig join (BUP)",
-      runCmdWithTimeout(
-        group.ctx.kliCommand,
-        ["multisig", "join", ...group.kliStore, ...group.versions, "--group", "group", "--auto"],
-        group.ctx.env,
-        170_000,
-      ),
-    );
-    const [issued, approved] = await finish("group DH issuance", [lead, bup, setup]);
-    assertEquals(approved.stdout.includes("Approve exact BUP anchor") || approved.stdout.includes(registry), true);
-    const outcome = results(issued.stdout).find(line => line.contributed === true)!;
-    assertEquals([outcome.grant, outcome.registry, outcome.registryIssued], [grant, registry, true], issued.stdout);
-    // Issuance completion sent the root to the KERIpy member, which has not yet drained its mailbox.
-    assertEquals(rootCopies(issued.stdout), [[group.tsPre, group.kliPre, group.group, registry, true]]);
-    const held = await peer(group.ctx, [
-      ...["root", "--name", group.kli.name, "--base", group.kli.base, "--gid", group.group, "--registry", registry],
-    ]);
-    assertEquals(held.root, null, "the KERIpy member holds no root before it drains its mailbox");
-
-    // The Issuee admits the issued credential.
-    const admitted = results(
-      (await tufaRun(group, "tufa ipex admit (holder)", [
-        ...["ipex", "admit", "--acdc-v2", "--consent", ...holder.store, "--alias", "holder", "--said", grant],
-      ], 90_000)).stdout,
-    ).at(-1)!;
-    assertExists(admitted);
-
-    const root = await withTufaStore(group.tufa, group.headDirPath, function*(hby) {
-      return hby.mgr.getRegistryRoot(group.group, registry)?.qb64;
-    });
-    assertExists(root);
-    assertEquals(await kliListenRetains(group, registry), root);
-  }));
-
-Deno.test("Interop registry root: a mixed group issues with DH through the CLIs and the KERIpy custodian's root copy reaches the Tufa member", () =>
-  withMixedGroup(async group => {
-    const { headDirPath } = group;
-    await enableLiveKram(group);
-    // Group registry: the KERIpy member proposes the RIP, the Tufa member approves its exact anchor.
-    const [, ripJoined] = await finish("group registry inception", [
-      start(
-        "kli vc registry incept",
+      // The KERIpy member proposes the Grant; the Tufa member approves it, and signs what follows from it by itself.
+      const lead = start(
+        "kli ipex grant --issue (proposer)",
         runCmdWithTimeout(
           group.ctx.kliCommand,
           [
-            ...["vc", "registry", "incept", ...group.kliStore, ...group.versions, "--alias", "group"],
-            ...["--registry-name", "issuer-fresh", "--usage", "group reader"],
+            ...["ipex", "grant", ...group.kliStore, ...group.versions, "--alias", "group", "--credential", bodyFile],
+            ...selection,
+            ...["--issue", "--deliver", "--proposal-output", proposal, "--output", grantFile],
+            ...["--consent-lifetime", "120", "--timeout", "240"],
           ],
           group.ctx.env,
-          120_000,
+          260_000,
         ),
-      ),
-      start(
-        "tufa multisig join (RIP)",
+      );
+      const grant = proposedGrant(await written(proposal, lead));
+      const contributor = start(
+        "tufa ipex grant --resume",
         runTufaWithTimeout(
           [
-            ...["multisig", "join", ...group.tufaStore, "--group", "group", "--auto", "--kind", "rip"],
-            ...["--approval-timeout", "90", "--receipt-endpoint"],
+            ...["ipex", "grant", "--issue", ...group.tufaStore, "--alias", "group", "--recipient", holder.pre],
+            ...["--resume", grant, "--proposal", proposal, "--timeout", "240"],
           ],
           group.ctx.env,
           group.ctx.repoRoot,
-          120_000,
+          260_000,
         ),
-      ),
-    ]);
-    // The join converged the RIP anchor's witness receipts, so the Tufa member's own TEL accepted the RIP.
-    assertEquals(results(ripJoined.stdout).at(-1)!.accepted, true, ripJoined.stdout);
-    const holder = await makeHolder(group, "kli");
-    const bodyFile = `${headDirPath}/body.cesr`;
-    await kliRun(group, "kli vc create --output", [
-      ...["vc", "create", ...group.kliStore, ...group.versions, "--alias", "group", "--registry-name", "issuer-fresh"],
-      ...["--recipient", holder.pre, "--data", "{\"role\":\"group reader\"}", "--output", bodyFile],
-    ]);
-    const body = new SerderACDC({ raw: await Deno.readFile(bodyFile) });
-    const registry = body.regid!;
-    const coordinator = await coordinatorEvent(group);
-    const selection = ["--recipient", holder.pre, "--coordinator", coordinator, "--custodian", group.kliPre];
-    const proposal = `${headDirPath}/proposal.cesr`, grantFile = `${headDirPath}/grant.cesr`;
-
-    // The elected KERIpy custodian proposes the Grant; the Tufa member approves it and contributes to DH.
-    const lead = start(
-      "kli ipex grant --issue (custodian)",
-      runCmdWithTimeout(
-        group.ctx.kliCommand,
-        [
-          ...["ipex", "grant", ...group.kliStore, ...group.versions, "--alias", "group", "--credential", bodyFile],
-          ...selection,
-          ...["--issue", "--deliver", "--proposal-output", proposal, "--output", grantFile],
-          ...["--consent-lifetime", "120", "--timeout", "240"],
-        ],
-        group.ctx.env,
-        260_000,
-      ),
-    );
-    const grant = proposedGrant(await written(proposal, lead));
-    const contributor = start(
-      "tufa ipex grant --resume (contributor)",
-      runTufaWithTimeout(
-        [
-          ...["ipex", "grant", "--issue", ...group.tufaStore, "--alias", "group", ...selection],
-          ...["--resume", grant, "--proposal", proposal, "--timeout", "90"],
-        ],
-        group.ctx.env,
-        group.ctx.repoRoot,
-        120_000,
-      ),
-    );
-    await finish("Tufa contribution", [contributor]).catch(async error => {
-      await finish("KERIpy custodian", [lead]).catch(lead => console.error(String(lead)));
-      throw error;
-    });
-    const contributed = results((await contributor.result).stdout).at(-1)!;
-    assertEquals([contributed.grant, contributed.contributed, contributed.registryIssued], [grant, true, false]);
-
-    // The KERIpy Issuee approves DH and admits in one invocation; the Tufa member separately approves the BUP.
-    await written(grantFile, lead);
-    const admit = start(
-      "kli ipex admit (holder)",
-      runCmdWithTimeout(
-        group.ctx.kliCommand,
-        [
-          ...["ipex", "admit", ...holder.store, ...group.versions, "--alias", "holder", "--said", grant],
-          ...["--input", grantFile, "--deliver", "--timeout", "150"],
-        ],
-        group.ctx.env,
-        170_000,
-      ),
-    );
-    const bup = start(
-      "tufa multisig join (BUP)",
-      runTufaWithTimeout(
-        [
-          ...["multisig", "join", ...group.tufaStore, "--group", "group", "--auto", "--kind", "bup"],
-          ...["--approval-timeout", "150", "--receipt-endpoint"],
-        ],
-        group.ctx.env,
-        group.ctx.repoRoot,
-        170_000,
-      ),
-    );
-    const [issued, approved, holderDone] = await finish("group DH issuance", [lead, bup, admit]);
-    // The Tufa member's join converged the BUP anchor's witness receipts, so its own TEL accepted the BUP.
-    assertEquals(
-      [results(approved.stdout).at(-1)!.route, results(approved.stdout).at(-1)!.accepted],
-      ["/multisig/bup", true],
-      approved.stdout,
-    );
-    const outcome = results(issued.stdout).find(line => line.admitted !== undefined)!;
-    assertEquals([outcome.grant, outcome.registry_issued, outcome.admitted], [grant, true, true], issued.stdout);
-    assertEquals(results(holderDone.stdout).at(-1)!.admit, outcome.admit, holderDone.stdout);
-    // Issuance completion sent the root to the Tufa member, which has not yet drained its mailbox.
-    assertEquals(rootCopies(issued.stdout), [[group.kliPre, group.tsPre, group.group, registry, true]]);
-    await withTufaStore(group.tufa, group.headDirPath, function*(hby) {
-      assertEquals(hby.mgr.getRegistryRoot(group.group, registry), null, "no root before the mailbox drains");
-    });
-    const root = (await peer(group.ctx, [
-      ...["root", "--name", group.kli.name, "--base", group.kli.base, "--gid", group.group, "--registry", registry],
-    ])).root as string;
-    assertExists(root);
-    assertEquals(await tufaAgentRetains(group, registry), [{ gid: group.group, registry, retained: true }]);
-    await withTufaStore(group.tufa, group.headDirPath, function*(hby) {
-      assertEquals(hby.mgr.getRegistryRoot(group.group, registry)?.qb64, root);
-    });
-  }, "kli"));
+      );
+      // The KERIpy Issuee approves DH and admits in one invocation.
+      await written(grantFile, lead);
+      const admit = start(
+        "kli ipex admit (holder)",
+        runCmdWithTimeout(
+          group.ctx.kliCommand,
+          [
+            ...["ipex", "admit", ...holder.store, ...group.versions, "--alias", "holder", "--said", grant],
+            ...["--input", grantFile, "--deliver", "--timeout", "150"],
+          ],
+          group.ctx.env,
+          170_000,
+        ),
+      );
+      const [issued, approved, holderDone] = await finish("group DH issuance", [lead, contributor, admit]);
+      const signed = results(approved.stdout).find(line => line.registryIssued === true)!;
+      assertEquals([signed.grant, signed.registry], [grant, registry], approved.stdout);
+      const outcome = results(issued.stdout).find(line => line.admitted !== undefined)!;
+      assertEquals([outcome.grant, outcome.registry_issued, outcome.admitted], [grant, true, true], issued.stdout);
+      assertEquals(results(holderDone.stdout).at(-1)!.admit, outcome.admit, holderDone.stdout);
+      const root = (await peer(group.ctx, [
+        ...["root", "--name", group.kli.name, "--base", group.kli.base, "--gid", group.group, "--registry", registry],
+      ])).root as string;
+      assertExists(root);
+      await withTufaStore(group.tufa, group.headDirPath, function*(hby) {
+        assertEquals(hby.mgr.getRegistryRoot(group.group, registry)?.qb64, root);
+      });
+    }, "kli"),
+});

@@ -15,6 +15,7 @@ from keri.acdc.unblinding import Unblind
 from keri.app import Counselor, Multiplexor, Notifier, multisigBupExn, multisigRipExn
 from keri.app.grouping import MultisigNotificationHandler
 from keri.app.httping import CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, CESR_DESTINATION_HEADER, CESR_GENUS_HEADER
+from keri.cli.common.groupadmitting import GroupAdmission
 from keri.cli.common.groupissuing import GroupIssuance
 from keri.cli.common.issuing import IpexV2Issuance
 from keri.cli.common.sending import messageParts
@@ -77,7 +78,7 @@ class _Owner:
 
 
 class GroupIpexPeer(IpexPeer):
-    """One issuer member, with no custody sharing or implicit signing approvals."""
+    """One member of an issuer or holder group, with no custody sharing or implicit signing approvals."""
     def __init__(self, *args, **kwa):
         super().__init__(*args, **kwa)
         self.member = self.hab
@@ -323,6 +324,16 @@ class GroupIpexPeer(IpexPeer):
         body = packet.nests[0].nests[0].serder
         self.graph.nodes = [body]
         return self._issuance(body, consentLifetime=consentLifetime, proposal=proposal)
+
+    def admit_group_derived(self, grant):
+        """Run this holder member's key exchange and Admit with KERIpy's own command generator."""
+        body, _ = self.auxiliary_grant(grant)
+        custodian = self.members[0]['pre']
+        args = SimpleNamespace(custodian=custodian, message='group acceptance', proposal_output=None)
+        self.owner = _Owner(self, args)
+        xid = self.dh.approve(grant, coordinator=self.coordinator, custodian=custodian)
+        self.flow = GroupAdmission(self.owner, body, xid, self.notifier).run()
+        return dict(xid=xid)
 
     def final_group_proof(self, grant):
         assert self.finished == grant and self.exc.complete(grant)

@@ -239,10 +239,10 @@ waits return `complete`, `superseded`, `unknown` or `timed-out`.
 
 The credential calls select the group path when the identifier is a local group:
 
-- `credentials.issue({ pre: group, registry, ... })`: only the elected custodian (the member the group's latest
-  accepted event elects) begins the issuance with the credential; the registry must already exist
-  (`groups.inceptRegistry`). Other issuer members consent through `proposals.approve`. The runtime proposes the
-  registry update and the other members approve it as a `bup` proposal.
+- `credentials.issue({ pre: group, registry, ... })`: any member may propose the Grant, and it then runs the key exchange
+  for the group. The registry must already exist (`groups.inceptRegistry`). Other issuer members consent through
+  `proposals.approve`; that one consent also covers the query and the registry update of this Grant, once the member has
+  read in the update what it approved.
 - `credentials.receive(grant)`: a holder group member approves the DH exchange, waits for the issuer to finish it,
   then proposes the Admit, or approves the Admit another member proposed for that Grant, waits until the group's
   Admit is accepted and records the admission. The elected lead member delivers the Admit (`delivery: by-lead`).
@@ -256,9 +256,9 @@ The credential calls select the group path when the identifier is a local group:
 A group inception checks that every other member can be reached (an end role is known for each, so resolve their
 OOBIs first) before it creates the group habitat; otherwise it rejects and nothing is left behind, so the same alias
 can be tried again (`proposeGroupInception`, so the CLI behaves the same). A group issuance is recorded in the wallet
-inventory when it completes, for the custodian and for a member that consented through `proposals.approve`, through
-the same `ChangeSink` reaction as a single-signature issuance. A member may not hold the registry root copy yet; its
-recorder then stays registered and tries again on the next issuance change or when the root copy is retained (the custodian's `issued` result carries
+inventory when it completes, for the member that proposed it and for one that consented through `proposals.approve`, through
+the same `ChangeSink` reaction as a single-signature issuance. A member that did not sign the update may not hold the registry root yet; its
+recorder then stays registered and tries again on the next issuance change or when the root is retained (the proposer's `issued` result carries
 `recorded`). `proposals.approve` for a Grant tracks the recording on every call until the credential is in the inventory, so a page that reloaded after its consent records it on the next call.
 
 ## The workflow contract
@@ -416,7 +416,7 @@ read-idle and refusal back-off times). Group issuance keeps the production delay
 Two requests are durable so a restart does not lose what KRAM would drop as a replay: a DH query that reached an Issuee
 before its consent (`Baser.heldq`, keyed by holder and exchange id, for as long as the Grant is pending) and an Unblind request a discloser has accepted and owes a reply
 to (`Baser.heldu`, keyed by discloser and exchange id, removed when the operation ends). No `ipexQueries` runtime option
-exists. The issuance owner rescans for resumable Grants every `ISSUANCE_SWEEP_MS` (5 s) rather than once, so a custodian
+exists. The issuance owner rescans for resumable Grants every `ISSUANCE_SWEEP_MS` (5 s) rather than once, so a member
 that reloaded while its registry update awaited the other members resumes when the update is accepted.
 Compiled schema validators are cached: `validateSchema` keeps the compiled validator of a fully resolved schema closure
 per store, keyed by the verified root SAID (at most 256 per store, oldest evicted), so a Grant that waits in escrow does
@@ -488,24 +488,19 @@ Group work is a set of explicit library calls plus the `Counselor`.
   unaccepted.
 - **Issuance and Admit.** A group issues or receives a v2 DH credential through `runtime.operations.issuance`. The
   group is derived from the Grant, the proposal or the credential's registry, not passed in:
-  `proposeGroupIssuance(ops, draft, options?)` (prepare, then the custodian's own approval in one consent),
-  `approveGroupIssuance(ops, grant, options?)` (an issuer member's consent),
-  `approveGroupIssuanceExchange(ops, grant, coordinator?)` (a holder group member) and `groupIssuanceProof`. A member
-  the group completed without (signing weight 0, offline, or one that left after contributing) needs no call: when the
-  exchange, its sender's key state or witness receipts arrive the owner begins the proof-only follow of each pending group Grant, in either role, that
-  this member has no live, ended or complete operation for, inside the Grant deadline, once the custodian's final
-  proof wrapper is stored. The follow signs nothing, so it runs while the member cannot sign and a restart begins it
-  again. It never takes the place of a member whose signature is wanted: before the proof exists the member reads
-  `awaitingExchangeConsent`; holding a root copy or the proof it reads `awaitingAnchor`, then `awaitingAdmitConsent`
-  (holder) or `done` (issuer). A proof that never verifies ends the follow `expired` at the deadline.
-  `followGroupIssuanceProof(ops, grant, options?)` remains for a proof supplied as bytes or a pinned coordinator and is
-  idempotent with the automatic follow. Admit (`approveGroupIpex`) stays an explicit consent. `groupIssuanceElection(ops, group, coordinator?)` is a pure read of the custodian a coordinator
-  elects and whether the local member is it; the coordinator is an optional pin that defaults to the group's latest
-  establishment event, and the custodian is always the election's. `approveGroupIssuance` refuses a proposal the elected
-  custodian did not sign, so a disagreement fails at consent instead of stalling DH. `groupIssuanceProposals` lists what
-  a member may consent to and `pendingGroupGrants` the Grants addressed to a group. `deriveGroupCustody(deps, hab, grant)`
-  returns null when a `/registry/root` copy was sent to the local member for a disclosed registry, so a member holding a
-  copy of a still-pending Grant is never adopted as the custodian. A group's Admit or other v2 IPEX message goes through
+  `proposeGroupIssuance(ops, draft, options?)` (the proposer's own approval),
+  `approveGroupIssuance(ops, grant, options?)` (another issuer member's consent),
+  `approveGroupIssuanceExchange(ops, grant)` (a holder group member) and `groupIssuanceProof`. The member that proposed the
+  Grant runs the key exchange; there is nothing to choose. A member
+  the group completed without (signing weight 0, offline, or one that left after contributing) needs no call: the owner
+  follows each pending group Grant for it, signs nothing, and accepts the Grant once the member holds the registry root
+  (`/registry/root`) or another member's public proof (`/multisig/ipex-proof`). A follow without either ends `expired`
+  at the deadline. `takeGroupIssuanceProof(ops, proof)` takes a proof supplied as bytes. A member that has a root
+  but not yet the update's proof reads `proving`; a holder member without the root reads `awaitingRoot`.
+  Admit (`approveGroupIpex`) stays an explicit consent, and throws `AwaitingRootError` for a member that cannot read the
+  credential yet. A round whose update the issuer lost is ended with `abandonIssuance` before the same registry is
+  accepted again under another Grant: nobody can tell a holder that it was lost. `groupIssuanceProposals` lists what
+  a member may consent to and `pendingGroupGrants` the Grants addressed to a group. A group's Admit or other v2 IPEX message goes through
   `runtime.operations.groupIpex` (`approveGroupIpex(ops, said, options?)`). A consent whose message this member's own
   KRAM refuses (an Offer past its exchange lifetime) throws `KramRefusedError`; an operation whose later collection is
   refused ends `expired`, with the KRAM reason and deadline, instead of retrying until its wait times out. A group presents through
@@ -526,8 +521,8 @@ Group work is a set of explicit library calls plus the `Counselor`.
   group holds, so the new member needs no root copy from a peer when the Habery already holds the
   group's roots. `kpub` re-posts the new member's KEL. The call drops the durable rows that address the
   group to the old member (root copies escrowed for it, markers of copies sent to it). The runtime call
-  also ends, as `abandoned` with the reason, every live issuance whose party member or frozen DH
-  custodian is the old member and every live Unblind that holds it; ending releases their held
+  also ends, as `abandoned` with the reason, every live issuance whose party member
+  is the old member and every live Unblind that holds it; ending releases their held
   `heldq`/`heldu` rows. They are not carried over: start a new proposal. Group IPEX messages and
   presentations keep no member binding and run on. An exchange the old member led is not resumed.
   Last, the call retires the old member (`retireIdentifier`, below) unless `keepPrevious` is set or
@@ -688,7 +683,7 @@ that needs them.
 - A group member that consented to an issuance records the credential only once it can read the exact derivation
   opening, which needs the registry root copy. The copy arrives after issuance from the replicator; when the
   runtime retains it, `RegistryRoot` publishes a `root` change (the registry is the id), and the wallet's sink gives
-  every tracked recorder another try. The custodian records at completion. **Not exercised end to end.**
+  every tracked recorder another try. A member that signed the update records at completion. **Not exercised end to end.**
 - A group inception that cannot reach a co-member is refused before anything is created. A proposal that is
   created and then fails to send (the network, after the route check) leaves the group habitat in place; the wallet
   offers no re-send.

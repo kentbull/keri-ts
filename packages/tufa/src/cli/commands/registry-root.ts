@@ -250,10 +250,14 @@ export function* sendRootCopies(
   const root = runtime.registryRoot, replicator = runtime.rootReplicator;
   if (!root || !replicator) return [];
   const gid = ghab.pre!, sender = localGroupMember(runtime.hby, gid).pre;
-  const recipients = options.recipients ?? root.members(gid).filter(aid => aid !== sender);
-  const wanted = registries.flatMap(registry => recipients.map(recipient => ({ registry, recipient })));
+  const others = root.members(gid).filter(aid => aid !== sender);
+  // A member that signed the registry's update read the root in it, and is owed no copy.
+  const owedIn = (registry: string) => others.filter(aid => !root.signedWithSalts(registry, aid));
+  const wanted = registries.flatMap(registry =>
+    (options.recipients ?? owedIn(registry)).map(recipient => ({ registry, recipient }))
+  );
   const sent = ({ registry, recipient }: { registry: string; recipient: string }) =>
-    runtime.hby.db.rrsn.get([gid, registry, recipient])?.key === root.contributor(gid, recipient);
+    runtime.hby.db.rrsn.get([gid, registry, recipient])?.at === root.sealedAt(recipient);
   const attempted = new Map<string, RootCopyResult>();
   const id = (copy: { registry: string; recipient: string }) => `${copy.registry}/${copy.recipient}`;
   const stop = runtime.clock.now() + options.timeoutMs;
