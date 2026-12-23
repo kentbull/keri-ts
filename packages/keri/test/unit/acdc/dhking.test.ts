@@ -1,6 +1,3 @@
-/** RFC7748 fixture copied byte-for-byte from KERIpy 63a33e8869aa2309757ea9c1ab7b4447c5bf70e3,
- * tests/acdc/fixtures/dhke.json, Git blob 548bc1702a4bde93831c2ab125b24a4a71311d90.
- */
 import { createProtocolHandler } from "@keri-ts/hosting";
 import { selectNewcomerCopies } from "@keri-ts/multisync/v2";
 import { Wallet, WalletAuthor, WalletDerivedUpdates } from "@keri-ts/wallet";
@@ -34,7 +31,7 @@ import { prepareDerivedIssuance, runDerivedIssuance } from "../../../../tufa/src
 import { joinWalletIpex } from "../../../../tufa/src/cli/commands/ipex.ts";
 import { loadNests } from "../../../db.ts";
 import { DhkeRounds, grantTransactionId } from "../../../src/acdc/dhke-rounds.ts";
-import { deriveSalt, DHKE_ROUTE, generateKeyPair, peerKey } from "../../../src/acdc/dhke-wire.ts";
+import { DHKE_ROUTE, generateKeyPair } from "../../../src/acdc/dhke-wire.ts";
 import { Dhke } from "../../../src/acdc/dhking.ts";
 import { acdcmap, blindate, regcept } from "../../../src/acdc/messaging.ts";
 import { type RegistryStore } from "../../../src/acdc/registering.ts";
@@ -69,32 +66,8 @@ import { messageAttachmentGroups, messagize } from "../../../src/core/protocol-s
 import { Roles } from "../../../src/core/roles.ts";
 import { openLmdbRegistry } from "../../../src/db/lmdb-stores.ts";
 import { makeNowIso8601 } from "../../../src/time/mod.ts";
-import vector from "../../fixtures/dhke.json" with { type: "json" };
 import { approvalDepsOf, approvePending } from "../app/multisig/approve-pending.ts";
 import { assertEstablishmentSignatures } from "./aux-query-form.ts";
-
-const unhex = (value: string) => Uint8Array.from(value.match(/../g)!, pair => parseInt(pair, 16));
-
-Deno.test("DHKE derives the Python root and its blinds on both sides", () => {
-  const { context, issuer_private_hex, issuee_private_hex, root_qb64, uuids } = vector;
-  const names = {
-    grant: context.grant,
-    xid: context.x,
-    registry: context.registry,
-    issuer: context.issuer,
-    issuee: context.issuee,
-    issuerPublicKey: context.issuer_pk,
-    issueePublicKey: context.issuee_pk,
-  };
-  const sides = [[issuer_private_hex, context.issuee_pk], [issuee_private_hex, context.issuer_pk]];
-  for (const [own, peer] of sides) {
-    const root = deriveSalt("S1", unhex(own), peerKey(peer), names);
-    assertEquals(root.qb64, root_qb64);
-    for (const [sn, expected] of Object.entries(uuids)) {
-      assertEquals(makeBlindUuid({ raw: root.raw, sn: Number(sn), tier: "low" }).qb64, expected);
-    }
-  }
-});
 
 Deno.test("a Grant's transaction id is its own SAID when it opens the exchange and the exchange it continues otherwise", () => {
   const sender = "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",

@@ -1,18 +1,6 @@
 /** Blind sharing by groups: the four pairs of parties, each through the runtimes a wallet runs. */
 import { run } from "effection";
-import { assertEquals } from "jsr:@std/assert";
-import { completed, consentAll, openWorld, type PartySpec, settled, type World } from "./group-share-world.ts";
-
-/** The suites the holders found their root under: nothing the issuer sends names it, nor a salt another member sent. */
-function suitesFound({ holders, registry }: World): Set<string> {
-  const found = new Set<string>();
-  for (const { hby } of holders) {
-    for (const [keys, { suite }] of hby.db.scope.getTopItemIter()) {
-      if (suite !== undefined && keys.join("/").endsWith(registry)) found.add(suite);
-    }
-  }
-  return found;
-}
+import { completed, consentAll, openWorld, type PartySpec, settled } from "./group-share-world.ts";
 
 const PAIRS: [string, PartySpec, PartySpec][] = [
   ["an individual to an individual", { members: ["ia"] }, { members: ["ha"] }],
@@ -27,7 +15,6 @@ for (const [name, issuer, holder] of PAIRS) {
       const world = yield* openWorld(issuer, holder), grant = yield* consentAll(world);
       yield* completed(world, grant);
       yield* settled(world);
-      assertEquals(suitesFound(world), new Set(["S0"]));
     });
   });
 }

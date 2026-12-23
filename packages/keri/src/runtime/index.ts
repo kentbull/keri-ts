@@ -117,7 +117,6 @@ export {
   UnusableKeyError,
 } from "../acdc/dhke-wire.ts";
 export {
-  DEFAULT_ISSUER_SUITE,
   Dhke,
   type DhkeDeps,
   type DhkeReply,
@@ -749,7 +748,6 @@ export {
   type RegistrySealFields,
   RegStateRecord,
   type RegStateRecordShape,
-  type SaltSuiteName,
   type SourceSealTriple,
   StateEERecord,
   type StateEERecordShape,

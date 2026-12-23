@@ -17,7 +17,7 @@
 import { type Cipher, type Decrypter, type Encrypter, Matter, MtrDex, Salter } from "cesr-ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { FactPort } from "../../core/packets.ts";
-import { type SaltSuiteName, ScopeRecord, type ScopeState } from "../../core/records.ts";
+import { ScopeRecord, type ScopeState } from "../../core/records.ts";
 import type { Baser } from "../../db/basing.ts";
 import { DHKE_KEY_NAME, type Keeper, type SealedRow } from "../../db/keeping.ts";
 
@@ -33,22 +33,18 @@ export interface CandidateSalt {
   registry: string;
   /** SAID of the message it came from: the peer's, or that of the group member that derived it. */
   said: string;
-  /** The salt suite that derived it; null for one that another member of the group derived. */
-  suite: SaltSuiteName | null;
   salt: Salter;
 }
 
 /** A candidate as it is stored. */
 export interface StoredCandidate extends CandidateSalt {
-  /** Tells apart the candidates of one message: the suite, or the place among the salts another member sent. */
+  /** Tells apart the candidates of one message: the place among the salts it gave. */
   label: string;
 }
 
 /** What a kept root is recorded with. */
 export interface KeptRoot {
   root: Salter;
-  /** The salt suite that derived it, when that is known here. */
-  suite: SaltSuiteName | null;
   state: ScopeState;
   /** Ordinal of the first registry update made from the root. */
   from: bigint;
@@ -68,8 +64,6 @@ export interface ScopeLedgerOwner {
   /** The keys of its Keeper; throws while that is locked or not encrypted. */
   rootCrypto(): RootCrypto;
 }
-
-const SUITE_NAMES: readonly SaltSuiteName[] = ["S0", "S1"];
 
 /** The name of the scope a registry has in a DH transaction. */
 export function scopeId(xid: string, registry: string): string {
@@ -107,26 +101,25 @@ export class ScopeLedger {
   }
 
   /**
-   * Keep the salts one identifier derived in a round, one for each registry, message of the peer and suite, or all those
-   * one message of another member brought. All of them stay: only the issuer's update shows which one it used.
+   * Keep the salts one identifier derived in a round, one for each registry and message of the peer, or all those one
+   * message of another member brought. All of them stay: only the issuer's update shows which one it used.
    */
   keepCandidates(aid: string, xid: string, candidates: readonly CandidateSalt[]): void {
     const { aeid, encrypter } = this.owner.rootCrypto();
-    const rows = candidates.map(({ registry, said, suite, salt }, index): SealedRow => ({
-      keys: [aid, xid, registry, said, suite ?? `salt${index}`],
+    const rows = candidates.map(({ registry, said, salt }, index): SealedRow => ({
+      keys: [aid, xid, registry, said, `salt${index}`],
       cipher: encrypter.encrypt({ prim: salt }),
     }));
     this.ks.pinSealed(this.ks.scand, aeid, rows);
   }
 
-  /** The candidate salts of one registry in an open round. Those of one message are together, `S0` before `S1`. */
+  /** The candidate salts of one registry in an open round. Those of one message are together. */
   candidates({ aid, xid, registry }: RoundScope): StoredCandidate[] {
     const found: StoredCandidate[] = [];
     for (const [keys, cipher] of this.ks.scand.getTopItemIter([aid, xid, registry, ""])) {
       const [, , , said, label] = keys;
       if (said === DHKE_KEY_NAME) continue;
-      const suite = SUITE_NAMES.find((name) => name === label) ?? null;
-      found.push({ registry, said, suite, label, salt: this.salt(cipher) });
+      found.push({ registry, said, label, salt: this.salt(cipher) });
     }
     return found;
   }
@@ -138,7 +131,7 @@ export class ScopeLedger {
   }
 
   /** Make a proven salt the root of its scope, for the identifier that proved it. Repeating it changes nothing. */
-  keepRoot(scope: RoundScope, { root, suite, state, from }: KeptRoot): void {
+  keepRoot(scope: RoundScope, { root, state, from }: KeptRoot): void {
     const sid = scopeId(scope.xid, scope.registry), { aeid, encrypter } = this.owner.rootCrypto();
     const held = this.ks.sroot.get([sid]), record = this.db.scope.get([sid]);
     // A root nobody is listed for was left by a crash, and its round is making it again.
@@ -156,7 +149,6 @@ export class ScopeLedger {
         new ScopeRecord({
           kind: "registry",
           x: scope.xid,
-          suite: suite ?? undefined,
           state: isAccepted ? "root" : "staged",
           holders,
         }),

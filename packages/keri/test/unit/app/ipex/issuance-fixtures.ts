@@ -23,7 +23,6 @@ import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import type { Receiptor } from "../../../../src/app/witness/receipting.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import type { KramConfig } from "../../../../src/core/mailbox/kraming.ts";
-import type { SaltSuiteName } from "../../../../src/core/records.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { timestampMicros } from "../../../../src/time/mod.ts";
 import { witnessReceipt } from "../../../support/wiring-world.ts";
@@ -87,8 +86,6 @@ export interface Party {
 
 /** What a test chooses of a scenario beside its defaults. */
 export interface ScenarioChoices {
-  /** The salt suite the issuer's host sets. */
-  issuerSuite?: SaltSuiteName;
   /** The one witness of the holder's identifiers. */
   holderWitness?: Hab;
 }
@@ -101,7 +98,6 @@ export function* party(
   onReceipt = () => {},
   register = true,
   kram: KramConfig = KRAM,
-  issuerSaltSuite?: SaltSuiteName,
   witness?: Hab,
 ): Operation<Party> {
   const hby = yield* createHabery({
@@ -117,7 +113,6 @@ export function* party(
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
     acdc: rgy,
     kram,
-    issuerSaltSuite,
   });
   yield* ensure(() => runtime.close());
   const receiptor = {
@@ -201,10 +196,10 @@ export function* scenarioOn<Clock extends RuntimeClock>(
   onReceipt = () => {},
   register = true,
   kram: KramConfig = KRAM,
-  { issuerSuite, holderWitness }: ScenarioChoices = {},
+  { holderWitness }: ScenarioChoices = {},
 ): Operation<Scenario<Clock>> {
   const names = Array.from({ length: count }, (_, i) => `n${i}`);
-  const issuer = yield* party(clock, "Issuer", names.map((n) => `i${n}`), onReceipt, true, kram, issuerSuite);
+  const issuer = yield* party(clock, "Issuer", names.map((n) => `i${n}`), onReceipt, true, kram);
   const holder = yield* party(
     clock,
     "Holder",
@@ -212,7 +207,6 @@ export function* scenarioOn<Clock extends RuntimeClock>(
     undefined,
     register,
     kram,
-    undefined,
     holderWitness,
   );
   for (const [from, to] of [[issuer, holder], [holder, issuer]] as const) {

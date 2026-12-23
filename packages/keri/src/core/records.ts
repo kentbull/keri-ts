@@ -732,14 +732,6 @@ export type SpurnCode = "dhke-unsupported" | "dhke-unopenable";
 /** What an issuer query held for a round has proven: its sender, or nothing yet (its key state must be fetched). */
 export type HeldQueryKind = "authenticated" | "raw";
 
-/**
- * A salt suite by the short name the stores and the host's options use; cesr-ts holds the derivations.
- *
- * - `S0`: what upstream KERIpy's `/ipex/dhke` example derives
- * - `S1`: the HKDF profile of keri-ts and the `kentbull/keripy` fork
- */
-export type SaltSuiteName = "S0" | "S1";
-
 /** The issuee's accepted reply, held by the issuer until the issuee's witnesses say that its signer is current. */
 export interface HeldReplyShape {
   /** SAID of the reply. */
@@ -843,11 +835,6 @@ export interface ScopeRecordShape {
   kind?: ScopeKind;
   /** The DH transaction the root was agreed in. */
   x?: string;
-  /**
-   * The salt suite that derived the root: for an issuee, the one whose salt opened the issuer's update. Absent when
-   * another member of the group derived it and sent the salt.
-   */
-  suite?: SaltSuiteName;
   state?: ScopeState;
   /** The local identifiers that may use the root. Two parties of one Grant can be local, and each earns it by itself. */
   holders?: string[];
@@ -861,7 +848,6 @@ export interface ScopeRecordShape {
 export class ScopeRecord extends RawRecord<ScopeRecordShape> implements ScopeRecordShape {
   declare kind?: ScopeKind;
   declare x?: string;
-  declare suite?: SaltSuiteName;
   declare state?: ScopeState;
   declare holders?: string[];
 }

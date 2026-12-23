@@ -416,7 +416,7 @@ const NOT_OPENED =
 const HOLDER_UNSUPPORTED =
   "The issuer's key exchange uses a public key of a kind this wallet derives no salt from; the credential cannot be received here";
 const ISSUER_UNSUPPORTED =
-  "The holder replied with a public key that this issuer's salt suite derives nothing from; nothing was issued, and the registry is still unused";
+  "The holder replied with a public key of a kind this issuer derives no salt from; nothing was issued, and the registry is still unused";
 const NEVER_BEGUN = "No issuance was begun for this Grant";
 const SUPERSEDED =
   "The group's keys changed before its members had signed the Grant; nothing was sent, so begin a new Grant";

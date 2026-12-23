@@ -1647,17 +1647,6 @@ export async function withDerivedGroupIpexPeers(
   }
 }
 
-/**
- * Whether the pinned KERIpy derives salt suite `S0`, the only one a keri-ts group uses. The key exchange of a keri-ts group
- * with KERIpy waits for it. Set this when the pin in `scripts/ci/keripy-reference.json` moves to a commit that does.
- */
-const KERIPY_DERIVES_S0: boolean = false;
-
-/** Register a test of a keri-ts group's key exchange with KERIpy; it is skipped until the pinned KERIpy derives `S0`. */
-export function groupKeyTest(name: string, fn: () => Promise<void>): void {
-  Deno.test({ name, ignore: !KERIPY_DERIVES_S0, fn });
-}
-
 /** A party of the key exchange: one KERIpy identifier, or a group of two members of one implementation. */
 export type PartyKind = "KERIpy" | "KERIpy group" | "TypeScript group";
 

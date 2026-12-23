@@ -18,9 +18,8 @@
  * The core rule: the issuer's anchored update is the key confirmation. Until one opens, an issuee holds candidates and no
  * root; the issuer keeps its root when it stages the update made from it.
  *
- * No message names a salt suite. An individual issuer derives under the one its host set, and an individual issuee under
- * each it knows from every query it accepted; the suite whose salt opens the update is recorded with the root. A group
- * uses `S0` alone, on either side.
+ * Both sides derive under salt suite `S0`, which no message names. An issuee keeps the salt of every query it accepted, and
+ * the one that opens the update becomes the root.
  *
  * An issuer derives nothing before the issuee's witnesses confirmed that the reply's signer is current
  * ({@link PeerKeyState}). A reply under superseded keys is taken back, and the issuee signs the same body again.
@@ -55,7 +54,6 @@ import {
   type Cigar,
   concatBytes,
   Counter,
-  type DhkeTranscript,
   type Diger,
   Kinds,
   makeBlindUuid,
@@ -93,7 +91,6 @@ import type {
   DhkePhase,
   DhkeRoundRecord,
   GroupBodyShape,
-  SaltSuiteName,
   SpurnCode,
 } from "../core/records.ts";
 import { type AskRequest, DISCARD_OUTPUT, type QueryRequest } from "../core/requests.ts";
@@ -123,7 +120,6 @@ import {
   registryUncommitted,
   sentKeys,
   transactionOf,
-  TRIED_SUITES,
   unsupportedCode,
   UnusableKeyError,
 } from "./dhke-wire.ts";
@@ -133,12 +129,6 @@ import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
 
 /** How many accepted updates of a registry are tried before an issuee gives its candidates up. */
 export const MAX_TRIED_UPDATES = 16;
-
-/** The salt suite an issuer derives under when its host names none. */
-export const DEFAULT_ISSUER_SUITE: SaltSuiteName = "S1";
-
-/** The one salt suite a group derives under, as an issuer and as an issuee. */
-const GROUP_SUITE: SaltSuiteName = "S0";
 
 /** The states a credential's first updates can show; an opening under any of them proves the salt. */
 const PROVING_STATES = ["issued", "revoked"];
@@ -185,8 +175,6 @@ export interface DhkeDeps {
   now?: () => number;
   /** False when the runtime has KRAM off: its `tmsc`/`msgc` rows never exist, so `approve` refuses. */
   kram?: boolean;
-  /** The suite an individual derives under as an issuer; {@link DEFAULT_ISSUER_SUITE} when absent. A group ignores it. */
-  issuerSuite?: SaltSuiteName;
   /** The identifier of the relay every query goes to; absent without one. */
   relay?: string;
 }
@@ -260,15 +248,11 @@ export class Dhke implements AuxiliaryQueryProcessor {
   private readonly tried = new Map<string, Set<string>>();
   /** The blind of each update that opened, by its SAID, until the round is finished: it is not derived twice. */
   private readonly blinds = new Map<string, string>();
-  private readonly issuerSuite: SaltSuiteName;
-  /** The suites this identifier derives a candidate under as an issuee. */
-  private readonly triedSuites: readonly SaltSuiteName[];
   private readonly peerState: PeerKeyState;
 
   /** Bind concrete local owners; construction grants no consent and writes nothing. */
   constructor(deps: DhkeDeps) {
-    const { hab, exc, registryStore, rvy = hab.rvy, asks = DISCARD_OUTPUT, now = Date.now, kram = true } = deps;
-    const { issuerSuite = DEFAULT_ISSUER_SUITE, relay } = deps;
+    const { hab, exc, registryStore, rvy = hab.rvy, asks = DISCARD_OUTPUT, now = Date.now, kram = true, relay } = deps;
     const isLocal = hab.db === exc.hby.db && rvy.db === hab.db && exc.hby.habs.get(hab.pre!) === hab;
     if (!isLocal) throw new ValidationError("DH requires a local habitat");
     this.hab = hab;
@@ -281,8 +265,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
     this.now = now;
     this.kram = kram;
     this.rounds = new DhkeRounds(hab.db);
-    this.issuerSuite = this.isGroup ? GROUP_SUITE : issuerSuite;
-    this.triedSuites = this.isGroup ? [GROUP_SUITE] : TRIED_SUITES;
     this.peerState = new PeerKeyState({ hby: exc.hby, signer: this.member.pre!, asks, relay });
   }
 
@@ -535,34 +517,18 @@ export class Dhke implements AuxiliaryQueryProcessor {
     return { aid: this.aid, xid, registry };
   }
 
-  /** The salts agreed with the peer's message `said`, one for each registry and suite that takes the peer's key. */
-  private derive(
-    xid: string,
-    row: DhkeRoundRecord,
-    { said, keys }: PeerKeys,
-    suites: readonly SaltSuiteName[],
-  ): CandidateSalt[] {
-    const registries = row.registries!, own = this.publicKeys(xid, registries), isIssuer = row.role === "issuer";
-    const candidates: CandidateSalt[] = [];
-    for (const registry of registries) {
+  /** The salts agreed with the peer's message `said`, one for each registry. */
+  private derive(xid: string, row: DhkeRoundRecord, { said, keys }: PeerKeys): CandidateSalt[] {
+    const registries = row.registries!;
+    // Makes this side's keys when it has none yet.
+    this.publicKeys(xid, registries);
+    return registries.map((registry) => {
       const peer = peerKey(keys[registry]);
-      const transcript: DhkeTranscript = {
-        xid,
-        grant: row.grant!,
-        registry,
-        issuer: row.sender!,
-        issuee: row.recipient!,
-        issuerPublicKey: isIssuer ? own[registry] : peer.qb64,
-        issueePublicKey: isIssuer ? peer.qb64 : own[registry],
-      };
       const privateKey = this.hab.mgr.scopes.privateKey(this.scope(xid, registry))!;
-      for (const suite of suites) {
-        const isTaken = unsupportedCode(suite, { [registry]: peer.qb64 }) === null;
-        if (isTaken) candidates.push({ registry, said, suite, salt: deriveSalt(suite, privateKey, peer, transcript) });
-      }
+      const salt = deriveSalt(privateKey, peer);
       privateKey.fill(0);
-    }
-    return candidates;
+      return { registry, said, salt };
+    });
   }
 
   /** Take the issuer's query: hold it until there is consent and a signer, else answer it. */
@@ -607,10 +573,10 @@ export class Dhke implements AuxiliaryQueryProcessor {
     this.rounds.hold(this.aid, xid, "authenticated", auxiliaryQueryWire(envelope));
   }
 
-  /** The code of a key in the issuer's query that no suite takes, or null. */
+  /** The code of a key in the issuer's query that no salt is derived from, or null. */
   private unsupportedIn(xid: string, query: SerderKERI): string | null {
     const { registries } = this.rounds.get(this.aid, xid)!;
-    return unsupportedCode("S0", sentKeys(dhkeParameters(query, "q"), registries!));
+    return unsupportedCode(sentKeys(dhkeParameters(query, "q"), registries!));
   }
 
   /** The code of a peer's key that this side derives no salt from; the round cannot go on. Null while there is none. */
@@ -621,7 +587,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
   /**
    * Answer an authenticated query of a consented round.
    *
-   * - one whose key no suite takes makes no key and no reply: {@link unsupportedKey} then says that the round cannot go on
+   * - one whose key gives no salt makes no key and no reply: {@link unsupportedKey} then says that the round cannot go on
    * - the first one makes this side's key and its one reply
    * - a copy, also one under newer signatures, means that the issuer may lack the reply: the stored one goes again
    * - a later-dated one replaces the one before it: an issuer that opened its Grant again made new keys. This side keeps
@@ -688,7 +654,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
   derivedSalts(xid: string): Salter[] {
     const { registries, querySaid } = this.consented(xid);
     const candidates = registries!.flatMap((registry) => this.hab.mgr.scopes.candidates(this.scope(xid, registry)));
-    return candidates.filter(({ said, suite }) => said === querySaid && suite !== null).map(({ salt }) => salt);
+    return candidates.filter(({ said }) => said === querySaid).map(({ salt }) => salt);
   }
 
   /** Keep the candidate salts another member sent with its reply, in the message `said`. One that is known is not added. */
@@ -699,7 +665,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
     for (const registry of registries) {
       const known = scopes.candidates(this.scope(xid, registry)).map(({ salt }) => salt.qb64);
       const fresh = salts.filter(({ qb64 }) => !known.includes(qb64));
-      found.push(...fresh.map((salt) => ({ registry, said, suite: null, salt })));
+      found.push(...fresh.map((salt) => ({ registry, said, salt })));
     }
     if (found.length > 0) scopes.keepCandidates(this.aid, xid, found);
   }
@@ -715,7 +681,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
     this.requireUnused(row.registries!);
     this.requireFresh(xid, row);
     const keys = sentKeys(dhkeParameters(query, "q"), row.registries!);
-    const candidates = this.derive(xid, row, { said: query.said!, keys }, this.triedSuites);
+    const candidates = this.derive(xid, row, { said: query.said!, keys });
     this.hab.mgr.scopes.keepCandidates(this.aid, xid, candidates);
   }
 
@@ -759,7 +725,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
       if (decision.kind !== "accept") return decision;
       const { lastEst } = this.hab.db.getKever(row.recipient!, { refresh: true })!;
       this.rounds.holdReply(this.aid, xid, { said: serder.said!, signedAt: lastEst.d, keys });
-      this.rounds.noteUnsupported(this.aid, xid, unsupportedCode(this.issuerSuite, keys));
+      this.rounds.noteUnsupported(this.aid, xid, unsupportedCode(keys));
       this.settleReply(xid);
       return decision;
     } catch (error) {
@@ -796,7 +762,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
       this.rounds.refuseReply(this.aid, xid);
       return "refused";
     }
-    this.hab.mgr.scopes.keepCandidates(this.aid, xid, this.derive(xid, row, held, [this.issuerSuite]));
+    this.hab.mgr.scopes.keepCandidates(this.aid, xid, this.derive(xid, row, held));
     this.rounds.settleReply(this.aid, xid);
     return "derived";
   }
@@ -834,7 +800,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
       const scope = this.scope(xid, registry), [candidate] = scopes.candidates(scope);
       if (!candidate) throw new ValidationError("The candidate salt of this DH round is missing");
       if (!scopes.holds(scope)) this.requireUnused([registry]);
-      scopes.keepRoot(scope, { root: candidate.salt, suite: candidate.suite, state: "staged", from: 1n });
+      scopes.keepRoot(scope, { root: candidate.salt, state: "staged", from: 1n });
     }
   }
 
@@ -853,8 +819,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * Try the issuer's accepted updates against an issuee's candidates, and keep each candidate that one opens under,
-   * with the suite that derived it.
+   * Try the issuer's accepted updates against an issuee's candidates, and keep each candidate that one opens under.
    *
    * @returns `waiting` while no update opened and more may come, `unopenable` when enough of them were tried.
    */
@@ -866,9 +831,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
       const scope = this.scope(xid, registry);
       const found = this.openingCandidate(xid, registry, row.sender!, credentialsOf(nests, registry));
       if (found) {
-        const { salt: root, suite } = found.candidate;
         this.blinds.set(found.update, found.uuid);
-        scopes.keepRoot(scope, { root, suite, state: "root", from: 1n });
+        scopes.keepRoot(scope, { root: found.candidate.salt, state: "root", from: 1n });
       } else if (this.registryStore.seqEvent(registry, MAX_TRIED_UPDATES)) isExhausted = true;
     }
     if (row.registries!.every((registry) => this.hasRoot(xid, registry))) return "proven";
@@ -884,7 +848,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
 
   /**
    * The candidate under which an accepted update of the registry opens, or null. Each pair is tried once and costs one
-   * key stretch, whatever the number of credentials: for each query two of an update, or one when `S0` opens it.
+   * key stretch, whatever the number of credentials.
    */
   private openingCandidate(
     xid: string,

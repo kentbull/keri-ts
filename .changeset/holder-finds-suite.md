@@ -3,12 +3,11 @@
 "keri-ts": minor
 ---
 
-A holder now finds out which salt suite its issuer used, so a keri-ts wallet can receive a blind-share credential from an
-upstream KERIpy issuer.
+Blind-share salts are now derived as upstream KERIpy derives them, so a keri-ts wallet and an upstream one can issue to each
+other.
 
-- The holder tries the suites `S0` and `S1` against the issuer's anchored update and records the one that opens it with the root.
-- The runtime option `issuerSaltSuite` sets the suite an issuer uses. It stays `S1` by default, which upstream KERIpy holders do
-  not open.
+- Issuers and holders, individual and group, derive under salt suite `S0`. The HKDF-SHA256 derivation keri-ts used before is
+  gone: both sides of a key exchange need this version.
 - A peer's `D` or `B` (Ed25519) public key is converted to X25519. A key of small or mixed order, or one that is no point of the
   curve, is refused before anything is derived. `cesr-ts` exports `agreementKeyFromEd25519` and `agreementKeyFromX25519`.
 - A witness's answer to a `ksn` query is accepted while KRAM is on. KRAM refused it, because the answer names the subject as
