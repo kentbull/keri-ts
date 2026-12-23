@@ -7,12 +7,12 @@ import { consoleLogger, type Logger } from "../logger.ts";
 import { DISCARD_OUTPUT, type KramRefused, type ProtocolOutlet, QUERY_ANSWER_LIMIT_MS } from "../requests.ts";
 import { type KramConfig, KramPolicy } from "./kram-policy.ts";
 import { KramPruner, type KramPruneResult } from "./kram-pruning.ts";
-import { type KramStageRefusal, repeatedQuery, stageKram } from "./kram-staging.ts";
+import { type KramStageRefusal, repeatedMessage, stageKram } from "./kram-staging.ts";
 import { isKramLateReason, kramExchangeId } from "./kram-time.ts";
 
 /** What the receiver of one query or reply takes although KRAM alone would refuse it. */
 export interface KramAllowance {
-  /** An identical copy of a query it accepted, which is otherwise a replay. */
+  /** An identical copy of a message it accepted, which is otherwise a replay. */
   takesRepeat?: boolean;
   /** A message older than its lag, because the receiver has judged its date against a window of its own. */
   hasOwnWindow?: boolean;
@@ -69,7 +69,7 @@ export class Kramer {
     if (!Number.isSafeInteger(clock)) throw new Error("Invalid KRAM receiver clock");
     const receipt = makeNowIso8601(new Date(clock));
     if (timestampMicros(receipt) === null) throw new Error("Invalid KRAM receiver clock");
-    const repeat = takesRepeat ? repeatedQuery(this.db, envelope, receipt) : null;
+    const repeat = takesRepeat ? repeatedMessage(this.db, envelope, receipt) : null;
     const result = repeat ?? stageKram(this.db, this.policy, envelope, receipt, hasOwnWindow);
     if (result.kind === "missing") {
       const q = result.sn === null ? {} : { s: result.sn.toString(16) };

@@ -800,6 +800,17 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
   }
 
   /**
+   * Whether `message` is a reply that this issuer's round has not stored: KRAM may have accepted it right before the
+   * process ended, and its issuee only ever sends the same one again.
+   */
+  awaitsReply(message: SerderKERI): boolean {
+    const xid = transactionOf(message);
+    const row = typeof xid === "string" ? this.rounds.open(this.aid, xid, this.now()) : null;
+    const isWaiting = row?.role === "issuer" && row.phase === "agree" && row.own !== undefined;
+    return isWaiting && message.ilk === "rpy" && row.recipient === message.pre;
+  }
+
+  /**
    * Whether a query or reply was made inside the life of the live Grant it names. Such a message is taken however late it
    * is read: its sender never dates it again, and the round, not the date, refuses what is not new.
    */

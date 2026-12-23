@@ -200,7 +200,8 @@ Operations on IPEX exchanges end as follows. The Grant's own deadline is the pro
 - The holder makes one reply. An identical copy of a query says the reply may be lost, so the same bytes go again, once for
   each copy, until the Grant ends. For a group the custodian sends them. The first reply the issuer accepts fixes the round.
 - The issuer takes a reply by the same rule: dated inside the life of the live Grant, and sent by its recipient. The reply is
-  never dated again either, so an issuer that reads it late would otherwise lose it and every copy.
+  never dated again either, so an issuer that reads it late would otherwise lose it and every copy. As long as an individual's
+  round has stored no reply, a copy of one that KRAM accepted before is read again: the process may have ended in between.
 - At most one unsent copy of the reply waits for delivery, however many copies of the query arrive.
 - An individual's round survives a restart. `dhrd.` keeps its phase and its one signed message, and the Keeper keeps the DH
   private key and the candidate roots encrypted (`scand.`). After a restart each side sends the message it already made, once,

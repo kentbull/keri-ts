@@ -2,10 +2,11 @@
  * What an issuer's round is worth while its update is made: before it is staged the round may still end and leaves nothing,
  * and from then on it goes on until its person gives it up.
  */
-import { type Operation, run } from "effection";
-import { assert, assertEquals } from "jsr:@std/assert";
+import { call, type Operation, run } from "effection";
+import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { IndividualDhke } from "../../../../src/acdc/dhke-individual.ts";
+import { DhkeRounds } from "../../../../src/acdc/dhke-rounds.ts";
 import {
   abandonIssuance,
   approveIssuanceExchange,
@@ -16,8 +17,9 @@ import {
 import { Deck } from "../../../../src/core/deck.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { type Fact, PacketBatch } from "../../../../src/core/packets.ts";
-import { complete, opened } from "./dhke-fixtures.ts";
-import { pastDeadline, type Scenario, scenario } from "./issuance-fixtures.ts";
+import { Revery } from "../../../../src/core/routing.ts";
+import { complete, isDh, opened } from "./dhke-fixtures.ts";
+import { pastDeadline, type Scenario, scenario, type Sent } from "./issuance-fixtures.ts";
 
 type Seam = "stage" | "anchor";
 
@@ -46,10 +48,10 @@ function* stoppedAt(s: Scenario, seam: Seam) {
 }
 
 /** Make `name` of a class throw until the returned function is called. */
-function failing(prototype: RegistryAuthor, name: Seam): () => void {
+function failing(prototype: object, name: string, error: Error = new ValidationError(`no ${name} now`)): () => void {
   const original = Object.getOwnPropertyDescriptor(prototype, name)!;
   const fail = () => {
-    throw new ValidationError(`no ${name} now`);
+    throw error;
   };
   Object.defineProperty(prototype, name, { ...original, value: fail });
   return () => Object.defineProperty(prototype, name, original);
@@ -184,3 +186,27 @@ Deno.test("each side of an issuance announces its root once", async () => {
     assertEquals(announced, [issuer.pre!, holder.pre!]);
   });
 });
+
+const replySeams: [string, object][] = [["acceptReply", Revery.prototype], ["holdReply", DhkeRounds.prototype]];
+for (const [seam, prototype] of replySeams) {
+  Deno.test(`an issuer that ended at ${seam} takes the same reply again, with KRAM still remembering it`, async () => {
+    await run(function*() {
+      const replies: Sent[] = [], s = yield* scenario();
+      const { issuerOps, holderOps, grant, issuer } = yield* opened(s, (sent) => {
+        if (isDh(sent, "rpy")) replies.push(sent);
+        return isDh(sent, "rpy");
+      });
+      approveIssuanceExchange(holderOps, grant);
+      yield* holderOps.processOnce();
+      const { runtime } = s.issuer, [{ msg }] = replies;
+      const restore = failing(prototype, seam, new Error("the process ended"));
+      yield* call(() => assertRejects(() => run(() => runtime.reactor.processBytes(msg)), Error, "the process ended"));
+      restore();
+      runtime.ipex!.release(issuer.pre!);
+      yield* runtime.reactor.processBytes(msg);
+      assertEquals(s.issuer.hby.db.dhrd.get([issuer.pre!, grant])?.phase, "commit");
+      yield* issuerOps.processOnce();
+      assertEquals(issuanceStatus(issuerOps, grant), { state: "done", role: "issuer", phase: "issued" });
+    });
+  });
+}

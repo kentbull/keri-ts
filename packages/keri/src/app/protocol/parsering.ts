@@ -163,7 +163,9 @@ export interface AuxiliaryQueryProcessor {
    * never sees it and asks for nothing.
    */
   holdUnread?(envelope: KeriDispatchEnvelope): boolean;
-  /** Whether an identical copy of a query that was accepted before reaches {@link processQuery} instead of being a replay. */
+  /**
+   * Whether an identical copy of a query or reply that KRAM accepted before is dispatched again instead of being a replay.
+   */
   takesRepeat?(serder: SerderKERI): boolean;
   /**
    * Whether the date of a query or reply is inside a window its receiver keeps itself, such as the life of the exchange
@@ -357,9 +359,10 @@ function* dispatchMessage(
     return { envelope, decision: { kind: "drop", reason: "missingProcessor" } };
   }
   if (isAuxiliary && qvy?.holdUnread?.(envelope)) return { envelope, decision: { kind: "accept" } };
+  const isExchangePart = isAuxiliary || serder.ilk === "rpy";
   const allowance = {
-    takesRepeat: isAuxiliary && qvy?.takesRepeat?.(serder) === true,
-    hasOwnWindow: (isAuxiliary || serder.ilk === "rpy") && qvy?.hasOwnWindow?.(serder) === true,
+    takesRepeat: isExchangePart && qvy?.takesRepeat?.(serder) === true,
+    hasOwnWindow: isExchangePart && qvy?.hasOwnWindow?.(serder) === true,
   };
   // Retained history was KRAM-admitted where it was first received; its window here has passed by design. Queries
   // and replies are never retained history and always pass KRAM.

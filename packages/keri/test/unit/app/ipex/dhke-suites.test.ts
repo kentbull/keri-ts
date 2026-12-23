@@ -268,9 +268,7 @@ Deno.test("a reply under superseded keys is refused once the rotation is here, a
 
     const isReplied = () => phaseOf(s, grant) === "peerKeyStatePending";
     for (let pass = 0; pass < 10 && !isReplied(); pass++) {
-      // Past KRAM's memory of the reply's first copy, which its worker would delete.
       s.clock.skew += 10_000;
-      s.issuer.runtime.protocol.kvy.kramer!.prune();
       yield* issuerOps.processOnce();
       yield* holderOps.processOnce();
     }
