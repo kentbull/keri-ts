@@ -200,7 +200,7 @@ The derivation ports Python's local profile
 `KERI/ipex/dhke/X25519-HKDF-SHA256-Salt128/v1`, carried in KERI/CESR v2 JSON
 query/reply bodies. It is not a standardized KERI key derivation. cesr-ts names
 it `SALT_SUITE_S1`. Its sibling `SALT_SUITE_S0` is the derivation in upstream
-KERIpy's `/ipex/dhke` example; no exchange selects it yet. Each registry
+KERIpy's `/ipex/dhke` example. A group uses `SALT_SUITE_S1` alone. Each registry
 uses fresh X25519 keys, never converted signing keys. HKDF-SHA256 binds the exact
 XID, Grant SAID, registry, issuer, issuee and both public keys with length-prefixed
 fields and the existing profile domain. Every root is derived, including
@@ -213,12 +213,42 @@ blinded state is its key confirmation:
 
 1. The holder consents. Its private keys and the candidate root of its reply are stored
    encrypted, and the signed reply is stored in the round.
-2. The issuer derives its candidate from the reply. It keeps the root when it stages the update made
-   from it, so a root exists on the issuer's side exactly when an update does.
+2. The issuer has the holder's witnesses confirm that the reply's signer is current (see below) and
+   derives its candidate. It keeps the root when it stages the update made from it, so a root exists on
+   the issuer's side exactly when an update does.
 3. The holder keeps a root when an update the issuer anchored opens under it as the credential it was
    granted. It then removes the private keys and the other candidates. An update that opens under none
    ends the round as `headUnopenable`, and nothing is kept.
-4. The issuer reads `shared` when it has accepted the holder's signed Admit.
+4. The issuer reads `shared` when it has accepted the holder's signed Admit, which is anchored in the
+   holder's KEL when the Grant asked for that with `ax`.
+
+No message names a salt suite, and the Grant carries no field of ours:
+
+| part                | rule                                                                                              |
+| ------------------- | ------------------------------------------------------------------------------------------------- |
+| issuer's suite      | one host option, `AgentRuntimeOptions.issuerSaltSuite`; `S1` when absent (`DEFAULT_ISSUER_SUITE`) |
+| holder's candidates | `S0` and `S1` from every query it accepted; an update is tried with `S0` first                    |
+| cost for the holder | one Argon2id derivation for each candidate and update: two for each query, one when `S0` opens it |
+| recorded            | the suite whose salt opened the update, in `scope.` beside the root                               |
+| neither opens       | `headUnopenable`, and nothing is kept                                                             |
+| `C` key of the peer | used as is, under both suites                                                                     |
+| `D` or `B` key      | converted to X25519, under `S0` alone                                                             |
+| key of another code | `suiteUnsupported`: no key and no reply is made                                                   |
+
+A key of small or mixed order, or one that is no canonical point of the curve, is refused before anything is
+derived: the query is dropped as `unusableKey`, the reply is not accepted, and the round goes on. libsodium
+refuses such Ed25519 keys when it converts them. For X25519 keys it refuses only small order, so a peer built on
+it needs its own check. The vectors in `packages/keri/test/fixtures/dhke-peer-keys.json` are for both languages.
+
+A holder shows `suiteUnsupported` with the parked Grant. Consent then ends the round with a Spurn whose code is
+`dhke-unsupported`. An issuer whose suite takes no key like the one in the reply ends `suiteUnsupported` too. It
+has no message for that, and its registry is unused.
+
+`PeerKeyState` (`acdc/peer-key-state.ts`) owns the question whether the reply's signer is current. After the reply
+came, the issuer asks the holder's witnesses for its key state. The answer of one witness is enough. When one names a
+newer establishment event the KEL is fetched, and once that event is accepted here the reply is refused; the holder
+signs the same body again under its new keys. The issuer reads `peerKeyStatePending` until then. A holder without
+witnesses, or one in the same Habery, leaves nothing to ask.
 
 A registry takes one round: an issuer's Grant on a registry with a root is refused
 (`RegistryUsedError`), and so is a holder's consent. Nothing on the wire says which rule a peer

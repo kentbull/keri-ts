@@ -23,7 +23,8 @@
  * | ------------------------------------------------------------------------- | ---------------------------------------- |
  * | holder: pending Grant, no consent                                         | `awaitingExchangeConsent`                |
  * | the person consented, the peer's half is missing                          | `active`, `exchangingKeys`               |
- * | holder replied; issuer holds the reply or staged its update               | `active`, `awaitingAnchor`               |
+ * | issuer: a reply whose signer the holder's witnesses have not confirmed    | `active`, `peerKeyStatePending`          |
+ * | holder replied; issuer has its salt or staged its update                  | `active`, `awaitingAnchor`               |
  * | holder: an update opened, Grant accepted, no accepted Admit               | `active`, `awaitingAdmitConsent`         |
  * | holder: accepted Admit                                                    | `done`, `admitted`                       |
  * | issuer: update anchored, Grant accepted                                   | `done`, `issued`                         |
@@ -31,6 +32,7 @@
  * | issuer: the exchange ended without an Admit                               | `done`, `unconfirmed`                    |
  * | the deadline passed before that                                           | `expired`, with the phase that waited    |
  * | holder replied, the exchange ended and no update opened                   | `headUnopenable`                         |
+ * | the peer's public key is of a kind this side derives nothing from         | `suiteUnsupported`                       |
  * | either party, of a Spurn of the Grant                                     | `spurned`, with the code if it has one   |
  * | this side gave the round up                                               | `abandoned`                              |
  * | issuer: a Grant it prepared but never began                               | `interrupted`                            |
@@ -94,7 +96,7 @@ import type { Regery } from "../../acdc/registraring.ts";
 import { dueMs, HUMAN_WAIT_MS, nextAfter, timestampDueMs } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
-import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
+import { type KeyStateNoticeFact, type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import type { DhkeRoundRecord, SpurnCode } from "../../core/records.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import { makeNowIso8601, timestampMicros } from "../../time/mod.ts";
@@ -138,8 +140,9 @@ import {
   storedGroupProof,
 } from "./group-issuance.ts";
 import { IpexAdmitter } from "./ipex-admitting.ts";
-import { ipexExnBody } from "./ipex-building.ts";
+import { ipexExnBody, isAnchorRequired } from "./ipex-building.ts";
 import {
+  anchorExchange,
   exchangeWire,
   IpexDiscloser,
   type IssuanceGrantOptions,
@@ -171,7 +174,14 @@ export function partyKey(grant: string, role: IssuanceRole): string {
 }
 
 /** Terminal states that are not completion; each carries a reason. */
-export type IssuanceEndState = "abandoned" | "interrupted" | "expired" | "failed" | "spurned" | "headUnopenable";
+export type IssuanceEndState =
+  | "abandoned"
+  | "interrupted"
+  | "expired"
+  | "failed"
+  | "spurned"
+  | "headUnopenable"
+  | "suiteUnsupported";
 
 /**
  * What an issuance that expired still waited for: the holder's consent (`declare`), the peer's half of the key exchange
@@ -193,6 +203,8 @@ export type IssuanceDonePhase = "issued" | "shared" | "unconfirmed" | "admitted"
 export type IssuancePhase =
   | "awaitingExchangeConsent"
   | "exchangingKeys"
+  /** Issuer: it has the holder's reply, and the holder's witnesses have not confirmed yet that its signer is current. */
+  | "peerKeyStatePending"
   | "rootRetained"
   /** Group issuer: the Grant lacks member contributions; the group threshold has not authenticated it. */
   | "awaitingGrantSignatures"
@@ -226,6 +238,8 @@ export type IssuanceStatus =
     phase?: ExpiredPhase;
     /** On `spurned`: the code the holder's wallet gave as its reason. */
     code?: SpurnCode;
+    /** On `suiteUnsupported`: the CESR code of the peer's public key. */
+    keyCode?: string;
   };
 
 /** Delivery of signed bytes; resolves once the transport reports an outcome and throws when it failed. */
@@ -365,7 +379,13 @@ export interface IssuanceBegun {
 /** A fresh credential and how its Grant is addressed; the issuer is its registry's identifier. */
 export interface GrantDraft {
   credential: SerderACDC;
+  /**
+   * The Grant's fields. `anchor: true` writes `ax`: the Grant is then anchored in the issuer's KEL and the holder has to
+   * anchor its Admit in its own. Absent, neither is, and the Grant has no `ax`.
+   */
   options: IssuanceGrantOptions;
+  /** Witness codes for the anchor of a Grant with `anchor: true`. */
+  auths?: WitnessAuthMap;
 }
 
 /** A Grant taken into local pending issuance and the wire a host may deliver or file itself. */
@@ -387,6 +407,10 @@ const GIVEN_UP = "The DH round of this Grant was given up here: a new exchange n
 const FAILED = "A step of this issuance failed: a new exchange needs a new Grant";
 const NOT_OPENED =
   "No registry update of the issuer opened under the agreed salt; the credential cannot be read here, so ask the issuer to issue it again under a new registry";
+const HOLDER_UNSUPPORTED =
+  "The issuer's key exchange uses a public key of a kind this wallet derives no salt from; the credential cannot be received here";
+const ISSUER_UNSUPPORTED =
+  "The holder replied with a public key that this issuer's salt suite derives nothing from; nothing was issued, and the registry is still unused";
 const EXPIRED_LATE =
   "The selected Grant reached its original exchange deadline after the issuer's registry update arrived; a Grant is completed only while live, so ask the issuer for a new Grant";
 const RESTARTED =
@@ -422,12 +446,15 @@ interface EndedIssuance {
   deadline?: string;
   phase?: ExpiredPhase;
   code?: SpurnCode;
+  /** On `suiteUnsupported`: the CESR code of the peer's public key. */
+  keyCode?: string;
 }
 
 /** What {@link IssuanceOperations.end} records beside the state. */
 interface EndDetail {
   phase?: ExpiredPhase;
   code?: SpurnCode;
+  keyCode?: string;
 }
 
 /** Signed bytes that no live operation owes: a repeated proof support, or the Spurn of a round that ended. */
@@ -510,6 +537,7 @@ export class IssuanceOperations {
     if (!this.isStarted) yield* this.start();
     yield* this.takeOnCandidates(packets);
     const provable = this.provable(packets);
+    for (const notice of packets.of("keyStateNotice")) this.hearNotice(notice);
     let progressed = false;
     for (const op of [...this.live.values()]) {
       const { group } = op;
@@ -542,6 +570,14 @@ export class IssuanceOperations {
       if (!hab || endsAt === null || !isUnconfirmed || !isInTime || !exc.complete(row.grant!)) continue;
       const { raw } = yield* grantWires(exc.retainedInput(row.grant!)!);
       this.part({ src: aid, dest: row.recipient!, msg: this.discloser.proofSupport(raw, hab) }, endsAt);
+    }
+  }
+
+  /** An attester named the key state of an identifier, which an issuer may need of its holder. */
+  private hearNotice(notice: KeyStateNoticeFact): void {
+    for (const { group, issuer, peer, hab, xid } of this.live.values()) {
+      const isAboutHolder = !group && issuer !== undefined && peer === notice.pre;
+      if (isAboutHolder) this.deps.dhkes.individualDhke(hab).hearNotice(xid, notice);
     }
   }
 
@@ -669,7 +705,7 @@ export class IssuanceOperations {
   }
 
   /** End a live operation: release its DH approval, remember why until the process ends, tell the sink. */
-  end(op: LiveIssuance, state: IssuanceEndState, reason: string, { phase, code }: EndDetail = {}): void {
+  end(op: LiveIssuance, state: IssuanceEndState, reason: string, { phase, code, keyCode }: EndDetail = {}): void {
     this.live.delete(partyKey(op.grant, op.role));
     if (op.group) this.releaseGroup(op);
     else {
@@ -684,6 +720,7 @@ export class IssuanceOperations {
       ...(deadline && { deadline }),
       ...(phase && { phase }),
       ...(code && { code }),
+      ...(keyCode && { keyCode }),
     });
     this.changed(op.grant);
   }
@@ -1090,13 +1127,39 @@ export class IssuanceOperations {
       issuer.sent = true;
     }
     dh.answerHeld(op.xid);
+    const keyCode = dh.unsupportedKey(op.xid);
+    if (keyCode !== null) return yield* this.endUnsupported(op, keyCode);
     while (dh.outgoing.length) {
       const { dest, msg } = dh.outgoing.pull()!;
       this.enqueue(op, { src: op.hab.pre!, dest, msg });
     }
+    if (issuer && dh.complete(op.xid)) {
+      const progress = dh.settleReply(op.xid);
+      if (progress === "pending") {
+        op.exchanged = true;
+        return this.setPhase(op, "peerKeyStatePending");
+      }
+      if (progress === "refused") this.askAgain(op, issuer.repeats);
+    }
     op.exchanged = dh.complete(op.xid);
     if (op.exchanged) yield* issuer ? this.finish(op, issuer) : this.receive(op);
     else if (issuer) this.sendDueQuery(op, issuer.repeats);
+  }
+
+  /** The holder rotated away from the keys of its reply: the same query goes again, and its reply comes under new keys. */
+  private askAgain(op: LiveIssuance, repeats: QueryRepeats): void {
+    this.setPhase(op, "exchangingKeys");
+    repeats.restart();
+  }
+
+  /**
+   * End a round whose peer sent a key no salt is derived from. A holder tells the issuer while it still takes an answer;
+   * an issuer has no message for it.
+   */
+  private *endUnsupported(op: LiveIssuance, keyCode: string): Operation<void> {
+    const isHolder = op.role === "holder", reason = isHolder ? HOLDER_UNSUPPORTED : ISSUER_UNSUPPORTED;
+    this.end(op, "suiteUnsupported", reason, { keyCode });
+    if (isHolder) yield* this.spurnEnded(op, "dhke-unsupported");
   }
 
   /**
@@ -1121,20 +1184,22 @@ export class IssuanceOperations {
   private *receive(op: LiveIssuance): Operation<void> {
     const dh = this.deps.dhkes.individualDhke(op.hab), proof = dh.prove(op.xid);
     if (proof === "waiting") return this.setPhase(op, "awaitingAnchor");
-    if (proof === "unopenable") return yield* this.spurnUnopenable(op);
+    if (proof === "unopenable") {
+      this.end(op, "headUnopenable", NOT_OPENED);
+      return yield* this.spurnEnded(op, "dhke-unopenable");
+    }
     this.setPhase(op, "proving");
     yield* dh.finish(op.xid);
     if (!this.deps.exc.complete(op.grant)) throw new ValidationError("Issued Grant remains unaccepted");
     op.finished = true;
   }
 
-  /** End a round whose updates cannot be opened, and tell the issuer while it still takes an answer. */
-  private *spurnUnopenable(op: LiveIssuance): Operation<void> {
-    this.end(op, "headUnopenable", NOT_OPENED);
+  /** Tell the issuer why this holder's wallet ended the round, while the issuer still takes an answer. */
+  private *spurnEnded(op: LiveIssuance, code: SpurnCode): Operation<void> {
     const isAnswerable = !reached(this.deps.clock, op.expires)
       && !this.deps.exc.retainedInput(op.grant, { pending: true })?.serder.sad?.p;
     if (!isAnswerable) return;
-    const code: SpurnCode = "dhke-unopenable", { src, dest, wire } = yield* spurnIssuance(this, op.grant, code);
+    const { src, dest, wire } = yield* spurnIssuance(this, op.grant, code);
     this.part({ src, dest, msg: wire, sender: src }, endOf(op));
   }
 
@@ -1329,11 +1394,15 @@ export function* prepareIssuanceGrant(ops: IssuanceOperations, draft: GrantDraft
   if (hab.mgr.hasRegistryRoot(hab.pre!, credential.regid!)) throw new RegistryUsedError(credential.regid!);
   const prepared = yield* discloser.prepareIssuanceGrantBody(hab.pre!, credential, options);
   const isTaken = ops.rounds.isTaken(hab.pre!, prepared.exn);
-  const wire = concatBytes(discloser.proofSupport(prepared.raw, hab), exchangeWire(hab, prepared.exn, prepared.nests));
+  if (isTaken) throw new ValidationError("Another Grant already has the DH round of this transaction");
+  const source = isAnchorRequired(prepared.exn)
+    ? yield* anchorExchange(deps.hby, deps.receiptor, hab, prepared.exn, draft.auths)
+    : undefined;
+  const grantWire = exchangeWire(hab, prepared.exn, prepared.nests, source);
+  const wire = concatBytes(discloser.proofSupport(prepared.raw, hab), grantWire);
   yield* deps.reactor.processBytes(wire, { local: true });
   yield* deps.protocol.processEscrowsOnce();
   const xid = grantTransactionId(prepared.exn);
-  if (isTaken) throw new ValidationError("Another Grant already has the DH round of this transaction");
   if (!deps.exc.pendingGrant(prepared.exn.said!, { xid, sender: hab.pre!, recipient: options.recipient })) {
     throw new ValidationError("Fresh Grant did not reach authenticated pending issuance");
   }
@@ -1349,7 +1418,8 @@ function requireIndividual(deps: IssuanceDeps, hab: Hab): void {
 }
 
 /**
- * The exact unanchored pending Grant a local party may consent to, with its deadline. Refuses a group
+ * The exact pending Grant a local party may consent to, with its deadline. Refuses a source seal the Grant does not
+ * call for, a group
  * identifier, an issuance already begun, a Grant that is not this party's, and an issuer without its registry;
  * a Grant past its deadline is refused with `KramRefusedError`.
  */
@@ -1361,13 +1431,14 @@ function selectGrant(ops: IssuanceOperations, hab: Hab, grant: string, role: Iss
   }
   const retained = deps.exc.retainedInput(grant, { pending: true });
   const credential = retained?.nests?.[0]?.body;
+  const isSealedUnasked = !!retained?.sourceSeals?.length && !isAnchorRequired(retained.serder);
   if (
     !retained || !(credential instanceof SerderACDC) || !credential.regid
     || (role === "issuer" ? retained.serder.pre : retained.serder.sad!.ri) !== hab.pre
-    || retained.sourceSeals?.length || retained.ptds?.length || retained.essrs?.length
+    || isSealedUnasked || retained.ptds?.length || retained.essrs?.length
   ) {
     refuseLapsedGrant(deps, grant);
-    throw new ValidationError("Select the exact unanchored pending issuance Grant for this local party");
+    throw new ValidationError("Select the exact pending issuance Grant for this local party");
   }
   const reg = deps.rgy.regs.get(credential.regid);
   if (role === "issuer" && (!reg || reg.hab !== hab)) {
@@ -1404,7 +1475,7 @@ function* grantWires(retained: ExchangeInput): Operation<{ raw: Uint8Array; gran
  * update, in memory. Returns after local commit; `processOnce` does the rest.
  *
  * @throws ValidationError for a Grant that is not this identifier's exact
- * unanchored pending issuance, an unmanaged registry, a group identifier, or
+ * pending issuance, an unmanaged registry, a group identifier, or
  * an issuance already begun or completed; its subclass `KramRefusedError`
  * (reason `lifetime`, with the deadline) for a Grant past its exchange deadline.
  */
@@ -1416,7 +1487,7 @@ export function* beginIssuance(
   const { deps } = ops, hab = grantParties(deps.hby, grant)?.issuer;
   if (!hab) {
     refuseLapsedGrant(deps, grant);
-    throw new ValidationError("Select the exact unanchored pending issuance Grant for this local party");
+    throw new ValidationError("Select the exact pending issuance Grant for this local party");
   }
   const { retained, deadline } = selectGrant(ops, hab, grant, "issuer");
   const issuer = yield* ops.issuerPart(hab, retained, auths);
@@ -1457,8 +1528,16 @@ export function issuanceStatus(
   const chosen = chooseParty(parties, party);
   const ended = ops.endedOf(grant, chosen), live = ops.liveOf(grant, chosen);
   if (ended) {
-    const { state, role, reason, deadline, phase, code } = ended;
-    return { state, role, reason, ...(deadline && { deadline }), ...(phase && { phase }), ...(code && { code }) };
+    const { state, role, reason, deadline, phase, code, keyCode } = ended;
+    return {
+      state,
+      role,
+      reason,
+      ...(deadline && { deadline }),
+      ...(phase && { phase }),
+      ...(code && { code }),
+      ...(keyCode && { keyCode }),
+    };
   }
   if (live && !ops.isLapsed(live)) {
     return {
@@ -1523,17 +1602,24 @@ function individualStatus(
     return { state: "expired", role, reason: expiredReason(role, phase), deadline, ...waited };
   }
   if (phase === "agree") return { state: "active", role, phase: "exchangingKeys", deadline };
-  if (phase === "commit") return { state: "active", role, phase: "awaitingAnchor", deadline };
+  if (phase === "commit") {
+    const isUnconfirmed = row?.heldReply !== undefined;
+    return { state: "active", role, phase: isUnconfirmed ? "peerKeyStatePending" : "awaitingAnchor", deadline };
+  }
   if (role === "issuer") return { state: "interrupted", role, reason: RESTARTED };
   if (!deps.exc.retainedInput(grant, { pending: true })) {
     throw new ValidationError("No issuance was begun for this Grant");
+  }
+  if (row?.unsupported) {
+    return { state: "suiteUnsupported", role, reason: HOLDER_UNSUPPORTED, deadline, keyCode: row.unsupported };
   }
   return { state: "active", role, phase: "awaitingExchangeConsent", needs: "exchange", deadline };
 }
 
 /** What the stored outcome of a round says, or null for one that goes on or was completed. */
 function endedStatus(hby: Habery, row: DhkeRoundRecord): IssuanceStatus | null {
-  const { grant, outcome, phase, code, due: deadline } = row, role = row.role === "issuer" ? "issuer" : "holder";
+  const { grant, outcome, phase, code, unsupported, due: deadline } = row,
+    role = row.role === "issuer" ? "issuer" : "holder";
   switch (outcome) {
     case "spurned": {
       const spurn = spurnOf(hby, grant!), reason = spurn ? spurnReason(spurn) : DECLINED;
@@ -1545,6 +1631,10 @@ function endedStatus(hby: Habery, row: DhkeRoundRecord): IssuanceStatus | null {
     }
     case "headUnopenable":
       return { state: "headUnopenable", role, reason: NOT_OPENED };
+    case "suiteUnsupported": {
+      const reason = role === "holder" ? HOLDER_UNSUPPORTED : ISSUER_UNSUPPORTED;
+      return { state: "suiteUnsupported", role, reason, ...(unsupported && { keyCode: unsupported }) };
+    }
     case "abandoned":
       return { state: "abandoned", role, reason: GIVEN_UP };
     case "failed":
@@ -1608,6 +1698,11 @@ export interface PendingGrant {
   registry: string;
   /** The Grant's exchange deadline (ISO 8601). */
   deadline: string;
+  /**
+   * Present when the issuer's key exchange cannot be answered here: the CESR code of its public key. Consent then only
+   * ends the exchange and tells the issuer so; {@link spurnIssuance} declines the Grant.
+   */
+  unsupportedKey?: string;
 }
 
 /**
@@ -1622,7 +1717,9 @@ export function pendingIssuanceGrants(ops: IssuanceOperations, { hab }: { hab?: 
     if (!holder || (hab && holder.pre !== hab.pre)) continue;
     try {
       const status = issuanceStatus(ops, grant, { role: "holder" });
-      if (status.state !== "active" || status.needs !== "exchange") continue;
+      const keyCode = status.state === "suiteUnsupported" ? status.keyCode : undefined;
+      const isAwaitingConsent = status.state === "active" && status.needs === "exchange";
+      if (!isAwaitingConsent && keyCode === undefined) continue;
       const { retained, credential, deadline } = selectGrant(ops, holder, grant, "holder");
       found.push({
         grant,
@@ -1631,6 +1728,7 @@ export function pendingIssuanceGrants(ops: IssuanceOperations, { hab }: { hab?: 
         credential: credential.said!,
         registry: credential.regid!,
         deadline,
+        ...(keyCode && { unsupportedKey: keyCode }),
       });
     } catch (error) {
       // Not consentable (a group identifier, a Grant with sources): it is not pending for this holder.
@@ -1753,7 +1851,7 @@ export function approveIssuanceExchange(ops: IssuanceOperations, grant: string):
   const { deps } = ops, hab = grantParties(deps.hby, grant)?.holder;
   if (!hab) {
     refuseLapsedGrant(deps, grant);
-    throw new ValidationError("Select the exact unanchored pending issuance Grant for this local party");
+    throw new ValidationError("Select the exact pending issuance Grant for this local party");
   }
   const { retained, deadline } = selectGrant(ops, hab, grant, "holder");
   const xid = deps.dhkes.individualDhke(hab).approve(grant);

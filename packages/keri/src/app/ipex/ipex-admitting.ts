@@ -16,11 +16,15 @@ import type { Habery } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
 import { envelopeFromFrame } from "../protocol/parsering.ts";
 import type { Receiptor, WitnessAuthMap } from "../witness/receipting.ts";
-import { ipexExnBody } from "./ipex-building.ts";
+import { ipexExnBody, isAnchorRequired } from "./ipex-building.ts";
 import { anchorExchange, exchangeWire, IpexDiscloser } from "./ipex-discloser.ts";
 import { walkIpexGraph } from "./ipex-graph.ts";
 import { authenticateIpexNode, issuedNodeVerdict } from "./ipex-node-authentication.ts";
 import { ipexGrantWalk } from "./ipex-v2.ts";
+
+/** Why a group holder can neither consent to nor admit a Grant with a truthy `ax`. */
+export const GROUP_ANCHOR_REFUSAL =
+  "This Grant requires an anchored Admit, which a group holder cannot make: ask the issuer for a Grant without ax";
 
 /** A signed response prepared after consent/current policy; intake and delivery remain caller-owned. */
 export interface PreparedAdmit {
@@ -90,6 +94,8 @@ export class IpexAdmitter {
     if (response && this.exc.complete(response.qb64)) {
       throw new ValidationError("Grant already has an accepted response.");
     }
+    const isGroup = isLocalGroupHab(this.hby, hab);
+    if (isGroup && isAnchorRequired(g)) throw new ValidationError(GROUP_ANCHOR_REFUSAL);
     if (!this.graphAccepted(grant, this.origin(g))) {
       throw new ValidationError("Current authenticated graph acceptance is required before signing.");
     }
@@ -116,7 +122,7 @@ export class IpexAdmitter {
       throw new ValidationError("ACDC v2 wallet admission requires a single-signature holder.");
     }
     const admit = yield* this.prepareAdmitBody(grant, holder, { consent, message, gvrsn });
-    const anchored = (admit.sad!.a as { ax?: boolean[] }).ax?.[0] === true;
+    const anchored = isAnchorRequired(admit);
     if (anchored && !receiptor) throw new ValidationError("Anchored Admit requires its actual receipt owner.");
     const source = anchored ? yield* anchorExchange(this.hby, receiptor!, hab, admit, auths) : undefined;
     if (!this.graphAccepted(grant, this.origin(this.hby.db.exns.get([grant])!))) {

@@ -25,6 +25,7 @@ import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { Outlet, WorkPacket } from "../../core/packets.ts";
+import type { SaltSuiteName } from "../../core/records.ts";
 import type { AskRequest } from "../../core/requests.ts";
 import type { Revery, Router } from "../../core/routing.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
@@ -37,6 +38,16 @@ export type DhkeOwner = Dhke | IndividualDhke;
 type Owner = DhkeOwner | Unblind;
 type Kind = "dhke" | "unblind";
 type ReplyArgs = Parameters<DhkeOwner["processReply"]>[0] & Parameters<Unblind["processReply"]>[0];
+
+/** What a host decides about the owners, and what tells the others of their work. */
+export interface IpexAuxiliariesOptions {
+  /** Told of every message an owner took, which is what lets the operation on it go on. */
+  owners?: Outlet<WorkPacket>;
+  /** The salt suite an individual derives under as an issuer. */
+  issuerSuite?: SaltSuiteName;
+  /** The identifier of the relay an edge sends every query to. */
+  relay?: string;
+}
 
 /** Per-identifier DH and Unblind owners behind one query receiver and one reply route each. */
 export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
@@ -53,6 +64,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
    * @param asks The query sender's input, where an owner asks for an issuer's KEL.
    * @param now Receiver clock shared by every owner.
    * @param kram Whether KRAM is enabled; with it off, `approve` of either owner throws.
+   * @param options The host's choices.
    */
   constructor(
     private readonly exc: Exchanger,
@@ -62,8 +74,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     private readonly now: () => number,
     /** Whether the runtime's KRAM is on; DH and Unblind approval need the rows only KRAM writes. */
     private readonly kram: boolean,
-    /** Told of every message an owner took, which is what lets the operation on it go on. */
-    private readonly owners?: Outlet<WorkPacket>,
+    private readonly options: IpexAuxiliariesOptions = {},
   ) {
     this.rounds = new DhkeRounds(exc.hby.db);
   }
@@ -112,8 +123,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   dhke(hab: Hab): DhkeOwner {
     const current = this.dhkes.get(hab.pre!);
     if (current?.hab === hab) return current;
-    const OwnerOf = isLocalGroupHab(this.exc.hby, hab) ? Dhke : IndividualDhke;
-    const owner = new OwnerOf({
+    const deps = {
       hab,
       exc: this.exc,
       registryStore: this.registry.store,
@@ -121,7 +131,9 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       asks: this.asks,
       now: this.now,
       kram: this.kram,
-    });
+    };
+    const { issuerSuite, relay } = this.options, isGroup = isLocalGroupHab(this.exc.hby, hab);
+    const owner = isGroup ? new Dhke(deps) : new IndividualDhke({ ...deps, issuerSuite, relay });
     current?.close();
     this.dhkes.set(hab.pre!, owner);
     return owner;
@@ -185,7 +197,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     for (const owner of this.select(envelope.serder)) {
       if (owner instanceof IndividualDhke && owner.holdUnread(envelope)) isHeld = true;
     }
-    if (isHeld) this.owners?.append({ kind: "answered" });
+    if (isHeld) this.options.owners?.append({ kind: "answered" });
     return isHeld;
   }
 
@@ -223,7 +235,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     });
     const accepted = decisions.find((decision) => decision?.kind === "accept");
     // A copy counts too: the owner may have queued its stored reply again.
-    if (accepted) this.owners?.append({ kind: "answered" });
+    if (accepted) this.options.owners?.append({ kind: "answered" });
     return accepted ?? decisions[0] ?? { kind: "drop", reason: "missingProcessor" };
   }
 
@@ -240,7 +252,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       }
     }
     if (accepted === undefined) throw failure;
-    this.owners?.append({ kind: "answered" });
+    this.options.owners?.append({ kind: "answered" });
     return accepted;
   }
 

@@ -1,0 +1,22 @@
+---
+"cesr-ts": minor
+"keri-ts": minor
+---
+
+A holder now finds out which salt suite its issuer used, so a keri-ts wallet can receive a blind-share credential from an
+upstream KERIpy issuer.
+
+- The holder tries the suites `S0` and `S1` against the issuer's anchored update and records the one that opens it with the root.
+- The runtime option `issuerSaltSuite` sets the suite an issuer uses. It stays `S1` by default, which upstream KERIpy holders do
+  not open.
+- A peer's `D` or `B` (Ed25519) public key is converted to X25519. A key of small or mixed order, or one that is no point of the
+  curve, is refused before anything is derived. `cesr-ts` exports `agreementKeyFromEd25519` and `agreementKeyFromX25519`.
+- An issuer asks the holder's witnesses whether the keys of a reply are current before it derives a salt. It reads
+  `peerKeyStatePending` until one answers, and refuses a reply under superseded keys.
+- New issuance result `suiteUnsupported`, with the code of the peer's key. A holder that consented also sends a Spurn with the
+  code `dhke-unsupported`.
+- An issuance Grant can be proposed with `anchor: true`, which writes `ax` and anchors it. A holder anchors its Admit for such a
+  Grant, and a group refuses it by name. A default Grant has no `ax`.
+
+Fix: a Grant with a source seal is rebuilt from the store with its credentials inside their own enclosure, so a receiver can read
+it.

@@ -712,6 +712,7 @@ export type DhkePhase = "declare" | "agree" | "commit" | "confirm";
  * - `spurned`: the issuee declined the Grant; `code` says why when it named a reason
  * - `expired`: the Grant ended while the round was in `phase`
  * - `headUnopenable`: no accepted update of the registry opened under what the issuee had agreed
+ * - `suiteUnsupported`: the peer sent a public key of a code this side derives no salt from; `unsupported` names it
  * - `abandoned`, `failed`: this side gave the round up, or a step of it could not be done
  */
 export type DhkeOutcome =
@@ -720,12 +721,31 @@ export type DhkeOutcome =
   | "spurned"
   | "expired"
   | "headUnopenable"
+  | "suiteUnsupported"
   | "abandoned"
   | "failed";
 /** Why an issuee's wallet declined a Grant by itself; the fixed set a Spurn may name. */
 export type SpurnCode = "dhke-unsupported" | "dhke-unopenable";
 /** What an issuer query held for a round has proven: its sender, or nothing yet (its key state must be fetched). */
 export type HeldQueryKind = "authenticated" | "raw";
+
+/**
+ * A salt suite by the short name the stores and the host's options use; cesr-ts holds the derivations.
+ *
+ * - `S0`: what upstream KERIpy's `/ipex/dhke` example derives
+ * - `S1`: the HKDF profile of keri-ts and the `kentbull/keripy` fork
+ */
+export type SaltSuiteName = "S0" | "S1";
+
+/** The issuee's accepted reply, held by the issuer until the issuee's witnesses say that its signer is current. */
+export interface HeldReplyShape {
+  /** SAID of the reply. */
+  said: string;
+  /** The establishment event it is signed under. */
+  signedAt: string;
+  /** The issuee's qualified public key for each registry. */
+  keys: Record<string, string>;
+}
 
 export interface DhkeRoundRecordShape {
   /** SAID of the Grant that opened the round. */
@@ -751,6 +771,10 @@ export interface DhkeRoundRecordShape {
   own?: string;
   /** The establishment event `own` is signed under; after a rotation the same body is signed again. */
   signedAt?: string;
+  /** The reply an individual issuer has and derives nothing from yet. */
+  heldReply?: HeldReplyShape;
+  /** The CESR code of the peer's public key when this side derives no salt from it. It stays when the round ends. */
+  unsupported?: string;
   /** A local group's custodian released the group's one reply. Its message is in the member's memory only. */
   replied?: boolean;
   /** Present once the round is over. The message, the queries and the counts then leave the row. */
@@ -779,6 +803,8 @@ export class DhkeRoundRecord extends RawRecord<DhkeRoundRecordShape> implements 
   declare replaced?: number;
   declare own?: string;
   declare signedAt?: string;
+  declare heldReply?: HeldReplyShape;
+  declare unsupported?: string;
   declare replied?: boolean;
   declare outcome?: DhkeOutcome;
   declare code?: SpurnCode;
@@ -794,8 +820,8 @@ export interface ScopeRecordShape {
   kind?: ScopeKind;
   /** The DH transaction the root was agreed in. */
   x?: string;
-  /** Label of the salt suite that derived the root. */
-  suite?: string;
+  /** The salt suite that derived the root: for an issuee, the one whose salt opened the issuer's update. */
+  suite?: SaltSuiteName;
   state?: ScopeState;
   /** The local identifiers that may use the root. Two parties of one Grant can be local, and each earns it by itself. */
   holders?: string[];
@@ -809,7 +835,7 @@ export interface ScopeRecordShape {
 export class ScopeRecord extends RawRecord<ScopeRecordShape> implements ScopeRecordShape {
   declare kind?: ScopeKind;
   declare x?: string;
-  declare suite?: string;
+  declare suite?: SaltSuiteName;
   declare state?: ScopeState;
   declare holders?: string[];
 }

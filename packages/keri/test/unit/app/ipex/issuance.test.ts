@@ -301,7 +301,7 @@ Deno.test("begin derives the issuer from the Grant and refuses a repeat or anoth
       credential: reg.credential(),
       options: grantOptions(s),
     });
-    yield* refuses(() => beginIssuance(s.holderOwner(), prepared.grant), "exact unanchored pending");
+    yield* refuses(() => beginIssuance(s.holderOwner(), prepared.grant), "exact pending");
     yield* beginIssuance(ops, prepared.grant);
     yield* refuses(() => beginIssuance(ops, prepared.grant), "already begun");
     assertThrows(() => issuanceStatus(ops, "Eunknown"), ValidationError, "No issuance");

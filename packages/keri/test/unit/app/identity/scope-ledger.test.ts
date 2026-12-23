@@ -68,7 +68,7 @@ Deno.test("the secrets of rounds that are over are removed at the start, and tho
     const key = randomBytes(32), root = salt();
     for (const { aid, xid, registry } of [scope, over]) {
       scopes.keepPrivateKeys(aid, xid, new Map([[registry, key]]));
-      scopes.keepCandidates(aid, xid, "EQuery", new Map([[registry, root]]));
+      scopes.keepCandidates(aid, xid, [{ registry, said: "EQuery", suite: "S1", salt: root }]);
     }
     scopes.keepRoot(scope, kept(root));
     // A crash after the Keeper write leaves a root that no scope names.
@@ -77,9 +77,11 @@ Deno.test("the secrets of rounds that are over are removed at the start, and tho
     scopes.dropUnused(new Set([`${scope.aid}.${scope.xid}`]));
 
     assertEquals(scopes.privateKey(scope), key);
-    assertEquals([...scopes.candidates(scope)].map(([said, { qb64 }]) => [said, qb64]), [["EQuery", root.qb64]]);
+    assertEquals(scopes.candidates(scope).map(({ said, suite, salt }) => [said, suite, salt.qb64]), [
+      ["EQuery", "S1", root.qb64],
+    ]);
     assertEquals(scopes.privateKey(over), null);
-    assertEquals(scopes.candidates(over).size, 0);
+    assertEquals(scopes.candidates(over).length, 0);
     assertEquals([...ks.sroot.getTopItemIter()].map(([keys]) => keys[0]), [`${scope.xid}/${scope.registry}`]);
     assertEquals(scopes.root(scope.aid, scope.registry)!.qb64, root.qb64);
   });
@@ -89,7 +91,9 @@ Deno.test("a new passcode encrypts roots, candidate salts and private keys again
   await withManager((manager) => {
     const { scopes, ks } = manager, key = randomBytes(32), root = salt();
     scopes.keepPrivateKeys(scope.aid, scope.xid, new Map([[scope.registry, key]]));
-    scopes.keepCandidates(scope.aid, scope.xid, "EQuery", new Map([[scope.registry, root]]));
+    scopes.keepCandidates(scope.aid, scope.xid, [
+      { registry: scope.registry, said: "EQuery", suite: "S1", salt: root },
+    ]);
     scopes.keepRoot(scope, kept(root));
     const sealed = () =>
       [ks.sroot, ks.scand].flatMap((table) => [...table.getTopItemIter()].map(([, { qb64 }]) => qb64));
@@ -99,7 +103,7 @@ Deno.test("a new passcode encrypts roots, candidate salts and private keys again
 
     assertEquals(sealed().filter((cipher) => before.has(cipher)), []);
     assertEquals(scopes.privateKey(scope), key);
-    assertEquals(scopes.candidates(scope).get("EQuery")!.qb64, root.qb64);
+    assertEquals(scopes.candidates(scope)[0].salt.qb64, root.qb64);
     assertEquals(scopes.root(scope.aid, scope.registry)!.qb64, root.qb64);
   });
 });

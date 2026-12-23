@@ -221,7 +221,7 @@ Deno.test("holder refusals: another party's Grant, a repeat, an unaccepted Grant
     assertThrows(
       () => approveIssuanceExchange(issuerOps, grant), // the Grant is not addressed to any identifier of the issuer's store
       ValidationError,
-      "exact unanchored",
+      "exact pending",
     );
     approveIssuanceExchange(holderOps, grant);
     assertThrows(() => approveIssuanceExchange(holderOps, grant), ValidationError, "already begun");

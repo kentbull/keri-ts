@@ -409,10 +409,10 @@ Deno.test("after consent a later-dated query gets the same reply, and the holder
       yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset });
       assertEquals(dh.outgoing.pull()!.msg, first.msg);
     }
-    assertEquals(salts(), 4, "a candidate salt from every query it accepted");
+    assertEquals(salts(), 8, "a candidate salt of each suite from every query it accepted");
     yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset: 400 });
     yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset: -200 });
-    assertEquals([dh.outgoing.length, salts()], [0, 4], "a fourth replacement and an older query are not answered");
+    assertEquals([dh.outgoing.length, salts()], [0, 8], "a fourth replacement and an older query are not answered");
     dh.outgoing.push(first);
     // The issuer never made those keys, so its update opens with the root of the first query only.
     yield* complete(s, issuerOps, holderOps, grant);

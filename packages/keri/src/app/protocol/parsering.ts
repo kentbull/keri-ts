@@ -123,6 +123,7 @@ export interface MessageDropDecision {
     | "missingAuthentication"
     | "unsupportedRoute"
     | "invalidQuery"
+    | "unusableKey"
     | "missingProcessor"
     | "referenceStub"
     | "invalidMessage";
