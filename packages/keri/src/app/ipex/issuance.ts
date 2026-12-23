@@ -29,7 +29,8 @@
  * | issuer: the holder's Admit accepted too                                   | `done`, `shared`                         |
  * | issuer: the exchange ended without an Admit                               | `done`, `unconfirmed`                    |
  * | the deadline passed before that                                           | `expired`, with the phase that waited    |
- * | holder replied, the exchange ended and no update opened                   | `headUnopenable`; group: `expired`       |
+ * | holder replied, an accepted update opens under none of its salts          | `headUnopenable`; group: `awaitingRoot`  |
+ * | holder replied, the exchange ended and no update came                     | `headUnopenable`; group: `expired`       |
  * | the peer's public key is of a kind this side derives nothing from         | `suiteUnsupported`                       |
  * | either party, of a Spurn of the Grant                                     | `spurned`, with the code if it has one   |
  * | this side gave the round up                                               | `abandoned`                              |

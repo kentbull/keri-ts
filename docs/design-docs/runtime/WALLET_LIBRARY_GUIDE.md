@@ -296,8 +296,9 @@ message SAID, `refusal` with `sender`, `route` and the `limit` that was reached)
 A holder declines a pending issuance Grant with `spurnIssuance(operations, grant, text)` and delivers the Spurn with
 `deliverIssuanceSpurn`; both sides then read `spurned`. A Spurn that the holder's wallet sent by itself has a `code`
 (`dhke-unopenable` or `dhke-unsupported`). An `expired` status names the `phase` that did not finish: `declare` (no consent),
-`agree` (no key exchange) or `commit` (the issuer had the reply and did not stage its update). `headUnopenable` means that no
-update of the issuer opened under the agreed root by the end of the exchange, and the holder kept nothing.
+`agree` (no key exchange) or `commit` (the issuer had the reply and did not stage its update). `headUnopenable` means that an
+update of the issuer did not open under the agreed root, or that none came by the end of the exchange, and the holder kept
+nothing. In the first case the holder's wallet sends the Spurn `dhke-unopenable` by itself while the Grant lives.
 
 `suiteUnsupported` means that the peer's public key has a CESR code (`keyCode`) this side derives nothing from. A holder reads it
 before consent too, and the entry of `pendingIssuanceGrants` then has `unsupportedKey`: decline the Grant with `spurnIssuance`, or

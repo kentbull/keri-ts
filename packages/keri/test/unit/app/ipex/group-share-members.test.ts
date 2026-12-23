@@ -309,14 +309,12 @@ test("a custodian with a wrong salt: its members sign, the holder says it cannot
   deriveWrongly(world.issuers[0]);
   const grant = yield* consentAll(world);
   yield* completed(world, grant, world.issuers);
-  assertEquals(shown(ha, grant), "active/awaitingAnchor", "a later update may open");
-  // It asks once more at the Grant's deadline, and gives the answer two minutes.
-  world.clock.skew += 7 * DAY_MS;
-  yield* sleep(500);
-  world.clock.skew += 180_000;
   yield* until(() => statusOf(ha, grant).state === "headUnopenable", () => shown(ha, grant));
   assertEquals(rootOf(world, ha), null);
   yield* assertOver(world, ha, grant, "headUnopenable");
+  for (const issuer of world.issuers) {
+    yield* until(() => statusOf(issuer, grant).state === "spurned", () => shown(issuer, grant));
+  }
   // Not awaited as a rejection: the refusal comes before the first wait.
   const again = propose(world)[Symbol.iterator]();
   assertThrows(() => again.next(), Error, "accepted anchored RIP without updates");

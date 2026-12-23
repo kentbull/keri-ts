@@ -2,13 +2,14 @@
  * Holder side of issuance operations: the exchange consent, reload and expiry, and the separate Admit consent.
  * The issuer runs in its own owner, so both halves of one exchange are the library's code.
  */
-import { Encrypter, MtrDex, parseBytes, Salter, type SerderACDC } from "cesr-ts";
+import { Encrypter, makeBlindState, MtrDex, parseBytes, Salter, type SerderACDC, type SerderKERI } from "cesr-ts";
 import { run, spawn } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { type Operation } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { BaserDerivedUpdateStore, RegistryCustody } from "../../../../src/acdc/custody.ts";
 import { RegistryUsedError } from "../../../../src/acdc/dhking.ts";
+import { blindate } from "../../../../src/acdc/messaging.ts";
 import { RootDeferred } from "../../../../src/acdc/salting.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import {
@@ -28,7 +29,7 @@ import {
 import { LAST_ANSWER_WAIT_MS } from "../../../../src/app/runtime/human-wait.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
 import { settle, watchingRuntime } from "../../../support/packet-runtime.ts";
-import { deadlineOf, pastDeadline, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
+import { deadlineOf, pastDeadline, refuses, route, type Scenario, scenario, type Sent } from "./issuance-fixtures.ts";
 
 /** One exchange up to the point where the holder has consented and the issuer has begun. */
 function* started(s: Scenario) {
@@ -364,26 +365,75 @@ function spoilIssuerSalt(issuer: Hab): void {
   }
 }
 
-Deno.test("an update under a wrong salt opens nothing: the holder ends headUnopenable and keeps nothing", async () => {
+/** The Spurns that went out. */
+const spurnsIn = (log: readonly Sent[]) =>
+  log.map(({ msg }) => parseBytes(msg).at(-1)!.body as SerderKERI).filter(({ route }) => route === "/ipex/spurn");
+
+Deno.test("the first update that does not open ends the round, and the issuer is told once, by name", async () => {
   await run(function*() {
     const s = yield* scenario(), { issuerOps, holderOps, grant, holderHab, issuerHab, reg } = yield* bothReplied(s);
     spoilIssuerSalt(issuerHab);
     yield* issuerOps.processOnce();
+    assertEquals(issuanceStatus(issuerOps, grant), { state: "done", role: "issuer", phase: "issued" });
     yield* holderOps.processOnce();
-    const waiting = issuanceStatus(holderOps, grant);
-    assertEquals(waiting.state === "active" && waiting.phase, "awaitingAnchor", "a later update may open");
-    assertEquals(holderHab.mgr.hasRegistryRoot(holderHab.pre!, reg.regid), false);
-    s.clock.skew = pastDeadline(s.holder, grant);
-    yield* holderOps.processOnce();
-    s.clock.skew += LAST_ANSWER_WAIT_MS + 1_000;
-    yield* holderOps.processOnce();
-    const ended = issuanceStatus(holderOps, grant);
-    assert(ended.state === "headUnopenable" && ended.reason.includes("ask the issuer to issue it again"));
+    for (const ops of [holderOps, s.holderOwner()]) {
+      const ended = issuanceStatus(ops, grant);
+      assert(ended.state === "headUnopenable" && ended.reason.includes("ask the issuer to issue it again"));
+    }
     const { ks } = holderHab.mgr;
     assertEquals([...ks.scand.getTopItemIter(), ...ks.sroot.getTopItemIter()], []);
+    assertEquals(holderHab.mgr.hasRegistryRoot(holderHab.pre!, reg.regid), false);
     assertEquals(s.holder.runtime.exc.complete(grant), false, "the Grant is not accepted");
-    // The issuer knows only that no Admit came: its credential is issued, and nobody confirmed that it can be read.
-    assertEquals(issuanceStatus(issuerOps, grant), { state: "done", role: "issuer", phase: "unconfirmed" });
+
+    yield* issuerOps.processOnce();
+    for (const ops of [issuerOps, s.owner()]) {
+      const told = issuanceStatus(ops, grant);
+      assertEquals(told.state === "spurned" && told.code, "dhke-unopenable");
+    }
+    for (const ops of [holderOps, s.holderOwner()]) yield* ops.processOnce();
+    assertEquals(spurnsIn(s.log).map(({ sad }) => (sad!.a as { m: string }).m), ["dhke-unopenable"]);
+  });
+});
+
+Deno.test("an update that does not open and comes after the Grant's end ends the round without a word", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { issuerOps, holderOps, grant, holderHab, issuerHab } = yield* bothReplied(s);
+    spoilIssuerSalt(issuerHab);
+    const before = s.log.length;
+    s.fail.on = true;
+    yield* issuerOps.processOnce();
+    s.fail.on = false;
+    const lost = s.log.slice(before);
+    s.clock.skew = pastDeadline(s.holder, grant);
+    yield* holderOps.processOnce();
+    assertEquals(issuanceStatus(holderOps, grant).state, "active", "the update may be on its way");
+    for (const { msg } of lost) yield* s.holder.runtime.reactor.processBytes(msg);
+    yield* s.holder.runtime.protocol.processEscrowsOnce();
+    yield* holderOps.processOnce();
+    assertEquals(issuanceStatus(holderOps, grant).state, "headUnopenable");
+    assertEquals([...holderHab.mgr.ks.scand.getTopItemIter()], []);
+    assertEquals(spurnsIn(s.log), []);
+  });
+});
+
+Deno.test("an update that shows a placeholder under the round's salt does not end the round", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { issuerOps, holderOps, grant, holderHab, issuerHab, reg } = yield* bothReplied(s);
+    s.issuer.runtime.ipex!.dhke(issuerHab).keepRoots(grant);
+    const { rgy, receiptor } = s.issuer, registry = rgy.regs.get(reg.regid)!;
+    const salt = issuerHab.mgr.getRegistryRoot(issuerHab.pre!, reg.regid)!.qb64;
+    const event = blindate(reg.regid, reg.regid, makeBlindState({ salt, acdc: "", state: "" }).d.nonce);
+    registry.store.putEvent(event);
+    registry.processEvent(event);
+    yield* new RegistryAuthor(rgy, receiptor).anchor(registry, event);
+    const op = { grant, hab: issuerHab } as Parameters<IssuanceOperations["supportOf"]>[0];
+    yield* s.holder.runtime.reactor.processBytes(yield* issuerOps.supportOf(op));
+    yield* s.holder.runtime.protocol.processEscrowsOnce();
+    assertEquals(s.holder.rgy.store.headEvent(reg.regid)!.said, event.said);
+    for (let pass = 0; pass < 2; pass++) yield* holderOps.processOnce();
+    const waiting = issuanceStatus(holderOps, grant);
+    assertEquals(waiting.state === "active" && waiting.phase, "awaitingAnchor");
+    assertEquals(holderHab.mgr.hasRegistryRoot(holderHab.pre!, reg.regid), false);
   });
 });
 

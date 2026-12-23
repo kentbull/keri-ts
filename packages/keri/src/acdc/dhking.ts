@@ -14,6 +14,7 @@
  * | issuer makes its update       | the root, which leaves again if nothing is staged               | `commit`  |
  * | the update is staged          | key and candidate are deleted                                   | `confirm` |
  * | an accepted update opens      | issuee: the root; key and candidates are deleted                | over      |
+ * | one opens under no candidate  | individual issuee: key and candidates are deleted, no root      | over      |
  *
  * The core rule: the issuer's anchored update is the key confirmation. Until one opens, an issuee holds candidates and no
  * root; the issuer keeps its root when it stages the update made from it.
@@ -127,9 +128,6 @@ import { PeerKeyState, type PeerMessage } from "./peer-key-state.ts";
 import { validateUpdate, verifyRegistryAnchor } from "./regeventing.ts";
 import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
 
-/** How many accepted updates of a registry are tried before an issuee gives its candidates up. */
-export const MAX_TRIED_UPDATES = 16;
-
 /** The states a credential's first updates can show; an opening under any of them proves the salt. */
 const PROVING_STATES = ["issued", "revoked"];
 
@@ -144,7 +142,13 @@ export class RegistryUsedError extends ValidationError {
   }
 }
 
-/** What the issuer's accepted updates show about an issuee's candidates. */
+/**
+ * What the issuer's accepted updates show about an issuee's candidates.
+ *
+ * - `proven`: an update shows the credential's state under one of them
+ * - `waiting`: there is no update yet, or only ones that show an empty state under one of them
+ * - `unopenable`: an update opens under none of them, and a later one of the same root would not either
+ */
 export type RootProof = "proven" | "waiting" | "unopenable";
 
 /**
@@ -155,6 +159,9 @@ export type RootProof = "proven" | "waiting" | "unopenable";
  * - `refused`: newer keys of the issuee superseded its signer, and the round waits for a reply again
  */
 export type ReplyProgress = "derived" | "pending" | "refused";
+
+/** What one blind shows of an update: the credential's state, a placeholder without one, or nothing. */
+type UpdateView = "state" | "placeholder" | "nothing";
 
 /** A candidate that opened an accepted update. */
 interface OpeningCandidate {
@@ -244,8 +251,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
   private readonly rounds: DhkeRounds;
   /** When the issuer's key state is asked for again, by the transaction whose held queries need it. */
   private readonly keyAsks = new AskSchedule();
-  /** The updates each candidate was tried on, by transaction; one try costs a key stretch. */
-  private readonly tried = new Map<string, Set<string>>();
+  /** What each candidate showed of each update it was tried on, by transaction; one try costs a key stretch. */
+  private readonly tried = new Map<string, Map<string, UpdateView>>();
   /** The blind of each update that opened, by its SAID, until the round is finished: it is not derived twice. */
   private readonly blinds = new Map<string, string>();
   private readonly peerState: PeerKeyState;
@@ -821,23 +828,24 @@ export class Dhke implements AuxiliaryQueryProcessor {
   /**
    * Try the issuer's accepted updates against an issuee's candidates, and keep each candidate that one opens under.
    *
-   * @returns `waiting` while no update opened and more may come, `unopenable` when enough of them were tried.
+   * @returns `unopenable` at the first update that opens under none of an individual's candidates. A group's member goes on
+   * waiting: another member may hold the salt that opens it, and will send a copy.
    */
   prove(xid: string): RootProof {
     const row = this.consented(xid), { scopes } = this.hab.mgr, nests = this.pendingInput(row).nests ?? [];
-    let isExhausted = false;
+    let isUnopenable = false;
     for (const registry of row.registries!) {
       if (this.hasRoot(xid, registry)) continue;
       const scope = this.scope(xid, registry);
       const found = this.openingCandidate(xid, registry, row.sender!, credentialsOf(nests, registry));
-      if (found) {
+      if (found === "unopenable") isUnopenable = true;
+      else if (found !== "waiting") {
         this.blinds.set(found.update, found.uuid);
         scopes.keepRoot(scope, { root: found.candidate.salt, state: "root", from: 1n });
-      } else if (this.registryStore.seqEvent(registry, MAX_TRIED_UPDATES)) isExhausted = true;
+      }
     }
     if (row.registries!.every((registry) => this.hasRoot(xid, registry))) return "proven";
-    // Another member of a group may hold the salt that opens it, and will send a copy.
-    return isExhausted && !this.isGroup ? "unopenable" : "waiting";
+    return isUnopenable && !this.isGroup ? "unopenable" : "waiting";
   }
 
   /** Whether an issuee holds the proven root of a registry: from this round, or in a group from another member. */
@@ -847,31 +855,35 @@ export class Dhke implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * The candidate under which an accepted update of the registry opens, or null. Each pair is tried once and costs one
-   * key stretch, whatever the number of credentials.
+   * The candidate under which an accepted update of the registry shows the credential's state, or why there is none. Each
+   * pair is tried once and costs one key stretch, whatever the number of credentials.
    */
   private openingCandidate(
     xid: string,
     registry: string,
     issuer: string,
     credentials: readonly string[],
-  ): OpeningCandidate | null {
-    const tried = this.tried.get(xid) ?? new Set<string>();
+  ): OpeningCandidate | "waiting" | "unopenable" {
+    const tried = this.tried.get(xid) ?? new Map<string, UpdateView>();
     this.tried.set(xid, tried);
-    for (let sn = 1; sn <= MAX_TRIED_UPDATES; sn++) {
+    for (let sn = 1;; sn++) {
       const update = this.registryStore.seqEvent(registry, sn);
-      if (!update) return null;
+      if (!update) return "waiting";
       if (update.ilk !== "bup" || !this.isAnchored(update, registry, issuer)) continue;
+      let isRead = false;
       for (const candidate of this.hab.mgr.scopes.candidates(this.scope(xid, registry))) {
         const pair = [update.said, candidate.said, candidate.label].join("|");
-        if (tried.has(pair)) continue;
-        const uuid = blindOf(update, candidate.salt);
-        const isOpen = credentials.some((credential) => opened(update, credential, uuid, PROVING_STATES) !== null);
-        if (isOpen) return { update: update.said!, candidate, uuid };
-        tried.add(pair);
+        let view = tried.get(pair);
+        if (view === undefined) {
+          const uuid = blindOf(update, candidate.salt);
+          view = viewOf(update, credentials, uuid);
+          if (view === "state") return { update: update.said!, candidate, uuid };
+          tried.set(pair, view);
+        }
+        isRead ||= view === "placeholder";
       }
+      if (!isRead) return "unopenable";
     }
-    return null;
   }
 
   private isAnchored(event: SerderACDC, registry: string, issuer: string): boolean {
@@ -1142,6 +1154,14 @@ function credentialsOf(nests: readonly CesrFrame[], registry: string): string[] 
 /** The blind of an update made from `root`. Costs one key stretch. */
 function blindOf(update: SerderACDC, root: Salter): string {
   return makeBlindUuid({ salt: root.qb64, sn: BigInt(`0x${update.sad!.n}`) }).qb64;
+}
+
+/** What a blind shows of an update about any of `credentials`. */
+function viewOf(update: SerderACDC, credentials: readonly string[], uuid: string): UpdateView {
+  if (credentials.some((credential) => opened(update, credential, uuid, PROVING_STATES) !== null)) return "state";
+  const said = String(update.sad!.b);
+  const isPlaceholder = credentials.some((acdc) => unblindBlindState({ said, uuid, acdc, states: PROVING_STATES }));
+  return isPlaceholder ? "placeholder" : "nothing";
 }
 
 /** The opening of an update for a credential in one of `states` under the blind `uuid`; else null. */

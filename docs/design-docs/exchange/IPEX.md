@@ -210,8 +210,9 @@ The round is durable (`Baser.dhrd.`, `DhkeRounds`), and the anchored blinded sta
    derives its candidate. It keeps the root when it stages the update made from it, so a root exists on
    the issuer's side exactly when an update does.
 3. The holder keeps a root when an update the issuer anchored opens under it as the credential it was
-   granted. It then removes the private keys and the other candidates. An update that opens under none
-   ends the round as `headUnopenable`, and nothing is kept.
+   granted. It then removes the private keys and the other candidates. The first update that opens
+   under none ends the round as `headUnopenable`: nothing is kept, and inside the Grant's life the issuer is told with a Spurn
+   whose code is `dhke-unopenable`. A holder group [waits instead](../runtime/WAITING_WORK_POLICY.md#an-update-that-does-not-open).
 4. The issuer reads `shared` when it has accepted the holder's signed Admit, which is anchored in the
    holder's KEL when the Grant asked for that with `ax`.
 
@@ -221,7 +222,7 @@ Both sides derive under `S0`. No message names a salt suite, and the Grant carri
 | ------------------- | ------------------------------------------------------------- |
 | holder's candidates | one from every query it accepted                              |
 | cost for the holder | one Argon2id derivation for each candidate and update         |
-| none opens          | `headUnopenable`, and nothing is kept                         |
+| none opens          | `headUnopenable` at the first update, and nothing is kept     |
 | `C` key of the peer | used as is                                                    |
 | `D` or `B` key      | converted to X25519                                           |
 | key of another code | `suiteUnsupported`: a holder makes no key and no reply for it |
