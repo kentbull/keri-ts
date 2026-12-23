@@ -46,6 +46,7 @@ export * from "./primitives/structuring/disclosure.ts";
 export * from "./primitives/structuring/mapper.ts";
 export * from "./primitives/structuring/mediar.ts";
 export * from "./primitives/structuring/pather.ts";
+export * from "./primitives/structuring/salt-suites.ts";
 export * from "./primitives/structuring/sealer.ts";
 export * from "./primitives/structuring/structing.ts";
 export * from "./primitives/structuring/structor.ts";
