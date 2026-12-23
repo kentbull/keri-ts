@@ -39,6 +39,7 @@ import {
   systemClock,
   type UnsignableHab,
   ValidationError,
+  withIpexExchangeWindows,
 } from "keri-ts/runtime";
 import {
   barrierHttpClient,
@@ -59,17 +60,19 @@ import {
 } from "./wallet-api.ts";
 
 /**
- * KRAM windows a web wallet uses unless its host passes `runtime.kram`, as one catchall row in milliseconds in
- * the order `[d, sl, ll, xl, psl, pll, pxl]` of `KramWindows`. A mailbox wallet may be offline for hours and then
- * drain its mailbox, so strictness would drop Grants that were stamped long before they were read:
+ * KRAM windows a web wallet uses unless its host passes `runtime.kram`, in milliseconds in the order
+ * `[d, sl, ll, xl, psl, pll, pxl]` of `KramWindows`. A mailbox wallet may be offline for hours and then drain its
+ * mailbox, so strictness would drop Grants that were stamped long before they were read. The catchall row:
  * - `d`, clock drift: 5 minutes;
  * - `sl`, `ll`, `xl`, the single-key, multi-key and exchange acceptance (lag/replay) windows: 24 hours each;
  * - `psl`, `pll`, `pxl`, the pruning windows, which may not be shorter than the acceptance windows: 24 hours each.
+ *
+ * An IPEX exchange waits for a person, so its rows have `xl` and `pxl` of seven days (`withIpexExchangeWindows`).
  * No field is left at a library default. KERIpy requires explicit windows; these are looser than its tests use.
  */
-export const WALLET_KRAM_CACHES: NonNullable<KramConfig["caches"]> = Object.freeze({
-  "~": Object.freeze([300_000, 86_400_000, 86_400_000, 86_400_000, 86_400_000, 86_400_000, 86_400_000] as const),
-});
+export const WALLET_KRAM_CACHES: NonNullable<KramConfig["caches"]> = withIpexExchangeWindows(
+  Object.freeze([300_000, 86_400_000, 86_400_000, 86_400_000, 86_400_000, 86_400_000, 86_400_000] as const),
+);
 
 /** The keeper would hold plaintext seeds in IndexedDB, so the wallet refuses to open it. */
 export class UnencryptedKeeperError extends AppError {

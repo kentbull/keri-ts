@@ -45,7 +45,7 @@ opens. `recoverWebWallet` reopens with the same `delivery`.
 
 Defaults a host can override through `runtime`: KRAM is on with `WALLET_KRAM_CACHES` (5 minute
 drift, 24 hour acceptance and pruning windows, so a wallet offline for hours can drain its
-mailbox), and `operationStores.derived` is the wallet's `derived-updates.` table so
+mailbox, and 7 days for an IPEX exchange, which waits for a person), and `operationStores.derived` is the wallet's `derived-updates.` table so
 `recordIssued` can read derivation coordinates.
 
 `close()` stops the runtime, flushes and closes every store, then releases the lock, and rejects
@@ -330,7 +330,8 @@ it again after `timed-out` resumes. `admitAndDeliver(deps, input)` signs the Adm
 before delivery (the wallet records its consent in its inventory there) and delivers within a budget; a failed or
 expired delivery is a value, and `deliver: false` leaves the bytes to the caller.
 
-An exchange lives until its KRAM deadline: the opener's stamp plus the exchange window `xl`. Once it passes,
+An exchange lives until its KRAM deadline: the opener's stamp plus the exchange window `xl`, by default
+[seven days](WAITING_WORK_POLICY.md#what-an-ipex-exchange-waits-for) for IPEX. Once it passes,
 `issuanceStatus` reads `expired` with the Grant's `deadline` while the pending Grant is still stored. KRAM prunes the
 Grant's cache row at that deadline and the escrow sweep then ejects the Grant itself; from then on `issuanceStatus`,
 `approveIssuanceExchange`, `beginIssuance` and `receiveIssuance` throw `KramRefusedError` (a `ValidationError`) with

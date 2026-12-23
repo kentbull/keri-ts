@@ -97,21 +97,50 @@ One rule, `HumanWaits` in `app/runtime/human-wait.ts`, ends a workflow of the de
 
 ## Values with a KERIpy or protocol basis
 
-| Work                                                                                 | Waits to receive                     | Deadline                            | At the deadline | KERIpy                              |
-| ------------------------------------------------------------------------------------ | ------------------------------------ | ----------------------------------- | --------------- | ----------------------------------- |
-| Receipts of an event not held, or from an unknown receiptor (`uwes`, `ures`, `vres`) | the event; the receiptor's key state | 3600 s                              | dropped, logged | same (`core/eventing.py:4273-4275`) |
-| Query (`qnfs`)                                                                       | the state it asks for                | 300 s                               | dropped, logged | same (`:4277`)                      |
-| Reply (`rpes`) and transaction-state notice                                          | the signer's key state; the registry | 3600 s from the reply's own date    | dropped, logged | same (`core/routing.py:154`)        |
-| Credential missing its registry, schema or chain                                     | that evidence                        | 3600 s                              | dropped, logged | same (`vdr/verifying.py:55-58`)     |
-| Partly signed exchange; exchange missing its schema                                  | signatures; the schema               | 10 s; 20 s; or the Grant's lifetime | dropped, logged | same (`peer/exchanging.py:51-52`)   |
-| KRAM windows                                                                         | signatures                           | the policy's own fields             | pruned          | same policy                         |
-| Signal                                                                               | a reader                             | 10 minutes                          | dropped         | same (`app/signaling.py:101`)       |
+| Work                                                                                 | Waits to receive                     | Deadline                                                                                        | At the deadline                                                                                                  | KERIpy                                      |
+| ------------------------------------------------------------------------------------ | ------------------------------------ | ----------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| Receipts of an event not held, or from an unknown receiptor (`uwes`, `ures`, `vres`) | the event; the receiptor's key state | 3600 s                                                                                          | dropped, logged                                                                                                  | same (`core/eventing.py:4273-4275`)         |
+| Query (`qnfs`)                                                                       | the state it asks for                | 300 s                                                                                           | dropped, logged                                                                                                  | same (`:4277`)                              |
+| Reply (`rpes`) and transaction-state notice                                          | the signer's key state; the registry | 3600 s from the reply's own date                                                                | dropped, logged                                                                                                  | same (`core/routing.py:154`)                |
+| Credential missing its registry, schema or chain                                     | that evidence                        | 3600 s                                                                                          | dropped, logged                                                                                                  | same (`vdr/verifying.py:55-58`)             |
+| Partly signed exchange; exchange missing its schema                                  | signatures; the schema               | 10 s; 20 s; or the Grant's lifetime                                                             | dropped, logged                                                                                                  | same (`peer/exchanging.py:51-52`)           |
+| KRAM windows, every route but the next row's                                         | signatures                           | the policy's own fields                                                                         | pruned                                                                                                           | same policy                                 |
+| KRAM exchange windows `xl`, `pxl` of the IPEX messages                               | the answer of a person               | 7 days from the opener's date (`HUMAN_WAIT_MS`), [by default](#what-an-ipex-exchange-waits-for) | the answer is dropped as `lifetime`, or as `unknownThread` once the opener is pruned; a pending Grant is ejected | none; its configuration states every window |
+| Signal                                                                               | a reader                             | 10 minutes                                                                                      | dropped                                                                                                          | same (`app/signaling.py:101`)               |
 
 A row keeps the time it was first written with, so sending the same receipt or query again does not put its end off. Every
 time is taken from the runtime clock, the one it is judged by.
 
 A receipt that arrives after its event has waited longer than an hour is still tried once, and completes the event when it
 is good. KERIpy judges the age first.
+
+### What an IPEX exchange waits for
+
+A person decides on an Apply, an Offer and a Grant, so an exchange of these messages gets the seven days of every other
+wait for a person. `DEFAULT_KRAM_CACHES` and `WALLET_KRAM_CACHES` have one row for each message, made by
+`withIpexExchangeWindows`:
+
+- `xip`: `/ipex/apply`, `/ipex/offer`, `/ipex/grant`
+- `exn`: `/ipex/offer`, `/ipex/agree`, `/ipex/grant`, `/ipex/admit`, `/ipex/spurn`
+
+What the rows change, and what they do not:
+
+- Only `xl` and `pxl` are seven days. `d`, `sl`, `ll`, `psl` and `pll` are those of the catchall. A message must still
+  arrive within `sl` or `ll` of its own date, so replay protection is the same.
+- The queries and replies of `/ipex/dhke` and `/ipex/unblind` keep the catchall. They join no KRAM exchange, so `xl` is not
+  applied to them. A DH query or reply is taken [during the life of its Grant](#the-dh-exchange), which is now seven days.
+- The time runs from the date of the message that opened the exchange, and each side judges by its own rows. The shorter
+  of the two windows ends the exchange. A peer with five minutes still ends it after five minutes.
+- `pxl` is as long as `xl`, because the pending Grant takes its deadline from the cache row that `pxl` prunes.
+- What takes its end from these rows now also waits seven days: a pending Grant (`epsd`, `xl`), a Grant that misses its
+  schema (`emsd`, `pxl`), the DH round of a Grant with its held query, and an IPEX message of a group whose signatures are incomplete (`pxl`).
+- No shorter limit cuts a Grant that KRAM accepted: the 10 s and 20 s of the exchange escrow apply only without its cache
+  row. The 3600 s limits are for KEL receipts, replies and credentials, and none of them reads or removes a KRAM row.
+- Caches that a host configures replace all rows. `withIpexExchangeWindows(windows)` adds the IPEX rows to a host's own
+  catchall. A store opened before without configured caches keeps the windows it has stored.
+
+What a stranger leaves waiting is kept for the seven days as well, so its number is
+[limited](#exchanges-strangers-leave-waiting).
 
 ## Values that were already in use
 
@@ -327,6 +356,6 @@ query runs. Asking the issuer once more just before the row ends lowers that ris
 
 ### A late signature after a KRAM window
 
-A partly signed message whose window has ended can still be completed until the pruner removes its row. KERIpy has the same
-gap. Refusing it at intake is recommended, after checking that group IPEX does not depend on it when it dispatches stored
+A partly signed message whose window has ended can still be completed until the pruner removes its row, which for an IPEX
+message is after seven days. KERIpy has the same gap. Refusing it at intake is recommended, after checking that group IPEX does not depend on it when it dispatches stored
 copies again.

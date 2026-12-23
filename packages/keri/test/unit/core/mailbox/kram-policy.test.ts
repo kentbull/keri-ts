@@ -3,8 +3,14 @@ import { b, Dater, Diger, NumberPrimitive, SerderKERI, Siger, Vrsn_2_0 } from "c
 import { run } from "effection";
 import { assertEquals, assertThrows } from "jsr:@std/assert";
 import { KeriDispatchEnvelope } from "../../../../src/core/dispatch.ts";
+import { HUMAN_WAIT_MS } from "../../../../src/core/due.ts";
 import type { Logger } from "../../../../src/core/logger.ts";
-import { type KramExemption, KramPolicy, type KramWindows } from "../../../../src/core/mailbox/kram-policy.ts";
+import {
+  type KramExemption,
+  KramPolicy,
+  type KramWindows,
+  withIpexExchangeWindows,
+} from "../../../../src/core/mailbox/kram-policy.ts";
 import { KramPruner } from "../../../../src/core/mailbox/kram-pruning.ts";
 import {
   evaluateKramTime,
@@ -91,6 +97,25 @@ Deno.test("KRAM expansions survive reopen and superseding changes refresh stale 
       assertThrows(() => policy.change({ "~": [0, 2, 1, 3, 2, 2, 3] }), RangeError);
       assertThrows(() => policy.change({ "~": initial }, 0), RangeError);
       assertEquals(db.hbys.get("kram-policy"), before, "invalid requests cannot publish policy");
+    } finally {
+      yield* db.close(true);
+    }
+  });
+});
+
+Deno.test("a store with a catchall alone gains the IPEX rows staged, never with a shorter exchange window", async () => {
+  await run(function*() {
+    const db = yield* createBaser({ name: crypto.randomUUID(), temp: true });
+    let now = 100000;
+    try {
+      new KramPolicy(db, { caches: { "~": initial } }, () => now);
+      const policy = new KramPolicy(db, { caches: withIpexExchangeWindows(initial) }, () => now);
+      const grant = () => policy.cacheType("xip", "/ipex/grant");
+      assertEquals([grant().xl, grant().pxl], [300000, HUMAN_WAIT_MS]);
+      now += 5000;
+      policy.reconcile();
+      assertEquals([grant().xl, grant().pxl], [HUMAN_WAIT_MS, HUMAN_WAIT_MS]);
+      assertEquals(policy.cacheType("qry", "/ipex/dhke").xl, 300000);
     } finally {
       yield* db.close(true);
     }

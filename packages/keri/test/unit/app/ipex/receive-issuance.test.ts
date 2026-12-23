@@ -22,13 +22,13 @@ import { watchingRuntime } from "../../../support/packet-runtime.ts";
 import { deadlineOf, pastDeadline, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 /** The issuer has begun a fresh issuance to the holder and its Grant and query are on the way. */
-function* begun(s: Scenario) {
+function* begun(s: Scenario, stamp?: string) {
   const issuerOps = s.owner(), holderOps = s.holderOwner(), reg = yield* s.registry(0);
   const [issuerHab, holderHab] = [s.issuer.habs[0], s.holder.habs[0]];
   yield* watchingRuntime(s.holder.runtime);
   const { grant } = yield* proposeIssuance(issuerOps, {
     credential: reg.credential(),
-    options: { recipient: holderHab.pre!, message: "Issue" },
+    options: { recipient: holderHab.pre!, message: "Issue", stamp },
   });
   yield* issuerOps.processOnce();
   return { issuerOps, holderOps, grant, holderHab };
@@ -64,6 +64,28 @@ Deno.test("receiveIssuance approves, waits, admits, runs the host step before de
     assertEquals(received.delivery, { state: "delivered", to: [s.issuer.habs[0].pre] });
     assertEquals(received.admit, received.admitted?.admit.said);
     assertEquals(s.issuer.hby.db.erpy.get([grant])!.qb64, received.admit);
+  });
+});
+
+Deno.test("with the default windows a consent given days after the Grant completes, and its Admit is taken", async () => {
+  await run(function*() {
+    const day = 24 * 60 * 60 * 1000;
+    for (const elapsed of [6 * 60 * 1000, 6 * day]) {
+      const s = yield* scenario(1, undefined, true, { enabled: true });
+      // Habitats date messages with real time, so the Grant is sent in the past and the consent is given now.
+      s.clock.skew = -elapsed;
+      const { issuerOps, holderOps, grant } = yield* begun(s, makeNowIso8601(new Date(s.clock.now())));
+      s.clock.skew = 0;
+      yield* s.holder.runtime.protocol.processEscrowsOnce();
+      const held = s.holder.hby.db.heldq.get([s.holder.habs[0].pre!, grant]);
+      assert(held, "the query read with the Grant still waits for the consent");
+      const task = yield* spawn(() => receiveIssuance(s.holder.runtime.results, holderOps, { grant, timeoutMs: 5000 }));
+      yield* drive(issuerOps, holderOps, () => issuanceStatus(holderOps, grant).state !== "active", 60);
+      const received = yield* task;
+      assert(received.outcome === "admitted", received.outcome);
+      assertEquals(received.delivery.state, "delivered");
+      assertEquals(s.issuer.hby.db.erpy.get([grant])!.qb64, received.admit, "the issuer took the late Admit");
+    }
   });
 });
 
