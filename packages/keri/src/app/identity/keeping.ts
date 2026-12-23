@@ -833,6 +833,11 @@ export class Manager {
     return this.ks.pris.has(pub);
   }
 
+  /** Whether this Manager can open a box sealed to `pub` now: its private key is here and is an Ed25519 seed. */
+  canOpen(pub: string): boolean {
+    return this.hasSigner(pub) && this.getSignerByPub(pub).code === MtrDex.Ed25519_Seed;
+  }
+
   /** Resolve one signer by qualified public key: held first, then the Keeper's `pris.`. */
   private getSignerByPub(pub: string): Signer {
     const held = this.held.get(pub);
