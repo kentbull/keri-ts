@@ -91,7 +91,7 @@ export interface MultisigJoinResult extends ApprovalResult {
  * rekeyed, as KERIpy `kli multisig rotate|join`. Runs while the command's
  * runtime worker delivers; every outcome is returned, none fails the rotation.
  */
-function* resealAfterRotation(
+export function* resealAfterRotation(
   hby: Habery,
   runtime: AgentRuntime,
   group: string,
@@ -101,10 +101,10 @@ function* resealAfterRotation(
   const replicating = runtime.rootReplicator, root = runtime.registryRoot;
   if (!hby.habs.get(group) || !replicating || !root) return [];
   replicating.prompt(group);
-  const { sends } = yield* replicating.processOnce();
+  const { sends } = yield* replicating.processOnce({ awaitsOpen: true });
   const lines = sends.map(rootCopyLine);
-  // The runtime's loop may have sent a copy since the rotation prompted it, before this pass: such a copy reads
-  // from the sent marker as transmitted, so the report does not depend on which of the two sent first.
+  // The pass above waited for a copy the runtime's loop was still sending. One the loop sent before it reads from the
+  // sent marker as transmitted, so the report does not depend on which of the two sent it.
   const attempted = new Set(
     sends.filter(result => result.group === group).map(result => `${result.registry}/${result.recipient}`),
   );
