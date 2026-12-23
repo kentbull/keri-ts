@@ -174,7 +174,30 @@ async function completeGroupMailbox({ group, mailbox }: GroupStepArgs) {
   throw new Error(`group mailbox not authorized: ${JSON.stringify(last)}${healthNote()}`);
 }
 
-/** Step: consent to the group's issuance Grant; the issuance stays active until the registry update is approved. */
+/**
+ * Step: approve each thing the round of a consented Grant asks (its query, then its registry update), until the issuance
+ * completes. The library asks for each; this page is the host that decides.
+ */
+async function approveRound({ grant }: GroupStepArgs) {
+  const deadline = Date.now() + 240_000, kinds: string[] = [];
+  while (Date.now() < deadline) {
+    const asked = open().proposals.list().find((item) => "grant" in item && item.grant === grant);
+    if (!asked) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      continue;
+    }
+    const approved = await open().proposals.approve(asked.id, { timeoutMs: 120_000 });
+    assert(
+      approved.outcome === "approved" || approved.outcome === "complete",
+      `round proposal ${asked.type} ${JSON.stringify(approved)}${failureNote(approved.status)}${healthNote()}`,
+    );
+    kinds.push(asked.type);
+    if (approved.outcome === "complete") return { kinds };
+  }
+  throw new Error(`the round of ${grant} did not complete after ${kinds.join(", ")}${healthNote()}`);
+}
+
+/** Step: consent to the group's issuance Grant, which signs the Grant and nothing that follows. */
 async function consentIssuance({ grant, timeoutMs }: GroupStepArgs) {
   const approved = await open().proposals.approve(grant as string, { timeoutMs: timeoutMs as number });
   assert(
@@ -278,6 +301,7 @@ export const steps: Record<string, (args: GroupStepArgs) => Promise<unknown>> = 
   approveProposal,
   completeGroupMailbox,
   consentIssuance,
+  approveRound,
   awaitIssued,
   rotateMember,
   rotateGroup,

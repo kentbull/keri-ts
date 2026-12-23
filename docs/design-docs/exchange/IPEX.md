@@ -249,36 +249,36 @@ follows, so a peer that keeps its root when it derives it works unchanged.
 ### Groups
 
 A group runs the same round, with the same class and the same stored row. What it adds is in `app/ipex/group-issuance.ts`.
-Every member consents to the Grant; what follows from that is signed without asking again.
+
+**A member signs nothing without its host's explicit call.** Another member's proposal only waits here, as in KERIpy. Consent
+to a Grant signs the Grant alone. Each query, reply and registry update of its round is one more proposal, which
+`groupRoundProposals(ops, { grant?, group? })` lists and `approveGroupRoundProposal(ops, id, { anchor? })` signs. The issuance
+status reads phase `awaitingApproval`, with `needs: "approval"`, while one waits. The member that makes a proposal as the
+custodian has approved it by making it. A holder member's reply is only prepared, and is signed when its host approves it.
+
+The library has no policy and no option that approves. Whether to sign for a person is for the host to decide, because
+two approved updates at one sequence number can fork the group's KEL: a member may sign both, and keri-ts does not stop it.
+A host may approve on behalf of its user. `tufa` does so for the Grant its command was run for, in
+`cli/commands/ipex-group-issuance.ts`.
 
 **Issuer group.** The custodian of a Grant is the member that proposed it. Nobody is elected, and two Grants have two
 custodians.
 
-1. When the Grant has the group's threshold, the custodian makes the keys and proposes the query over `/multisig/qry`.
-   Members sign it. The Grant and then the query go out once the query has its threshold, so the peer's time starts when
-   the query is ready. If the members do not sign in time the custodian dates a new body with the same keys, at most
-   three bodies in all; none of them was sent.
+1. When the Grant has the group's threshold, the custodian sends it to the peer at once, because a KERIpy peer takes a
+   Grant only near its date. It makes the keys and proposes the query over `/multisig/qry`. The query follows when enough
+   members approved it, at any time in the Grant's life. There is one query body, however long that takes.
 2. From the reply the custodian derives the salt and stages the registry update. It proposes the update over
    `/multisig/bup`. The field `salts` holds the salt sealed to every current key of every member, including weight 0.
-3. A member signs the update after three checks: the anchor seals exactly this update; registry, group and Grant agree;
+3. A member's approval of the update makes three checks before it signs: the anchor seals exactly this update; registry, group and Grant agree;
    and a salt it opened gives the update's blinded state for the credential and state it approved. It keeps the root
-   first. So the members that sign can all read what they sign. A member that refuses says why in the status field
-   `notice`: `saltMissing`, `saltUnopenable`, `anchorMismatch`, `updateMismatch` or `anchorConflict`.
+   first. So the members that sign can all read what they sign. Approval of an update that fails throws
+   `RoundProposalRefused`; its `reason`, also in the proposal's `refusal` and the status field `notice`, is `saltMissing`, `saltUnopenable`, `anchorMismatch` or `updateMismatch`.
+   An unapproved update does not end at the Grant's deadline: the round waits for the approval as for the anchor.
+4. When another group event takes the place of the update's anchor, the custodian proposes the same update under a new
+   event, and the members approve that event anew.
 
-**One group event at each sequence number.** Two custodians that anchor at once would fork the group's KEL, because each
-member could accept another event first. Two rules prevent it.
-
-- A member consents to or proposes no Grant of its group while it has an open round with another custodian whose update is
-  not accepted yet (`GroupRoundOpenError`). When two proposals cross, one proposer abandons its own.
-- A member that signed a group event signs no other one at that sequence number (`GroupEventSignedError`, or the notice
-  `anchorConflict`). It reads the stored signatures, so a restart or an escrow timeout changes nothing. A custodian whose
-  anchor lost its place to an accepted event anchors the same update again at the next one.
-
-This holds for groups in which any two quorums share a member. A threshold that disjoint members can reach, such as one of
-two, lets each of them extend the KEL alone.
-
-**Holder group.** Any member that consented and saw no reply answers the query over `/multisig/rpy`, with the salts it
-derived in `salts`: one for each registry. An issuer that derived in another way made an update that no
+**Holder group.** A member that consented and saw no reply prepares one. When its host approves, it goes to the others over
+`/multisig/rpy`, with the salts it derived in `salts`: one for each registry. The others approve it or another one. An issuer that derived in another way made an update that no
 member can open, and the group stays at `awaitingRoot` until its people abandon the Grant. Several replies do no harm: the issuer takes the first, and its update opens under the salts of that
 one alone. Each member keeps the root when the update opens for it. Until then it reads `awaitingRoot` and does not sign
 the group's Admit (`AwaitingRootError`). A credential that came with its opening in public needs no root.
@@ -289,6 +289,9 @@ A proposal with `salts` never carries the opening of its update, because the wra
 proposal. A member whose key is of another code, or is held where this process cannot open a box, is refused by name
 (`MemberKeyUnsupportedError`) before the group anchors a registry
 ([keri-ts#1178](https://github.com/kentbull/keri-ts/issues/1178)).
+
+**New keys.** An approval covers one body. After a group rotation a member approves another member's body again; what it proposed
+itself the runtime signs again under the new keys.
 
 **Lost and late members.** Signatures are read from the stored wrappers, so a restarted member finds the same threshold and
 sends its own again. A custodian that is lost before its update is proposed cannot be replaced: the round ends at its

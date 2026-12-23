@@ -117,20 +117,6 @@ export interface AcdcV2ApprovalOptions {
   resume?: boolean;
 }
 
-/**
- * The local member has signed another event of its group at the sequence number of this one, and never signs a second:
- * members that accept different events there hold different KELs for good. The group goes on once the signed event is
- * accepted, or once a rotation takes its place.
- */
-export class GroupEventSignedError extends ValidationError {
-  override readonly name: string = "GroupEventSignedError";
-  constructor(readonly group: string, readonly sn: number, readonly signed: string) {
-    super(
-      `The local member has signed event ${signed} of group ${group} at sequence number ${sn} and signs no other there`,
-    );
-  }
-}
-
 /** The seal of a KEL event that anchors a TEL event: its sequence number and SAID. */
 interface SourceSeal {
   seqner: NumberPrimitive;
@@ -154,8 +140,6 @@ interface RpyAttrs {
  * An update without a public opening is blinded: this member signs it only when it can read it, and keeps the root it
  * read it with first (`readBlindUpdate`).
  * `resume` reuses this member's recorded anchor signatures after a crash instead of signing again.
- *
- * @throws GroupEventSignedError when this member has signed another group event at the anchor's sequence number.
  */
 export function* approveAcdcV2Registry(
   hby: Habery,
@@ -204,10 +188,7 @@ export function* approveAcdcV2Registry(
   }
   let authored = false;
   if (!anchor) {
-    const next = group.kever.sn + 1, signed = signedGroupEvents(hby, group.pre, next);
-    anchor = signed.find(seals);
-    if (!anchor && signed.length > 0) throw new GroupEventSignedError(group.pre, next, signed[0].said!);
-    const pending = anchor ? null : hby.db.pses.getLast(group.pre, next);
+    const pending = hby.db.pses.getLast(group.pre, group.kever!.sn + 1);
     if (pending) anchor = hby.db.getEvtSerder(group.pre, pending) ?? undefined;
     if (!anchor) {
       authored = true;
@@ -263,8 +244,6 @@ export function* approveAcdcV2Registry(
   if (!authored && (anchor.sn !== group.kever.sn + 1 || anchor.prior !== group.kever.serder.said)) {
     throw new ValidationError("Registry anchor does not extend the current group event.");
   }
-  const other = signedInstead(hby, anchor);
-  if (other) throw new GroupEventSignedError(group.pre, anchor.sn!, other.said!);
   const keys = groupEventKeys(hby, group.pre, anchor);
   const members = groupSigningMembers(hby, group.pre);
   // A resuming caller reuses the signatures the first attempt recorded in `sigs.` instead of signing the anchor again.
@@ -843,27 +822,6 @@ function recordedLocalSignatures(
   return local.every(index => own.some(siger => siger.index === index))
     ? own.sort((left, right) => left.index - right.index)
     : null;
-}
-
-/**
- * The events of a local group at `sn` that its local member has signed, accepted or not.
- *
- * They are read from the stored events with their signatures. An escrow entry times out, and a signature that was given
- * does not.
- */
-function signedGroupEvents(hby: Habery, group: string, sn: number): SerderKERI[] {
-  const members = groupSigningMembers(hby, group), signed: SerderKERI[] = [];
-  for (const [, event] of hby.db.evts.getTopItemIter([group, ""])) {
-    const isThere = event.pre === group && event.sn === sn;
-    if (isThere && recordedLocalSignatures(hby, event, group, members)) signed.push(event);
-  }
-  return signed;
-}
-
-/** The event the local member signed in the place of group event `event`, or null when it may sign `event`. */
-export function signedInstead(hby: Habery, { pre, sn, said }: SerderKERI): SerderKERI | null {
-  const signed = signedGroupEvents(hby, pre!, sn!), isSigned = signed.some((event) => event.said === said);
-  return isSigned ? null : signed[0] ?? null;
 }
 
 /** Preserve the recorded signing/rotation participant order during approval and resume. */

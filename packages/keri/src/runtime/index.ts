@@ -120,7 +120,6 @@ export {
   Dhke,
   type DhkeDeps,
   type DhkeReply,
-  GroupRoundOpenError,
   RegistryUsedError,
   type ReplyProgress,
   type RootProof,
@@ -473,11 +472,7 @@ export type {
   GroupSendResult,
 } from "../app/multisig/multisig-messaging.ts";
 export { signGroupMessage, unreachableGroupMembers } from "../app/multisig/multisig-messaging.ts";
-export {
-  approveAcdcV2Registry,
-  GroupEventSignedError,
-  publishAcdcV2Registry,
-} from "../app/multisig/multisig-workflows.ts";
+export { approveAcdcV2Registry, publishAcdcV2Registry } from "../app/multisig/multisig-workflows.ts";
 export {
   approveGroupProposal,
   dismissGroupProposal,
@@ -995,17 +990,23 @@ export { RETRY_BASE_MS, RETRY_MAX_MS, RetryBackoff } from "../app/runtime/retry-
 export {
   approveGroupIssuance,
   approveGroupIssuanceExchange,
+  approveGroupRoundProposal,
   type GroupApprovalOptions,
   type GroupConsentOptions,
   type GroupIssuanceDeps,
   groupIssuanceProof,
   type GroupIssuanceProposal,
   groupIssuanceProposals,
+  type GroupRoundFilter,
+  type GroupRoundKind,
+  type GroupRoundProposal,
+  groupRoundProposals,
   type IssuanceNotice,
   type NoticeReason,
   type PreparedGroupGrant,
   prepareGroupIssuance,
   proposeGroupIssuance,
+  RoundProposalRefused,
   takeGroupIssuanceProof,
 } from "../app/ipex/group-issuance.ts";
 

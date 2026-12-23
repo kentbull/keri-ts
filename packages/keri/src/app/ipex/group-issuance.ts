@@ -5,36 +5,39 @@
  * group adds: the consent calls, how the members sign the one query or reply of their group, and how they sign the
  * registry update that the round leads to.
  *
- * Consent is one call for each member, and nothing else is asked of a person:
+ * **Nothing is signed for a member without its host's call for exactly that thing.** As in KERIpy, what another member
+ * proposes only waits here until a person, or the host's own policy, approves it. There is no option that approves:
  *
  * | who                          | call                                 | what it signs                                         |
  * | ---------------------------- | ------------------------------------ | ----------------------------------------------------- |
  * | issuer member that proposes  | {@link proposeGroupIssuance}         | its part of a fresh Grant                             |
- * | every other issuer member    | {@link approveGroupIssuance}         | its part of that Grant                                |
- * | holder member                | {@link approveGroupIssuanceExchange} | nothing yet                                           |
+ * | every other issuer member    | {@link approveGroupIssuance}         | its part of that Grant, and nothing that follows      |
+ * | holder member                | {@link approveGroupIssuanceExchange} | nothing: it takes part in the exchange from here on   |
+ * | any member, each time        | {@link approveGroupRoundProposal}    | one query, reply or update of {@link groupRoundProposals} |
  *
- * What follows from a consent, in `processOnce`:
+ * A round, as `processOnce` drives it. The status reads `awaitingApproval` while a proposal waits for this member:
  *
- * - **Issuer group.** The member that proposed the Grant is its custodian: it alone makes keys. When the Grant has the
- *   group's threshold it makes the query, and the members sign it. Only then do the Grant and the query go out, so that
- *   the peer's time starts when the query is ready. From the reply the custodian makes the registry update, and proposes
- *   it with the salt sealed to every member. A member signs it once it read in it what the group approved
- *   ({@link signUpdate}).
- * - **Holder group.** Nobody is chosen. A member that holds the issuer's query and saw no reply to it makes one, and sends
- *   the salts it derived with it. Every member signs each reply it sees. More than one may go out: the issuer takes the
- *   first, and its update shows whose salt is right.
+ * - **Issuer group.** The member that proposed the Grant is its custodian: it alone makes keys, and what it proposes for
+ *   the round has its own signature. The Grant goes out as soon as it has the group's threshold, because a peer takes it
+ *   only near its date. The query follows once the members approved it, which may be days later. From the reply the
+ *   custodian makes the registry update, and proposes it with the salt sealed to every member. A member's approval checks
+ *   that the update says what the group approved ({@link approveUpdate}).
+ * - **Holder group.** Nobody is chosen. A member that holds the issuer's query and saw no reply to it makes one and holds
+ *   it unsigned. Once its host approves, it goes to the others with the salts it derived. They approve or leave each reply
+ *   they see. More than one may go out: the issuer takes the first, and its update shows whose salt is right.
  *
  * Where a member's part is stored, and what a restart does:
  *
  * | stored last                              | after a restart                                                          |
  * | ---------------------------------------- | ------------------------------------------------------------------------ |
  * | consent, before the group's threshold    | its signature on the Grant goes to the members again                     |
- * | the Grant has the threshold              | custodian: the query is made. Others: they wait for it                   |
+ * | the Grant has the threshold              | custodian: the Grant goes out and the query is made. Others wait for it  |
  * | custodian: its key or its query's body   | the same body goes to the members again                                  |
  * | custodian: the signed query              | Grant and query go out again, the same bytes                             |
  * | custodian: the reply, its salt, its root | the update is made                                                       |
  * | custodian: the staged update             | the same update is proposed again, sealed to the members' present keys   |
- * | issuer member: the root of the update    | the update's proposal is read and signed again                           |
+ * | issuer member: its approval of an update | what it signed goes to the members again                                 |
+ * | holder: a reply it did not approve       | the same body waits for its approval                                     |
  * | holder: candidates, a signed reply       | what it signed goes to the members again, and the group's reply out again |
  *
  * A member that did not consent signs nothing. It accepts the Grant once it can read the update: from the root another
@@ -53,7 +56,7 @@ import {
   Vrsn_2_0,
 } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
-import { MAX_GROUP_BODIES } from "../../acdc/dhke-rounds.ts";
+import { isRoundOpen } from "../../acdc/dhke-rounds.ts";
 import { DHKE_ROUTE, dhkeParameters, sentKeys } from "../../acdc/dhke-wire.ts";
 import type { Dhke } from "../../acdc/dhking.ts";
 import { QueryRepeats } from "../../acdc/query-resend.ts";
@@ -61,7 +64,6 @@ import { vet } from "../../acdc/regeventing.ts";
 import { openSalts, sealSalts } from "../../acdc/salt-sealing.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { Kever } from "../../core/kel/kever.ts";
-import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import type { PacketBatch } from "../../core/packets.ts";
 import { messagize } from "../../core/protocol-serialization.ts";
 import type { DhkeRoundRecord, GroupBodyShape } from "../../core/records.ts";
@@ -76,10 +78,12 @@ import {
   readBlindUpdate,
   requireSaltSharing,
 } from "../multisig/blind-approval.ts";
-import type { CounselInputs } from "../multisig/counseling.ts";
+import type { CounselInputs, GroupEventRef } from "../multisig/counseling.ts";
 import {
   type DhkeContribution,
+  type DhkeWrapperRoute,
   frameWire,
+  isSignedNow,
   pooledMessage,
   storedDhkeContribution,
   wrapForGroup,
@@ -100,8 +104,8 @@ import {
   type MultisigChildRoute,
   type RegistryProposal,
 } from "../multisig/grouping.ts";
-import { remoteGroupMembers } from "../multisig/multisig-messaging.ts";
-import { approveRegistryV2Proposal, signedInstead } from "../multisig/multisig-workflows.ts";
+import { remoteGroupMembers, storedGroupMessage } from "../multisig/multisig-messaging.ts";
+import { approveRegistryV2Proposal } from "../multisig/multisig-workflows.ts";
 import { proposeRegistryEvent, type RegistryProposeDeps } from "../multisig/proposing.ts";
 import { storedWrappers, type WrapperLook } from "../multisig/stored-wrappers.ts";
 import { envelopeFromFrame } from "../protocol/parsering.ts";
@@ -132,7 +136,7 @@ export interface PreparedGroupGrant {
   proposal: Uint8Array;
 }
 
-/** Choices of an issuer member's consent to a Grant. */
+/** Choices of an issuer member that proposes a Grant or approves a registry update. */
 export interface GroupConsentOptions {
   /** Witness codes and counseling choices for the registry update's anchor; the CLI passes `fallbackAfterMs: 0`. */
   anchor?: CounselInputs;
@@ -159,6 +163,50 @@ export interface GroupIssuanceProposal {
   complete: boolean;
 }
 
+/**
+ * What a proposal of a round is, by the route that carries it.
+ *
+ * - `qry`: the issuing group's DH query
+ * - `rpy`: the holding group's DH reply
+ * - `bup`: the issuing group's blinded registry update, with the KEL event that anchors it
+ */
+export type GroupRoundKind = "qry" | "rpy" | "bup";
+
+/** One thing a round asks a member to sign for its group. */
+export interface GroupRoundProposal {
+  /** SAID of what the member would sign: the query, the reply, or for `bup` the anchoring KEL event. */
+  id: string;
+  kind: GroupRoundKind;
+  /** The Grant whose round it belongs to. */
+  grant: string;
+  group: string;
+  /** The member that made it. The local member's own reply is listed too, until its host approves it. */
+  proposer: string;
+  /** Whether this member signed it, under the group's present keys. */
+  approved: boolean;
+  /** For `bup`: the group event it would sign. */
+  event?: GroupEventRef;
+  /** For `bup`: SAID of the registry update that event seals. */
+  update?: string;
+  /** For `bup`: why its approval would be refused, as last looked at. */
+  refusal?: NoticeReason;
+}
+
+/** Which proposals {@link groupRoundProposals} lists; all of them without a filter. */
+export interface GroupRoundFilter {
+  grant?: string;
+  /** Prefix of the local group. */
+  group?: string;
+}
+
+/** The checks of a proposed registry update failed at its approval; nothing was signed. */
+export class RoundProposalRefused extends ValidationError {
+  override readonly name: string = "RoundProposalRefused";
+  constructor(readonly id: string, readonly reason: NoticeReason) {
+    super(`The proposed registry update under group event ${id} is not signed: ${reason}`);
+  }
+}
+
 /** The first gap after which a member tells its group again what it told it; it doubles up to an hour. */
 export const GROUP_RETELL_MS = 60_000;
 
@@ -173,17 +221,15 @@ export interface IssuanceNotice {
  * Why a member signed no registry update of its group.
  *
  * - `anchorMismatch`: the anchoring event does more than seal the update, or changes the group's keys
- * - `anchorConflict`: the member accepted or signed another group event at the anchor's sequence number. The custodian
- *   anchors the same update again at the next one, once it has that event
  * - the others: {@link BlindUpdateReason}
  */
-export type NoticeReason = BlindUpdateReason | "anchorMismatch" | "anchorConflict";
+export type NoticeReason = BlindUpdateReason | "anchorMismatch";
 
 /** What one live operation of a group's member remembers; a new process reads all of it again from the stores. */
 export class GroupPart {
   /** What the members signed of this round's query or replies, by the SAID of its wrapper. */
   readonly contributions = new Map<string, DhkeContribution>();
-  /** The proposals of the round's registry update, by SAID, that were not looked at yet. */
+  /** The proposals of the round's registry update, by SAID. */
   readonly updates = new Map<string, SerderKERI>();
   /** What this member owes the others. */
   readonly outboxes = new MemberOutboxes();
@@ -197,8 +243,15 @@ export class GroupPart {
   readonly opened = new Set<string>();
   /** Whether the group's Grant, with its threshold, was sent to the members in this process. */
   isGrantShared = false;
-  /** When the custodian makes its query anew for want of signatures (epoch ms). */
-  renewAt: number | null = null;
+  /** The proposal of the update that was looked at last, and why it would be refused. */
+  seen: SeenUpdate | null = null;
+  /** Whether a proposal waits for this member's approval. */
+  isApprovalWanted = false;
+  /**
+   * Whether an approval is being signed and sent now. No pass steps the operation meanwhile: one that finished the round
+   * first could end with the process before the signature that the others need was sent.
+   */
+  isApproving = false;
   /** The custodian's proposed update. */
   registryUpdate: RegistryEventRef | null = null;
   /** The members' keys the last proposal of the update was sealed to. */
@@ -208,7 +261,7 @@ export class GroupPart {
   private readonly retells = new QueryRepeats(GROUP_RETELL_MS);
 
   /** @param anchor Witness codes and counseling choices for the update's anchor; a restart loses them. */
-  constructor(readonly anchor?: CounselInputs) {}
+  constructor(public anchor?: CounselInputs) {}
 
   /** When {@link retell} is due (epoch ms). */
   get retellAt(): number {
@@ -224,6 +277,13 @@ export class GroupPart {
     this.sealedTo = null;
     this.outboxes.clear();
   }
+}
+
+/** What a look at a proposed update found. */
+interface SeenUpdate {
+  /** SAID of its wrapper. */
+  said: string;
+  refusal: NoticeReason | null;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -249,8 +309,7 @@ function stampOf({ clock }: IssuanceDeps): string {
  * It is filed here; nothing is sent and no exchange of keys is agreed to. The group is the one that owns the credential's
  * registry, and this member becomes the one that exchanges the keys for it.
  *
- * @throws GroupRoundOpenError while this member has an open round of the group with another custodian,
- * MemberKeyUnsupportedError when a member's keys could not take the registry's salt, and ValidationError for a
+ * @throws MemberKeyUnsupportedError when a member's keys could not take the registry's salt, and ValidationError for a
  * credential or registry no fresh Grant can be made for.
  */
 export function* prepareGroupIssuance(ops: IssuanceOperations, draft: GrantDraft): Operation<PreparedGroupGrant> {
@@ -259,7 +318,6 @@ export function* prepareGroupIssuance(ops: IssuanceOperations, draft: GrantDraft
   if (!owner) throw new ValidationError("Fresh issuance requires the issuing group's managed local registry");
   const group = localGroup(deps, owner.pre), member = localGroupMember(deps.hby, group.pre!);
   if (options.anchor) throw new ValidationError("A group issues only Grants without an anchor");
-  deps.dhkes.dhke(group).requireNoOtherCustodian(member.pre!);
   requireSaltSharing(deps.hby, member, group.pre!);
   const prepared = yield* discloser.prepareIssuanceGrantBody(group.pre!, credential, options);
   const [child] = parseBytes(exchangeWire(group, prepared.exn, prepared.nests));
@@ -384,12 +442,11 @@ function grantCopies(hby: Habery, grant: string): GrantWrapper[] {
 }
 
 /**
- * An issuer member's one consent: to the Grant, and with it to the group's DH query and to the registry update that
- * issues exactly this credential. It checks that the Grant is the fresh issuance it claims to be, signs it, files it and
- * returns; `processOnce` sends the signature to the members and does the rest.
+ * An issuer member's consent to a Grant, and to nothing that follows from it: the group's DH query and its registry
+ * update each wait for {@link approveGroupRoundProposal}. It checks that the Grant is the fresh issuance it claims to be,
+ * signs it, files it and returns; `processOnce` sends the signature to the members.
  *
- * @throws GroupRoundOpenError while this member has an open round of the group with another custodian,
- * MemberKeyUnsupportedError when a member's keys could not take the registry's salt, and ValidationError for a
+ * @throws MemberKeyUnsupportedError when a member's keys could not take the registry's salt, and ValidationError for a
  * proposal the stores do not prove, an operation already begun, or a Grant that differs from its fresh issuance inputs.
  */
 export function* approveGroupIssuance(
@@ -474,8 +531,9 @@ function* signGrant(ops: IssuanceOperations, group: Hab, { child, grant }: Grant
 }
 
 /**
- * The one consent of the member that issues for its group: it prepares the Grant ({@link prepareGroupIssuance}) and
- * approves its own proposal ({@link approveGroupIssuance}). The other members approve the proposal it sends.
+ * The consent of the member that issues for its group: it prepares the Grant ({@link prepareGroupIssuance}) and approves
+ * its own proposal ({@link approveGroupIssuance}). It becomes the custodian, so this call also covers the query and the
+ * registry update it will propose for this Grant. The other members approve each of the three.
  */
 export function* proposeGroupIssuance(
   ops: IssuanceOperations,
@@ -487,8 +545,8 @@ export function* proposeGroupIssuance(
 }
 
 /**
- * A holder member's one consent to the key exchange of a pending Grant addressed to its group. The group's reply follows
- * from `processOnce`. Admitting the credential is a separate consent.
+ * A holder member's consent to the key exchange of a pending Grant addressed to its group. It signs nothing: the group's
+ * reply waits for {@link approveGroupRoundProposal}. Admitting the credential is a separate consent.
  *
  * @throws MemberKeyUnsupportedError when a member's keys could not take the salts, and ValidationError for a Grant that is
  * not pending for a local group, or an operation already begun.
@@ -572,27 +630,42 @@ export function noteGroupWrappers(ops: IssuanceOperations, packets: PacketBatch)
 function noteWrapper(hby: Habery, op: LiveIssuance, wrapper: SerderKERI): void {
   const part = op.group!, { gid } = (wrapper.sad?.a ?? {}) as { gid?: unknown };
   if (gid !== op.hab.pre) return;
-  if (wrapper.route === MULTISIG_BUP_ROUTE) part.updates.set(wrapper.said!, wrapper);
+  const isUpdate = wrapper.route === MULTISIG_BUP_ROUTE
+    && loadNests(hby.db, wrapper.said!)[0]?.body.ked?.rd === op.registry;
+  if (isUpdate) part.updates.set(wrapper.said!, wrapper);
   const contribution = storedDhkeContribution(hby, wrapper);
   if (contribution?.xid === op.xid) part.contributions.set(contribution.said, contribution);
 }
 
+/** Read the stored wrappers of an operation, once in this process. */
+function readWrappers(hby: Habery, op: LiveIssuance): void {
+  const part = op.group!;
+  if (part.isRead) return;
+  part.isRead = true;
+  for (const [, wrapper] of [...hby.db.exns.getTopItemIter()]) noteWrapper(hby, op, wrapper);
+}
+
 /**
- * One pass of a group member's part in a round, before what it has in common with an individual's.
+ * One pass of a group member's part in a round, before what it has in common with an individual's. It signs for the group
+ * only what this member proposes as custodian, and sends again what it signed.
  *
  * @returns Whether the round's messages to and from the peer are this member's to handle now.
  */
 export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation<boolean> {
+  if (op.group!.isApproving) return false;
+  const isRunHere = yield* stepMember(ops, op);
+  noteApprovals(ops, op);
+  return isRunHere;
+}
+
+function* stepMember(ops: IssuanceOperations, op: LiveIssuance): Operation<boolean> {
   const part = op.group!, { hby } = ops.deps, { dh } = op, row = dh.round(op.xid)!;
   // Another party of this Habery, or another member's proof, finished the round.
   if (row.outcome === "confirmed") {
     op.finished = true;
     return false;
   }
-  if (!part.isRead) {
-    part.isRead = true;
-    for (const wrapper of [...hby.db.exns.getTopItemIter()].map(([, stored]) => stored)) noteWrapper(hby, op, wrapper);
-  }
+  readWrappers(hby, op);
   part.retell(ops.deps.clock.now());
   const step: GroupStep = { ops, op, part, dh, row };
   if (op.role === "holder") {
@@ -606,8 +679,11 @@ export function* stepGroup(ops: IssuanceOperations, op: LiveIssuance): Operation
     return false;
   }
   if (row.phase === "agree") ops.setPhase(op, "exchangingKeys");
-  if (row.custodian === dh.member.pre) return yield* makeQuery(step);
-  yield* signForCustodian(step);
+  if (row.custodian === dh.member.pre) {
+    yield* makeQuery(step);
+    return true;
+  }
+  yield* followCustodian(step);
   return false;
 }
 
@@ -629,28 +705,48 @@ function shareGrant(step: GroupStep): void {
   broadcast(step, concatBytes(ops.discloser.proofSupport(raw, op.hab), grantWire));
 }
 
-/**
- * Sign one body of the round for the group and tell the members, once in this process for each set of the group's keys.
- *
- * @param signed This member's signature on it, or null when it may sign no more.
- */
-function* signBody(step: GroupStep, { route, signed, salts, key }: MemberSignature): Operation<void> {
+/** Tell the members of a body this member signed, once in this process for each set of the group's keys. */
+function* tellSigned(step: GroupStep, { route, key, child, salts }: SignedBody): Operation<void> {
   const { part, op } = step, told = [key, op.hab.kever!.lastEst.d].join("|");
   if (part.told.has(told)) return;
   part.told.add(told);
-  const wire = signed();
-  if (wire === null) return;
-  const [child] = parseBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), wire));
   yield* tellMembers(step, route, child, salts);
 }
 
-/** What {@link signBody} signs. */
-interface MemberSignature {
-  route: MultisigChildRoute;
+/** What {@link tellSigned} sends. */
+interface SignedBody {
+  route: DhkeWrapperRoute;
   /** What makes telling it again worth it. */
   key: string;
-  signed: () => Uint8Array | null;
+  /** The body with this member's signature. */
+  child: CesrFrame;
   salts?: readonly string[];
+}
+
+/** A stored message as a frame. */
+function frameOf(wire: Uint8Array): CesrFrame {
+  const [frame] = parseBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), wire));
+  return frame;
+}
+
+/** This member's stored signature on a body of the round, under the group's present keys; null while it has none. */
+function ownSignature({ op, dh, part }: GroupStep, said: string): DhkeContribution | null {
+  const own = [...part.contributions.values()].filter(({ sender, body }) =>
+    sender === dh.member.pre && body.said === said
+  );
+  return own.find((contribution) => isSignedNow(op.hab, contribution)) ?? null;
+}
+
+/** Tell the members again of a body of another member that this one signed. It signs nothing. */
+function* repeatSignature(step: GroupStep, { body, route }: DhkeContribution): Operation<void> {
+  const own = ownSignature(step, body.said!);
+  if (own) yield* tellSigned(step, { route, key: body.said!, child: own.child });
+}
+
+/** Sign a body another member made, for {@link approveGroupRoundProposal}, and tell the members. */
+function* cosign(step: GroupStep, { body, route }: DhkeContribution): Operation<void> {
+  const { op, dh } = step, child = frameOf(dh.cosign(op.xid, body));
+  yield* tellSigned(step, { route, key: body.said!, child });
 }
 
 /** Whether `body` is a query or reply this round may have: it names exactly its registries, inside the Grant's life. */
@@ -670,67 +766,49 @@ function isOfRound({ ops, row, op }: GroupStep, body: SerderKERI): boolean {
 // Issuer group
 
 /**
- * Custodian: have the group sign the one query, before the peer hears of the Grant.
+ * Custodian: send the signed Grant to the members, and propose the round's one query to them until they signed it.
  *
- * @returns Whether the query is signed, under the group's present keys.
+ * The Grant does not wait for the query. A peer takes a Grant only near its own date, and a query of a Grant it holds at
+ * any time in that Grant's life.
  */
-function* makeQuery(step: GroupStep): Operation<boolean> {
+function* makeQuery(step: GroupStep): Operation<void> {
   const { ops, op, part, dh, row } = step, { exc } = ops.deps, isAnswered = row.phase !== "agree";
   const retained = exc.retainedInput(op.grant, { pending: true }) ?? exc.retainedInput(op.grant)!;
   op.issuer ??= yield* ops.issuerPart(op.hab, retained, part.anchor?.auths);
   // The peer that answered has the Grant.
   if (isAnswered) op.issuer.sent = true;
   if (!part.isGrantShared) shareGrant(step);
-  if (isAnswered) return true;
+  if (isAnswered) return;
   const wasReleased = row.own !== undefined;
-  if (wasReleased && !dh.needsNewSignature(op.xid)) return true;
-  const { said, wire } = currentQuery(step);
-  yield* signBody(step, { route: MULTISIG_QRY_ROUTE, key: said, signed: () => new TextEncoder().encode(wire) });
+  if (wasReleased && !dh.needsNewSignature(op.xid)) return;
+  const { said, wire } = dh.proposeQuery(op.xid);
+  yield* tellSigned(step, { route: MULTISIG_QRY_ROUTE, key: said, child: frameOf(new TextEncoder().encode(wire)) });
   const pooled = pooledMessage(op.hab, part.contributions.values(), said);
-  if (pooled === null || !dh.release(op.xid, pooled)) return false;
-  part.renewAt = null;
-  if (wasReleased) {
-    // The peer needs the group's new keys before the query it is signed under.
-    ops.enqueue(op, { src: dh.member.pre!, dest: op.peer, msg: ops.discloser.kel(op.hab) });
-    op.issuer!.repeats.restart();
-  }
-  return true;
+  if (pooled === null || !dh.release(op.xid, pooled) || !wasReleased) return;
+  // The peer needs the group's new keys before the query it is signed under.
+  ops.enqueue(op, { src: dh.member.pre!, dest: op.peer, msg: ops.discloser.kel(op.hab) });
+  op.issuer.repeats.restart();
+}
+
+/** The custodian's query, while the round exchanges keys and another member holds the round; null otherwise. */
+function custodianQuery(step: GroupStep): DhkeContribution | null {
+  const { part, dh, row } = step, { custodian } = row;
+  if (row.phase !== "agree" || custodian === dh.member.pre) return null;
+  const queries = [...part.contributions.values()].filter(({ sender, body }) =>
+    sender === custodian && isOfRound(step, body)
+  );
+  return queries.sort((left, right) => left.body.stamp! < right.body.stamp! ? -1 : 1).at(-1) ?? null;
 }
 
 /**
- * The query body the custodian asks its members to sign. One that they did not sign while a peer would still have taken it
- * is made again with a new date, a few times; none of them was sent to the peer.
+ * Every other issuer member: look at what the custodian proposes, repeat what this member approved, and finish from the
+ * root the update brought.
  */
-function currentQuery({ ops, op, part, dh, row }: GroupStep): GroupBodyShape {
-  const { clock, hby } = ops.deps, window = multiKeyQueryWindow(hby.db, DHKE_ROUTE);
-  const renewAt = ({ wire, ordinal }: GroupBodyShape): number | null => {
-    const isLast = ordinal >= MAX_GROUP_BODIES, isSent = row.own !== undefined;
-    if (window === null || isLast || isSent) return null;
-    const [{ body }] = parseBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), new TextEncoder().encode(wire)));
-    return Date.parse((body as SerderKERI).stamp!) + window;
-  };
-  let proposed = dh.proposal(op.xid) ?? dh.proposeQuery(op.xid);
-  part.renewAt = renewAt(proposed);
-  const isLate = part.renewAt !== null && clock.now() >= part.renewAt;
-  if (isLate) {
-    proposed = dh.proposeQuery(op.xid);
-    part.renewAt = renewAt(proposed);
-  }
-  return proposed;
-}
-
-/** Every other issuer member: sign the custodian's query, then its registry update, and finish from the root it brought. */
-function* signForCustodian(step: GroupStep): Operation<void> {
-  const { ops, op, part, dh, row } = step, { store } = ops.deps.rgy, custodian = row.custodian!;
-  if (row.phase === "agree") {
-    for (const { sender, body } of part.contributions.values()) {
-      if (sender !== custodian || !isOfRound(step, body)) continue;
-      const signed = () => dh.cosign(op.xid, custodian, body);
-      yield* signBody(step, { route: MULTISIG_QRY_ROUTE, key: body.said!, signed });
-    }
-  }
-  if (store.headEvent(op.registry)?.ilk === "rip") return yield* signUpdate(step);
-  dh.joinUpdate(op.xid);
+function* followCustodian(step: GroupStep): Operation<void> {
+  const { ops, op, dh } = step, { store } = ops.deps.rgy, query = custodianQuery(step);
+  if (query) yield* repeatSignature(step, query);
+  if (store.headEvent(op.registry)?.ilk === "rip") return yield* followUpdate(step);
+  dh.awaitUpdate(op.xid);
   const isReadable = op.hab.mgr.hasRegistryRoot(op.hab.pre!, op.registry);
   if (!isReadable) return ops.setPhase(op, "awaitingRoot");
   ops.setPhase(op, "proving");
@@ -743,58 +821,73 @@ function* signForCustodian(step: GroupStep): Operation<void> {
   op.finished = true;
 }
 
+/** A proposal of the round's registry update, as its wrapper brought it. */
+interface ProposedUpdate {
+  wrapper: SerderKERI;
+  proposal: RegistryProposal;
+}
+
 /** The newest proposal of the custodian for the round's first update, or null. */
-function newestUpdate({ ops, op, part, row }: GroupStep): SerderKERI | null {
-  const { hby, rgy } = ops.deps;
-  const proposals = [...part.updates.values()].filter((wrapper) => {
+function newestUpdate({ ops, op, part, row }: GroupStep): ProposedUpdate | null {
+  const { hby, rgy } = ops.deps, found: ProposedUpdate[] = [];
+  for (const wrapper of part.updates.values()) {
+    if (wrapper.pre !== row.custodian) continue;
     const proposal = acdcV2RegistryProposal(wrapper, loadNests(hby.db, wrapper.said!), rgy.store);
-    return wrapper.pre === row.custodian && proposal?.tel.regid === op.registry;
-  });
-  return proposals.sort((left, right) => left.stamp! < right.stamp! ? -1 : 1).at(-1) ?? null;
+    if (proposal?.tel.regid === op.registry) found.push({ wrapper, proposal });
+  }
+  return found.sort((left, right) => left.wrapper.stamp! < right.wrapper.stamp! ? -1 : 1).at(-1) ?? null;
+}
+
+/** Whether this member approved the proposed update: its own wrapper of the same anchoring event is stored. */
+function isUpdateSigned({ ops, dh }: GroupStep, { wrapper }: ProposedUpdate): boolean {
+  return storedGroupMessage(ops.deps.hby.db, dh.member.pre!, wrapper) !== null;
 }
 
 /**
- * Sign the custodian's registry update, without asking a person again, if it does what the member approved:
+ * Look once at each proposal of the update. One this member approved before is told to the others again with the
+ * signatures it has. Any other waits for {@link approveGroupRoundProposal}, and the status names what is wrong with it.
+ */
+function* followUpdate(step: GroupStep): Operation<void> {
+  const { ops, op, part, dh } = step, update = newestUpdate(step);
+  if (!update || part.seen?.said === update.wrapper.said) return;
+  const refusal = refusalOf(step, update.proposal);
+  part.seen = { said: update.wrapper.said!, refusal };
+  ops.notice(op, refusal === null ? null : { reason: refusal, registry: op.registry });
+  if (refusal !== null) return;
+  dh.awaitUpdate(op.xid);
+  ops.setPhase(op, "awaitingAnchor");
+  if (isUpdateSigned(step, update)) yield* publishUpdate(step, update);
+}
+
+/**
+ * Sign the custodian's registry update for {@link approveGroupRoundProposal}, if it does what the Grant says:
  *
  * 1. the anchoring event seals this update and does nothing else
  * 2. the salt opens here and reproduces the update, for this Grant's credential in the state `issued`
  *
- * It keeps the root before it signs, and signs nothing while another group event has the anchor's place
- * ({@link isPlaceTaken}). An update that fails is not signed, and the status names the reason
- * ({@link IssuanceNotice}). A person may still approve it as any other proposal.
+ * @throws RoundProposalRefused naming the check that failed; nothing is signed then.
  */
-function* signUpdate(step: GroupStep): Operation<void> {
-  const { ops, op, part, dh } = step, { hby, rgy } = ops.deps, { registry } = ops.deps.group!;
-  const wrapper = newestUpdate(step);
-  if (!wrapper) return;
-  const proposal = acdcV2RegistryProposal(wrapper, loadNests(hby.db, wrapper.said!), rgy.store)!;
-  const group = op.hab.pre!, { tel: bup, anchor, salts } = proposal, reason = refusalOf(step, proposal);
-  if (reason !== null) {
-    part.updates.clear();
-    return ops.notice(op, { reason, registry: op.registry });
-  }
-  const { root } = readBlindUpdate(hby, dh.member, { group, bup, salts });
-  if (!op.hab.mgr.hasRegistryRoot(group, op.registry)) op.hab.mgr.putRegistryRoot(group, op.registry, root);
-  dh.joinUpdate(op.xid);
+function* approveUpdate(step: GroupStep, update: ProposedUpdate): Operation<void> {
+  const { ops, op, part, dh } = step, { wrapper, proposal } = update, refusal = refusalOf(step, proposal);
+  part.seen = { said: wrapper.said!, refusal };
+  ops.notice(op, refusal === null ? null : { reason: refusal, registry: op.registry });
+  if (refusal !== null) throw new RoundProposalRefused(proposal.anchor.said!, refusal);
+  dh.awaitUpdate(op.xid);
   ops.setPhase(op, "awaitingAnchor");
-  if (isPlaceTaken(hby, anchor)) {
-    part.updates.clear();
-    return ops.notice(op, { reason: "anchorConflict", registry: op.registry });
-  }
-  yield* approveRegistryV2Proposal(hby, registry, wrapper, MULTISIG_BUP_ROUTE, { resume: true });
-  registry.counselor.start({ pre: group, sn: anchor.sn!, said: anchor.said! }, part.anchor);
-  part.updates.clear();
-  ops.notice(op, null);
+  yield* publishUpdate(step, update);
 }
 
-/** Whether this member accepted or signed another group event at the sequence number of `anchor`. */
-function isPlaceTaken(hby: Habery, anchor: SerderKERI): boolean {
-  const accepted = hby.db.kels.getLast(anchor.pre!, anchor.sn!);
-  const isOtherAccepted = accepted !== null && accepted !== anchor.said;
-  return isOtherAccepted || signedInstead(hby, anchor) !== null;
+/** Send this member's approval of an update to the others, with the signatures it recorded if it has them. */
+function* publishUpdate({ ops, op, part }: GroupStep, { wrapper, proposal }: ProposedUpdate): Operation<void> {
+  const { registry } = ops.deps.group!, { anchor } = proposal;
+  const approved = yield* approveRegistryV2Proposal(ops.deps.hby, registry, wrapper, MULTISIG_BUP_ROUTE, {
+    resume: true,
+  });
+  if (!approved) throw new ValidationError("The proposed registry update can no longer be read");
+  registry.counselor.start({ pre: op.hab.pre!, sn: anchor.sn!, said: anchor.said! }, part.anchor);
 }
 
-/** Why the member does not sign a proposed update by itself, or null. */
+/** Why a proposed update must not be signed, or null. */
 function refusalOf({ ops, op, dh }: GroupStep, { tel: bup, anchor, salts }: RegistryProposal): NoticeReason | null {
   const isAnchorPlain = anchor.ilk === "ixn" && anchor.seals.length === 1;
   if (!isAnchorPlain) return "anchorMismatch";
@@ -846,19 +939,24 @@ function repliesOf(step: GroupStep): DhkeContribution[] {
 }
 
 /**
- * Holder member: answer the issuer's query for the group if no member did, sign every reply, and send the one the group
- * signed first.
+ * Holder member: hold a reply to the issuer's query ready if no member answered it, repeat what this member approved, and
+ * send the reply the group signed first.
  */
 function* answerAsGroup(step: GroupStep): Operation<void> {
-  const { op, dh, part } = step, member = dh.member.pre!;
+  const { op, dh, part, row } = step, member = dh.member.pre!;
   dh.answerHeld(op.xid);
   if (dh.unsupportedKey(op.xid) !== null) return;
   for (const reply of repliesOf(step)) if (reply.sender !== member) keepSalts(step, reply);
   const query = dh.unansweredQuery(op.xid);
   const isAnswered = query !== null && repliesOf(step).some(({ stamp }) => stamp >= query.stamp!);
-  if (query && !isAnswered) dh.proposeReply(op.xid);
-  yield* signOwnReply(step);
-  yield* signReplies(step);
+  if (query && !isAnswered) {
+    // The reply this member approved also answers a later query. It makes none once another member's reply went out.
+    if (dh.proposal(op.xid) !== null) dh.proposeReply(op.xid);
+    else if (row.own === undefined) dh.prepareReply(op.xid);
+  }
+  yield* tellOwnReply(step);
+  const own = dh.proposal(op.xid)?.said;
+  for (const reply of repliesOf(step)) if (reply.body.said !== own) yield* repeatSignature(step, reply);
   for (const { body } of repliesOf(step)) {
     const pooled = pooledMessage(op.hab, part.contributions.values(), body.said!);
     if (pooled !== null) dh.release(op.xid, pooled);
@@ -874,27 +972,152 @@ function keepSalts({ ops, op, dh, part }: GroupStep, { said, salts }: DhkeContri
   else if (!dh.hasCandidates(op.xid)) ops.notice(op, { reason: "saltUnopenable", registry: op.registry });
 }
 
-/** Send the members this member's own reply with the salts it derived; again when a later query added salts. */
-function* signOwnReply(step: GroupStep): Operation<void> {
+/** Send the members the reply this member made and approved, with the salts it derived; again when a query added salts. */
+function* tellOwnReply(step: GroupStep): Operation<void> {
   const { ops, op, dh } = step, proposed = dh.proposal(op.xid), round = dh.round(op.xid)!;
   if (!proposed || round.phase !== "confirm") return;
   const { hby } = ops.deps, derived = dh.derivedSalts(op.xid);
   const salts = derived.length ? sealSalts(hby.db, groupSigningMembers(hby, op.hab.pre!), derived) : undefined;
-  const key = [proposed.said, round.querySaid].join("|"), signed = () => new TextEncoder().encode(proposed.wire);
-  yield* signBody(step, { route: MULTISIG_RPY_ROUTE, key, signed, salts });
+  const key = [proposed.said, round.querySaid].join("|"), child = frameOf(new TextEncoder().encode(proposed.wire));
+  yield* tellSigned(step, { route: MULTISIG_RPY_ROUTE, key, child, salts });
 }
 
-/** Sign the replies the other members made. A reply commits the group to no registry state, so there is nothing to refuse. */
-function* signReplies(step: GroupStep): Operation<void> {
-  const { op, dh } = step, own = dh.round(op.xid)!.proposed?.said, makers = new Map<string, string>();
-  const replies = repliesOf(step);
-  // The member that made a reply sends its salts; the others send only their signature.
-  for (const { body, sender, salts } of replies) if (salts) makers.set(body.said!, sender);
-  for (const { body, sender } of replies) {
-    if (body.said === own) continue;
-    const signed = () => dh.cosign(op.xid, makers.get(body.said!) ?? sender, body);
-    yield* signBody(step, { route: MULTISIG_RPY_ROUTE, key: body.said!, signed });
+// ---------------------------------------------------------------------------------------------------------------------
+// Approval of what a round proposes
+
+/** The part of this process in an open round of a group, or null when it is over. */
+function openStep(ops: IssuanceOperations, op: LiveIssuance): GroupStep | null {
+  const { group: part, dh } = op, row = dh.round(op.xid);
+  if (!part || !row || !isRoundOpen(row)) return null;
+  readWrappers(ops.deps.hby, op);
+  return { ops, op, part, dh, row };
+}
+
+/** The query of the custodian, while the group still needs signatures on it or this member signed it. */
+function queryProposals(step: GroupStep): GroupRoundProposal[] {
+  const query = custodianQuery(step);
+  return query ? [bodyProposal(step, query)].filter((proposal) => isStillAsked(step, proposal)) : [];
+}
+
+/** The replies of the other members, or this member's own prepared one while there is none. */
+function replyProposals(step: GroupStep): GroupRoundProposal[] {
+  const { op, dh } = step, released = dh.releasedSaid(op.xid), byBody = new Map<string, DhkeContribution>();
+  for (const reply of repliesOf(step)) if (!byBody.has(reply.body.said!)) byBody.set(reply.body.said!, reply);
+  const prepared = dh.preparedReply(op.xid);
+  if (byBody.size === 0 && prepared !== null) {
+    const { grant, hab } = op;
+    return [{ id: prepared, kind: "rpy", grant, group: hab.pre!, proposer: dh.member.pre!, approved: false }];
   }
+  // Once a reply went out the group signs no other one, and that one again only under new keys.
+  const asked = [...byBody.values()].filter(({ body }) =>
+    released === null || body.said === released || ownSignature(step, body.said!) !== null
+  );
+  return asked.map((reply) => bodyProposal(step, reply)).filter((proposal) => isStillAsked(step, proposal));
+}
+
+function bodyProposal(step: GroupStep, { body, route, sender }: DhkeContribution): GroupRoundProposal {
+  const { grant, hab } = step.op, id = body.said!, kind = route === MULTISIG_QRY_ROUTE ? "qry" : "rpy";
+  return { id, kind, grant, group: hab.pre!, proposer: sender, approved: ownSignature(step, id) !== null };
+}
+
+/** Whether a body is approved here, or the group lacks signatures on it under its present keys. */
+function isStillAsked({ op, part }: GroupStep, { id, approved }: GroupRoundProposal): boolean {
+  return approved || pooledMessage(op.hab, part.contributions.values(), id) === null;
+}
+
+/** The custodian's update, until the group accepted an event at its anchor's place. */
+function updateProposals(step: GroupStep): GroupRoundProposal[] {
+  const { ops, op, part, dh, row } = step, { hby, rgy } = ops.deps;
+  const isDue = row.custodian !== dh.member.pre && rgy.store.headEvent(op.registry)?.ilk === "rip";
+  const update = isDue ? newestUpdate(step) : null;
+  if (!update) return [];
+  const { wrapper, proposal: { tel, anchor } } = update, approved = isUpdateSigned(step, update);
+  const isPlaceTaken = hby.db.kels.getLast(anchor.pre!, anchor.sn!) !== null;
+  if (isPlaceTaken && !approved) return [];
+  const refusal = part.seen?.said === wrapper.said ? part.seen!.refusal : null;
+  return [{
+    id: anchor.said!,
+    kind: "bup",
+    grant: op.grant,
+    group: op.hab.pre!,
+    proposer: wrapper.pre!,
+    approved,
+    event: { pre: anchor.pre!, sn: anchor.sn!, said: anchor.said! },
+    update: tel.said!,
+    ...(refusal !== null && { refusal }),
+  }];
+}
+
+function proposalsOf(step: GroupStep): GroupRoundProposal[] {
+  return step.op.role === "holder" ? replyProposals(step) : [...queryProposals(step), ...updateProposals(step)];
+}
+
+/** Have the status say whether a proposal waits for this member. One that would be refused does not. */
+function noteApprovals(ops: IssuanceOperations, op: LiveIssuance): void {
+  const step = openStep(ops, op), proposals = step ? proposalsOf(step) : [];
+  ops.askApproval(op, proposals.some(({ approved, refusal }) => !approved && refusal === undefined));
+}
+
+/**
+ * What the rounds this member consented to ask it to sign for its group: the DH query or reply, and the registry update
+ * with its anchoring event. Those with `approved: false` wait for {@link approveGroupRoundProposal}. A pure read.
+ *
+ * What the member itself proposes as custodian is not listed: proposing it was its approval. A body leaves the list when
+ * the group no longer needs this member's signature on it.
+ */
+export function groupRoundProposals(ops: IssuanceOperations, filter: GroupRoundFilter = {}): GroupRoundProposal[] {
+  const steps = ops.liveOps().map((op) => openStep(ops, op)).filter((step) => step !== null);
+  return steps.flatMap(proposalsOf).filter(({ grant, group }) => {
+    const isGrantWanted = filter.grant === undefined || filter.grant === grant;
+    const isGroupWanted = filter.group === undefined || filter.group === group;
+    return isGrantWanted && isGroupWanted;
+  });
+}
+
+/**
+ * Sign one proposal of {@link groupRoundProposals} for the local member, and send the signature to the others. The call is
+ * the member's approval of exactly this proposal, by a person or by the policy of the host that makes it. The library
+ * makes it nowhere. An approval covers one body or event: a group that changed its keys asks for the same body again, and
+ * a custodian whose anchor lost its place proposes another event.
+ *
+ * Returns after local commit; `processOnce` goes on with the round. A proposal approved already is left as it is. The
+ * delivery worker must be running for a `bup`, which is published before this returns.
+ *
+ * @param id The proposal's `id`.
+ * @param options For a `bup`, witness codes and counseling choices of the anchor.
+ * @throws RoundProposalRefused when a registry update fails its checks, and ValidationError when no such proposal waits
+ * or another approval of the same round is being signed.
+ */
+export function* approveGroupRoundProposal(
+  ops: IssuanceOperations,
+  id: string,
+  options: GroupConsentOptions = {},
+): Operation<GroupRoundProposal> {
+  const steps = ops.liveOps().map((op) => openStep(ops, op)).filter((step) => step !== null);
+  const step = steps.find((candidate) => proposalsOf(candidate).some((proposal) => proposal.id === id));
+  if (!step) throw new ValidationError(`No proposal ${id} of a group round waits for this member`);
+  const { op, dh, part } = step, proposal = proposalsOf(step).find((candidate) => candidate.id === id)!;
+  if (proposal.approved) return proposal;
+  if (part.isApproving) throw new ValidationError("Another approval of this round is being signed");
+  part.isApproving = true;
+  try {
+    if (proposal.kind === "bup") {
+      part.anchor = options.anchor ?? part.anchor;
+      yield* approveUpdate(step, newestUpdate(step)!);
+    } else if (id === dh.preparedReply(op.xid)) {
+      dh.proposeReply(op.xid);
+      yield* tellOwnReply(step);
+    } else {
+      yield* cosign(step, [...part.contributions.values()].find(({ body }) => body.said === id)!);
+    }
+  } finally {
+    part.isApproving = false;
+    // The owners may have passed over the operation, and nothing else tells them to look again.
+    ops.deps.owners?.append({ kind: "released" });
+  }
+  noteApprovals(ops, op);
+  ops.changed(op.grant);
+  return { ...proposal, approved: true };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

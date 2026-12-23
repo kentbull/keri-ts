@@ -36,11 +36,13 @@ import {
   admitAndDeliver,
   type AgentRuntime,
   approveGroupIssuanceExchange,
+  approveGroupRoundProposal,
   completeGroupMailbox,
   createAgentRuntime,
   FetchHttpClient,
   groupIpexProposals,
   groupIpexStatus,
+  groupRoundProposals,
   type Hab,
   type Habery,
   type HttpClient,
@@ -418,6 +420,10 @@ function* edgeThroughAgent(): Operation<Observed> {
   );
   assertExists(edgeHby.db.tops.get([group, agent.pre!]), "the edge polled the group's mailbox at the agent");
   approveGroupIssuanceExchange(edge.operations!.issuance, grant);
+  // The edge member's person approves the group's reply, which the library only prepares.
+  const replies = () => groupRoundProposals(edge.operations!.issuance, { grant });
+  yield* until(() => replies().length > 0, "the group's reply to wait for approval");
+  yield* approveGroupRoundProposal(edge.operations!.issuance, replies()[0].id);
   const edgeWaiting = yield* waitForIssuance(edge.results, edge.operations!.issuance, grant, {
     timeoutMs: BUDGET_MS,
     want: "admit",

@@ -40,6 +40,7 @@ import { interact, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
+import { approveRounds } from "./approve-rounds.ts";
 
 const KRAM = { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } } as const;
 const BUDGET_MS = 60_000;
@@ -208,6 +209,7 @@ Deno.test("one Habery holding a member of the issuer group and a member of the h
     const { grant } = yield* proposeGroupIssuance(issuanceOf(x), draft);
     for (const site of sites) {
       yield* spawn(() => runAgentRuntime(site.runtime, { hab: site.members[0], pollMailbox: false }));
+      yield* spawn(() => approveRounds(issuanceOf(site)));
     }
     yield* until(
       () => groupIssuanceProposals(issuanceOf(y), y.groups.get("issuers")).some((proposal) => proposal.grant === grant),

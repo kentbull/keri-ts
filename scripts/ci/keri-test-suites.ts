@@ -62,7 +62,7 @@ export const suites: Record<string, TestSuite> = {
       "test/unit/app/ipex/group-share.test.ts",
       "test/unit/app/ipex/group-share-members.test.ts",
       "test/unit/app/ipex/group-share-kill.test.ts",
-      "test/unit/app/ipex/group-share-custodians.test.ts",
+      "test/unit/app/ipex/group-share-approvals.test.ts",
       "test/unit/app/ipex/unblinding-workflow.test.ts",
       "test/unit/app/ipex/ipex-conversation.test.ts",
       "test/unit/app/ipex/ipex-granting.test.ts",

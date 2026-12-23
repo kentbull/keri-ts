@@ -742,15 +742,16 @@ export interface HeldReplyShape {
   keys: Record<string, string>;
 }
 
-/** The body a member asks its group to sign, with that member's own signature. A group has no message before that. */
+/**
+ * The body a member asks its group to sign. It has that member's own signature once the member approved it: a reply is
+ * made and held here before that.
+ */
 export interface GroupBodyShape {
   /** SAID of the body. */
   said: string;
   wire: string;
-  /** The group's establishment event the signature names. */
-  signedAt: string;
-  /** How many bodies this member has made in the round, this one included. */
-  ordinal: number;
+  /** The group's establishment event the signature names; absent while the member has not approved the body. */
+  signedAt?: string;
 }
 
 export interface DhkeRoundRecordShape {
@@ -787,8 +788,6 @@ export interface DhkeRoundRecordShape {
   consentedAt?: string;
   /** The body this member asks its group to sign. */
   proposed?: GroupBodyShape;
-  /** SAIDs of the bodies this member signed for its group, by the member that made them. */
-  cosigned?: Record<string, string[]>;
   /** Present once the round is over. The message, the queries and the counts then leave the row. */
   outcome?: DhkeOutcome;
   code?: SpurnCode;
@@ -820,7 +819,6 @@ export class DhkeRoundRecord extends RawRecord<DhkeRoundRecordShape> implements 
   declare custodian?: string;
   declare consentedAt?: string;
   declare proposed?: GroupBodyShape;
-  declare cosigned?: Record<string, string[]>;
   declare outcome?: DhkeOutcome;
   declare code?: SpurnCode;
   declare at?: string;

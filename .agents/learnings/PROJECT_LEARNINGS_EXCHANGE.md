@@ -100,9 +100,12 @@ An issuer's round is `confirm` only once its update is staged; ending earlier dr
 the root and frees the registry. `DhkeRounds.end` sends `roundEnded`, and the
 operation owners delete the round's secrets, so any path may end a round.
 A group uses the same `Dhke` and row. The member that proposed the Grant is its
-custodian; there is no election. Members sign its query (`/multisig/qry`) before the
-Grant leaves the group, so a peer's clock starts only when the query is ready. In a
-holder group any consenting member replies; replies may compete, and the issuer's
+custodian; there is no election. The library signs nothing for a member by itself:
+its query, reply and registry update wait in `groupRoundProposals` until the host
+calls `approveGroupRoundProposal`. A host may automate that (tufa does, for its own
+command's Grant); no option in keri-ts may. The Grant leaves at its threshold,
+because KERIpy takes one only near its date; the query follows when approved. In a
+holder group any consenting member may reply; replies may compete, and the issuer's
 anchored update decides whose salts count. Signatures are pooled from stored
 wrappers, never from memory. An open round holds its partly signed Grant in escrow
 past the ordinary partial-signature timeout.
@@ -191,9 +194,6 @@ member order only after the exact rotation and ordered keys have been accepted.
 ESSR syntax failures reject; unexpected evidence read/hash failures propagate
 before retry can remove pending proofs or fragments.
 A missing schema asks nobody and does not complete IPEX schema gates.
-
-A member signs one group event at each sequence number (`signedInstead`, read from `evts.` and `sigs.` because escrows
-time out), and takes part in one custodian's round at a time (`GroupRoundOpenError`), or the group's KEL forks.
 
 ## Route ownership
 

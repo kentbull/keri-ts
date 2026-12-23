@@ -22,6 +22,7 @@
  * | the person consented, the peer's half is missing                          | `active`, `exchangingKeys`               |
  * | issuer: a reply whose signer the holder's witnesses have not confirmed    | `active`, `peerKeyStatePending`          |
  * | holder replied; issuer has its salt or staged its update                  | `active`, `awaitingAnchor`               |
+ * | group: a proposal of the round that this member has not approved          | `active`, `awaitingApproval`             |
  * | group: an accepted update that no root of this member opens               | `active`, `awaitingRoot`                 |
  * | holder: an update opened, Grant accepted, no accepted Admit               | `active`, `awaitingAdmitConsent`         |
  * | holder: accepted Admit                                                    | `done`, `admitted`                       |
@@ -195,14 +196,22 @@ export type IssuancePhase =
   | "peerKeyStatePending"
   /** Group issuer: the Grant lacks member contributions; the group threshold has not authenticated it. */
   | "awaitingGrantSignatures"
+  /** Member of a group: a proposal of the round waits for this member's approval (`groupRoundProposals`). */
+  | "awaitingApproval"
   | "awaitingAnchor"
   /** Member of a group: the update is accepted and this member holds no root that opens it; another member sends one. */
   | "awaitingRoot"
   | "proving"
   | "awaitingAdmitConsent";
 
-/** A user step an active issuance waits for. Single-signature issuers never wait: `beginIssuance` authorises the anchor. */
-export type IssuanceNeed = "exchange" | "admit";
+/**
+ * A user step an active issuance waits for. Single-signature issuers never wait: `beginIssuance` authorises the anchor.
+ *
+ * - `exchange`: the holder's consent to the key exchange
+ * - `approval`: a group member's approval of a proposal of its group (`approveGroupRoundProposal`)
+ * - `admit`: the holder's Admit
+ */
+export type IssuanceNeed = "exchange" | "approval" | "admit";
 
 /** Status of one issuance, discriminated on `state`. A pure read. */
 export type IssuanceStatus =
@@ -410,6 +419,8 @@ const NO_QUERY =
 const NOT_STAGED =
   "The selected Grant reached its original exchange deadline before the registry update was staged; nothing was issued, so begin a new Grant";
 const DECLINED = "The holder declined the Grant";
+const NOT_APPROVED =
+  "The selected Grant reached its original exchange deadline while a proposal of its group waited for this member's approval";
 const GIVEN_UP = "The DH round of this Grant was given up here: a new exchange needs a new Grant";
 const FAILED = "A step of this issuance failed: a new exchange needs a new Grant";
 const NOT_OPENED =
@@ -703,7 +714,8 @@ export class IssuanceOperations {
   /** End an operation at its deadline, saying what it waited for. */
   private expire(op: LiveIssuance): void {
     const phase = this.rounds.get(op.hab.pre!, op.xid)?.phase ?? "agree";
-    this.end(op, "expired", expiredReason(op.role, phase), { phase });
+    const reason = op.group?.isApprovalWanted ? NOT_APPROVED : expiredReason(op.role, phase);
+    this.end(op, "expired", reason, { phase });
   }
 
   /** What a step can change and a next step can go on from; equal before and after a step that only looked. */
@@ -716,6 +728,7 @@ export class IssuanceOperations {
       row?.phase,
       row?.querySaid,
       group?.contributions.size,
+      group?.isApprovalWanted,
       group?.registryUpdate?.said,
       group?.outboxes.sent,
     ].join();
@@ -736,8 +749,6 @@ export class IssuanceOperations {
       if (op.group) yield* op.group.outboxes.retryTimes();
       const resendAt = this.nextQueryAt(op);
       if (resendAt !== null) yield resendAt;
-      const renewAt = op.group?.renewAt ?? null;
-      if (renewAt !== null) yield renewAt;
       if (op.group) yield op.group.retellAt;
       const askAt = op.dh.heldAskAt(op.xid);
       if (askAt !== null) yield askAt;
@@ -1109,6 +1120,14 @@ export class IssuanceOperations {
     this.changed(op.grant);
   }
 
+  /** Say whether a proposal of the round waits for this member's approval. */
+  askApproval(op: LiveIssuance, isWanted: boolean): void {
+    const part = op.group!;
+    if (part.isApprovalWanted === isWanted) return;
+    part.isApprovalWanted = isWanted;
+    this.changed(op.grant);
+  }
+
   /**
    * Whether a live operation for `grant` (or only its party `role`) still holds a message the transport has not taken. One
    * for a member who was tried and is away does not count: nobody waits for that member.
@@ -1204,6 +1223,10 @@ export class IssuanceOperations {
    */
   private sendDueQuery(op: LiveIssuance, repeats: QueryRepeats): void {
     const { dh } = op, now = this.deps.clock.now(), address = { src: dh.member.pre!, dest: op.peer };
+    // The Grant of a group is on its way already; its query follows whenever the members have signed it.
+    const isMade = this.rounds.own(op.hab.pre!, op.xid) !== null && !dh.needsNewSignature(op.xid);
+    const isUnsigned = op.group !== undefined && !isMade;
+    if (isUnsigned) return;
     const hasRotated = dh.needsNewSignature(op.xid);
     if (hasRotated) repeats.restart();
     if (now < repeats.nextAt) return;
@@ -1227,7 +1250,7 @@ export class IssuanceOperations {
       return yield* this.spurnEnded(op, "dhke-unopenable");
     }
     this.setPhase(op, "proving");
-    const isReplyMine = dh.round(op.xid)?.proposed !== undefined;
+    const isReplyMine = dh.proposal(op.xid) !== null;
     yield* dh.finish(op.xid);
     if (!this.deps.exc.complete(op.grant)) throw new ValidationError("Issued Grant remains unaccepted");
     if (op.group && isReplyMine) yield* shareProof(this, op);
@@ -1579,11 +1602,13 @@ export function issuanceStatus(
   }
   if (live && !ops.isLapsed(live)) {
     const failure = live.outbox.failure ?? failureOf(live.stepRetry) ?? live.group?.outboxes.failure,
-      notice = live.group?.notice;
+      notice = live.group?.notice,
+      isApprovalWanted = live.group?.isApprovalWanted === true;
     return {
       state: "active",
       role: live.role,
-      phase: live.phase,
+      phase: isApprovalWanted ? "awaitingApproval" : live.phase,
+      ...(isApprovalWanted && { needs: "approval" as const }),
       deadline: live.deadline ?? undefined,
       ...(failure && { failure }),
       ...(notice && { notice }),
@@ -1818,8 +1843,9 @@ function heldRoot(deps: IssuanceDeps, hab: Hab, grant: string): boolean {
  * What a wait on an issuance wants; an issuance that is done or ended satisfies every one.
  * - `ended`: nothing less
  * - `admit`: also where the holder's Admit consent is needed
+ * - `approval`: also where this member's approval of a proposal of its group is needed, or the Admit consent
  */
-export type IssuanceWant = "ended" | "admit";
+export type IssuanceWant = "ended" | "admit" | "approval";
 
 /** Options for {@link waitForIssuance}. */
 export interface IssuanceWaitOptions extends IssuanceParty {
@@ -1861,7 +1887,7 @@ export const ISSUANCE_WATCH: WatchRule<IssuanceWatch, IssuanceStatus> = {
 function isIssuanceAt(status: IssuanceStatus, want: IssuanceWant): boolean {
   if (status.state !== "active") return true;
   if (want === "ended") return false;
-  return status.needs === "admit";
+  return status.needs === "admit" || (want === "approval" && status.needs === "approval");
 }
 
 /**

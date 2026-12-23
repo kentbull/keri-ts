@@ -102,7 +102,6 @@ import {
   DhkeRounds,
   grantTransactionId,
   isRoundOpen,
-  MAX_GROUP_BODIES,
   type OwnMessage,
   type PartyRow,
 } from "./dhke-rounds.ts";
@@ -139,19 +138,6 @@ export class RegistryUsedError extends ValidationError {
   constructor(registry: string) {
     super(`Registry ${registry} holds a root already: a key exchange needs a registry without one`);
     this.registry = registry;
-  }
-}
-
-/**
- * The member has an open round of its issuer group with another custodian. Both custodians would anchor their update at
- * the group's next sequence number, so the member takes part in one at a time. Issue or consent again once the update of
- * that round is accepted, or once the round is given up.
- */
-export class GroupRoundOpenError extends ValidationError {
-  override readonly name: string = "GroupRoundOpenError";
-  /** @param grant SAID of the Grant whose round is open. */
-  constructor(readonly group: string, readonly grant: string, readonly custodian: string) {
-    super(`Group ${group} has an open issuance under Grant ${grant}, whose custodian is ${custodian}`);
   }
 }
 
@@ -325,9 +311,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
    *
    * @param custodian The member that proposed the Grant, which exchanges the keys.
    * @returns The transaction id.
-   * @throws GroupRoundOpenError while this member has an open round of the group with another custodian,
-   * RegistryUsedError when a registry of the Grant has a root here, and ValidationError for a Grant that is not the
-   * group's, whose round is over, or whose registry another round uses.
+   * @throws RegistryUsedError when a registry of the Grant has a root here, and ValidationError for a Grant that is not
+   * the group's, whose round is over, or whose registry another round uses.
    */
   consent(grant: SerderKERI, nests: readonly CesrFrame[], custodian: string): string {
     if (!this.kram) throw new ValidationError("DH requires KRAM: enable it with the runtime's kram option");
@@ -337,7 +322,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
     if (registries.length === 0) throw new ValidationError("The Grant leaves no registry to a key exchange");
     const row = this.rounds.get(this.aid, xid), isRepeated = row?.grant === grant.said && isRoundOpen(row);
     if (isRepeated) return xid;
-    this.requireNoOtherCustodian(custodian);
     this.requireUnused(registries);
     this.requireFree(registries, xid);
     this.rounds.consent(this.aid, {
@@ -353,22 +337,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
       consentedAt: this.hab.kever!.lastEst.d,
     });
     return xid;
-  }
-
-  /**
-   * Refuse a custodian while an issuer round of this group with another one may still anchor its update. Rounds of one
-   * custodian are no danger to each other: it signs one anchor after the other.
-   *
-   * @throws GroupRoundOpenError
-   */
-  requireNoOtherCustodian(custodian: string): void {
-    for (const { aid, row } of this.rounds.entries()) {
-      const isOtherCustodian = row.custodian !== undefined && row.custodian !== custodian;
-      const isOpen = aid === this.aid && row.role === "issuer" && isRoundOpen(row) && this.goesOn(row);
-      if (!isOpen || !isOtherCustodian) continue;
-      const isAnchored = row.registries!.every((registry) => this.registryStore.headEvent(registry)?.ilk === "bup");
-      if (!isAnchored) throw new GroupRoundOpenError(this.aid, row.grant!, row.custodian!);
-    }
   }
 
   /** Refuse registries that hold a root, whoever made it. */
@@ -439,39 +407,37 @@ export class Dhke implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * The custodian's query body for its group to sign, dated now. It is made anew, with the same keys, when the members did
-   * not sign the last one in time; nothing of it has been sent then.
+   * The custodian's query body for its group to sign, made and dated once. Its members may approve it days later: a peer
+   * takes it for as long as the Grant lives, and a second body would waste the approvals of the first.
    *
-   * @throws ValidationError when this member is not the custodian, or has made as many bodies as it may.
+   * @throws ValidationError when this member is not the custodian.
    */
   proposeQuery(xid: string): GroupBodyShape {
-    const row = this.consented(xid), ordinal = (row.proposed?.ordinal ?? 0) + 1;
+    const row = this.consented(xid);
     const isCustodian = row.role === "issuer" && row.custodian === this.member.pre;
     if (!isCustodian) throw new ValidationError("Only the member that proposed the Grant makes its DH query");
-    if (ordinal > MAX_GROUP_BODIES) throw new ValidationError("The DH query of this round was made too often");
-    return this.propose(xid, this.queryBody(xid, row), ordinal);
+    return this.proposal(xid) ?? this.propose(xid, this.queryBody(xid, row));
   }
 
   /** The body this member asks its group to sign, signed under the group's present keys, or null when it made none. */
   proposal(xid: string): GroupBodyShape | null {
     const proposed = this.consented(xid).proposed;
-    if (!proposed) return null;
+    if (proposed?.signedAt === undefined) return null;
     const isCurrent = proposed.signedAt === this.hab.kever!.lastEst.d;
-    return isCurrent ? proposed : this.propose(xid, parseBody(proposed.wire), proposed.ordinal);
+    return isCurrent ? proposed : this.propose(xid, parseBody(proposed.wire));
   }
 
   /** Store a body with this member's signature before another member can see it. */
-  private propose(xid: string, body: SerderKERI, ordinal: number): GroupBodyShape {
+  private propose(xid: string, body: SerderKERI): GroupBodyShape {
     const { wire, signedAt } = this.signed(body);
-    const proposed = { said: body.said!, wire: new TextDecoder().decode(wire), signedAt, ordinal };
+    const proposed = { said: body.said!, wire: new TextDecoder().decode(wire), signedAt };
     this.rounds.propose(this.aid, xid, proposed);
     return proposed;
   }
 
-  /** This member's signature on a body another member made for the group; `null` when it signed too many of that member. */
-  cosign(xid: string, maker: string, body: SerderKERI): Uint8Array | null {
-    const row = this.consented(xid), isAllowed = this.rounds.cosign(this.aid, xid, maker, body.said!);
-    if (!isAllowed) return null;
+  /** This member's signature on a body another member made for the group, which its host approved. */
+  cosign(xid: string, body: SerderKERI): Uint8Array {
+    const row = this.consented(xid);
     // The reply can go out as soon as this member signed it, so from here the issuer may anchor an update.
     if (row.role === "issuee") this.rounds.advance(this.aid, xid, "confirm");
     return this.signed(body).wire;
@@ -491,6 +457,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
     if (isOther || isKept) return false;
     this.hab.db.transaction(() => {
       if (row.role === "issuer") this.rounds.accept(this.aid, xid, body, "first");
+      // The reply goes out, also from a member that did not sign it, so the issuer may anchor an update from here.
+      else this.rounds.advance(this.aid, xid, "confirm");
       this.rounds.speak(this.aid, xid, { wire, signedAt });
     });
     if (row.role === "issuee") this.emitReply(xid, row.sender!);
@@ -498,17 +466,20 @@ export class Dhke implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * A member that is not the custodian is about to sign its group's update, with the root it read it with kept, or the
-   * group anchored the update without it. From here the round stays whatever happens to the Grant.
+   * The custodian proposed the update of the round to this member, or the group anchored it. The keys are exchanged, and
+   * the update waits for the members' approval, so from here the round stays whatever happens to the Grant.
    */
-  joinUpdate(xid: string): void {
-    const { role, registries } = this.consented(xid);
-    const isJoined = registries!.every((registry) => {
-      const isAnchored = this.registryStore.headEvent(registry)?.ilk === "bup";
-      return isAnchored || this.hab.mgr.hasRegistryRoot(this.aid, registry);
-    });
-    if (role !== "issuer" || !isJoined) throw new ValidationError("The update of this round cannot be read here");
+  awaitUpdate(xid: string): void {
+    if (this.consented(xid).role !== "issuer") {
+      throw new ValidationError("Only an issuer's member waits for its update");
+    }
     this.rounds.advance(this.aid, xid, "confirm");
+  }
+
+  /** SAID of the message of this side that went out, or null while there is none. */
+  releasedSaid(xid: string): string | null {
+    const { own } = this.consented(xid);
+    return own === undefined ? null : parseBody(own).said!;
   }
 
   /** Whether this identifier rotated since it signed its message, so that it must be signed again. */
@@ -673,14 +644,32 @@ export class Dhke implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * Answer the held query for the group: keep this member's candidates and make the reply its members sign. A later query
-   * leaves the reply as it is, because this member keeps its key, and adds candidates.
+   * Make the reply this member would answer the held query with, and store it without a signature. It goes to nobody until
+   * the member approves it ({@link proposeReply}). Repeating it changes nothing.
+   */
+  prepareReply(xid: string): void {
+    const row = this.consented(xid);
+    if (row.proposed) return;
+    const body = this.replyBody(xid, row);
+    this.rounds.propose(this.aid, xid, { said: body.said!, wire: new TextDecoder().decode(body.raw) });
+  }
+
+  /** The SAID of the reply that waits for this member's approval, or null. */
+  preparedReply(xid: string): string | null {
+    const proposed = this.consented(xid).proposed;
+    return proposed && proposed.signedAt === undefined ? proposed.said : null;
+  }
+
+  /**
+   * The member approved its reply: sign the prepared body, keep the candidates of the held query and count it answered. A
+   * later query leaves the signed reply as it is, because this member keeps its key, and adds candidates.
    */
   proposeReply(xid: string): GroupBodyShape {
     const row = this.consented(xid), query = this.unansweredQuery(xid);
-    if (!query) throw new ValidationError("No DH query waits for an answer of this group");
+    if (!query || !row.proposed) throw new ValidationError("No DH query waits for an answer of this group");
     this.keepDerived(xid, row, query);
-    const proposed = row.proposed ?? this.propose(xid, this.replyBody(xid, row), 1);
+    const isSigned = row.proposed.signedAt !== undefined;
+    const proposed = isSigned ? row.proposed : this.propose(xid, parseBody(row.proposed.wire));
     this.hab.db.transaction(() => {
       this.rounds.advance(this.aid, xid, "confirm");
       this.rounds.release(this.aid, xid);

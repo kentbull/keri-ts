@@ -7,8 +7,8 @@
  *   runtime's Counselor completes the event (signatures, delegation, witness receipts);
  * - every other member sees the same item in `proposals.list()` and gives its one consent with
  *   `proposals.approve(id)`. The wallet picks the library call from the proposal's kind, so an app has one
- *   consent surface whatever the proposal carries (a key event, a registry event, a group IPEX message or a
- *   group issuance Grant);
+ *   consent surface whatever the proposal carries (a key event, a registry event, a group IPEX message, a
+ *   group issuance Grant, or what the round of that Grant asks for next). Each consent signs that one item;
  * - nothing here waits for a remote without a timeout, and a wait that expires is a `timed-out` outcome that
  *   carries the status read at return. The runtime keeps working after it.
  *
@@ -25,11 +25,13 @@ import {
   approveGroupIssuance,
   approveGroupIssuanceExchange,
   approveGroupProposal,
+  approveGroupRoundProposal,
   completeGroupMailbox,
   type CounselInputs,
   type DisclosureSelection,
   dismissGroupProposal,
   findGroupProposal,
+  type GroupConsentOptions,
   type GroupDelivery,
   groupElectedMember,
   type GroupEventRef,
@@ -42,9 +44,13 @@ import {
   type GroupNegotiationInput,
   type GroupProposal,
   type GroupProposalNeeds,
+  type GroupRoundKind,
+  type GroupRoundProposal,
+  groupRoundProposals,
   type Hab,
   type Habery,
   isLocalGroupHab,
+  type IssuanceOperations,
   type IssuanceStatus,
   issuanceStatus,
   listGroupProposals,
@@ -69,6 +75,7 @@ import {
   type ReplacedGroupMember,
   replaceGroupMember,
   requestUnblind,
+  RoundProposalRefused,
   unblindingStatus,
   ValidationError,
   waitForGroupEvent,
@@ -516,6 +523,17 @@ export type WalletProposal =
     }
     | { family: "ipex"; type: string; prior?: string }
     | { family: "issuance"; type: "grant"; recipient: string }
+    | {
+      /** What the round of a Grant asks: its key exchange query `qry` or reply `rpy`, or its registry update `bup`. */
+      family: "issuance";
+      type: GroupRoundKind;
+      /** The Grant it belongs to. */
+      grant: string;
+      /** For `bup`: the group event that approval signs. */
+      event?: GroupEventRef;
+      /** For `bup`: why approval would be refused. */
+      refusal?: string;
+    }
   );
 
 /** Result of {@link Proposals.approve}: the consent is recorded, and the outcome is where the group stands. */
@@ -535,7 +553,10 @@ export interface ProposalFacts {
 export type ProposalProgress =
   /** Consent recorded and the group's work finished (event complete, message accepted, issuance done). */
   | { outcome: "complete" }
-  /** Consent recorded; nothing further is observable here (for example an endpoint-role reply). */
+  /**
+   * Consent recorded; nothing further is observable here (for example an endpoint-role reply), or the next step is this
+   * member's again: the status of an issuance then says `needs: "approval"` or `needs: "admit"`.
+   */
   | { outcome: "approved" }
   /** The work stopped (`reason`). */
   | { outcome: "ended"; reason: string }
@@ -574,7 +595,7 @@ export class Proposals {
 
   /**
    * Everything the local groups are waiting on, one typed list: key and reply events, registry events, group IPEX
-   * messages and group issuance Grants. By default only items this member has not consented to and that are not
+   * messages, group issuance Grants, and what the round of a Grant asks this member to sign after it. By default only items this member has not consented to and that are not
    * finished; `all` lists the rest too. A pure read.
    */
   list(options: ProposalListOptions = {}): WalletProposal[] {
@@ -582,7 +603,12 @@ export class Proposals {
     const { hby, runtime } = this.#scope.parts;
     const wanted = group === undefined ? undefined : this.#scope.group(group);
     const found: WalletProposal[] = [];
+    const issuance = runtime.operations?.issuance;
+    const rounds = issuance ? groupRoundProposals(issuance, { group: wanted?.pre }) : [];
+    const ofRounds = new Set(rounds.map(({ id }) => id));
     for (const proposal of listGroupProposals(groupDeps(runtime), wanted ? { group: wanted.pre! } : {})) {
+      // The update of a Grant's round is listed with its round, which checks it against that Grant.
+      if (proposal.event && ofRounds.has(proposal.event.said)) continue;
       found.push({
         id: proposal.said,
         family: proposal.kind === "icp" || proposal.kind === "rot" || proposal.kind === "ixn" || proposal.kind === "rpy"
@@ -612,8 +638,21 @@ export class Proposals {
         });
       }
     }
-    const issuance = runtime.operations?.issuance;
     if (issuance) {
+      for (const { id, kind, grant, group, proposer, approved, event, refusal } of rounds) {
+        found.push({
+          id,
+          family: "issuance",
+          type: kind,
+          grant,
+          group,
+          proposer,
+          local: approved ? "approved" : "unapproved",
+          complete: false,
+          ...(event && { event }),
+          ...(refusal && { refusal }),
+        });
+      }
       for (const habGroup of wanted ? [wanted] : this.groupHabs()) {
         for (const item of groupIssuanceProposals(issuance, habGroup)) {
           found.push({
@@ -635,7 +674,11 @@ export class Proposals {
   /**
    * Give this member's one consent to a proposal and wait for the group's work to finish. The call made is
    * chosen from the proposal's kind: `approveGroupProposal` for events and registry events (then the Counselor),
-   * `approveGroupIpex` for a group IPEX message, `approveGroupIssuance` for a group issuance Grant.
+   * `approveGroupIpex` for a group IPEX message, `approveGroupIssuance` for a group issuance Grant, and
+   * `approveGroupRoundProposal` for the query, reply or registry update of a Grant's round.
+   *
+   * Consent to a Grant signs only the Grant. The call returns `approved` with `needs: "approval"` in the status when
+   * the round asks for the next signature, which is a new item of {@link list}.
    *
    * A group IPEX message or issuance Grant the library will not approve now (evidence not arrived, authentication
    * pending, an operation already begun) comes back as `{ outcome: "refused", reason }` with nothing signed.
@@ -647,6 +690,11 @@ export class Proposals {
     const { runtime } = this.#scope.parts;
     const timeoutMs = options.timeoutMs ?? WALLET_TIMEOUTS.group;
     const inputs = counselInputs(this.#scope.parts.hby, options);
+    const issuance = runtime.operations?.issuance;
+    const round = issuance && groupRoundProposals(issuance).find((item) => item.id === id);
+    if (issuance && round) {
+      return await this.#scope.go(() => this.#approveRound(issuance, round, { anchor: inputs }, timeoutMs));
+    }
     const event = findGroupProposal(groupDeps(runtime), id);
     if (event) {
       const family = event.kind === "icp" || event.kind === "rot" || event.kind === "ixn" || event.kind === "rpy"
@@ -681,13 +729,10 @@ export class Proposals {
         };
       });
     }
-    const issuance = runtime.operations?.issuance;
     const grant = issuance
       && this.groupHabs().flatMap((hab) => groupIssuanceProposals(issuance, hab)).find((item) => item.grant === id);
     if (issuance && grant) {
-      const hab = this.#scope.group(grant.group);
-      const parts = this.#scope.parts;
-      return await this.#scope.go(function*(): Operation<ProposalOutcome> {
+      return await this.#scope.go(function*(this: Proposals): Operation<ProposalOutcome> {
         if (!issuance.liveOf(id, "issuer") && !partyComplete(issuance.deps, id, "issuer")) {
           try {
             yield* approveGroupIssuance(issuance, id);
@@ -704,26 +749,64 @@ export class Proposals {
             throw error;
           }
         }
-        // The member records the credential when the issuance completes, as the custodian does. Tracking lives in
-        // memory, so a page that reloaded after its consent (or finished the issuance while closed) tracks it here
-        // on the next call instead of never recording it.
-        const origin = issuance.deps.exc.retainedInput(id)?.nests?.[0]?.body;
-        if (
-          origin instanceof SerderACDC && origin.regid && !parts.tracked.has(id)
-          && !parts.inventory.issued.get([origin.said!])
-        ) trackGroupIssuance(parts, hab, id, origin, origin.regid);
-        const waited = yield* waitForIssuance(runtime.results, issuance, id, { timeoutMs });
-        // A finished issuance sends no further change, so give the recorder its try now.
-        try {
-          const tracking = parts.tracked.get(id);
-          if (tracking && recordFinished(id, tracking)) parts.tracked.delete(id);
-        } catch {
-          // The registry root copy has not arrived; its `root` change gives the recorder another try.
-        }
-        return { id, family: "issuance", ...issuanceSummary(waited) };
-      });
+        return { id, family: "issuance", ...yield* this.#followIssued(issuance, id, grant.group, timeoutMs) };
+      }.bind(this));
     }
     throw new ValidationError(`No group proposal ${id} is stored.`);
+  }
+
+  /** Sign one proposal of a Grant's round, then wait until the round is over or needs this member again. */
+  *#approveRound(
+    issuance: IssuanceOperations,
+    { id, kind, grant, group }: GroupRoundProposal,
+    options: GroupConsentOptions,
+    timeoutMs: number,
+  ): Operation<ProposalOutcome> {
+    const { results } = this.#scope.parts.runtime, isHolder = kind === "rpy";
+    try {
+      yield* approveGroupRoundProposal(issuance, id, options);
+    } catch (error) {
+      if (!(error instanceof ValidationError)) throw error;
+      const status = issuanceStatus(issuance, grant, { role: isHolder ? "holder" : "issuer" });
+      const reason = error instanceof RoundProposalRefused ? error.reason : error.message;
+      return { id, family: "issuance", outcome: "refused", reason, status };
+    }
+    if (!isHolder) return { id, family: "issuance", ...yield* this.#followIssued(issuance, grant, group, timeoutMs) };
+    const waited = yield* waitForIssuance(results, issuance, grant, { timeoutMs, role: "holder", want: "approval" });
+    return { id, family: "issuance", ...issuanceSummary(waited) };
+  }
+
+  /**
+   * Wait until an issuance this member consented to is over or needs its approval again, and see to its inventory row.
+   *
+   * The member records the credential when the issuance completes, as the custodian does. Tracking lives in memory, so a
+   * page that reloaded after its consent (or finished the issuance while closed) tracks it here on the next call instead
+   * of never recording it.
+   */
+  *#followIssued(
+    issuance: IssuanceOperations,
+    grant: string,
+    group: string,
+    timeoutMs: number,
+  ): Operation<ProposalSummary> {
+    const { parts } = this.#scope, origin = issuance.deps.exc.retainedInput(grant)?.nests?.[0]?.body;
+    if (
+      origin instanceof SerderACDC && origin.regid && !parts.tracked.has(grant)
+      && !parts.inventory.issued.get([origin.said!])
+    ) trackGroupIssuance(parts, this.#scope.group(group), grant, origin, origin.regid);
+    const waited = yield* waitForIssuance(parts.runtime.results, issuance, grant, {
+      timeoutMs,
+      role: "issuer",
+      want: "approval",
+    });
+    // A finished issuance sends no further change, so give the recorder its try now.
+    try {
+      const tracking = parts.tracked.get(grant);
+      if (tracking && recordFinished(grant, tracking)) parts.tracked.delete(grant);
+    } catch {
+      // The registry root copy has not arrived; its `root` change gives the recorder another try.
+    }
+    return issuanceSummary(waited);
   }
 
   /**
@@ -798,6 +881,8 @@ export type GroupReceiveOutcome =
     held: AdmittedCredential;
     delivery: AdmitDelivery;
   }
+  /** The group's key exchange reply waits in `proposals.list()`. Approve it there, then call `receive` again. */
+  | { outcome: "needs-approval"; grant: string; status: IssuanceStatus }
   | {
     outcome: "ended";
     grant: string;
@@ -885,6 +970,9 @@ export class GroupCredentials {
    * A holder group member's consent to a Grant addressed to its group: approve the DH exchange, wait for the issuer
    * to finish it, then propose the Admit (or approve the Admit another member proposed), wait until the group's
    * Admit is accepted and record the admission. The elected lead member delivers the Admit.
+   *
+   * The group's reply in that exchange is a proposal of its own: the call returns `needs-approval` when one waits for
+   * this member, and goes on from there when it is called again.
    */
   async receive(grant: string, hab: Hab, options: GroupReceiveOptions): Promise<GroupReceiveOutcome> {
     const { timeoutMs = WALLET_TIMEOUTS.receive, message = "" } = options;
@@ -896,9 +984,10 @@ export class GroupCredentials {
       if (status.state === "active" && status.needs === "exchange") {
         approveGroupIssuanceExchange(issuance, grant);
       }
-      const waited = yield* waitForIssuance(runtime.results, issuance, grant, { timeoutMs, want: "admit" });
+      const waited = yield* waitForIssuance(runtime.results, issuance, grant, { timeoutMs, want: "approval" });
       status = waited.status;
       if (waited.outcome === "timed-out") return { outcome: "timed-out", grant, timeoutMs, stage: "exchange", status };
+      if (status.state === "active" && status.needs === "approval") return { outcome: "needs-approval", grant, status };
       if (status.state !== "active" && status.state !== "done") return { outcome: "ended", grant, status };
       // Admit: another member's stored proposal for this Grant is approved; otherwise this member proposes.
       let admit = hby.db.erpy.get([grant])?.qb64;
@@ -932,8 +1021,9 @@ export class GroupCredentials {
 
   /**
    * Begin a group issuance: the group's registry `registry` (see `groups.inceptRegistry`) issues `credential`, and the
-   * other issuer members consent once, through `proposals.approve`. This member exchanges the keys for the group. Waits
-   * until the members' runtimes signed and anchored the registry update, for which no person is asked again.
+   * other issuer members approve it through `proposals.approve`: the Grant first, then the query and the registry update
+   * that this member proposes as it exchanges the keys for the group. Waits until they signed the update and it is
+   * anchored.
    */
   async issue(hab: Hab, options: GroupIssueOptions): Promise<GroupIssueOutcome> {
     const { hby, runtime, wallet } = this.#scope.parts;

@@ -175,24 +175,24 @@ once, and the classes are exported as types only. Every option and outcome a met
 Promise-returning, typed, and the wallet owns the Effection bridge (`wallet-api.ts`):
 an app never calls `run(...)`.
 
-| Call                                         | Result `outcome`                                      |
-| -------------------------------------------- | ----------------------------------------------------- |
-| `identifiers.incept(opts)`                   | `complete`, `incomplete` (with `reason`), `timed-out` |
-| `identifiers.rotate(pre, opts)`              | as `incept`                                           |
-| `identifiers.complete(pre, opts)`            | as `incept`; retries receipts and the delegation wait |
-| `identifiers.retire(pre)`                    | synchronous `RetiredIdentifier`; see below            |
-| `oobis.resolve(url, opts)`                   | `resolved`, `failed`, `timed-out`                     |
-| `mailboxes.add / remove(pre, mailbox, opts)` | `authorized` / `revoked`, `rejected`, `timed-out`     |
-| `credentials.pending(pre?)`                  | pure read of Grants awaiting consent                  |
-| `credentials.receive(grant, opts)`           | `admitted` (with `delivery`), `ended`, `timed-out`    |
-| `credentials.resendAdmit(grant)`             | `delivered` or `undelivered` delivery state           |
-| `credentials.issue(opts)`                    | `issued`, `ended`, `timed-out`                        |
-| `credentials.present(input, opts)`           | `delivered`, `ended`, `timed-out`                     |
-| `credentials.requestProof(pre, options)`     | the verifier's `apply`, as `present`                  |
-| `credentials.presentations(pre?)`            | pure read of pending presentation Grants              |
-| `credentials.unblind(grant, opts)`           | `unblinded`, `ended`, `timed-out`                     |
-| `credentials.importStream(bytes, opts)`      | the importer's `CredentialImportResult`; see refill   |
-| `credentials.rebuild()`                      | the inventory, after recording imported history       |
+| Call                                         | Result `outcome`                                                                      |
+| -------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `identifiers.incept(opts)`                   | `complete`, `incomplete` (with `reason`), `timed-out`                                 |
+| `identifiers.rotate(pre, opts)`              | as `incept`                                                                           |
+| `identifiers.complete(pre, opts)`            | as `incept`; retries receipts and the delegation wait                                 |
+| `identifiers.retire(pre)`                    | synchronous `RetiredIdentifier`; see below                                            |
+| `oobis.resolve(url, opts)`                   | `resolved`, `failed`, `timed-out`                                                     |
+| `mailboxes.add / remove(pre, mailbox, opts)` | `authorized` / `revoked`, `rejected`, `timed-out`                                     |
+| `credentials.pending(pre?)`                  | pure read of Grants awaiting consent                                                  |
+| `credentials.receive(grant, opts)`           | `admitted` (with `delivery`), `ended`, `timed-out`; for a group also `needs-approval` |
+| `credentials.resendAdmit(grant)`             | `delivered` or `undelivered` delivery state                                           |
+| `credentials.issue(opts)`                    | `issued`, `ended`, `timed-out`                                                        |
+| `credentials.present(input, opts)`           | `delivered`, `ended`, `timed-out`                                                     |
+| `credentials.requestProof(pre, options)`     | the verifier's `apply`, as `present`                                                  |
+| `credentials.presentations(pre?)`            | pure read of pending presentation Grants                                              |
+| `credentials.unblind(grant, opts)`           | `unblinded`, `ended`, `timed-out`                                                     |
+| `credentials.importStream(bytes, opts)`      | the importer's `CredentialImportResult`; see refill                                   |
+| `credentials.rebuild()`                      | the inventory, after recording imported history                                       |
 
 Every call that waits takes `timeoutMs` (defaults in `WALLET_TIMEOUTS`). After `timed-out` the
 operation keeps running in the runtime; `receive` and `unblind` called again resume it, and a
@@ -220,20 +220,21 @@ A group acts through its members' separate consents, so the wallet's group API i
 (`src/web/group-api.ts`). The proposer starts something; every other member sees the same item in one list and
 consents with one call; the runtime's Counselor and owners finish the work. The app only consents.
 
-| Call                                      | What it does                                                                                                          |
-| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `groups.incept / rotate / interact`       | Propose the event as this member (`proposeGroupInception`, `...Rotation`, `...Interaction`) and wait on the Counselor |
-| `groups.join(id, { alias })`              | Approve an inception (or the rotation of a group not joined yet) under a local alias                                  |
-| `groups.status(event) / wait(event)`      | Read or wait on the Counselor for a group event                                                                       |
-| `groups.inceptRegistry(group, name)`      | Propose the group's ACDC v2 registry (`proposeRegistryEvent`)                                                         |
-| `groups.proposeMailbox / completeMailbox` | Propose the group's mailbox role; once approved, post it to the provider                                              |
-| `proposals.list({ group?, all? })`        | One typed list: key and reply events, registry events, group IPEX messages, group issuance Grants                     |
-| `proposals.approve(id, opts)`             | The one consent; the wallet picks the call from the proposal's kind and waits                                         |
-| `proposals.dismiss(id)`                   | Remove an event proposal's notices (KERI has no reject message; 0 for kinds that raise none)                          |
+| Call                                      | What it does                                                                                                                |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `groups.incept / rotate / interact`       | Propose the event as this member (`proposeGroupInception`, `...Rotation`, `...Interaction`) and wait on the Counselor       |
+| `groups.join(id, { alias })`              | Approve an inception (or the rotation of a group not joined yet) under a local alias                                        |
+| `groups.status(event) / wait(event)`      | Read or wait on the Counselor for a group event                                                                             |
+| `groups.inceptRegistry(group, name)`      | Propose the group's ACDC v2 registry (`proposeRegistryEvent`)                                                               |
+| `groups.proposeMailbox / completeMailbox` | Propose the group's mailbox role; once approved, post it to the provider                                                    |
+| `proposals.list({ group?, all? })`        | One typed list: key and reply events, registry events, group IPEX messages, group issuance Grants and what their rounds ask |
+| `proposals.approve(id, opts)`             | Consent to that one item; the wallet picks the call from its kind and waits                                                 |
+| `proposals.dismiss(id)`                   | Remove an event proposal's notices (KERI has no reject message; 0 for kinds that raise none)                                |
 
 `proposals.approve` calls `approveGroupProposal` for events and registry events (then waits on the
-Counselor), `approveGroupIpex` for a group IPEX message, and `approveGroupIssuance` for a group issuance Grant (then
-waits on the issuance). It returns `complete`, `approved` (consent recorded, nothing further observable, as for an
+Counselor), `approveGroupIpex` for a group IPEX message, `approveGroupIssuance` for a group issuance Grant, and
+`approveGroupRoundProposal` for the DH query, DH reply or registry update of that Grant's round (types `qry`, `rpy` and
+`bup` of family `issuance`). After the last two it waits until the issuance is over or needs this member again. It returns `complete`, `approved` (consent recorded, nothing further observable, as for an
 endpoint-role reply), `ended` (with a `reason`) or `timed-out`, each with the status read at return. Group event
 waits return `complete`, `superseded`, `unknown` or `timed-out`.
 
@@ -241,10 +242,10 @@ The credential calls select the group path when the identifier is a local group:
 
 - `credentials.issue({ pre: group, registry, ... })`: any member may propose the Grant, and it then runs the key exchange
   for the group. The registry must already exist (`groups.inceptRegistry`). Other issuer members consent through
-  `proposals.approve`; that one consent also covers the query and the registry update of this Grant, once the member has
-  read in the update what it approved.
-- `credentials.receive(grant)`: a holder group member approves the DH exchange, waits for the issuer to finish it,
-  then proposes the Admit, or approves the Admit another member proposed for that Grant, waits until the group's
+  `proposals.approve`, each item by itself: the Grant, then the query, then the registry update. Nothing is signed for them
+  without that call. An app that wants to approve for its user makes the call itself.
+- `credentials.receive(grant)`: a holder group member approves the DH exchange, returns `needs-approval` when the group's reply
+  waits in `proposals.list()` (approve it, then call `receive` again), waits for the issuer to finish the exchange, then proposes the Admit, or approves the Admit another member proposed for that Grant, waits until the group's
   Admit is accepted and records the admission. The elected lead member delivers the Admit (`delivery: by-lead`).
 - `credentials.present({ verb: "grant", pre: group, ... })` proposes the group's Grant (`proposeGroupPresentation`);
   the other members approve it as a proposal and the lead delivers it.
@@ -492,7 +493,8 @@ Group work is a set of explicit library calls plus the `Counselor`.
   `proposeGroupIssuance(ops, draft, options?)` (the proposer's own approval),
   `approveGroupIssuance(ops, grant, options?)` (another issuer member's consent),
   `approveGroupIssuanceExchange(ops, grant)` (a holder group member) and `groupIssuanceProof`. The member that proposed the
-  Grant runs the key exchange; there is nothing to choose. A member
+  Grant runs the key exchange; there is nothing to choose. The query, the reply and the registry update of the round each
+  wait for `approveGroupRoundProposal(ops, id)` in every other member's host; `groupRoundProposals(ops)` lists them. A member
   the group completed without (signing weight 0, offline, or one that left after contributing) needs no call: the owner
   follows each pending group Grant for it, signs nothing, and accepts the Grant once the member holds the registry root
   (`/registry/root`) or another member's public proof (`/multisig/ipex-proof`). A follow without either ends `expired`
