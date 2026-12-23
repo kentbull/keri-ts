@@ -7,7 +7,11 @@ import { openMailboxerForHabery } from "../../../../src/app/mailbox/mailboxing.t
 import { Notifier, openNoterForHabery } from "../../../../src/app/notifications/notifying.ts";
 import { Signaler } from "../../../../src/app/notifications/signaling.ts";
 import { ProtocolProcessor } from "../../../../src/app/protocol/protocol-processing.ts";
-import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
+import {
+  type AgentRuntime,
+  type AgentRuntimeOptions,
+  createAgentRuntime,
+} from "../../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
@@ -114,6 +118,51 @@ Deno.test("runtime stores - injected stores survive explicit close and scope exi
     });
   }
 });
+
+/** The four optional stores of a runtime, by the option that lends each one. */
+function storesOf(runtime: AgentRuntime): Record<string, RegBaser | Reger | Noter | Mailboxer> {
+  return {
+    mailboxer: runtime.mailboxer!,
+    noter: runtime.noter!,
+    reger: runtime.vdr!.reger,
+    acdc: runtime.acdc!.baser,
+  };
+}
+
+for (const lent of ["mailboxer", "noter", "reger", "acdc"]) {
+  Deno.test(`runtime stores - close leaves a borrowed ${lent} open and closes the three it opened`, async () => {
+    await run(function*() {
+      const hby = yield* createHabery({ ...habitatOptions, name: crypto.randomUUID(), skipSignator: false });
+      try {
+        // Another runtime of the same Habery owns the store that is lent, so every kind is opened the same way.
+        const owner = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
+          enableMailboxStore: true,
+        });
+        const { mailboxer, noter, vdr, acdc } = owner;
+        const loans: Record<string, AgentRuntimeOptions> = {
+          mailboxer: { mailboxer: mailboxer! },
+          noter: { noter: noter! },
+          reger: { reger: vdr!.reger },
+          acdc: { acdc: acdc! },
+        };
+        const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
+          enableMailboxStore: true,
+          ...loans[lent],
+        });
+        const stores = storesOf(runtime);
+        assertStrictEquals(stores[lent], storesOf(owner)[lent], "the runtime uses the store it was lent");
+        yield* runtime.close();
+        for (const [name, store] of Object.entries(stores)) {
+          assertEquals(store.opened, name === lent, `${name} after close`);
+        }
+        yield* owner.close();
+        assertEquals(stores[lent].opened, false, "its owner closes it");
+      } finally {
+        yield* hby.close(true);
+      }
+    });
+  });
+}
 
 Deno.test("runtime stores - failed reply cleanup still joins owned database close", async () => {
   for (const failure of [undefined, new Error("reply storage close failed")]) {
