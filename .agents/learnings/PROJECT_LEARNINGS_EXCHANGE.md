@@ -88,8 +88,9 @@ while corrupt accepted storage and infrastructure failures propagate. Pending
 `lead` is an explicit opt-in to this scope only when no accepted exchange exists;
 full sender threshold and historical member-index election still apply. Neither
 scope nor election implies disclosure consent, issued-state policy or Admit.
-Individual `Dhke` uses explicit local approval (`start` itself approves issuer
-work), process-local fresh keys and stable retry bytes. Groups explicitly approve
+`IndividualDhke` stores its round, keys and one signed message, so a restart makes
+no second query or reply. `Dhke` is the group owner, with process-local keys and
+stable retry bytes. Groups explicitly approve
 their own accepted coordinator and custodian, freezing the historical verified
 index/key. Later signatures do not reelect; current member authority is rechecked.
 Members contribute to exact custodian-signed proposals through ordinary Hab.sign;
