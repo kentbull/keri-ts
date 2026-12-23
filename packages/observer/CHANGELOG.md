@@ -1,5 +1,39 @@
 # @keri-ts/observer
 
+## 2.2.10
+
+### Patch Changes
+
+- Updated dependencies [7d70e4e]
+- Updated dependencies [d0df01a]
+- Updated dependencies [243235e]
+- Updated dependencies [8d62f57]
+- Updated dependencies [184f88c]
+- Updated dependencies [a1d87da]
+- Updated dependencies [3fe8233]
+- Updated dependencies [9e68e7b]
+- Updated dependencies [1574991]
+- Updated dependencies [c1afc7f]
+- Updated dependencies [c6aef3a]
+- Updated dependencies [680e8aa]
+- Updated dependencies [282afc5]
+- Updated dependencies [06442b7]
+- Updated dependencies [8905e95]
+- Updated dependencies [43698f4]
+- Updated dependencies [64fcbc4]
+- Updated dependencies [ff36070]
+- Updated dependencies [9549b3f]
+- Updated dependencies [2c89750]
+- Updated dependencies [ee938c0]
+- Updated dependencies [2ec2bf7]
+- Updated dependencies [a4922f2]
+- Updated dependencies [5ada5c5]
+- Updated dependencies [a2d0d72]
+  - keri-ts@2.3.0
+  - @keri-ts/hosting@2.3.0
+  - cesr-ts@2.3.0
+  - @keri-ts/registrar@2.2.10
+
 ## 2.2.9
 
 ### Patch Changes

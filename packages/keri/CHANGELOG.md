@@ -1,5 +1,311 @@
 # keri-ts
 
+## 2.3.0
+
+### Minor Changes
+
+- 7d70e4e: `/ipex/dhke` and `/ipex/unblind` queries are now signed with a signature group that names the sender's establishment
+  event, for an individual and for every member of a group. Upstream KERIpy refuses the earlier last-establishment form on
+  these queries. Both forms are still accepted on receipt.
+
+  `Hab.endorse` chooses the form by route. Every existing query route (`logs`, `ksn`, `mbx`, `tels`, `tsn`,
+  `tels/publish`, `tels/bulk`, `tels/head` and `regs`) keeps the last-establishment form unchanged. A query on any other
+  route, such as an application's own, now names the signer's establishment event. The new `last` option, as in KERIpy,
+  overrides the choice.
+- 243235e: There are no cues. What changed in stored state is a typed fact; work that a message asks for is a typed request with one
+  reader.
+
+  - `runtime.cues`, the `Cue` types, `processCuesOnce`, `Hab.processCuesIter` and the cue worker are removed.
+  - Processors take one `requests` output, required, and append a `ProtocolRequest`: `acknowledge`, `answer`, `stream` or
+    `ask`. A request made before the workers start is held and done when they start. An event owes at most one
+    `acknowledge`, which carries its receipt and its witness signature together.
+  - A refused KRAM message and a delegation request are reported straight to the host's change sink. A sink that throws loses
+    its own report and no longer ends the workers.
+  - A `QueryRequest` states how long its asker waits for the answer over TCP in the required `answerWithinMs`.
+    `QUERY_ANSWER_LIMIT_MS`, 5 seconds, is the usual value; the query sender has none of its own.
+  - When a TCP connection takes the answer to a query, a copy of that same signed query that came another way is not answered
+    a second time.
+- 8d62f57: A holder tells its issuer at once when it cannot read what was issued. The first anchored registry update that opens under none of
+  the agreed salts ends the round as `headUnopenable`, and inside the Grant's life the holder's wallet sends one Spurn with the text
+  `dhke-unopenable`. The issuer then reads `spurned` with that code. Before, the holder waited for 16 such updates.
+
+  - After the Grant's deadline the round ends the same way and nothing is sent.
+  - A holder group goes on waiting, because another member may hold the salt.
+  - `MAX_TRIED_UPDATES` is removed.
+- 184f88c: A credential whose registry state is blinded can be accepted at any time before its Grant ends, however late the person
+  answers.
+
+  - The issuer's DH query is kept for as long as its Grant is pending, also across a restart, and also when it is signed under
+    keys this store has not seen: nothing is fetched before the person consents.
+  - A holder takes a DH query made at any time in the life of its Grant, however late it reads it.
+  - An issuer takes the DH reply by the same rule.
+  - An issuer, individual or group, signs one query for a round and repeats those bytes, ever more slowly, until it has the
+    reply or the exchange ends. It never dates the query again. A holder answers each copy with
+    the one reply it made. `Dhke.requery` is removed; `Dhke.outstandingQuery` returns the bytes to send.
+  - `spurnIssuance` declines a Grant that waits for its issuance. Both sides read the new end state `spurned`.
+  - An `expired` issuance names the phase that did not finish.
+  - The number of Grants, Applies and Offers that strangers can leave waiting is limited (`parkedLimits`). A refused one is
+    reported to the host as a `parkedLimit` change.
+
+  A DH round that was given up, or that a restart interrupted before its root was held, now needs a new Grant.
+- a1d87da: The key exchange of an individual's credential issuance survives a restart, on both sides.
+
+  - After consent, the DH private key, the signed message and the derived candidate roots are stored, encrypted where they are
+    secret. A side that already sent its message sends the same one again after a restart. No new Grant is needed.
+  - A holder keeps a registry root only when an update the issuer anchored opens under it. An issuer keeps it when it stages its
+    update. The private key and the other candidates are then deleted.
+  - An issuer that stopped between staging its registry update and anchoring it goes on by itself.
+  - A holder that replied and opens its wallet after the Grant's deadline still takes the update that was sent in time.
+  - New issuance results: `headUnopenable` when no update of the issuer opens, `shared` and `unconfirmed` for an issuer with and
+    without the holder's Admit, `expired` with phase `commit`, and a `code` on `spurned`.
+
+  Fixes in the DH round:
+
+  - A forged query no longer lets a holder reply twice in one round, and removes no genuine query.
+  - A second Grant in a transaction that has a round is refused by name, and an ended round is not opened again.
+  - Every waiting blind-share Grant counts towards the limits, and one between identifiers that are not held here is refused.
+  - Many copies of one query leave at most one unsent reply.
+- 3fe8233: Waiting work has a deadline and an end, listed in `docs/design-docs/runtime/WAITING_WORK_POLICY.md`.
+
+  - A receipt from an unknown receiptor no longer replaces the first-seen time of an accepted event.
+  - A network attempt ends after 30 seconds without progress. Before, a peer that never answered held its worker forever.
+    A slow transfer that goes on is not ended.
+  - `Poster.send`, `sendStream` and `sendExchange` take the caller's own `Deck<PosterOutcome>` instead of
+    `{ notify: true }`, and `Poster.wait(outcomes, timeoutMs)` requires a time and can return `timed-out`.
+    `Poster.cues` is removed. Work that repeats a message whose outcome is not known yet waits for the first one.
+  - A delegation request at the delegator is dropped after 7 days, with its notice and a `delegation` change.
+  - A delegation request or group event that is still waiting 7 days after it began ends, once the open wallet has asked
+    again. It can be begun again. `eventStatus` reads `expired` for such a delegation.
+  - A group issuance whose members do not sign the Grant ends after 7 days.
+  - A well-known authentication that waits for an unknown key state fails after 1 hour.
+  - Polling a witness after a 202 answer lasts 30 seconds instead of 2.
+  - These take the runtime clock: `Oobiery` (before `cues`), `Authenticator`, `registerWithWitness`, `resolveDidWebs`,
+    `postMailboxAdminCesr`, `postMailboxAdminMultipart`, `MailboxAdminDeps`, `postWebhook`, the receipt client functions,
+    `deliverRegistryRoots` (a time limit) and `VerifierAgent` (`clock` instead of `now`). `oobiDo` and `authDo` take
+    nothing. `OobiRelaying` has no clock.
+- 9e68e7b: A group issuer and a group holder share a blinded registry the way an individual does, and each member ends with the registry
+  root.
+
+  - The member that proposes the group's Grant runs the key exchange. There is no election, and no `coordinator` or `custodian`
+    option any more, neither in the API nor in `tufa ipex`.
+  - One approval of the Grant also signs the key exchange and the registry update that follow from it. A member signs the update
+    only after it read in it what the group approved.
+  - The registry salt travels sealed to every current key of every member, in the field `salts` of `/multisig/bup` and
+    `/multisig/rpy`. Members that sign without reading and writing `salts` cannot take part in such a group.
+  - A member whose key is not Ed25519, or is held where no sealed box can be opened, is refused by name before the group anchors a
+    registry (`MemberKeyUnsupportedError`).
+  - A group's round survives a restart of any member, with the same message and the same keys.
+  - A member of a holder group that does not hold the root reads `awaitingRoot` and cannot approve the group's Admit yet.
+  - `/registry/root` copies are sealed to every current key of the receiver, and kept only when they explain every anchored update
+    of the registry.
+  - `runtime.ipex.dhke(hab)` gives the owner for an individual and for a group. `individualDhke`, `groupDhke`,
+    `followGroupIssuanceProof` and `groupIssuanceElection` are removed.
+
+  Fixes:
+
+  - One group member that cannot be reached no longer holds up the messages for the others.
+  - A partly signed group Grant is not dropped after ten seconds while its members still sign.
+- 1574991: Blind-share salts are now derived as upstream KERIpy derives them, so a keri-ts wallet and an upstream one can issue to each
+  other.
+
+  - Issuers and holders, individual and group, derive under salt suite `S0`. The HKDF-SHA256 derivation keri-ts used before is
+    gone: both sides of a key exchange need this version.
+  - A peer's `D` or `B` (Ed25519) public key is converted to X25519. A key of small or mixed order, or one that is no point of the
+    curve, is refused before anything is derived. `cesr-ts` exports `agreementKeyFromEd25519` and `agreementKeyFromX25519`.
+  - A witness's answer to a `ksn` query is accepted while KRAM is on. KRAM refused it, because the answer names the subject as
+    its sender and the witness signs it.
+  - An issuer asks the holder's witnesses whether the keys of a reply are current before it derives a salt. It reads
+    `peerKeyStatePending` until one answers, and refuses a reply under superseded keys.
+  - New issuance result `suiteUnsupported`, with the code of the peer's key. A holder that consented also sends a Spurn with the
+    code `dhke-unsupported`.
+  - An issuance Grant can be proposed with `anchor: true`, which writes `ax` and anchors it. A holder anchors its Admit for such a
+    Grant, and a group refuses it by name. A default Grant has no `ax`.
+
+  Fixes:
+
+  - An issuer that stopped, or failed, before it staged its registry update no longer signs one after the Grant's deadline, and
+    its registry can be used again.
+  - An issuer whose staged update cannot be anchored yet reads `active` with a `failure` and tries again, in place of `failed`.
+    `abandonIssuance` ends such a round for good.
+  - The secrets of a key exchange are deleted when it ends, also when the Grant expired or was spurned without a live operation.
+  - An issuer that stopped while it took the reply takes the next copy of it, also while KRAM still remembers the first.
+  - A key exchange query or reply may be dated up to KRAM's drift before its Grant, so a peer whose clock runs slightly behind is not refused.
+  - Queries that name unknown keys of an issuer lead to one key-state request at a time, not one each.
+  - The caps on waiting Grants also count the ones whose credential schema is unknown.
+  - A Grant with a source seal is rebuilt from the store with its credentials inside their own enclosure, so a receiver can
+    read it.
+- c1afc7f: Idle runtime workers sleep on packets and due times instead of waking every tock. `DoerPacing.idleTocks` and
+  `PROTOCOL_IDLE_TOCKS` are removed. A store written by a second process is no longer noticed.
+
+  Queries for missing evidence (replies, transaction-state notices, pending exchanges, introductions) are asked on
+  arrival, then after 8 s doubling to 60 s.
+- 680e8aa: An IPEX exchange now lasts seven days by default instead of five minutes, or 24 hours in the web wallet, because a
+  person has to consent on the receiving side. `DEFAULT_KRAM_CACHES` and `WALLET_KRAM_CACHES` have a row with seven-day
+  exchange windows (`xl`, `pxl`) for each Apply, Offer, Agree, Grant, Admit and Spurn. How late a message may arrive after
+  its own date is unchanged, and so are the KRAM rows of the DH and Unblind queries and replies. A DH query or reply is
+  taken during the life of its Grant, so it gains the seven days with the Grant.
+
+  - Each side judges by its own windows, so both need the longer ones.
+  - `runtime.kram.caches` still replaces all rows. The new export `withIpexExchangeWindows(windows)` adds the IPEX rows to
+    a host's own catchall.
+  - A store that was opened before with KRAM on and no configured caches keeps its stored five minutes. Pass
+    `DEFAULT_KRAM_CACHES` as `caches` once to change it.
+- 06442b7: The names of facts, packets and their connections in `keri-ts/runtime` say what changed and which way it goes. There are
+  no aliases for the old names. Of these, only `IpexCredentialFact` was in a published release.
+
+  - `PacketPort` -> `Outlet`
+  - `RequestPort` -> `ProtocolOutlet`
+  - `DISCARD_REQUESTS` -> `DISCARD_OUTPUT`
+  - `Requested` -> `Nudge`
+  - `PromptedPacket` -> `PromptNudge`
+  - `OwnPacket` -> `OwnNudge` (not exported by itself; part of `WorkPacket`)
+  - `IpexCredentialFact` -> `IpexCredential`
+  - `AskRequest.request` -> `AskRequest.query`
+  - `work` -> `owners` in the dependencies of `IssuanceOperations`, `GroupIpexOperations`, `PresentationOperations`,
+    `UnblindingOperations` and `RootReplicator`. The `work` of a worker's own input keeps its name.
+  - Fact kinds: `keyState` -> `keyStateNotice`, `root` -> `registryRoot`, `delegated` -> `delegationAdvanced`,
+    `staged` -> `kramStaged`. The `root` change a `ChangeSink` receives keeps its name.
+- 8905e95: No background loop rests on the clock. A worker runs when something it waits for arrives or comes due, takes its next
+  packet as soon as it is done with the last, and never runs otherwise.
+
+  - `DoerPacing`, `OWNER_PACING`, `OWNER_TOCK_MS`, `KEL_PUBLISHER_PACING` and `KEL_PUBLISHER_TOCK_MS` are removed.
+  - The runtime options and properties `ownerPacing`, `publisherPacing`, `protocolPacing` and `pollerPacing` are removed,
+    also from the `runtime` option of `openWebWallet`. Nothing replaces them: an idle runtime runs nothing that could be
+    slowed down.
+  - `workerDo(input, clock, pass)` and `kelPublisherDo(publisher, clock)` take no `tockMs`, and neither do the `...Do` methods
+    of the runtime's components.
+- 64fcbc4: The mailbox poller, KEL publisher, operation owners and signal expiry sleep on packets and their own due times. Their
+  periodic sweeps, `doEvery` and `DoerPacing.sweepTocks` are removed. An embedder that composes an owner itself gives it a
+  `WorkPort` as `owners` and runs it with `workerDo`; `processOnce` takes the packets of a pass and returns `dueAt` and `progressed`.
+
+  An operation whose signer is absent now ends at its deadline, a mailbox publication waits for the exact reason that
+  holds it, and a repeated query for an issuer's key state is sent without waiting for another message. A mailbox that goes
+  on answering 403 to its owner's polls is told the KEL for five minutes and then given up on.
+- ff36070: A request that returns its own answer now carries a reply Deck, and no other reader can take that answer.
+
+  - `QueryReplies.claim(key, reply)` replaces `reserve`, `reserveEvent` and `QueryReply`.
+    `ProtocolProcessor.requestKey(frame)` and `eventKey` make the keys, and `new QueryReplies()` takes no arguments. A claimant hands an answer it does not use to
+    `Respondant.oweUnused(reply)`.
+  - `Respondant` is a worker with its own input Deck: `owe`, `answer` and `respondDo` replace `enqueueCue`, `enqueueMsgs`
+    and `CueOutcome`. It takes a `RuntimeClock` as third argument.
+  - `drainWitnessCues`, `settleWitnessFrame`, `processWitnessIngress`, `processWitnessIngressSource`, `processCuesOnce` and
+    `runtime.parkedCues` are removed. Dispatch witness input with `runtime.protocol.dispatch(frame, { local, escrows: true })`.
+  - `MailboxDirector.streamQueryResponse`, `retainQueryCue`, `takeQueryCue`, `hasQueryCue` and `queryCues` are removed.
+    `streamMailbox` always starts with its retry header.
+  - An event is witnessed by the local habitat it lists as witness, not only by the host's own. A replay that cannot be
+    built no longer ends the cue worker. A mailbox query with an invalid cursor is refused with 400.
+  - A witness TCP connection ends after 30 seconds without input, or when the state its query needs does not arrive
+    within 30 seconds, or when its peer takes nothing of an answer for 30 seconds. `writeCesrTcpSocket` takes
+    `stallTimeoutMs` for that and throws `TcpStallError`.
+  - A peer that leaves while its answer is written no longer ends the witness TCP listener.
+  - An answer that several requesters of one query wait for reaches each of them.
+  - `ProtocolHostPolicy.readOnly` refuses every POST and PUT with 405. `tufa dws` sets it.
+- 9549b3f: A wait on stored state sleeps until the fact it depends on is committed, or until its deadline. Nothing polls for a result.
+
+  - `runtime.results` is the one worker that answers such waits. `results.wait(watch, timeoutMs)` takes a typed watch.
+  - Every `waitFor...` function takes `results` first and `timeoutMs` instead of `deadline`, `pollMs`, `pollDelayMs` or a
+    `clock`. `resolveOobi`, `receiveIssuance`, `importCredentialStream` and the query operations take it too.
+  - A wait says what it wants by name: `waitForIssuance` takes `want: "ended" | "admit" | "contributed"`,
+    `waitForPresentation` takes `"delivered" | "answered"`, `waitForGroupIpex` takes `"ended" | "published"`. The `until`
+    and `settled` predicates and the `settle` hooks are removed.
+  - A wait no longer pushes a change to the `ChangeSink`; the owner that makes the change does.
+  - `runAgentRuntimeUntil`, `observeUntil` and the `runtimeTurn` re-export are removed. Run the workers and wait for the
+    state you need.
+  - `runtime.applicationWork` gives a host's own component the `exn`, `registry` and `credential` facts.
+  - `MailboxDirector.streamMailbox(pre, topics)` takes no options. A stream sleeps until mail is stored for one of its
+    topics and closes after 60 seconds without any.
+  - `KeyStateNoticer` drops notices about other identifiers, because its Deck has no other reader.
+  - `VerifierAgent` no longer takes a cue Deck and finds revocations in the store. A refused webhook is tried again after
+    1 second, doubling to 5 minutes; the time of the next try is stored. The evidence of a Grant that did not verify yet is
+    taken in again in the same way. `tufa verifier run` runs the runtime's workers and polls its mailbox;
+    `--interval-ms` is the time between two looks at an ACDC v2 observer.
+  - The boot service sleeps until its next stored due time. A teardown that failed is tried again after 5 seconds,
+    doubling to 300 seconds. `--cleanup-interval` and `KF_BOOT_CLEANUP_INTERVAL_SECONDS` are removed, and the service does
+    not start when one is given, because `0` used to turn the cleanup off. Set `KF_BOOT_CLEANUP_RUNNER_ENABLED=false` or
+    `--cleanup-runner false` for a process that must not delete backend resources.
+  - A wait for a delegated event ends at once when nobody approved it in time: `eventStatus` reports `expired`.
+  - `tufa delegate confirm --timeout` also limits the wait for the delegate's event, which was always 30 seconds.
+  - The `ChangeSink` hears of a delegation request when it arrives, without a wait on it.
+  - `results.missedPackets` counts waits that slept to their deadline although their condition was true. It is 0 unless a
+    fact is not sent.
+  - `importCredentialStream` in a host without workers advances what it holds by itself and ends as soon as nothing more can
+    be accepted, instead of at its deadline.
+  - `MailboxDirector.close()` is an Operation, and `MailboxDirector.mailDo()` serves the streams. The runtime runs it.
+- 2ec2bf7: The caller of a TCP send states which response it expects and how long it waits, and witnesses are asked at the same time.
+
+  - `TCPMessengerOptions.expects` is required: `NO_RESPONSE`, a `ReceiptResponse` or a `QueryResponse`. The last two carry
+    `withinMs`; the transport has no time of its own for a response.
+  - With `NO_RESPONSE` this side ends its output with the last byte. No send waits for a second of silence.
+  - **A KERIpy witness on hio 0.7.20 or older can lose a send that expects no response**, because it discards input it has
+    not parsed when it sees our end. Receipts of the other witnesses, TEL events and delegation chains are such sends.
+    Update the witness to a KERIpy and hio that drain their input first. An event sent for its receipt is not affected.
+  - A query over TCP waits 5 seconds for its answer and fails without one. Before, it was reported as sent.
+  - `Receiptor` sends the witnesses each other's receipts at the same time, and asks receipt endpoints over HTTP at the same
+    time. A witness that fails cancels no other. `WitnessReceiptOutcome` of kind `incomplete` has `failures`, one for each
+    witness that failed, instead of `witness` and `error`. `receipt` throws an `AggregateError` when several failed.
+- a4922f2: A TCP send reads what the peer answers and ends the connection in order, so it no longer loses bytes it reports as sent.
+
+  - Before, a send without `replies` never read. When the peer answered, the system reset the connection and dropped
+    what was still on its way. A send with `replies` ended its output right after the last byte, and KERIpy witnesses on
+    hio 0.7 then dropped the event: such a witness reached over TCP alone never gave a receipt.
+  - After this side ended its output, the peer has 30 seconds in total to end its own. A peer that does not end its output, or a reset, fails the
+    send with a `TransportError`. A reset (`TcpConnectionLostError`) after the expected receipt was processed does not.
+    Success means that the bytes were handed over, not that the peer accepted them.
+  - `replies` is removed from `TCPMessengerOptions` and `PosterMsg`: a messenger with a protocol processor always
+    processes answers, and one without discards them. The Poster processes the answers to every TCP message.
+  - An `ExpectedReceipt` names a receipt by event, witness and witness index. Output then ends as soon as that receipt has
+    arrived whole, and the send fails without it.
+  - A witness added by a rotation is sent the whole key history, and its receipt of the last event is waited for. Before,
+    the receipts of later events were lost, and KERIpy witnesses never send them again.
+  - `cesr-ts` adds `parseFirst`, which decodes the first message of some bytes and says how many it took.
+  - A reader of a borrowed `TcpConnection` uses `receivedTcpBytes`; `receivedAt` is removed.
+  - A key history or delegation chain goes to a TCP witness on one connection instead of one for each message.
+  - An answer that is not CESR fails that send and no longer ends the worker that made it.
+- a2d0d72: A WebOfTrust KERIpy holder can read an IPEX Grant from keri-ts, and keri-ts accepts the credentials that WebOfTrust KERIpy
+  wallets issue.
+
+  - A message without attachments, nested or not, now ends in `-CAB-KAA`, an attachment group with an empty signature group.
+    WebOfTrust KERIpy dropped the rest of a stream at a nested body with nothing behind it and at an empty `-CAA`. All
+    earlier forms are still read.
+  - `SerderACDC` accepts an expanded `a`, `e`, `r` or `A` section of a v2 credential that leaves a SAID empty (`d: ""`), as
+    KERIpy's `acdcmap` sends it. The bytes are kept as received. A SAID that is present must still be the computed one.
+
+### Patch Changes
+
+- d0df01a: Two cases where a held request lost its signer or its requester work again.
+
+  - When an event needs receipts from two local habitats and one of them cannot sign yet, a connected requester gets the
+    receipt that can be signed now. The other is sent once its signer is held.
+  - A query that names no signer keeps the only habitat there was when it was asked. A second habitat made while the query
+    waits no longer leaves it without a signer.
+- c6aef3a: v2 IPEX notices now name the message type in their route, as KERIpy does: `/xip/ipex/apply`, `/xip/ipex/offer`
+  and `/xip/ipex/grant` for a message that opens an exchange, and `/exn/ipex/...` for every reply. Previously every
+  v2 notice used `/exn/ipex/...`, so a reader could not tell a new exchange from a continuation and KERIpy-style
+  filters such as `kli ipex list` missed keri-ts openers. v1 notices keep `/exn/ipex/...`; v1 has no `xip`.
+- 282afc5: KRAM now binds the verified signatures on an `xip` exchange opener to the sender's current establishment event, as it
+  already did for an `exn` and as KERIpy does for both. Previously a single-key sender's `xip` carrying bare indexed
+  signatures passed KRAM but never reached IPEX, because the Exchanger authenticates sender signature groups.
+- 43698f4: A host that passes its own `operationStores.changes` is now told of every change. Before, the progress and the end of a
+  group event (`group`) and the publication of a KEL to a mailbox (`event`) went to the runtime's Signaler instead.
+
+  What the host's sink throws is logged and ends no worker, whichever component reports. `runtime.changes` is the guarded
+  sink that the components use, not the object the host passed.
+- 2c89750: `tufa multisig rotate` and `tufa multisig join` wait for a registry root copy that the runtime is still sending, and
+  report it. Before, the command could end while the copy was on its way: it printed no `root_copy` line, and the copy
+  could stay unsent until the next run. The copies a group issuance reports are waited for in the same way.
+- ee938c0: `cesr-ts` exports the derivation of an IPEX blind share as a salt suite: `SALT_SUITE_S0`, the derivation in upstream
+  KERIpy's `/ipex/dhke` example, with its types and the `DhkeKeyPair` class. It also exports `blake3RegistryBlind`, the blind
+  that ACDC specification PR #233 proposes.
+- 5ada5c5: Fix legacy TEL publication to KERIpy witnesses: registry and credential TEL events (`vcp`, `iss`, `rev`) from a KERI
+  v2 issuer now go to its witnesses with v2 attachments, the issuer's KEL genus, as KERIpy disseminates them. They used
+  to carry v1 attachments flagged only by `CESR-Genus: 1`, which KERIpy ignores, so KERIpy 2.x witnesses dropped every
+  TEL event (and flushed the rest of their shared intake stream with it). The TEL bodies stay KERI v1.
+- Updated dependencies [1574991]
+- Updated dependencies [ee938c0]
+- Updated dependencies [a4922f2]
+- Updated dependencies [a2d0d72]
+  - cesr-ts@2.3.0
+
 ## 2.2.11
 
 ### Patch Changes

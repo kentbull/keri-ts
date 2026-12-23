@@ -1,5 +1,235 @@
 # @keri-ts/tufa
 
+## 2.3.0
+
+### Minor Changes
+
+- 243235e: There are no cues. What changed in stored state is a typed fact; work that a message asks for is a typed request with one
+  reader.
+
+  - `runtime.cues`, the `Cue` types, `processCuesOnce`, `Hab.processCuesIter` and the cue worker are removed.
+  - Processors take one `requests` output, required, and append a `ProtocolRequest`: `acknowledge`, `answer`, `stream` or
+    `ask`. A request made before the workers start is held and done when they start. An event owes at most one
+    `acknowledge`, which carries its receipt and its witness signature together.
+  - A refused KRAM message and a delegation request are reported straight to the host's change sink. A sink that throws loses
+    its own report and no longer ends the workers.
+  - A `QueryRequest` states how long its asker waits for the answer over TCP in the required `answerWithinMs`.
+    `QUERY_ANSWER_LIMIT_MS`, 5 seconds, is the usual value; the query sender has none of its own.
+  - When a TCP connection takes the answer to a query, a copy of that same signed query that came another way is not answered
+    a second time.
+- 3fe8233: Waiting work has a deadline and an end, listed in `docs/design-docs/runtime/WAITING_WORK_POLICY.md`.
+
+  - A receipt from an unknown receiptor no longer replaces the first-seen time of an accepted event.
+  - A network attempt ends after 30 seconds without progress. Before, a peer that never answered held its worker forever.
+    A slow transfer that goes on is not ended.
+  - `Poster.send`, `sendStream` and `sendExchange` take the caller's own `Deck<PosterOutcome>` instead of
+    `{ notify: true }`, and `Poster.wait(outcomes, timeoutMs)` requires a time and can return `timed-out`.
+    `Poster.cues` is removed. Work that repeats a message whose outcome is not known yet waits for the first one.
+  - A delegation request at the delegator is dropped after 7 days, with its notice and a `delegation` change.
+  - A delegation request or group event that is still waiting 7 days after it began ends, once the open wallet has asked
+    again. It can be begun again. `eventStatus` reads `expired` for such a delegation.
+  - A group issuance whose members do not sign the Grant ends after 7 days.
+  - A well-known authentication that waits for an unknown key state fails after 1 hour.
+  - Polling a witness after a 202 answer lasts 30 seconds instead of 2.
+  - These take the runtime clock: `Oobiery` (before `cues`), `Authenticator`, `registerWithWitness`, `resolveDidWebs`,
+    `postMailboxAdminCesr`, `postMailboxAdminMultipart`, `MailboxAdminDeps`, `postWebhook`, the receipt client functions,
+    `deliverRegistryRoots` (a time limit) and `VerifierAgent` (`clock` instead of `now`). `oobiDo` and `authDo` take
+    nothing. `OobiRelaying` has no clock.
+- 9e68e7b: A group issuer and a group holder share a blinded registry the way an individual does, and each member ends with the registry
+  root.
+
+  - The member that proposes the group's Grant runs the key exchange. There is no election, and no `coordinator` or `custodian`
+    option any more, neither in the API nor in `tufa ipex`.
+  - One approval of the Grant also signs the key exchange and the registry update that follow from it. A member signs the update
+    only after it read in it what the group approved.
+  - The registry salt travels sealed to every current key of every member, in the field `salts` of `/multisig/bup` and
+    `/multisig/rpy`. Members that sign without reading and writing `salts` cannot take part in such a group.
+  - A member whose key is not Ed25519, or is held where no sealed box can be opened, is refused by name before the group anchors a
+    registry (`MemberKeyUnsupportedError`).
+  - A group's round survives a restart of any member, with the same message and the same keys.
+  - A member of a holder group that does not hold the root reads `awaitingRoot` and cannot approve the group's Admit yet.
+  - `/registry/root` copies are sealed to every current key of the receiver, and kept only when they explain every anchored update
+    of the registry.
+  - `runtime.ipex.dhke(hab)` gives the owner for an individual and for a group. `individualDhke`, `groupDhke`,
+    `followGroupIssuanceProof` and `groupIssuanceElection` are removed.
+
+  Fixes:
+
+  - One group member that cannot be reached no longer holds up the messages for the others.
+  - A partly signed group Grant is not dropped after ten seconds while its members still sign.
+- 8905e95: No background loop rests on the clock. A worker runs when something it waits for arrives or comes due, takes its next
+  packet as soon as it is done with the last, and never runs otherwise.
+
+  - `DoerPacing`, `OWNER_PACING`, `OWNER_TOCK_MS`, `KEL_PUBLISHER_PACING` and `KEL_PUBLISHER_TOCK_MS` are removed.
+  - The runtime options and properties `ownerPacing`, `publisherPacing`, `protocolPacing` and `pollerPacing` are removed,
+    also from the `runtime` option of `openWebWallet`. Nothing replaces them: an idle runtime runs nothing that could be
+    slowed down.
+  - `workerDo(input, clock, pass)` and `kelPublisherDo(publisher, clock)` take no `tockMs`, and neither do the `...Do` methods
+    of the runtime's components.
+- ff36070: A request that returns its own answer now carries a reply Deck, and no other reader can take that answer.
+
+  - `QueryReplies.claim(key, reply)` replaces `reserve`, `reserveEvent` and `QueryReply`.
+    `ProtocolProcessor.requestKey(frame)` and `eventKey` make the keys, and `new QueryReplies()` takes no arguments. A claimant hands an answer it does not use to
+    `Respondant.oweUnused(reply)`.
+  - `Respondant` is a worker with its own input Deck: `owe`, `answer` and `respondDo` replace `enqueueCue`, `enqueueMsgs`
+    and `CueOutcome`. It takes a `RuntimeClock` as third argument.
+  - `drainWitnessCues`, `settleWitnessFrame`, `processWitnessIngress`, `processWitnessIngressSource`, `processCuesOnce` and
+    `runtime.parkedCues` are removed. Dispatch witness input with `runtime.protocol.dispatch(frame, { local, escrows: true })`.
+  - `MailboxDirector.streamQueryResponse`, `retainQueryCue`, `takeQueryCue`, `hasQueryCue` and `queryCues` are removed.
+    `streamMailbox` always starts with its retry header.
+  - An event is witnessed by the local habitat it lists as witness, not only by the host's own. A replay that cannot be
+    built no longer ends the cue worker. A mailbox query with an invalid cursor is refused with 400.
+  - A witness TCP connection ends after 30 seconds without input, or when the state its query needs does not arrive
+    within 30 seconds, or when its peer takes nothing of an answer for 30 seconds. `writeCesrTcpSocket` takes
+    `stallTimeoutMs` for that and throws `TcpStallError`.
+  - A peer that leaves while its answer is written no longer ends the witness TCP listener.
+  - An answer that several requesters of one query wait for reaches each of them.
+  - `ProtocolHostPolicy.readOnly` refuses every POST and PUT with 405. `tufa dws` sets it.
+- 9549b3f: A wait on stored state sleeps until the fact it depends on is committed, or until its deadline. Nothing polls for a result.
+
+  - `runtime.results` is the one worker that answers such waits. `results.wait(watch, timeoutMs)` takes a typed watch.
+  - Every `waitFor...` function takes `results` first and `timeoutMs` instead of `deadline`, `pollMs`, `pollDelayMs` or a
+    `clock`. `resolveOobi`, `receiveIssuance`, `importCredentialStream` and the query operations take it too.
+  - A wait says what it wants by name: `waitForIssuance` takes `want: "ended" | "admit" | "contributed"`,
+    `waitForPresentation` takes `"delivered" | "answered"`, `waitForGroupIpex` takes `"ended" | "published"`. The `until`
+    and `settled` predicates and the `settle` hooks are removed.
+  - A wait no longer pushes a change to the `ChangeSink`; the owner that makes the change does.
+  - `runAgentRuntimeUntil`, `observeUntil` and the `runtimeTurn` re-export are removed. Run the workers and wait for the
+    state you need.
+  - `runtime.applicationWork` gives a host's own component the `exn`, `registry` and `credential` facts.
+  - `MailboxDirector.streamMailbox(pre, topics)` takes no options. A stream sleeps until mail is stored for one of its
+    topics and closes after 60 seconds without any.
+  - `KeyStateNoticer` drops notices about other identifiers, because its Deck has no other reader.
+  - `VerifierAgent` no longer takes a cue Deck and finds revocations in the store. A refused webhook is tried again after
+    1 second, doubling to 5 minutes; the time of the next try is stored. The evidence of a Grant that did not verify yet is
+    taken in again in the same way. `tufa verifier run` runs the runtime's workers and polls its mailbox;
+    `--interval-ms` is the time between two looks at an ACDC v2 observer.
+  - The boot service sleeps until its next stored due time. A teardown that failed is tried again after 5 seconds,
+    doubling to 300 seconds. `--cleanup-interval` and `KF_BOOT_CLEANUP_INTERVAL_SECONDS` are removed, and the service does
+    not start when one is given, because `0` used to turn the cleanup off. Set `KF_BOOT_CLEANUP_RUNNER_ENABLED=false` or
+    `--cleanup-runner false` for a process that must not delete backend resources.
+  - A wait for a delegated event ends at once when nobody approved it in time: `eventStatus` reports `expired`.
+  - `tufa delegate confirm --timeout` also limits the wait for the delegate's event, which was always 30 seconds.
+  - The `ChangeSink` hears of a delegation request when it arrives, without a wait on it.
+  - `results.missedPackets` counts waits that slept to their deadline although their condition was true. It is 0 unless a
+    fact is not sent.
+  - `importCredentialStream` in a host without workers advances what it holds by itself and ends as soon as nothing more can
+    be accepted, instead of at its deadline.
+  - `MailboxDirector.close()` is an Operation, and `MailboxDirector.mailDo()` serves the streams. The runtime runs it.
+- 5ad7240: The verifier's retries end after a configured time, and what ended is kept for reports.
+
+  - `VerifierAgentOptions.webhookWindowMs` and `tufa verifier run --webhook-window-ms` say how long after its first refusal
+    a webhook is tried. The default is 24 hours.
+  - A Grant whose evidence does not verify within `evidenceWindowMs` (`--evidence-window-ms`) of the first failed try ends
+    as failed, instead of being taken in again for ever. The default is 1 hour. It holds for an ACDC v2 Grant without a
+    current observation too.
+  - `VerifierCueBaser.evidenceFailures()` lists those Grants: Grant, credential, what was missing, number of failures, first
+    and last time. `tufa verifier run --once` prints them as `failedEvidence`. Each pass reports `evidenceFailed`, and
+    `counts.failedEvidence` is their number.
+  - A later Grant for the same credential starts anew.
+- ac525de: A verifier webhook that keeps failing now ends as a stored failure instead of being retried for ever.
+
+  - A webhook that still fails 24 hours after its first failure is given up and nothing retries it.
+  - `VerifierCueBaser.deadLetters()` lists the webhooks that were given up: action, credential, Grants, body, number of
+    failures, first and last time, and the last failure. They survive a restart and `clearEscrows()`.
+  - `tufa verifier run --once` prints them as `failedWebhooks`, without the body. Each pass also reports
+    `webhooksDeadLettered`, and `counts.dead` is their number.
+  - A later Grant for the same credential is delivered as usual.
+
+### Patch Changes
+
+- 64fcbc4: `tufa ipex issue` stores the derivation coordinates of a blinded registry update in the wallet before it anchors the
+  update. A command that timed out or was interrupted after the anchor left them out of the wallet, and the issued
+  credential could not be disclosed from it. The wallet package exports `WalletDerivedUpdates`, the store a host passes to
+  its runtime as `operationStores.derived`.
+- 06442b7: The names of facts, packets and their connections in `keri-ts/runtime` say what changed and which way it goes. There are
+  no aliases for the old names. Of these, only `IpexCredentialFact` was in a published release.
+
+  - `PacketPort` -> `Outlet`
+  - `RequestPort` -> `ProtocolOutlet`
+  - `DISCARD_REQUESTS` -> `DISCARD_OUTPUT`
+  - `Requested` -> `Nudge`
+  - `PromptedPacket` -> `PromptNudge`
+  - `OwnPacket` -> `OwnNudge` (not exported by itself; part of `WorkPacket`)
+  - `IpexCredentialFact` -> `IpexCredential`
+  - `AskRequest.request` -> `AskRequest.query`
+  - `work` -> `owners` in the dependencies of `IssuanceOperations`, `GroupIpexOperations`, `PresentationOperations`,
+    `UnblindingOperations` and `RootReplicator`. The `work` of a worker's own input keeps its name.
+  - Fact kinds: `keyState` -> `keyStateNotice`, `root` -> `registryRoot`, `delegated` -> `delegationAdvanced`,
+    `staged` -> `kramStaged`. The `root` change a `ChangeSink` receives keeps its name.
+- 14da9b4: The unpublished workspace package `@keri-ts/multisync` is removed. Its one function chose which new group members need a copy of a
+  registry's root, from a member list the caller supplied, and nothing used it. `RegistryRoot.newcomers` in `keri-ts/runtime` reads
+  the same answer from the group's accepted KEL.
+- 2c89750: `tufa multisig rotate` and `tufa multisig join` wait for a registry root copy that the runtime is still sending, and
+  report it. Before, the command could end while the copy was on its way: it printed no `root_copy` line, and the copy
+  could stay unsent until the next run. The copies a group issuance reports are waited for in the same way.
+- 2ec2bf7: The caller of a TCP send states which response it expects and how long it waits, and witnesses are asked at the same time.
+
+  - `TCPMessengerOptions.expects` is required: `NO_RESPONSE`, a `ReceiptResponse` or a `QueryResponse`. The last two carry
+    `withinMs`; the transport has no time of its own for a response.
+  - With `NO_RESPONSE` this side ends its output with the last byte. No send waits for a second of silence.
+  - **A KERIpy witness on hio 0.7.20 or older can lose a send that expects no response**, because it discards input it has
+    not parsed when it sees our end. Receipts of the other witnesses, TEL events and delegation chains are such sends.
+    Update the witness to a KERIpy and hio that drain their input first. An event sent for its receipt is not affected.
+  - A query over TCP waits 5 seconds for its answer and fails without one. Before, it was reported as sent.
+  - `Receiptor` sends the witnesses each other's receipts at the same time, and asks receipt endpoints over HTTP at the same
+    time. A witness that fails cancels no other. `WitnessReceiptOutcome` of kind `incomplete` has `failures`, one for each
+    witness that failed, instead of `witness` and `error`. `receipt` throws an `AggregateError` when several failed.
+- a4922f2: A TCP send reads what the peer answers and ends the connection in order, so it no longer loses bytes it reports as sent.
+
+  - Before, a send without `replies` never read. When the peer answered, the system reset the connection and dropped
+    what was still on its way. A send with `replies` ended its output right after the last byte, and KERIpy witnesses on
+    hio 0.7 then dropped the event: such a witness reached over TCP alone never gave a receipt.
+  - After this side ended its output, the peer has 30 seconds in total to end its own. A peer that does not end its output, or a reset, fails the
+    send with a `TransportError`. A reset (`TcpConnectionLostError`) after the expected receipt was processed does not.
+    Success means that the bytes were handed over, not that the peer accepted them.
+  - `replies` is removed from `TCPMessengerOptions` and `PosterMsg`: a messenger with a protocol processor always
+    processes answers, and one without discards them. The Poster processes the answers to every TCP message.
+  - An `ExpectedReceipt` names a receipt by event, witness and witness index. Output then ends as soon as that receipt has
+    arrived whole, and the send fails without it.
+  - A witness added by a rotation is sent the whole key history, and its receipt of the last event is waited for. Before,
+    the receipts of later events were lost, and KERIpy witnesses never send them again.
+  - `cesr-ts` adds `parseFirst`, which decodes the first message of some bytes and says how many it took.
+  - A reader of a borrowed `TcpConnection` uses `receivedTcpBytes`; `receivedAt` is removed.
+  - A key history or delegation chain goes to a TCP witness on one connection instead of one for each message.
+  - An answer that is not CESR fails that send and no longer ends the worker that made it.
+- Updated dependencies [7d70e4e]
+- Updated dependencies [d0df01a]
+- Updated dependencies [243235e]
+- Updated dependencies [8d62f57]
+- Updated dependencies [184f88c]
+- Updated dependencies [a1d87da]
+- Updated dependencies [3fe8233]
+- Updated dependencies [9e68e7b]
+- Updated dependencies [1574991]
+- Updated dependencies [c1afc7f]
+- Updated dependencies [c6aef3a]
+- Updated dependencies [680e8aa]
+- Updated dependencies [64fcbc4]
+- Updated dependencies [282afc5]
+- Updated dependencies [06442b7]
+- Updated dependencies [8905e95]
+- Updated dependencies [43698f4]
+- Updated dependencies [64fcbc4]
+- Updated dependencies [b807944]
+- Updated dependencies [ff36070]
+- Updated dependencies [9549b3f]
+- Updated dependencies [2c89750]
+- Updated dependencies [ee938c0]
+- Updated dependencies [2ec2bf7]
+- Updated dependencies [a4922f2]
+- Updated dependencies [5ada5c5]
+- Updated dependencies [a2d0d72]
+- Updated dependencies [5ad7240]
+- Updated dependencies [ac525de]
+  - keri-ts@2.3.0
+  - @keri-ts/hosting@2.3.0
+  - @keri-ts/verifier@2.3.0
+  - @keri-ts/wallet@2.3.0
+  - cesr-ts@2.3.0
+  - @keri-ts/observer@2.2.10
+  - @keri-ts/registrar@2.2.10
+
 ## 2.2.11
 
 ### Patch Changes

@@ -1,5 +1,121 @@
 # @keri-ts/verifier
 
+## 2.3.0
+
+### Minor Changes
+
+- 3fe8233: Waiting work has a deadline and an end, listed in `docs/design-docs/runtime/WAITING_WORK_POLICY.md`.
+
+  - A receipt from an unknown receiptor no longer replaces the first-seen time of an accepted event.
+  - A network attempt ends after 30 seconds without progress. Before, a peer that never answered held its worker forever.
+    A slow transfer that goes on is not ended.
+  - `Poster.send`, `sendStream` and `sendExchange` take the caller's own `Deck<PosterOutcome>` instead of
+    `{ notify: true }`, and `Poster.wait(outcomes, timeoutMs)` requires a time and can return `timed-out`.
+    `Poster.cues` is removed. Work that repeats a message whose outcome is not known yet waits for the first one.
+  - A delegation request at the delegator is dropped after 7 days, with its notice and a `delegation` change.
+  - A delegation request or group event that is still waiting 7 days after it began ends, once the open wallet has asked
+    again. It can be begun again. `eventStatus` reads `expired` for such a delegation.
+  - A group issuance whose members do not sign the Grant ends after 7 days.
+  - A well-known authentication that waits for an unknown key state fails after 1 hour.
+  - Polling a witness after a 202 answer lasts 30 seconds instead of 2.
+  - These take the runtime clock: `Oobiery` (before `cues`), `Authenticator`, `registerWithWitness`, `resolveDidWebs`,
+    `postMailboxAdminCesr`, `postMailboxAdminMultipart`, `MailboxAdminDeps`, `postWebhook`, the receipt client functions,
+    `deliverRegistryRoots` (a time limit) and `VerifierAgent` (`clock` instead of `now`). `oobiDo` and `authDo` take
+    nothing. `OobiRelaying` has no clock.
+- b807944: Two kinds of ACDC v2 work in the verifier that had no end now have one.
+
+  - An ACDC v2 Grant that is refused ends as failed at once, instead of being checked again at every observer interval.
+    `evidenceFailures()` lists it with a reason that names the refusal: `noCredential`, `invalidDisclosure`,
+    `chainRefused`, `revoked` (before the presentation was delivered) or `unknownSchema`.
+  - A Grant that a schema's validator refuses is checked until the evidence window ends, and then fails as
+    `policyRefused`.
+  - An ACDC v2 revocation webhook whose observer does not confirm the revocation any more ends as a dead letter after
+    `webhookWindowMs`. It is delivered when the observer comes back before that.
+  - `AcdcV2Verification.refusal` says why a Grant is refused. A credential whose registry shows only its inception is
+    `missing` and not `refused`.
+  - `VerifierEvidenceFailure.credential` is null for a Grant that disclosed no credential.
+- 9549b3f: A wait on stored state sleeps until the fact it depends on is committed, or until its deadline. Nothing polls for a result.
+
+  - `runtime.results` is the one worker that answers such waits. `results.wait(watch, timeoutMs)` takes a typed watch.
+  - Every `waitFor...` function takes `results` first and `timeoutMs` instead of `deadline`, `pollMs`, `pollDelayMs` or a
+    `clock`. `resolveOobi`, `receiveIssuance`, `importCredentialStream` and the query operations take it too.
+  - A wait says what it wants by name: `waitForIssuance` takes `want: "ended" | "admit" | "contributed"`,
+    `waitForPresentation` takes `"delivered" | "answered"`, `waitForGroupIpex` takes `"ended" | "published"`. The `until`
+    and `settled` predicates and the `settle` hooks are removed.
+  - A wait no longer pushes a change to the `ChangeSink`; the owner that makes the change does.
+  - `runAgentRuntimeUntil`, `observeUntil` and the `runtimeTurn` re-export are removed. Run the workers and wait for the
+    state you need.
+  - `runtime.applicationWork` gives a host's own component the `exn`, `registry` and `credential` facts.
+  - `MailboxDirector.streamMailbox(pre, topics)` takes no options. A stream sleeps until mail is stored for one of its
+    topics and closes after 60 seconds without any.
+  - `KeyStateNoticer` drops notices about other identifiers, because its Deck has no other reader.
+  - `VerifierAgent` no longer takes a cue Deck and finds revocations in the store. A refused webhook is tried again after
+    1 second, doubling to 5 minutes; the time of the next try is stored. The evidence of a Grant that did not verify yet is
+    taken in again in the same way. `tufa verifier run` runs the runtime's workers and polls its mailbox;
+    `--interval-ms` is the time between two looks at an ACDC v2 observer.
+  - The boot service sleeps until its next stored due time. A teardown that failed is tried again after 5 seconds,
+    doubling to 300 seconds. `--cleanup-interval` and `KF_BOOT_CLEANUP_INTERVAL_SECONDS` are removed, and the service does
+    not start when one is given, because `0` used to turn the cleanup off. Set `KF_BOOT_CLEANUP_RUNNER_ENABLED=false` or
+    `--cleanup-runner false` for a process that must not delete backend resources.
+  - A wait for a delegated event ends at once when nobody approved it in time: `eventStatus` reports `expired`.
+  - `tufa delegate confirm --timeout` also limits the wait for the delegate's event, which was always 30 seconds.
+  - The `ChangeSink` hears of a delegation request when it arrives, without a wait on it.
+  - `results.missedPackets` counts waits that slept to their deadline although their condition was true. It is 0 unless a
+    fact is not sent.
+  - `importCredentialStream` in a host without workers advances what it holds by itself and ends as soon as nothing more can
+    be accepted, instead of at its deadline.
+  - `MailboxDirector.close()` is an Operation, and `MailboxDirector.mailDo()` serves the streams. The runtime runs it.
+- 5ad7240: The verifier's retries end after a configured time, and what ended is kept for reports.
+
+  - `VerifierAgentOptions.webhookWindowMs` and `tufa verifier run --webhook-window-ms` say how long after its first refusal
+    a webhook is tried. The default is 24 hours.
+  - A Grant whose evidence does not verify within `evidenceWindowMs` (`--evidence-window-ms`) of the first failed try ends
+    as failed, instead of being taken in again for ever. The default is 1 hour. It holds for an ACDC v2 Grant without a
+    current observation too.
+  - `VerifierCueBaser.evidenceFailures()` lists those Grants: Grant, credential, what was missing, number of failures, first
+    and last time. `tufa verifier run --once` prints them as `failedEvidence`. Each pass reports `evidenceFailed`, and
+    `counts.failedEvidence` is their number.
+  - A later Grant for the same credential starts anew.
+- ac525de: A verifier webhook that keeps failing now ends as a stored failure instead of being retried for ever.
+
+  - A webhook that still fails 24 hours after its first failure is given up and nothing retries it.
+  - `VerifierCueBaser.deadLetters()` lists the webhooks that were given up: action, credential, Grants, body, number of
+    failures, first and last time, and the last failure. They survive a restart and `clearEscrows()`.
+  - `tufa verifier run --once` prints them as `failedWebhooks`, without the body. Each pass also reports
+    `webhooksDeadLettered`, and `counts.dead` is their number.
+  - A later Grant for the same credential is delivered as usual.
+
+### Patch Changes
+
+- Updated dependencies [7d70e4e]
+- Updated dependencies [d0df01a]
+- Updated dependencies [243235e]
+- Updated dependencies [8d62f57]
+- Updated dependencies [184f88c]
+- Updated dependencies [a1d87da]
+- Updated dependencies [3fe8233]
+- Updated dependencies [9e68e7b]
+- Updated dependencies [1574991]
+- Updated dependencies [c1afc7f]
+- Updated dependencies [c6aef3a]
+- Updated dependencies [680e8aa]
+- Updated dependencies [282afc5]
+- Updated dependencies [06442b7]
+- Updated dependencies [8905e95]
+- Updated dependencies [43698f4]
+- Updated dependencies [64fcbc4]
+- Updated dependencies [ff36070]
+- Updated dependencies [9549b3f]
+- Updated dependencies [2c89750]
+- Updated dependencies [ee938c0]
+- Updated dependencies [2ec2bf7]
+- Updated dependencies [a4922f2]
+- Updated dependencies [5ada5c5]
+- Updated dependencies [a2d0d72]
+  - keri-ts@2.3.0
+  - cesr-ts@2.3.0
+  - @keri-ts/registrar@2.2.10
+
 ## 2.2.9
 
 ### Patch Changes

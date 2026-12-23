@@ -1,11 +1,11 @@
 {
   "name": "@keri-ts/wallet",
-  "version": "2.2.11",
+  "version": "2.3.0",
   "description": "Explicit local ACDC credential inventory and admission",
   "license": "Apache-2.0",
   "dependencies": {
-    "cesr-ts": "2.2.1",
-    "keri-ts": "2.2.11"
+    "cesr-ts": "2.3.0",
+    "keri-ts": "2.3.0"
   },
   "repository": {
     "type": "git",

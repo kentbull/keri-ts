@@ -1,5 +1,68 @@
 # cesr-ts
 
+## 2.3.0
+
+### Minor Changes
+
+- 1574991: Blind-share salts are now derived as upstream KERIpy derives them, so a keri-ts wallet and an upstream one can issue to each
+  other.
+
+  - Issuers and holders, individual and group, derive under salt suite `S0`. The HKDF-SHA256 derivation keri-ts used before is
+    gone: both sides of a key exchange need this version.
+  - A peer's `D` or `B` (Ed25519) public key is converted to X25519. A key of small or mixed order, or one that is no point of the
+    curve, is refused before anything is derived. `cesr-ts` exports `agreementKeyFromEd25519` and `agreementKeyFromX25519`.
+  - A witness's answer to a `ksn` query is accepted while KRAM is on. KRAM refused it, because the answer names the subject as
+    its sender and the witness signs it.
+  - An issuer asks the holder's witnesses whether the keys of a reply are current before it derives a salt. It reads
+    `peerKeyStatePending` until one answers, and refuses a reply under superseded keys.
+  - New issuance result `suiteUnsupported`, with the code of the peer's key. A holder that consented also sends a Spurn with the
+    code `dhke-unsupported`.
+  - An issuance Grant can be proposed with `anchor: true`, which writes `ax` and anchors it. A holder anchors its Admit for such a
+    Grant, and a group refuses it by name. A default Grant has no `ax`.
+
+  Fixes:
+
+  - An issuer that stopped, or failed, before it staged its registry update no longer signs one after the Grant's deadline, and
+    its registry can be used again.
+  - An issuer whose staged update cannot be anchored yet reads `active` with a `failure` and tries again, in place of `failed`.
+    `abandonIssuance` ends such a round for good.
+  - The secrets of a key exchange are deleted when it ends, also when the Grant expired or was spurned without a live operation.
+  - An issuer that stopped while it took the reply takes the next copy of it, also while KRAM still remembers the first.
+  - A key exchange query or reply may be dated up to KRAM's drift before its Grant, so a peer whose clock runs slightly behind is not refused.
+  - Queries that name unknown keys of an issuer lead to one key-state request at a time, not one each.
+  - The caps on waiting Grants also count the ones whose credential schema is unknown.
+  - A Grant with a source seal is rebuilt from the store with its credentials inside their own enclosure, so a receiver can
+    read it.
+- ee938c0: `cesr-ts` exports the derivation of an IPEX blind share as a salt suite: `SALT_SUITE_S0`, the derivation in upstream
+  KERIpy's `/ipex/dhke` example, with its types and the `DhkeKeyPair` class. It also exports `blake3RegistryBlind`, the blind
+  that ACDC specification PR #233 proposes.
+- a4922f2: A TCP send reads what the peer answers and ends the connection in order, so it no longer loses bytes it reports as sent.
+
+  - Before, a send without `replies` never read. When the peer answered, the system reset the connection and dropped
+    what was still on its way. A send with `replies` ended its output right after the last byte, and KERIpy witnesses on
+    hio 0.7 then dropped the event: such a witness reached over TCP alone never gave a receipt.
+  - After this side ended its output, the peer has 30 seconds in total to end its own. A peer that does not end its output, or a reset, fails the
+    send with a `TransportError`. A reset (`TcpConnectionLostError`) after the expected receipt was processed does not.
+    Success means that the bytes were handed over, not that the peer accepted them.
+  - `replies` is removed from `TCPMessengerOptions` and `PosterMsg`: a messenger with a protocol processor always
+    processes answers, and one without discards them. The Poster processes the answers to every TCP message.
+  - An `ExpectedReceipt` names a receipt by event, witness and witness index. Output then ends as soon as that receipt has
+    arrived whole, and the send fails without it.
+  - A witness added by a rotation is sent the whole key history, and its receipt of the last event is waited for. Before,
+    the receipts of later events were lost, and KERIpy witnesses never send them again.
+  - `cesr-ts` adds `parseFirst`, which decodes the first message of some bytes and says how many it took.
+  - A reader of a borrowed `TcpConnection` uses `receivedTcpBytes`; `receivedAt` is removed.
+  - A key history or delegation chain goes to a TCP witness on one connection instead of one for each message.
+  - An answer that is not CESR fails that send and no longer ends the worker that made it.
+- a2d0d72: A WebOfTrust KERIpy holder can read an IPEX Grant from keri-ts, and keri-ts accepts the credentials that WebOfTrust KERIpy
+  wallets issue.
+
+  - A message without attachments, nested or not, now ends in `-CAB-KAA`, an attachment group with an empty signature group.
+    WebOfTrust KERIpy dropped the rest of a stream at a nested body with nothing behind it and at an empty `-CAA`. All
+    earlier forms are still read.
+  - `SerderACDC` accepts an expanded `a`, `e`, `r` or `A` section of a v2 credential that leaves a SAID empty (`d: ""`), as
+    KERIpy's `acdcmap` sends it. The bytes are kept as received. A SAID that is present must still be the computed one.
+
 ## 2.2.1
 
 ### Patch Changes

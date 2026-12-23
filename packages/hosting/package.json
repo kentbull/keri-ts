@@ -1,11 +1,11 @@
 {
   "name": "@keri-ts/hosting",
-  "version": "2.2.11",
+  "version": "2.3.0",
   "description": "HTTP host lifecycle, application middleware and protocol route composition",
   "license": "Apache-2.0",
   "dependencies": {
-    "cesr-ts": "2.2.1",
-    "keri-ts": "2.2.11"
+    "cesr-ts": "2.3.0",
+    "keri-ts": "2.3.0"
   },
   "repository": {
     "type": "git",
