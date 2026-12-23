@@ -57,6 +57,7 @@ Deno.test("KRAM selection and compact exemptions match the frozen reference", as
       for (const route of ["/end/role/add", "/loc/scheme"]) {
         assertEquals(policy.exempts(reply(route, {}, { version: Vrsn_2_0 })), true, "built-in V2 OOBI exemption");
       }
+      assertEquals(policy.exempts(reply("/ksn/EWitness", {}, { version: Vrsn_2_0 })), true, "an attester signs it");
     } finally {
       yield* db.close(true);
     }

@@ -317,12 +317,14 @@ Deno.test("an accepted key-state notice is one fact and its missing endorsers ar
       assertEquals(takeAll(output), [
         ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: hab.pre, route: "logs", q: {} }),
       ]);
-      const noticed: Fact = { kind: "keyStateNotice", pre: hab.pre, aid: hab.pre, sn: 0, said: kever.said };
-      assertEquals(takeAll(facts).filter(({ kind }) => kind === "keyStateNotice"), [noticed]);
+      const noticed = (stamp: string): Fact => (
+        { kind: "keyStateNotice", pre: hab.pre, aid: hab.pre, sn: 0, said: kever.said, stamp }
+      );
+      assertEquals(takeAll(facts).filter(({ kind }) => kind === "keyStateNotice"), [noticed(serder.stamp!)]);
       // A later notice of the same state changes nothing stored about the event, and a waiting query needs it all the same.
       const again = makeReplySerder(route, kever.state().asDict(), "2026-10-12T00:00:00.000001+00:00");
       assertEquals(rvy.processReply({ serder: again, tsgs: [group(again)] }).kind, "accept");
-      assertEquals([takeAll(output), takeAll(facts)], [[], [noticed]]);
+      assertEquals([takeAll(output), takeAll(facts)], [[], [noticed(again.stamp!)]]);
       // Unverified replies ask for the endorser and wait in escrow, without a fact.
       const pending = makeReplySerder(route, kever.state().asDict(), "2026-10-13T00:00:00.000001+00:00");
       assertEquals(

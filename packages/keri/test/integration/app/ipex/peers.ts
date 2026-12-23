@@ -585,12 +585,31 @@ class TypeScriptPeer implements DerivedIpexPeer {
     }
     await this.drainAuxiliary();
   }
+  /**
+   * Ask the issuee's real witnesses whether the keys of its reply are current, and derive the salt once one says so. The
+   * query sender and the mailbox poller do their ordinary work; the notices are handed to the round here, because this
+   * peer drives the round itself and has no issuance operation.
+   */
+  private async confirmIssuee(xid: string, issuee: string): Promise<void> {
+    const owner = this.runtime.ipex!.individualDhke(this.hab), { db } = this.hby;
+    const isDerived = () => {
+      for (const [, body] of db.rpys.getTopItemIter()) {
+        const state = body.sad!.a as MapperMap, [, route, aid] = body.route!.split("/");
+        if (route !== "ksn" || state.i !== issuee) continue;
+        const named = { sn: parseInt(state.s as string, 16), said: state.d as string };
+        owner.hearNotice(xid, { kind: "keyStateNotice", pre: issuee, aid, ...named, stamp: body.stamp! });
+      }
+      return owner.settleReply(xid) === "derived";
+    };
+    await run(() => runAgentRuntimeUntil(this.runtime, isDerived, { hab: this.hab, timeoutMs: 20_000 }));
+  }
   async issueDerived(grant: string): Promise<string> {
     const selected = this.selected;
     if (selected?.kind !== "dhke" || this.operation?.grant !== grant || !selected.owner.complete(this.operation.xid)) {
       throw new Error("Issuance requires the explicitly approved completed DH exchange");
     }
     const body = this.runtime.exc.retainedInput(grant)!.serder;
+    await this.confirmIssuee(this.operation.xid, body.sad!.ri as string);
     // The root is kept right before the update is staged from it.
     this.runtime.ipex!.individualDhke(this.hab).keepRoots(this.operation.xid);
     return await run(function*(this: TypeScriptPeer) {

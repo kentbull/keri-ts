@@ -94,7 +94,9 @@ no second query or reply. No message names a salt suite: the issuer uses its hos
 suite by opening the anchored update. Judge a peer's key with `agreementKeyFrom*`
 before deriving, because noble converts and libsodium's X25519 accepts mixed-order
 points. An issuer derives only after a witness confirmed the reply's signer
-(`PeerKeyState`); notices of other AIDs are accepted by Kevery and prove nothing.
+(`PeerKeyState`); notices of other AIDs are accepted by Kevery and prove nothing,
+and neither does one dated before the question. A `ksn` answer has the subject in `i`
+and the attester's signature, so KRAM exempts `/ksn/`; give it that shape in tests.
 An issuer's round is `confirm` only once its update is staged; ending earlier drops
 the root and frees the registry. `DhkeRounds.end` sends `roundEnded`, and the
 operation owners delete the round's secrets, so any path may end a round.

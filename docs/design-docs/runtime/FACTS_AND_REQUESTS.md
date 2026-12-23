@@ -117,9 +117,16 @@ and a listener takes every connection. The runtime keeps no memory budgets, so a
 ## The `keyStateNotice` fact
 
 `Kevery` sends `keyStateNotice` when it accepts an attester's `/ksn` notice, also one that repeats what is stored. It does not
-send it for ordinary KEL acceptance, which is `kel`. The only waiter is `KeyStateNoticer`, through the watch of the same
-name on the result watcher. No store can say that a notice arrived, so the packet itself is the evidence, and only notices
-accepted after the watch began count.
+send it for ordinary KEL acceptance, which is `kel`. `KeyStateNoticer` waits for it, through the watch of the same name on
+the result watcher. No store can say that a notice arrived, so the packet itself is the evidence, and only notices accepted
+after the watch began count.
+
+The operation owners get it too, for an issuer that asks whether the keys of a DH reply are current (`PeerKeyState`). Anyone
+can send an old notice again, so that reader also checks `stamp`, the attester's own date: a confirmation counts when it was
+dated after the question, give or take 6 s (`NOTICE_CLOCK_TOLERANCE_MS`).
+
+KRAM does not see `/ksn/` replies. The answer to a `ksn` query names the subject in `i` and the attester signs it, here and
+in KERIpy, and KRAM authenticates `i`, so it would refuse every answer.
 
 ## Reports to the host
 

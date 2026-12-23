@@ -213,6 +213,14 @@ function policyState(stored: string, db: Baser): PolicyState {
 const OOBI_EXEMPTIONS: readonly KramExemption[] = [[[2, 0], "rpy", "/end/role"], [[2, 0], "rpy", "/loc/scheme"]];
 
 /**
+ * A witness, or another attester, answers a `ksn` query about a subject with a reply that names the subject in `i` and that
+ * the attester signs. KRAM authenticates `i`, so it would refuse every such answer. `Kevery` verifies the attester's
+ * signature and refuses a notice behind the accepted KEL, but not one it had before: a reader for whom an old notice is
+ * dangerous checks its date, as `PeerKeyState` does.
+ */
+const ATTESTED_EXEMPTIONS: readonly KramExemption[] = [[[2, 0], "rpy", "/ksn/"]];
+
+/**
  * Store-and-forward routes whose copy is correct whenever it arrives, so a late
  * mailbox fetch must not fall outside a KRAM window (KERIpy
  * `StoreForwardDenials`). Their own acceptance model replaces replay protection:
@@ -242,7 +250,7 @@ export class KramPolicy {
     this.enabled = config.enabled ?? false;
     const denials: readonly KramExemption[] = [
       ...(config.denials ?? []),
-      ...(this.enabled ? [...OOBI_EXEMPTIONS, ...STORE_FORWARD_EXEMPTIONS] : []),
+      ...(this.enabled ? [...OOBI_EXEMPTIONS, ...ATTESTED_EXEMPTIONS, ...STORE_FORWARD_EXEMPTIONS] : []),
     ];
     this.exemptions = denials.map(([version, type, route]) => {
       if (

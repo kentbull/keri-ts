@@ -11,6 +11,8 @@ upstream KERIpy issuer.
   not open.
 - A peer's `D` or `B` (Ed25519) public key is converted to X25519. A key of small or mixed order, or one that is no point of the
   curve, is refused before anything is derived. `cesr-ts` exports `agreementKeyFromEd25519` and `agreementKeyFromX25519`.
+- A witness's answer to a `ksn` query is accepted while KRAM is on. KRAM refused it, because the answer names the subject as
+  its sender and the witness signs it.
 - An issuer asks the holder's witnesses whether the keys of a reply are current before it derives a salt. It reads
   `peerKeyStatePending` until one answers, and refuses a reply under superseded keys.
 - New issuance result `suiteUnsupported`, with the code of the peer's key. A holder that consented also sends a Spurn with the

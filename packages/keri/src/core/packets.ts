@@ -109,6 +109,8 @@ export interface KeyStateNoticeFact {
   /** Sequence number and SAID of the event the notice names. */
   sn: number;
   said: string;
+  /** When the attester dated the notice (ISO 8601). An old notice can be sent again by anyone who has it. */
+  stamp: string;
 }
 
 /** Keys became usable: signers were held or imported, or the keeper's encryption changed. */

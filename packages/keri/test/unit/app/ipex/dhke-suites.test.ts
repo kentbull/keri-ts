@@ -17,6 +17,7 @@ import { ensure, run } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import type { Operation } from "npm:effection@^3.6.0";
 import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
+import { NOTICE_CLOCK_TOLERANCE_MS } from "../../../../src/acdc/peer-key-state.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import {
@@ -217,18 +218,22 @@ function* refreshing() {
   const s = yield* on({ holderWitness: witness }), round = yield* opened(s);
   const facts = new Deck<Fact>();
   for (const port of factPortsOf(s.issuer.runtime)) port.connect(facts);
-  /** `attester` tells the issuer the holder's key state, and the issuer's owners get what its stores report of it. */
-  function* notice(attester: Hab): Operation<void> {
-    facts.clear();
+  /** `attester` answers a query about the holder's key state, in the form a KERIpy witness gives it. */
+  function answerOf(attester: Hab): Uint8Array {
     const { holder } = round, state = holder.kever!.state().asDict();
-    const body = reply(`/ksn/${attester.pre}`, state, { pre: attester.pre, stamp: now(s) });
-    yield* s.issuer.runtime.reactor.processBytes(attester.endorse(body));
+    const body = reply(`/ksn/${attester.pre}`, state, { pre: holder.pre!, pvrsn: Vrsn_2_0, stamp: now(s) });
+    return attester.endorse(body, { gvrsn: Vrsn_2_0 });
+  }
+  /** The issuer gets `answer`, and its owners what its stores report of it. */
+  function* notice(attester: Hab, answer: Uint8Array = answerOf(attester)): Operation<void> {
+    facts.clear();
+    yield* s.issuer.runtime.reactor.processBytes(answer);
     yield* round.issuerOps.processOnce(new PacketBatch([...facts].filter(({ kind }) => kind === "keyStateNotice")));
   }
   approveIssuanceExchange(round.holderOps, round.grant);
   yield* round.holderOps.processOnce();
   yield* round.issuerOps.processOnce();
-  return { s, ...round, witness, stranger, notice };
+  return { s, ...round, witness, stranger, answerOf, notice };
 }
 
 /** The phase the issuer reports. */
@@ -251,6 +256,23 @@ Deno.test("an issuer derives once a witness of the holder confirmed the reply's 
     yield* notice(witness);
     assertEquals(phaseOf(s, grant), "issued");
     assertEquals(holder.pre, rowOf(s, holder, grant)!.recipient);
+  });
+});
+
+Deno.test("a witness's notice from before the question confirms nothing, and a fresh one does", async () => {
+  await run(function*() {
+    const { s, grant, witness, answerOf, notice } = yield* refreshing();
+    const asked = s.clock.skew;
+    s.clock.skew = asked - 2 * NOTICE_CLOCK_TOLERANCE_MS;
+    const old = answerOf(witness);
+    s.clock.skew = asked;
+    yield* notice(witness, old);
+    assertEquals(phaseOf(s, grant), "peerKeyStatePending", "anyone can send an old notice again");
+    s.clock.skew = asked - NOTICE_CLOCK_TOLERANCE_MS / 2;
+    const slightlyBehind = answerOf(witness);
+    s.clock.skew = asked;
+    yield* notice(witness, slightlyBehind);
+    assertEquals(phaseOf(s, grant), "issued");
   });
 });
 

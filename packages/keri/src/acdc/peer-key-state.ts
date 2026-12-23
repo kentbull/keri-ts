@@ -6,7 +6,8 @@
  *
  * - only the word of a witness the accepted key state names counts, or of the relay an edge sends every query through.
  *   The peer itself, and any other identifier, may be the attacker
- * - one witness that names the same establishment event is enough
+ * - one witness that names the same establishment event is enough, if it said so after the question, give or take
+ *   {@link NOTICE_CLOCK_TOLERANCE_MS}. Whoever stole rotated-out keys can send a notice from before the rotation again
  * - one witness that names a newer one is enough too, and no other witness overrules it: the KEL is then fetched, and the
  *   reply is refused once the newer event is accepted here. A delegated rotation can wait long for its approval
  * - a peer without witnesses, and an identifier of this Habery, leave nothing to ask
@@ -15,8 +16,15 @@
  */
 import type { Habery } from "../app/identity/habbing.ts";
 import { AskSchedule } from "../core/ask-schedule.ts";
+import { timestampDueMs } from "../core/due.ts";
 import type { KeyStateNoticeFact, Outlet } from "../core/packets.ts";
 import { type AskRequest, QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../core/requests.ts";
+
+/**
+ * How long before the question a witness may have dated its confirmation, in milliseconds: its clock may run behind. Six
+ * seconds are what KRAM's default windows give a single-key message (`d + sl`).
+ */
+export const NOTICE_CLOCK_TOLERANCE_MS = 6_000;
 
 /**
  * What is known about the signer of a peer's message.
@@ -39,6 +47,8 @@ export interface PeerMessage {
 
 /** What the witnesses said since the first question about one transaction. */
 interface WitnessWord {
+  /** When the first question was asked (epoch ms). */
+  askedAt: number;
   isConfirmed: boolean;
   /** Hexadecimal sequence number of the newer establishment event one of them named. */
   newer: string | null;
@@ -82,7 +92,7 @@ export class PeerKeyState {
 
   /** Ask one witness, or fetch the newer events one of them named; due again after 8 s, doubling to 60 s. */
   ask({ xid, pre }: PeerMessage, now: number): void {
-    const word = this.words.get(xid) ?? { isConfirmed: false, newer: null };
+    const word = this.words.get(xid) ?? { askedAt: now, isConfirmed: false, newer: null };
     this.words.set(xid, word);
     const query = this.question(pre, word);
     for (const due of this.schedule.retried(xid, [query], now)) this.deps.asks.append({ kind: "ask", query: due });
@@ -107,8 +117,13 @@ export class PeerKeyState {
     if (!isAnswer) return;
     const establishment = this.establishmentOf(notice);
     if (establishment === null) return;
-    if (establishment.d === signedAt) word.isConfirmed = true;
-    else word.newer = establishment.s;
+    if (establishment.d !== signedAt) {
+      word.newer = establishment.s;
+      return;
+    }
+    const saidAt = timestampDueMs(notice.stamp);
+    const isFresh = saidAt !== null && saidAt >= word.askedAt - NOTICE_CLOCK_TOLERANCE_MS;
+    if (isFresh) word.isConfirmed = true;
   }
 
   private isWitness(pre: string, attester: string): boolean {
