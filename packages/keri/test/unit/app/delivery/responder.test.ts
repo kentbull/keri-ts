@@ -4,8 +4,10 @@ import { call, type Operation, run, spawn, suspend } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { Vrsn_1_0, Vrsn_2_0 } from "../../../../../cesr/mod.ts";
 import { acceptedEventReplayMessage } from "../../../../src/app/identity/habbing.ts";
+import { eventKey, type ReplyPacket } from "../../../../src/app/queries/query-replies.ts";
 import { runAgentRuntime, runtimePendingState } from "../../../../src/app/runtime/agent-runtime.ts";
 import { witnessReceiptPost } from "../../../../src/app/witness/http-endpoints.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { UnsupportedTelReplayError } from "../../../../src/db/replay/tel-replay.ts";
 import {
   composeRuntime,
@@ -15,7 +17,9 @@ import {
   sentBy,
   settle,
   temporaryHabery,
+  withholdSigners,
 } from "../../../support/packet-runtime.ts";
+import { owedBy } from "../../../support/requests.ts";
 
 /** A runtime under test beside the store of its peers. */
 function* compose() {
@@ -52,6 +56,77 @@ Deno.test("an event is witnessed by the local habitat it lists, not only by the 
         [host.pre, controller.pre, "/receipt"],
         [witness.pre, controller.pre, "/receipt"],
       ]);
+    } finally {
+      yield* close();
+    }
+  });
+});
+
+Deno.test("the host's own habitat witnesses an event that lists it beside another local habitat", async () => {
+  await run(function*() {
+    const { hby, runtime, source, close } = yield* compose();
+    try {
+      const other = hby.makeHab("other", undefined, { transferable: false, toad: 0, wits: [] });
+      const host = hby.makeHab("host", undefined, { transferable: false, toad: 0, wits: [] });
+      const controller = source.makeHab("controller", undefined, { toad: 1, wits: [other.pre, host.pre] });
+      reachable(runtime, controller);
+      const sent = sentBy(runtime);
+      yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
+      yield* settle();
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, controller.pre, 0).message, {
+        local: true,
+      });
+      yield* settle();
+      assertEquals(sent.map(({ src }) => src), [host.pre, host.pre], "its receipt and its witness receipt");
+    } finally {
+      yield* close();
+    }
+  });
+});
+
+Deno.test("a connected requester gets the receipt that can be signed now, and the responder sends only the other", async () => {
+  await run(function*() {
+    const { hby, runtime, source, close } = yield* compose();
+    try {
+      const host = hby.makeHab("host");
+      const witness = hby.makeHab("witness", undefined, { transferable: false, toad: 0, wits: [] });
+      const controller = source.makeHab("controller", undefined, { toad: 1, wits: [witness.pre] });
+      const said = controller.kever!.said;
+      reachable(runtime, controller);
+      const sent = sentBy(runtime);
+      const unlockHost = withholdSigners(host);
+      yield* spawn(() => runAgentRuntime(runtime, { hab: host, pollMailbox: false }));
+      yield* settle();
+
+      const reply = new Deck<ReplyPacket>();
+      const claim = runtime.replies.claim(eventKey(controller.pre, said), reply);
+      yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, controller.pre, 0).message, {
+        local: true,
+      });
+      claim.close();
+      const written = runtime.respondant.answer(reply.pull()!, host);
+      assertEquals(written.length, 1, "the witness receipt is written to the connection");
+      assertEquals(hby.db.wigs.get([controller.pre, said]).length, 1, "the witness signed");
+
+      yield* settle();
+      assertEquals([sent.length, runtime.respondant.hasPending], [0, true], "the host's receipt waits for its signer");
+      unlockHost();
+      yield* settle();
+      assertEquals(sent.map(({ src, dest }) => [src, dest]), [[host.pre, controller.pre]], "each receipt went once");
+      assertEquals(runtime.respondant.hasPending, false);
+    } finally {
+      yield* close();
+    }
+  });
+});
+
+Deno.test("an answer that cannot be signed for its connected requester is kept for the responder", async () => {
+  await run(function*() {
+    const { hby, runtime, close } = yield* compose();
+    try {
+      const { answer, keyless } = keylessReply(hby);
+      assertEquals(runtime.respondant.answer(answer, keyless), []);
+      assertEquals(owedBy(runtime), [answer]);
     } finally {
       yield* close();
     }
