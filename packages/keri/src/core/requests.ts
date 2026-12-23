@@ -187,15 +187,20 @@ export interface DelegationReport {
   serder: SerderKERI;
 }
 
-/** The cap that left no room for a waiting exchange; see `ParkedLimits`. */
+/**
+ * Why a waiting exchange was refused: a cap left no room for it (see `ParkedLimits`), its DH transaction already has the
+ * round of another Grant, or no identifier of this store is a party of it.
+ */
 export type ParkedLimitKind =
   | "grantsPerSender"
   | "grants"
   | "registriesPerGrant"
   | "openersPerSender"
-  | "openers";
+  | "openers"
+  | "transactionTaken"
+  | "noLocalParty";
 
-/** An exchange this store refused because too many like it already wait. The sender is told nothing. */
+/** An exchange this store did not let wait. The sender is told nothing. */
 export interface ParkedRefusal {
   /** SAID of the refused exchange. */
   said: string;
@@ -204,7 +209,7 @@ export interface ParkedRefusal {
   limit: ParkedLimitKind;
 }
 
-/** Tell the host that an exchange was refused for want of room. */
+/** Tell the host that an exchange was not let wait. */
 export interface ParkedLimitReport {
   kind: "parkedLimit";
   refusal: ParkedRefusal;

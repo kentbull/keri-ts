@@ -8,16 +8,18 @@
  *
  * Dispatch key: an `/ipex/*` message carries the sender (`pre`) and the transaction id (`q.x` for
  * a query, `a.x` for a reply) but no recipient. The addressed local identifier is, from stored state:
- * the holder of an approved operation for that id; for DH the recipient of a pending Grant `sender` opened in
- * that transaction whose round is open, and for Unblind the sender of a Grant addressed to `sender`; and, for a local
+ * the holder of an approved operation for that id; for DH the party `sender` addresses by the open round stored for that
+ * transaction ({@link DhkeRounds.takes}), and for Unblind the sender of a Grant addressed to `sender`; and, for a local
  * group, itself when it is `sender` (its own members' contributions, which KRAM must pool). Exactly one
  * such identifier owns the message; none or several leave it unowned, which is exactly a runtime without
  * that owner: queries drop as `missingProcessor` before KRAM, and replies fail with the Router's
  * missing-route error. Creating an owner grants no consent.
  */
 import type { SerderKERI } from "cesr-ts";
+import { IndividualDhke } from "../../acdc/dhke-individual.ts";
 import { DhkeRounds } from "../../acdc/dhke-rounds.ts";
-import { Dhke, transactionOf } from "../../acdc/dhking.ts";
+import { DHKE_ROUTE, transactionOf } from "../../acdc/dhke-wire.ts";
+import { Dhke } from "../../acdc/dhking.ts";
 import type { RegistryObserver } from "../../acdc/observing.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
@@ -30,15 +32,17 @@ import type { Hab } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
 import type { AuxiliaryQueryProcessor, DispatchDecision } from "../protocol/parsering.ts";
 
-type Owner = Dhke | Unblind;
+/** The DH owner of one local identifier: a group's holds its state in memory, an individual's in the store. */
+export type DhkeOwner = Dhke | IndividualDhke;
+type Owner = DhkeOwner | Unblind;
 type Kind = "dhke" | "unblind";
-type ReplyArgs = Parameters<Dhke["processReply"]>[0] & Parameters<Unblind["processReply"]>[0];
+type ReplyArgs = Parameters<DhkeOwner["processReply"]>[0] & Parameters<Unblind["processReply"]>[0];
 
 /** Per-identifier DH and Unblind owners behind one query receiver and one reply route each. */
 export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   /** Unused: `claims` decides which queries this receiver takes. */
   readonly resource = "/ipex";
-  private readonly dhkes = new Map<string, Dhke>();
+  private readonly dhkes = new Map<string, DhkeOwner>();
   private readonly unblinds = new Map<string, Unblind>();
   private readonly rounds: DhkeRounds;
 
@@ -65,7 +69,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   }
 
   /** Every live DH owner. */
-  dhkeOwners(): IterableIterator<Dhke> {
+  dhkeOwners(): IterableIterator<DhkeOwner> {
     return this.dhkes.values();
   }
 
@@ -92,17 +96,24 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     }
   }
 
+  /** Delete the secrets of DH rounds that ended with an earlier process, or were never recorded. Call it once, at start. */
+  dropUnusedSecrets(): void {
+    const { hby } = this.exc;
+    if (!hby.readonly) hby.mgr.scopes.dropUnused(this.rounds.liveKeys(this.now()));
+  }
+
   /** Register the DH and Unblind reply routes once; owners are looked up on each reply. */
   registerReplyRoutes(rtr: Router): void {
-    rtr.addRoute(Dhke.Route, { processReply: (args: ReplyArgs) => this.reply("dhke", args) });
+    rtr.addRoute(DHKE_ROUTE, { processReply: (args: ReplyArgs) => this.reply("dhke", args) });
     rtr.addRoute(Unblind.Route, { processReply: (args: ReplyArgs) => this.reply("unblind", args) });
   }
 
   /** The DH owner for `hab`, created on first use and recreated when `hab` is no longer the owner's object. */
-  dhke(hab: Hab): Dhke {
+  dhke(hab: Hab): DhkeOwner {
     const current = this.dhkes.get(hab.pre!);
     if (current?.hab === hab) return current;
-    const owner = new Dhke({
+    const OwnerOf = isLocalGroupHab(this.exc.hby, hab) ? Dhke : IndividualDhke;
+    const owner = new OwnerOf({
       hab,
       exc: this.exc,
       registryStore: this.registry.store,
@@ -113,6 +124,20 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     });
     current?.close();
     this.dhkes.set(hab.pre!, owner);
+    return owner;
+  }
+
+  /** The DH owner of a local group. */
+  groupDhke(hab: Hab): Dhke {
+    const owner = this.dhke(hab);
+    if (!(owner instanceof Dhke)) throw new ValidationError("This identifier is no local group");
+    return owner;
+  }
+
+  /** The DH owner of an individual identifier. */
+  individualDhke(hab: Hab): IndividualDhke {
+    const owner = this.dhke(hab);
+    if (!(owner instanceof IndividualDhke)) throw new ValidationError("This identifier is a local group");
     return owner;
   }
 
@@ -153,12 +178,12 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     return this.select(serder).length > 0;
   }
 
-  /** A DH query signed under key state this store lacks is kept as it came; see {@link Dhke.holdUnread}. */
+  /** A DH query signed under key state this store lacks is kept as it came; see {@link IndividualDhke.holdUnread}. */
   holdUnread(envelope: KeriDispatchEnvelope): boolean {
-    if (envelope.serder.route !== Dhke.Route) return false;
+    if (envelope.serder.route !== DHKE_ROUTE) return false;
     let isHeld = false;
     for (const owner of this.select(envelope.serder)) {
-      if (owner instanceof Dhke && owner.holdUnread(envelope)) isHeld = true;
+      if (owner instanceof IndividualDhke && owner.holdUnread(envelope)) isHeld = true;
     }
     if (isHeld) this.owners?.append({ kind: "answered" });
     return isHeld;
@@ -169,16 +194,16 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
    * each member's delivery of it would send it to the peer again.
    */
   takesRepeat(serder: SerderKERI): boolean {
-    if (serder.route !== Dhke.Route) return false;
+    if (serder.route !== DHKE_ROUTE) return false;
     const isOwn = serder.pre !== null && this.exc.hby.habs.has(serder.pre);
     return !isOwn && this.claims(serder);
   }
 
-  /** A DH query or reply is timely for the life of the Grant it names; see {@link Dhke.isInGrantLife}. */
+  /** A DH query or reply is timely for the life of the Grant it names; see {@link IndividualDhke.isInGrantLife}. */
   hasOwnWindow(serder: SerderKERI): boolean {
-    if (serder.route !== Dhke.Route) return false;
+    if (serder.route !== DHKE_ROUTE) return false;
     const owners = this.claimants("dhke", serder.pre, transactionOf(serder));
-    return owners.some((owner) => owner instanceof Dhke && owner.isInGrantLife(serder));
+    return owners.some((owner) => !(owner instanceof Unblind) && owner.isInGrantLife(serder));
   }
 
   /**
@@ -220,7 +245,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   }
 
   private select(serder: SerderKERI): Owner[] {
-    const kind = serder.route === Dhke.Route ? "dhke" : serder.route === Unblind.Route ? "unblind" : null;
+    const kind = serder.route === DHKE_ROUTE ? "dhke" : serder.route === Unblind.Route ? "unblind" : null;
     return kind ? this.claimants(kind, serder.pre, (serder.sad?.q as { x?: unknown } | undefined)?.x) : [];
   }
 
@@ -236,11 +261,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     const parties = new Set<string>();
     for (const [pre, owner] of owners) if (owner.inTransaction(sender, xid)) parties.add(pre);
     if (kind === "dhke") {
-      for (const pre of habs.keys()) {
-        const round = this.rounds.open(pre, xid, this.now());
-        const isIssuee = round?.role === "issuee" && round.sender === sender;
-        if (isIssuee) parties.add(pre);
-      }
+      for (const pre of habs.keys()) if (this.rounds.takes(pre, xid, sender, this.now())) parties.add(pre);
     } else {
       for (const pre of habs.keys()) {
         if (Unblind.recipients(this.exc.hby.db, pre, xid).includes(sender)) parties.add(pre);

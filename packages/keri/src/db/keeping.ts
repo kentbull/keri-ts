@@ -2,6 +2,7 @@ import {
   Cipher,
   type Decrypter,
   type Encrypter,
+  Matter,
   MtrDex,
   NumberPrimitive,
   Prefixer,
@@ -202,6 +203,15 @@ function reencryptSalt(salt: string, encrypter: Encrypter | null, decrypter: Dec
   return encrypter ? encrypter.encrypt({ prim: salter }).qb64 : salter.qb64;
 }
 
+/** The name a DH private key has among the secrets of its round. No SAID can be equal to it. */
+export const DHKE_KEY_NAME = "key";
+
+/** One encrypted value and where it goes. */
+export interface SealedRow {
+  keys: string[];
+  cipher: Cipher;
+}
+
 /**
  * Keystore databaser for root parameters, per-prefix state, and secret-material
  * storage seams.
@@ -242,6 +252,13 @@ export class Keeper extends StoreOwner {
   public nxts!: CesrSuber<Cipher>;
   /** Encrypted Salt128 roots scoped by canonical local AID and registry SAID. */
   public rroots!: CesrSuber<Cipher>;
+  /** Encrypted Salt128 roots agreed in a DH round, by scope id; `Baser.scope` says who may use each. */
+  public sroot!: CesrSuber<Cipher>;
+  /**
+   * Encrypted secrets of open DH rounds, keyed by `(local AID, transaction, registry, name)`: the DH private key under
+   * {@link DHKE_KEY_NAME}, and each candidate salt under the SAID of the message it was derived from.
+   */
+  public scand!: CesrSuber<Cipher>;
 
   static readonly MaxNamedDBs = 24;
 
@@ -323,6 +340,8 @@ export class Keeper extends StoreOwner {
       ctor: Cipher,
     });
     this.rroots = new CesrSuber<Cipher>(this.store, { subkey: "rroots.", ctor: Cipher });
+    this.sroot = new CesrSuber<Cipher>(this.store, { subkey: "sroot.", ctor: Cipher });
+    this.scand = new CesrSuber<Cipher>(this.store, { subkey: "scand.", ctor: Cipher });
   }
 
   /** Close the underlying keeper LMDB environment. */
@@ -353,6 +372,8 @@ export class Keeper extends StoreOwner {
       this.prxs,
       this.nxts,
       this.rroots,
+      this.sroot,
+      this.scand,
       this.smids,
       this.rmids,
     ];
@@ -404,17 +425,9 @@ export class Keeper extends StoreOwner {
       }
       if (storedAeid === aeid) return;
 
-      const roots = [...this.rroots.getTopItemIter()];
-      if (roots.length && !encrypter) {
-        throw new DatabaseOperationError("Cannot disable encryption while registry roots are retained");
-      }
-      for (const [keys, cipher] of roots) {
-        const root = decrypter?.decrypt({ cipher, ctor: Salter }) as Salter | undefined;
-        if (!root || root.code !== MtrDex.Salt_128) throw new DatabaseOperationError("Invalid registry root");
-        if (!this.rroots.pin(keys, encrypter!.encrypt({ prim: root }))) {
-          throw new DatabaseOperationError("Keeper registry root write failed");
-        }
-      }
+      this.reencryptRoots(this.rroots, encrypter, decrypter);
+      this.reencryptRoots(this.sroot, encrypter, decrypter);
+      this.reencryptRoundSecrets(encrypter, decrypter);
       const root = this.getGbls("salt");
       if (root !== null) {
         const value = reencryptSalt(root, encrypter, decrypter);
@@ -431,6 +444,62 @@ export class Keeper extends StoreOwner {
         }
       }
       if (!this.pinGbls("aeid", aeid)) throw new DatabaseOperationError("Keeper AEID write failed");
+    });
+  }
+
+  /** Encrypt every Salt128 of one root table to a new AEID, inside the caller's transaction. */
+  private reencryptRoots(
+    table: CesrSuber<Cipher>,
+    encrypter: Encrypter | null,
+    decrypter: Decrypter | null,
+  ): void {
+    const roots = [...table.getTopItemIter()];
+    if (roots.length && !encrypter) {
+      throw new DatabaseOperationError("Cannot disable encryption while registry roots are retained");
+    }
+    for (const [keys, cipher] of roots) {
+      const root = decrypter?.decrypt({ cipher, ctor: Salter }) as Salter | undefined;
+      if (!root || root.code !== MtrDex.Salt_128) throw new DatabaseOperationError("Invalid registry root");
+      if (!table.pin(keys, encrypter!.encrypt({ prim: root }))) {
+        throw new DatabaseOperationError("Keeper registry root write failed");
+      }
+    }
+  }
+
+  /** Encrypt the keys and candidate salts of the open DH rounds to a new AEID, inside the caller's transaction. */
+  private reencryptRoundSecrets(encrypter: Encrypter | null, decrypter: Decrypter | null): void {
+    const secrets = [...this.scand.getTopItemIter()];
+    if (secrets.length && !encrypter) {
+      throw new DatabaseOperationError("Cannot disable encryption while a key exchange is open");
+    }
+    for (const [keys, cipher] of secrets) {
+      const secret = decrypter?.decrypt({ cipher, ctor: Matter }) as Matter | undefined;
+      if (!secret) throw new DatabaseOperationError("Invalid key exchange secret");
+      if (!this.scand.pin(keys, encrypter!.encrypt({ prim: secret, code: cipher.code }))) {
+        throw new DatabaseOperationError("Keeper key exchange secret write failed");
+      }
+    }
+  }
+
+  /**
+   * Write secrets of one DH round together under the authenticated policy, owning the commit.
+   *
+   * @param table {@link sroot} or {@link scand}.
+   * @param currentAeid The AEID the rows were encrypted to; another one in the store refuses the write.
+   */
+  pinSealed(table: CesrSuber<Cipher>, currentAeid: string, rows: readonly SealedRow[]): void {
+    if (this.readonly) throw new DatabaseOperationError("Cannot retain key exchange secrets in a read-only keeper");
+    if (!this.store.opened) throw new DatabaseNotOpenError("Keeper environment is not open");
+    if (this.store.inWriteTransaction) {
+      throw new DatabaseOperationError("Key exchange secrets must own their write transaction");
+    }
+    this.store.transaction(() => {
+      if (this.getGbls("aeid") !== currentAeid) {
+        throw new DatabaseOperationError("Keeper AEID changed before the secrets were retained; reopen the manager");
+      }
+      for (const { keys, cipher } of rows) {
+        if (!table.pin(keys, cipher)) throw new DatabaseOperationError("Keeper key exchange secret write failed");
+      }
     });
   }
 

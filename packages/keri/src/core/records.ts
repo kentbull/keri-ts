@@ -694,11 +694,37 @@ export class TxnMsgCacheRecord extends RawRecord<TxnMsgCacheRecordShape> impleme
 
 /** Which party of a DH round the local identifier is. */
 export type DhkeRole = "issuer" | "issuee";
-/** Where a DH round is: its Grant is parked, or the local identifier consented and keys are exchanged. */
-export type DhkePhase = "declare" | "agree";
-/** How a DH round ended: its Grant was accepted, or this side gave the round up. */
-export type DhkeOutcome = "confirmed" | "abandoned";
-/** What the issuer query held for a round has proven: its sender, or nothing yet (its key state must be fetched). */
+/**
+ * Where a DH round is.
+ *
+ * - `declare`: its Grant is parked and waits for consent
+ * - `agree`: the local identifier consented and keys are exchanged. A local group stays here until its Grant is accepted
+ * - `commit`: the issuer has the reply; its registry update is to be staged and anchored
+ * - `confirm`: the issuee replied and waits for the update that proves the salt, or the issuer finished and waits for
+ *   the Admit
+ */
+export type DhkePhase = "declare" | "agree" | "commit" | "confirm";
+/**
+ * How a DH round ended.
+ *
+ * - `confirmed`: the Grant was accepted, for an issuee under the salt that opened the issuer's anchored update
+ * - `shared`: the issuer accepted the issuee's Admit
+ * - `spurned`: the issuee declined the Grant; `code` says why when it named a reason
+ * - `expired`: the Grant ended while the round was in `phase`
+ * - `headUnopenable`: no accepted update of the registry opened under what the issuee had agreed
+ * - `abandoned`, `failed`: this side gave the round up, or a step of it could not be done
+ */
+export type DhkeOutcome =
+  | "confirmed"
+  | "shared"
+  | "spurned"
+  | "expired"
+  | "headUnopenable"
+  | "abandoned"
+  | "failed";
+/** Why an issuee's wallet declined a Grant by itself; the fixed set a Spurn may name. */
+export type SpurnCode = "dhke-unsupported" | "dhke-unopenable";
+/** What an issuer query held for a round has proven: its sender, or nothing yet (its key state must be fetched). */
 export type HeldQueryKind = "authenticated" | "raw";
 
 export interface DhkeRoundRecordShape {
@@ -721,10 +747,15 @@ export interface DhkeRoundRecordShape {
   queryDate?: string;
   /** How many later-dated queries replaced the first one. */
   replaced?: number;
-  /** What `heldq.` keeps for the round; absent when it keeps nothing. */
-  held?: HeldQueryKind;
-  /** Present once the round is over; only `grant`, `sender`, `role`, `phase` and `at` stay with it. */
+  /** The one message this side made, signed: an individual issuer's query or issuee's reply. Gone when the round ends. */
+  own?: string;
+  /** The establishment event `own` is signed under; after a rotation the same body is signed again. */
+  signedAt?: string;
+  /** A local group's custodian released the group's one reply. Its message is in the member's memory only. */
+  replied?: boolean;
+  /** Present once the round is over. The message, the queries and the counts then leave the row. */
   outcome?: DhkeOutcome;
+  code?: SpurnCode;
   at?: string;
 }
 
@@ -746,9 +777,41 @@ export class DhkeRoundRecord extends RawRecord<DhkeRoundRecordShape> implements 
   declare querySaid?: string;
   declare queryDate?: string;
   declare replaced?: number;
-  declare held?: HeldQueryKind;
+  declare own?: string;
+  declare signedAt?: string;
+  declare replied?: boolean;
   declare outcome?: DhkeOutcome;
+  declare code?: SpurnCode;
   declare at?: string;
+}
+
+/** What a scope covers. One DH round agrees one salt for one registry. */
+export type ScopeKind = "registry";
+/** How far a kept root got: an update made from it is staged, or accepted under the issuer's anchor. */
+export type ScopeState = "staged" | "root";
+
+export interface ScopeRecordShape {
+  kind?: ScopeKind;
+  /** The DH transaction the root was agreed in. */
+  x?: string;
+  /** Label of the salt suite that derived the root. */
+  suite?: string;
+  state?: ScopeState;
+  /** The local identifiers that may use the root. Two parties of one Grant can be local, and each earns it by itself. */
+  holders?: string[];
+}
+
+/**
+ * One agreed registry root, keyed by scope id (`<x>/<registry>`) in `Baser.scope`; the salt itself is in `Keeper.sroot`.
+ *
+ * Local index with no KERIpy counterpart, owned by `ScopeLedger`.
+ */
+export class ScopeRecord extends RawRecord<ScopeRecordShape> implements ScopeRecordShape {
+  declare kind?: ScopeKind;
+  declare x?: string;
+  declare suite?: string;
+  declare state?: ScopeState;
+  declare holders?: string[];
 }
 
 export interface WellKnownAuthNShape {

@@ -41,7 +41,8 @@ Removed outright:
 - The `ipexAuxiliary` option, `AgentRuntime.ipexAuxiliary`, `IpexAuxiliary` and
   `IpexAuxiliarySelection`. Every runtime of a writable Habery now composes the per-identifier DH
   and Unblind owners, `runtime.operations` and (unless `registryRoots: "refuse"`) the root
-  replicator, with no option. Use `runtime.ipex.dhke(hab)` and `runtime.ipex.unblind(hab)`. A
+  replicator, with no option. Use `runtime.ipex.individualDhke(hab)` or `runtime.ipex.groupDhke(hab)`, and
+  `runtime.ipex.unblind(hab)`. A
   read-only Habery has `ipex === null`. KRAM is still off when `kram` is omitted, and then the
   owners' `approve` throws a "requires KRAM" error.
 - `approvePendingMultisigProposal`, `MultisigApprovalCallbacks` and `ApprovalPromptContext`.
@@ -101,6 +102,11 @@ Changed:
 - The `IPEX` owner functions derive the party from the Grant (`beginIssuance(ops, grant)`, `approveIssuanceExchange(ops, grant)`, `admitIssuance(deps, grant)`, `requestUnblind(ops, grant, options?)`), and group issuance is
   `proposeGroupIssuance` / `approveGroupIssuance` with `groupIssuanceElection`; see the guide. Holders can use the
   `receiveIssuance` and `admitAndDeliver` workflows instead of sequencing the calls.
+- An individual's DH round is stored. `IssuanceStatus` has the end state `headUnopenable`, the `done` phases `issued`, `shared`
+  and `unconfirmed`, `phase: "commit"` on `expired`, and `code` on `spurned`. A holder has no registry root until an update of
+  the issuer opens under it. New tables: `Keeper.sroot.` (agreed roots), `Keeper.scand.` (keys and candidate roots of open
+  rounds), `Baser.scope.` and `Baser.rscope.` (which root covers a registry). Roots already in `rroots.` stay there and are
+  read as before.
 - `RegistryRoot` takes an optional `ChangeSink` and publishes `{ kind: "root", id: registry }` when it retains a copy.
 
 ## Tufa CLI

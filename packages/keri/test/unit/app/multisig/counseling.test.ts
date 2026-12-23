@@ -867,10 +867,11 @@ Deno.test("joinGroupHab replaces a local member that left the accepted key state
         grant,
         role: "holder",
         group: { party: who },
-        dh: { abandon: () => held.delete(row) },
+        xid: row,
       });
     }
-    Object.assign(issuance, { live, ended: new Map(), deps: { hby: a.hby } });
+    const dhkes = { groupDhke: () => ({ abandon: (xid: string) => held.delete(xid) }) };
+    Object.assign(issuance, { live, ended: new Map(), deps: { hby: a.hby, dhkes } });
     const unblinding = Object.create(UnblindingOperations.prototype) as UnblindingOperations;
     const unblinds = new Map<string, unknown>();
     for (

@@ -2634,6 +2634,7 @@ export function* openHabery(args: HaberyArgs): Operation<Habery> {
     ensureKeeperCryptoReady();
     const mgr = new Manager({
       ks,
+      db,
       seed: usedSeed,
       aeid: usedAeid,
       algo,

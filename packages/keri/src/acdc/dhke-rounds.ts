@@ -1,23 +1,38 @@
 /**
- * The DH rounds of this store's pending Grants: which Grant a transaction id belongs to, the one query held for each,
- * and how a finished round ended.
+ * The DH rounds of this store: which Grant a transaction id belongs to, the queries held for it, the one message this
+ * side made, and how a finished round ended.
  *
- * - a row is written in the transaction that stores an authenticated pending Grant, and removed in the one that
- *   removes the Grant, so a held query lives exactly as long as its Grant
- * - an accepted Grant stays stored, so its row stays too, as the marker that the round is over
+ * - a row is written in the transaction that stores an authenticated pending Grant. It belongs to that Grant for good: a
+ *   second Grant in the same transaction is refused ({@link DhkeRounds.isTaken}), and an outcome is never overwritten
+ * - a round nobody consented to is removed with its Grant. After consent the row stays, so that its outcome can be read
+ *   after a restart and after the Grant left the store
+ * - held queries live exactly as long as the Grant is pending
  * - every write needs the caller's transaction or is one keyed write; nothing here signs, verifies or sends
+ *
+ * An individual's round is durable: the row holds its phase and its signed message, and the `ScopeLedger` the secrets. A
+ * local group's row only names the Grant, keeps its query and marks that the one reply went out; its state is in memory.
  */
-import { SerderACDC, type SerderKERI } from "cesr-ts";
-import type { CesrFrame } from "cesr-ts";
+import { type CesrFrame, Diger, MtrDex, SerderACDC, type SerderKERI } from "cesr-ts";
+import { scopeId } from "../app/identity/scope-ledger.ts";
 import { envelopeFromFrame } from "../app/protocol/parsering.ts";
 import { timestampDueMs } from "../core/due.ts";
 import { ValidationError } from "../core/errors.ts";
-import { type DhkeOutcome, DhkeRoundRecord, type DhkeRoundRecordShape, type HeldQueryKind } from "../core/records.ts";
+import {
+  type DhkeOutcome,
+  type DhkePhase,
+  DhkeRoundRecord,
+  type DhkeRoundRecordShape,
+  type HeldQueryKind,
+  type SpurnCode,
+} from "../core/records.ts";
 import type { Baser } from "../db/basing.ts";
 import { makeNowIso8601, timestampMicros } from "../time/mod.ts";
 
 /** How many later-dated queries may replace the first one of a round; an issuer that opens its Grant again sends one. */
 export const MAX_QUERY_REPLACEMENTS = 3;
+
+/** How many queries whose sender proved nothing yet are held for one round. A later one never displaces an earlier one. */
+export const MAX_RAW_QUERIES = 4;
 
 /** The part of a round a Grant fixes when it is stored. */
 export interface RoundGrant {
@@ -35,6 +50,36 @@ export interface RoundGrant {
 
 /** What an authenticated query is to its round. */
 export type QueryStanding = "first" | "copy" | "replacement";
+
+/** A query held for a round, with what it has proven. */
+export interface HeldQuery {
+  /** Digest of the wire. */
+  id: string;
+  kind: HeldQueryKind;
+  wire: Uint8Array;
+}
+
+/** One local party's row. */
+export interface PartyRow {
+  aid: string;
+  xid: string;
+  row: DhkeRoundRecord;
+}
+
+/** The message a party signed and the establishment event its signature names. */
+export interface OwnMessage {
+  wire: Uint8Array;
+  signedAt: string;
+}
+
+/** The codes a Spurn may carry as its text; any other text is a person's. */
+const SPURN_CODES: readonly SpurnCode[] = ["dhke-unsupported", "dhke-unopenable"];
+
+/** The code an accepted v2 Spurn gives as its text, or undefined. */
+export function spurnCodeOf(spurn: SerderKERI): SpurnCode | undefined {
+  const { m } = spurn.sad!.a as { m?: unknown };
+  return SPURN_CODES.find((code) => code === m);
+}
 
 /**
  * The DH transaction id of a Grant: its own SAID when it opens the exchange (`xip`), and otherwise the exchange it
@@ -62,6 +107,11 @@ export function blindRegistries(grant: SerderKERI, nests: readonly CesrFrame[]):
   return [...registries];
 }
 
+/** Whether a party consented to a round that is not over. */
+export function isRoundOpen(row: DhkeRoundRecord | null): boolean {
+  return row !== null && row.phase !== "declare" && row.outcome === undefined;
+}
+
 /** The DH rounds of one store. Holds no state of its own, so any number of owners may read through their own. */
 export class DhkeRounds {
   constructor(private readonly db: Baser) {}
@@ -82,7 +132,7 @@ export class DhkeRounds {
   /**
    * Whether `message`, a query or reply naming transaction `xid`, was made inside the life of the live Grant between its
    * sender and `aid`, at `now` (epoch ms). A query comes from the Grant's sender and a reply from its recipient. The row
-   * exists only while the Grant is stored and its sender's signatures were verified.
+   * exists only once the Grant's sender was verified.
    *
    * A reply dated by a clock that runs behind the issuer's can seem older than its Grant; KRAM's own lag still takes it.
    */
@@ -97,43 +147,59 @@ export class DhkeRounds {
     return opened <= date && date < due;
   }
 
+  /**
+   * Whether a DH message of `sender` in transaction `xid` is for the round of `aid`, at `now` (epoch ms): the issuer's
+   * query to its issuee, or the issuee's reply to an individual issuer that consented. A group issuer's round is known by
+   * the approval in its member's memory.
+   */
+  takes(aid: string, xid: string, sender: string, now: number): boolean {
+    const row = this.open(aid, xid, now);
+    if (!row) return false;
+    if (row.role === "issuee") return row.sender === sender;
+    const isConsented = row.phase !== "declare";
+    return isConsented && row.recipient === sender && !this.isGroup(aid);
+  }
+
   /** The round a party of `grant` has under it, or null when that party's round belongs to another Grant. */
   ofGrant(aid: string, grant: SerderKERI): DhkeRoundRecord | null {
     const row = this.get(aid, grantTransactionId(grant));
     return row?.grant === grant.said ? row : null;
   }
 
-  /**
-   * Record a newly stored Grant for its party `aid`.
-   *
-   * Two Grants may answer one Agree and so share a transaction id. The newer one takes the round unless the person
-   * has already consented to the older one.
-   */
-  declare(aid: string, grant: RoundGrant): void {
-    const row = this.get(aid, grant.xid);
-    const isRecorded = row?.grant === grant.said;
-    const isConsented = row?.phase === "agree" && row.outcome === undefined;
-    if (isRecorded || isConsented) return;
-    this.write(aid, grant.xid, this.fresh(aid, grant, "declare"));
-    this.db.heldq.rem([aid, grant.xid]);
+  /** The rows of the Grant with SAID `grant`, also after it left the store; two when both parties are local. */
+  find(grant: string): PartyRow[] {
+    return [...this.entries()].filter(({ row }) => row.grant === grant);
   }
 
   /**
-   * Record the consent of `aid` to `grant`; the query held for the transaction stays held.
+   * Whether the round of `aid` in the transaction of `grant` belongs to another Grant.
    *
-   * @throws ValidationError when the round is over: a new exchange needs a new Grant.
+   * Two Grants may answer one Apply or Agree and so share a transaction id, which names one DH query and one reply. The
+   * first one stored owns the round. It keeps it after an outcome: a transaction that was given up is not reopened.
+   */
+  isTaken(aid: string, grant: SerderKERI): boolean {
+    const row = this.get(aid, grantTransactionId(grant));
+    return row !== null && row.grant !== grant.said;
+  }
+
+  /** Record a newly stored Grant for its party `aid`, unless the transaction has a round already. */
+  declare(aid: string, grant: RoundGrant): void {
+    if (this.get(aid, grant.xid) === null) this.write(aid, grant.xid, this.fresh(aid, grant, "declare"));
+  }
+
+  /**
+   * Record the consent of `aid` to `grant`; a query held for the transaction stays held. Repeating it changes nothing.
+   *
+   * @throws ValidationError when the round is over or belongs to another Grant.
    */
   agree(aid: string, grant: RoundGrant): void {
     const row = this.get(aid, grant.xid);
-    if (row?.grant !== grant.said) {
-      const held = row?.held;
-      this.write(aid, grant.xid, { ...this.fresh(aid, grant, "agree"), held });
-      return;
-    }
+    if (row === null) return this.write(aid, grant.xid, this.fresh(aid, grant, "agree"));
+    if (row.grant !== grant.said) throw new ValidationError("Another Grant has the DH round of this transaction");
     if (row.outcome !== undefined) {
       throw new ValidationError("The DH round of this Grant is over: a new exchange needs a new Grant");
     }
-    if (row.phase !== "agree") this.write(aid, grant.xid, { ...row, phase: "agree" });
+    if (row.phase === "declare") this.write(aid, grant.xid, { ...row, phase: "agree" });
   }
 
   private fresh(aid: string, grant: RoundGrant, phase: "declare" | "agree"): DhkeRoundRecordShape {
@@ -169,16 +235,6 @@ export class DhkeRounds {
     return "replacement";
   }
 
-  /**
-   * Whether `aid` made its one message of this round: the issuer its query, or the issuee its reply to an accepted
-   * query. A query that is still held was not answered yet.
-   */
-  hasSpoken(aid: string, xid: string, grant: string): boolean {
-    const row = this.get(aid, xid);
-    const isConsented = row?.grant === grant && row.phase === "agree";
-    return isConsented && row.querySaid !== undefined && row.held === undefined;
-  }
-
   /** Record `query` as the newest one accepted; a replacement counts against the limit. */
   accept(aid: string, xid: string, query: SerderKERI, standing: QueryStanding): void {
     const row = this.get(aid, xid);
@@ -187,65 +243,169 @@ export class DhkeRounds {
     this.write(aid, xid, { ...row, querySaid: query.said!, queryDate: query.stamp!, replaced });
   }
 
-  /** Keep `wire` as the one query held for the round, in place of the one held before. */
+  /** Keep the signed message of `aid`, the only one it makes in the round, or the same body under newer signatures. */
+  speak(aid: string, xid: string, { wire, signedAt }: OwnMessage): void {
+    this.write(aid, xid, { ...this.get(aid, xid), own: new TextDecoder().decode(wire), signedAt });
+  }
+
+  /** The signed message of `aid` in the round, or null while it made none or once the round is over. */
+  own(aid: string, xid: string): OwnMessage | null {
+    const row = this.get(aid, xid);
+    return row?.own && row.signedAt ? { wire: new TextEncoder().encode(row.own), signedAt: row.signedAt } : null;
+  }
+
+  /** Move an open round of an individual on to `phase`. */
+  advance(aid: string, xid: string, phase: DhkePhase): void {
+    const row = this.get(aid, xid);
+    if (row && row.outcome === undefined && row.phase !== phase) this.write(aid, xid, { ...row, phase });
+  }
+
+  /** Remember that the one reply of a local group is complete. */
+  markReplied(gid: string, xid: string): void {
+    const row = this.get(gid, xid);
+    if (row && !row.replied) this.write(gid, xid, { ...row, replied: true });
+  }
+
+  /**
+   * Hold a query until its round can take it.
+   *
+   * - an authenticated one is kept alone: consent answers it, and a newer one replaces it
+   * - of unproven ones the first {@link MAX_RAW_QUERIES} stay. Any of them can be forged, so none removes another
+   */
   hold(aid: string, xid: string, kind: HeldQueryKind, wire: Uint8Array): void {
+    const id = new Diger({ code: MtrDex.Blake3_256, raw: Diger.digest(wire, MtrDex.Blake3_256) }).qb64;
+    const held = this.held(aid, xid);
+    if (held.some((query) => query.id === id && query.kind === kind)) return;
+    if (kind === "raw" && held.length >= MAX_RAW_QUERIES) return;
     this.db.transaction(() => {
-      this.write(aid, xid, { ...this.get(aid, xid), held: kind });
-      this.db.heldq.pin([aid, xid], wire);
+      if (kind === "authenticated") this.dropHeld(aid, xid);
+      this.db.heldq.pin([aid, xid, kind, id], wire);
     });
   }
 
-  /** The query held for the round and what it has proven, or null. */
-  held(aid: string, xid: string): { kind: HeldQueryKind; wire: Uint8Array } | null {
-    const kind = this.get(aid, xid)?.held, wire = kind && this.db.heldq.get([aid, xid]);
-    return kind && wire ? { kind, wire } : null;
+  /** The queries held for the round: one that proved its sender, or up to {@link MAX_RAW_QUERIES} that did not. */
+  held(aid: string, xid: string): HeldQuery[] {
+    const rows = [...this.db.heldq.getTopItemIter([aid, xid, ""])];
+    return rows.map(([[, , kind, id], wire]) => ({ id, kind: kind as HeldQueryKind, wire }));
+  }
+
+  /** Hold one query no more, because it was tried. */
+  releaseOne(aid: string, xid: string, { kind, id }: HeldQuery): void {
+    this.db.heldq.rem([aid, xid, kind, id]);
   }
 
   /** Hold no query any more. True when one was held. */
   release(aid: string, xid: string): boolean {
-    const row = this.get(aid, xid);
-    if (!row?.held) return false;
-    this.db.transaction(() => {
-      this.write(aid, xid, { ...row, held: undefined });
-      this.db.heldq.rem([aid, xid]);
-    });
+    if (this.held(aid, xid).length === 0) return false;
+    this.dropHeld(aid, xid);
     return true;
   }
 
-  /** Mark the round over. The first outcome stays, and a round whose Grant already left the store gets no marker. */
-  end(aid: string, xid: string, outcome: DhkeOutcome, now: number): void {
+  private dropHeld(aid: string, xid: string): void {
+    if (this.held(aid, xid).length > 0) this.db.heldq.trim([aid, xid, ""]);
+  }
+
+  /** Mark the round over; the first outcome stays. What the round no longer needs leaves the row with its queries. */
+  end(aid: string, xid: string, outcome: DhkeOutcome, now: number, code?: SpurnCode): void {
     const row = this.get(aid, xid);
     if (!row || row.outcome !== undefined) return;
-    const { grant, sender, role, phase } = row;
+    const { grant, sender, recipient, role, phase, registries, due } = row, at = makeNowIso8601(new Date(now));
+    const ended: DhkeRoundRecordShape = { grant, sender, recipient, role, phase, registries, due, outcome, at };
     this.db.transaction(() => {
-      this.write(aid, xid, { grant, sender, role, phase, outcome, at: makeNowIso8601(new Date(now)) });
-      this.db.heldq.rem([aid, xid]);
+      this.write(aid, xid, code === undefined ? ended : { ...ended, code });
+      this.dropHeld(aid, xid);
     });
   }
 
-  /** Mark the rounds of an accepted Grant confirmed, for both parties where both are local. */
+  /**
+   * The Grant was accepted.
+   *
+   * - an individual issuer that anchored its update goes on waiting for the Admit
+   * - an individual issuee whose issuer is in this Habery too is not done when the issuer is: it needs its own proof
+   * - every other party's round is `confirmed`
+   */
   confirm(grant: SerderKERI, now: number): void {
-    for (const aid of this.partiesOf(grant)) this.end(aid, grantTransactionId(grant), "confirmed", now);
-  }
-
-  /** Remove the rounds of a Grant that leaves the store, with the queries held for them. */
-  forget(grant: SerderKERI): void {
-    for (const aid of this.partiesOf(grant)) {
-      this.db.dhrd.rem([aid, grantTransactionId(grant)]);
-      this.db.heldq.rem([aid, grantTransactionId(grant)]);
+    const xid = grantTransactionId(grant), parties = this.partiesOf(grant);
+    for (const aid of parties) {
+      const row = this.get(aid, xid)!, isIndividual = !this.isGroup(aid);
+      const waitsForAdmit = isIndividual && row.role === "issuer" && row.phase === "confirm";
+      const isUnproven = isIndividual && row.role === "issuee" && !this.isProven(aid, xid, row);
+      const waitsForProof = isUnproven && parties.includes(grant.pre!);
+      if (!waitsForAdmit && !waitsForProof) this.end(aid, xid, "confirmed", now);
     }
   }
 
-  /** Every row of the store. */
-  *rows(): Iterable<DhkeRoundRecord> {
-    for (const [, row] of this.db.dhrd.getTopItemIter()) yield row;
+  /** The issuee's Admit of `grant` was accepted: a local individual issuer's round ends `shared`. */
+  share(grant: SerderKERI, now: number): void {
+    const row = this.ofGrant(grant.pre!, grant);
+    if (row?.role === "issuer") this.end(grant.pre!, grantTransactionId(grant), "shared", now);
   }
 
-  /** The parties of `grant` that have a round under it. */
+  /** The issuee's Spurn of `grant` was accepted: the round of every local party that had consented ends `spurned`. */
+  spurn(grant: SerderKERI, spurn: SerderKERI, now: number): void {
+    const xid = grantTransactionId(grant), code = spurnCodeOf(spurn);
+    for (const aid of this.partiesOf(grant)) {
+      const isConsented = this.get(aid, xid)!.phase !== "declare";
+      if (isConsented) this.end(aid, xid, "spurned", now, code);
+    }
+  }
+
+  /**
+   * A Grant leaves the store unaccepted, with the queries held for it. A round without consent goes with it, and so does
+   * a local group's, whose state is in its members' memory. An individual that had consented keeps the row, `expired`.
+   */
+  forget(grant: SerderKERI, now: number): void {
+    const xid = grantTransactionId(grant);
+    for (const aid of this.partiesOf(grant)) {
+      const { phase, outcome } = this.get(aid, xid)!;
+      const isKept = !this.isGroup(aid) && (phase !== "declare" || outcome !== undefined);
+      if (isKept) this.end(aid, xid, "expired", now);
+      else this.db.dhrd.rem([aid, xid]);
+      this.dropHeld(aid, xid);
+    }
+  }
+
+  /**
+   * Whether a local individual depends on the pending `grant` beyond its exchange deadline: the issuer staged its update,
+   * or the issuee replied and the issuer may have anchored one. The round's owner then ends it, not the deadline.
+   */
+  isCommitted(grant: SerderKERI): boolean {
+    const xid = grantTransactionId(grant);
+    return this.partiesOf(grant).some((aid) => {
+      const { phase, outcome } = this.get(aid, xid)!;
+      return phase === "confirm" && outcome === undefined;
+    });
+  }
+
+  /** The rounds of individuals that go on at `now` (epoch ms), as `<AID>.<transaction>`; the others need no secret. */
+  liveKeys(now: number): Set<string> {
+    const keys = new Set<string>();
+    for (const { aid, xid, row } of this.entries()) {
+      const isCommitted = row.phase === "confirm" && row.outcome === undefined;
+      if (isCommitted || this.open(aid, xid, now)) keys.add(`${aid}.${xid}`);
+    }
+    return keys;
+  }
+
+  /** Every row of the store, with its key. */
+  *entries(): Iterable<PartyRow> {
+    for (const [[aid, xid], row] of this.db.dhrd.getTopItemIter()) yield { aid, xid, row };
+  }
+
+  /** The local parties of `grant` that have a round under it. */
   private partiesOf(grant: SerderKERI): string[] {
     const recipient = grant.sad?.ri;
     const parties = [grant.pre, recipient].filter((aid): aid is string => typeof aid === "string");
     return parties.filter((aid) => this.ofGrant(aid, grant) !== null);
+  }
+
+  /** Whether an issuee holds the proven root of each registry of its round. */
+  private isProven(aid: string, xid: string, { registries = [] }: DhkeRoundRecord): boolean {
+    return registries.every((registry) => this.db.scope.get([scopeId(xid, registry)])?.holders?.includes(aid) ?? false);
+  }
+
+  private isGroup(aid: string): boolean {
+    return !!this.db.getHab(aid)?.mid;
   }
 
   private write(aid: string, xid: string, row: DhkeRoundRecordShape): void {

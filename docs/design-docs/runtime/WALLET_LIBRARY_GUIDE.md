@@ -139,7 +139,7 @@ What they do not re-derive, because nothing in the salt determines it:
 
 - held signers (`makeSignedHab`, `heldSigners`): the host keeps those keys, and the identifier is not derived from the salt;
 - randy keys, which are random per identifier;
-- registry roots, which are random 128-bit salts stored encrypted in the keeper and sent to a group member as a root copy;
+- registry roots, which are 128-bit salts stored encrypted in the keeper and sent to a group member as a root copy;
 - the group record (members, thresholds, the proposals), which is wallet state, rebuilt by `groups.rejoin`;
 - the wallet inventory (`issued.` and `admitted.` rows) and the exchanges and credentials behind it.
 
@@ -294,9 +294,16 @@ message SAID, `refusal` with `sender`, `route` and the `limit` that was reached)
 `parkedLimits`; see [the policy](WAITING_WORK_POLICY.md#exchanges-strangers-leave-waiting).
 
 A holder declines a pending issuance Grant with `spurnIssuance(operations, grant, text)` and delivers the Spurn with
-`deliverIssuanceSpurn`; both sides then read `spurned`. An `expired` status names the `phase` that did not finish: `declare`
-(no consent) or `agree` (no key exchange). An individual's DH round has one query and one reply, so a round that was given
-up, or that a restart interrupted before a root was held, needs a new Grant.
+`deliverIssuanceSpurn`; both sides then read `spurned`. A Spurn that the holder's wallet sent by itself has a `code`
+(`dhke-unopenable` or `dhke-unsupported`). An `expired` status names the `phase` that did not finish: `declare` (no consent),
+`agree` (no key exchange) or `commit` (the issuer had the reply and did not stage its update). `headUnopenable` means that no
+update of the issuer opened under the agreed root by the end of the exchange, and the holder kept nothing.
+
+A `done` issuance has a `phase`. For an issuer: `issued` while the holder's Admit is awaited, `shared` once it is accepted, and
+`unconfirmed` when the exchange ended without it. The credential is issued in all three. For a holder: `admitted`.
+
+A restart needs no action from the user: an individual's round goes on where it was, on both sides. A round that was given up
+needs a new Grant under a new opener, because one transaction has one round.
 
 What a `KramRefusedChange` proves is narrow: a message signed by `sender` arrived too late (`timeliness`), after its exchange closed
 (`lifetime`) or outside any live exchange (`unknownThread`). It does not prove the sender is misbehaving now. For a
@@ -349,7 +356,7 @@ consents name their party by the call (`beginIssuance` and `approveGroupIssuance
 and `approveGroupIssuanceExchange` the holder's), so none can pick the wrong side. The reads and waits, `issuanceStatus`,
 `waitForIssuance` and `abandonIssuance`, take an optional `IssuanceParty` (`{ role }`); without it a Habery that holds both
 answers for the issuer and says so in the status `role`, and one that holds a single party answers for it as before. A
-side of the Grant is finished (`partyComplete`) when its own exchange has retained its root, not merely when the Grant is
+side of the Grant is finished (`partyComplete`) when it has its own proof of the root, not merely when the Grant is
 accepted. An outbox message for a recipient that is an identifier of the same Habery takes the ordinary reactor path in
 process, and a local group's members that are not held there are delivered to. Presentation and group IPEX operations are
 the sender's alone, so they need no party. Unblind keeps one live operation per Grant and does not yet support a Habery
@@ -444,7 +451,8 @@ anchor.
 
 Restart behavior: status after a reopen is what the protocol stores prove. In-memory only: the
 transient phases, `abandoned` and `failed` reasons, consent times, and the destinations of a
-delivery. An issuance that had not anchored reads `interrupted` and needs a new Grant.
+delivery. An individual's issuance goes on after a reopen, also when the process ended between staging and anchoring the
+update. A group issuance that had not anchored reads `interrupted` and needs a new Grant.
 `resendPresentation(ops, said)` and `rebuildIssuanceAdmit(deps, admit)` rebuild a signed message
 from stored signatures and deliver it again without signing.
 
@@ -644,7 +652,7 @@ that needs them.
 
 ## Known limits in 2.2.0
 
-- An issuer that ended between staging the registry update and anchoring it reads `interrupted`;
+- A group issuer that ended between staging the registry update and anchoring it reads `interrupted`;
   the registry stays behind the unchanged DH refusal and needs a fresh registry. An explicit
   recovery action is planned.
 - A DH registry takes one exchange. Against a KERIpy holder, which keeps the old rule and refuses

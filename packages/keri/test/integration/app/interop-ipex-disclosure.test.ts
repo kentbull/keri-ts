@@ -311,7 +311,8 @@ async function derivedIssuanceAndUnblind({ issuer, holder, verifier, plan }: Der
       async () => (await peer.snapshot(grant)).auxiliaryReady ? true : undefined,
     );
     const snapshot = await peer.snapshot(grant);
-    assertEquals(snapshot.rootPresent, true);
+    // keri-ts keeps candidates until the issuer's update is staged or opens; KERIpy keeps its root at once.
+    assertEquals(snapshot.rootPresent, peer.implementation === "KERIpy");
     assertEquals(snapshot.inspected?.accepted, false, "DH completion is separate from issued Grant acceptance");
     assertEquals(snapshot.admit, null);
   }

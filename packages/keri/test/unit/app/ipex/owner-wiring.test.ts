@@ -4,21 +4,20 @@
  * As in `fact-wiring.test.ts`, only that one kind is routed, the action is a real store action, the clock is never
  * advanced to a deadline, and the same action with nothing routed leaves the work waiting.
  */
-import { makeBlindState, MtrDex, Salter, Signer } from "cesr-ts";
+import { makeBlindState, MtrDex, Signer } from "cesr-ts";
 import { type Operation, run, scoped, spawn } from "effection";
 import { assertEquals } from "jsr:@std/assert";
-import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
-import { RegistryCustody } from "../../../../src/acdc/custody.ts";
 import { blindate } from "../../../../src/acdc/messaging.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { approveGroupIpex, groupIpexStatus, proposeGroupIpex } from "../../../../src/app/ipex/group-ipex.ts";
-import { approveIssuanceExchange, proposeIssuance } from "../../../../src/app/ipex/issuance.ts";
+import { approveIssuanceExchange } from "../../../../src/app/ipex/issuance.ts";
 import { requestUnblind, unblindingStatus } from "../../../../src/app/ipex/unblinding-workflow.ts";
 import { type AgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
 import { operationOwnersDo, type RuntimeOperations } from "../../../../src/app/runtime/operation-owners.ts";
 import type { FactKind } from "../../../../src/core/packets.ts";
 import { routeFacts, settle, wiringOnly } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
+import { groupHolder, opened } from "./dhke-fixtures.ts";
 import { carry, openGroup } from "./group-ipex-fixtures.ts";
 import { scenarioOn } from "./issuance-fixtures.ts";
 import { presentationOn, STATES } from "./unblinding-fixtures.ts";
@@ -57,30 +56,20 @@ function* moved(
 }
 
 /**
- * A Grant on its way to a holder, and the root its exchange retained: with both, the holder can wait for the registry
- * update and finish, as after a restart.
+ * A group holder that replied and then ended: its successor finishes the Grant once it finds the Grant and the root the
+ * exchange retained. An individual waits for neither, because its stored round names both.
  */
-function* grantAndRoot(clock: ManualRuntimeClock) {
-  const s = yield* scenarioOn(clock), issuerOps = s.owner(), reg = yield* s.registry(0), [holder] = s.holder.habs;
-  const { grant } = yield* proposeIssuance(issuerOps, {
-    credential: reg.credential(),
-    options: { recipient: holder.pre, message: "Issue" },
-  });
-  s.fail.on = true;
-  yield* issuerOps.processOnce();
-  const [granted] = s.log.splice(0);
-  s.fail.on = false;
-  const { runtime } = s.holder;
-  const root = new Salter({ raw: crypto.getRandomValues(new Uint8Array(16)), code: MtrDex.Salt_128 });
-  const operations = { ...runtime.operations!, issuance: s.holderOwner({ owners: runtime.ownerWork }) };
-  return {
-    holder,
-    arrive: () => runtime.reactor.processBytes(granted.msg),
-    *retain(): Operation<void> {
-      holder.mgr.putRegistryRoot(holder.pre, reg.regid, root);
-    },
-    waiting: { runtime, operations, done: () => operations.issuance.liveOf(grant, "holder") !== undefined },
-  };
+function* repliedGroup(clock: ManualRuntimeClock) {
+  const s = yield* scenarioOn(clock), group = yield* groupHolder(s), { runtime, hby } = s.holder;
+  const { reg, grant } = yield* opened(s), dh = runtime.ipex!.groupDhke(group), custodian = s.holder.habs[1].pre;
+  dh.approve(grant, { coordinator: { sn: group.kever!.sn, said: group.kever!.said }, custodian });
+  yield* runtime.reactor.processBytes(dh.outgoing.pull()!.msg, { local: true });
+  const root = group.mgr.getRegistryRoot(group.pre, reg.regid)!, granted = s.log[0].msg;
+  runtime.ipex!.release(group.pre);
+  // The runtime's own operations: a group's need collaborators that a test's owner lacks.
+  const operations = runtime.operations!;
+  const waiting = { runtime, operations, done: () => operations.issuance.liveOf(grant, "holder") !== undefined };
+  return { db: hby.db, group, regid: reg.regid, grant, root, granted, waiting };
 }
 
 /** Take the keeper's decryption away, as before its passcode is entered; the returned call enters it. */
@@ -99,56 +88,62 @@ type Arrange = (clock: ManualRuntimeClock) => Operation<Waiting>;
 /** The operation that waits for each kind of fact. */
 const cells: Partial<Record<FactKind, Arrange>> = {
   *escrowed(clock) {
-    const { arrive, retain, waiting } = yield* grantAndRoot(clock);
-    yield* retain();
-    return { ...waiting, act: arrive };
+    const { db, grant, granted, waiting } = yield* repliedGroup(clock), { runtime } = waiting;
+    // As if the Grant had not come yet.
+    const { pre } = db.epse.get([grant])!;
+    db.epse.rem([grant]);
+    db.tmsc.rem([pre!, grant, grant]);
+    return {
+      ...waiting,
+      *act() {
+        yield* runtime.reactor.processBytes(granted);
+      },
+    };
   },
   *registryRoot(clock) {
-    const { arrive, retain, waiting } = yield* grantAndRoot(clock);
-    yield* arrive();
-    return { ...waiting, act: retain };
+    const { group, regid, root, waiting } = yield* repliedGroup(clock);
+    group.mgr.ks.rroots.rem([group.pre, regid]);
+    return {
+      ...waiting,
+      *act() {
+        group.mgr.putRegistryRoot(group.pre, regid, root);
+      },
+    };
   },
   *registry(clock) {
-    const s = yield* scenarioOn(clock), beforeRestart = s.owner(), holderOps = s.holderOwner();
-    const reg = yield* s.registry(0), credential = reg.credential(), [issuer] = s.issuer.habs, { runtime } = s.issuer;
-    const { grant } = yield* proposeIssuance(beforeRestart, {
-      credential,
-      options: { recipient: s.holder.habs[0].pre, message: "Issue" },
+    const s = yield* scenarioOn(clock), held: Uint8Array[] = [];
+    let isHeldBack = false;
+    const { issuerOps, holderOps, grant } = yield* opened(s, ({ msg }) => {
+      if (isHeldBack) held.push(msg);
+      return isHeldBack;
     });
-    yield* beforeRestart.processOnce();
     approveIssuanceExchange(holderOps, grant);
     yield* holderOps.processOnce();
-    // The issuer holds its root, and ended before its registry update was accepted.
-    runtime.ipex!.release(issuer.pre);
-    const operations = { ...runtime.operations!, issuance: s.owner({ owners: runtime.ownerWork }) };
+    isHeldBack = true;
+    yield* issuerOps.processOnce();
+    // The holder replied; the issuer's update is on its way.
+    const { runtime } = s.holder;
     return {
       runtime,
-      operations,
+      operations: { ...runtime.operations!, issuance: holderOps },
       *act() {
-        const registry = s.issuer.rgy.regs.get(reg.regid)!;
-        const custody = new RegistryCustody({
-          hby: s.issuer.hby,
-          hab: issuer,
-          registry: s.issuer.rgy.store,
-          store: s.derived,
-        });
-        const author = new RegistryAuthor(s.issuer.rgy, s.issuer.receiptor, custody);
-        const { event } = author.stage(registry, credential, "issued");
-        yield* author.anchor(registry, event);
+        for (const msg of held) yield* runtime.reactor.processBytes(msg);
       },
       done: () => runtime.exc.complete(grant),
     };
   },
   *signerHeld(clock) {
-    const { arrive, holder, retain, waiting } = yield* grantAndRoot(clock);
-    yield* retain();
-    const unlock = lock(holder);
-    yield* arrive();
+    const s = yield* scenarioOn(clock), { holderOps, grant, holder } = yield* opened(s), { runtime } = s.holder;
+    approveIssuanceExchange(holderOps, grant);
+    runtime.ipex!.release(holder.pre);
+    const unlock = lock(holder), issuance = s.holderOwner({ owners: runtime.ownerWork });
     return {
-      ...waiting,
+      runtime,
+      operations: { ...runtime.operations!, issuance },
       *act() {
         unlock();
       },
+      done: () => issuance.liveOf(grant, "holder") !== undefined,
     };
   },
   *exn(clock) {

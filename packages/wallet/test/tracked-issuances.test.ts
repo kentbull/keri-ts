@@ -108,6 +108,9 @@ function* withIssuance(body: (fixture: Fixture) => Operation<void>): Operation<v
       deps: { hby, exc: { complete: () => !fixture.running }, clock: { now: () => 0 } },
       endedOf: () => undefined,
       liveOf: () => fixture.running ? { role: "issuer", phase: "awaitingDh", expires: null, outbox: {} } : undefined,
+      isLapsed: () => false,
+      // The store has no DH round: the credential was issued without one.
+      rounds: { find: () => [] },
     };
     const parts = {
       hby,

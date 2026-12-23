@@ -443,11 +443,7 @@ export class RegistryRoot implements ExchangeRouteHandler {
 
   /** Return the registry SAIDs with a root retained locally for `gid`. */
   held(gid: string): string[] {
-    const found: string[] = [];
-    for (const [keys] of this.hby.mgr.ks.rroots.getTopItemIter()) {
-      if (keys[0] === gid && keys.length === 2) found.push(keys[1]);
-    }
-    return found.sort();
+    return this.hby.mgr.registriesWithRoot(gid);
   }
 
   /** True when `ghab`'s local member is the elected sender for `rotation`. */
@@ -663,7 +659,7 @@ export class RegistryRoot implements ExchangeRouteHandler {
     const data = serder.sad?.a;
     if (!data || typeof data !== "object" || Array.isArray(data)) return false;
     const { gid, rd } = data as Record<string, unknown>;
-    return typeof gid === "string" && typeof rd === "string" && !!this.hby.mgr.ks.rroots.get([gid, rd]);
+    return typeof gid === "string" && typeof rd === "string" && this.hby.mgr.hasRegistryRoot(gid, rd);
   }
 
   /** Escrow the stored copy and retain its root now when it verifies. */

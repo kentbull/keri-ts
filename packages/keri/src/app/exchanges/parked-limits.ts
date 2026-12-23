@@ -4,7 +4,8 @@
  * AIDs are free, so a sender costs nothing and only a limit bounds what is kept for a person who has not answered yet.
  * These are deployment caps, not protocol maxima: a host may change them, and a peer is told nothing.
  *
- * - a blind-share Grant waits in the exchange escrow until its person consents; the DH rounds count them
+ * - a blind-share Grant waits in the exchange escrow until its person consents. The Grants there are counted, and one
+ *   that no identifier here is a party of, or whose transaction has the round of another Grant, does not wait at all
  * - an Apply or an Offer that opens an exchange waits for an answer as long as KRAM keeps its thread row
  */
 import type { SerderKERI } from "cesr-ts";
@@ -47,21 +48,26 @@ function refused(limit: ParkedLimitKind): ParkingDecision {
   return { kind: "refuse", limit };
 }
 
-/** A Grant that waits for its person's consent. */
-function isParked(row: DhkeRoundRecord): boolean {
-  const isReceived = row.role === "issuee";
-  const isUnanswered = row.phase === "declare" && row.outcome === undefined;
-  return isReceived && isUnanswered;
+/** The rounds of the pending Grants that wait for the consent of a person here. */
+function parkedGrants(db: Baser, rounds: DhkeRounds): DhkeRoundRecord[] {
+  const parked: DhkeRoundRecord[] = [];
+  for (const [, grant] of db.epse.getTopItemIter()) {
+    const recipient = grant.route === "/ipex/grant" ? grant.sad?.ri : undefined;
+    const row = typeof recipient === "string" ? rounds.ofGrant(recipient, grant) : null;
+    const isUnanswered = row?.phase === "declare" && row.outcome === undefined;
+    if (isUnanswered) parked.push(row);
+  }
+  return parked;
 }
 
 /**
  * The senders the person has a relation with: an AID whose OOBI was resolved here, or one that a credential from an
  * earlier DH round is held from.
  */
-function relatedSenders(db: Baser, rounds: readonly DhkeRoundRecord[]): ReadonlySet<string> {
+function relatedSenders(db: Baser, rounds: DhkeRounds): ReadonlySet<string> {
   const related = new Set<string>();
   for (const [, { cid }] of db.roobi.getTopItemIter()) if (cid) related.add(cid);
-  for (const { role, outcome, sender } of rounds) {
+  for (const { row: { role, outcome, sender } } of rounds.entries()) {
     const isHeldFrom = role === "issuee" && outcome === "confirmed";
     if (isHeldFrom && sender) related.add(sender);
   }
@@ -81,11 +87,11 @@ export function parkGrant(
   { sender, registries }: { sender: string; registries: readonly string[] },
 ): ParkingDecision {
   if (registries.length > limits.registriesPerGrant) return refused("registriesPerGrant");
-  const rows = [...rounds.rows()], parked = rows.filter(isParked);
+  const parked = parkedGrants(db, rounds);
   const ofSender = parked.filter((row) => row.sender === sender);
   if (ofSender.length >= limits.grantsPerSender) return refused("grantsPerSender");
   if (parked.length < limits.grants) return ROOM;
-  const related = relatedSenders(db, rows);
+  const related = relatedSenders(db, rounds);
   if (!related.has(sender)) return refused("grants");
   const strangers = parked.filter((row) => !related.has(row.sender!));
   const newest = strangers.reduce<DhkeRoundRecord | null>((last, row) => laterOf(db, last, row), null);

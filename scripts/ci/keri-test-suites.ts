@@ -123,6 +123,8 @@ export const suites: Record<string, TestSuite> = {
       "test/unit/app/ipex/issuance.test.ts",
       "test/unit/app/ipex/issuance-holder.test.ts",
       "test/unit/app/ipex/dhke-intake.test.ts",
+      "test/unit/app/ipex/dhke-round-guards.test.ts",
+      "test/unit/app/identity/scope-ledger.test.ts",
       "test/unit/app/ipex/issuance-candidates.test.ts",
       "test/unit/app/ipex/group-issuance-colocated.test.ts",
       "test/unit/app/ipex/group-admit.test.ts",

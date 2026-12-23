@@ -10,10 +10,51 @@ import type { RuntimeClock } from "./runtime-clock.ts";
 export const LAST_ANSWER_WAIT_MS = 120_000;
 
 /**
+ * The end of a wait whose time passed while this process may have been closed.
+ *
+ * A wait is over only when its due time passed **and** this process has since then been able to ask and had
+ * {@link LAST_ANSWER_WAIT_MS} to hear the answer. So a wallet that opens late reads what arrived meanwhile first. Memory
+ * only: a new process asks once more.
+ */
+export class LastAsks {
+  /** When this process first looked at each wait past its due time and could ask (epoch ms). */
+  private readonly asked = new Map<string, number>();
+
+  constructor(private readonly clock: Pick<RuntimeClock, "now">) {}
+
+  /** When the wait is next worth judging (epoch ms); in the past while it cannot ask. */
+  dueAt(key: string, due: number): number {
+    const asked = this.asked.get(key);
+    return asked === undefined ? due : asked + LAST_ANSWER_WAIT_MS;
+  }
+
+  /**
+   * Whether the wait is over. Call it after the pass has tried what it waits for, so what arrived by now still counts.
+   *
+   * @param canAsk Whether this process can put its question now.
+   */
+  isOver(key: string, due: number, canAsk: boolean): boolean {
+    const now = this.clock.now();
+    if (now < due) return false;
+    if (!canAsk) {
+      this.asked.delete(key);
+      return false;
+    }
+    const asked = this.asked.get(key);
+    if (asked === undefined) this.asked.set(key, now);
+    return asked !== undefined && now >= asked + LAST_ANSWER_WAIT_MS;
+  }
+
+  forget(key: string): void {
+    this.asked.delete(key);
+  }
+}
+
+/**
  * Judges when a workflow that waits for people is over.
  *
- * The rule: a workflow is over when it began at least {@link HUMAN_WAIT_MS} ago **and** this process has since then
- * been able to ask and had {@link LAST_ANSWER_WAIT_MS} to hear the answer.
+ * The rule: a workflow is over when it began at least {@link HUMAN_WAIT_MS} ago and its last ask went unanswered
+ * ({@link LastAsks}).
  *
  * - The time counts from `Baser.wbeg`, which this store's own clock wrote at `begin`. The event's `dtss` is not used:
  *   for a replayed event it is the date its sender gave.
@@ -28,21 +69,22 @@ export const LAST_ANSWER_WAIT_MS = 120_000;
  * same time, so they end together.
  */
 export class HumanWaits {
-  /** When this process first looked at each workflow past its limit and could ask (epoch ms), by event SAID. */
-  private readonly lastAsks = new Map<string, number>();
+  /** By event SAID. */
+  private readonly lastAsks: LastAsks;
 
-  constructor(private readonly db: Baser, private readonly clock: Pick<RuntimeClock, "now">) {}
+  constructor(private readonly db: Baser, private readonly clock: Pick<RuntimeClock, "now">) {
+    this.lastAsks = new LastAsks(clock);
+  }
 
   /** Count from now, also for a workflow that is begun again. */
   begin(pre: string, said: string): void {
-    this.lastAsks.delete(said);
+    this.lastAsks.forget(said);
     this.stamp(pre, said);
   }
 
   /** When the workflow is next worth judging (epoch ms); in the past while it cannot ask. */
   dueAt(pre: string, said: string): number {
-    const asked = this.lastAsks.get(said);
-    return asked === undefined ? this.begunAt(pre, said) + HUMAN_WAIT_MS : asked + LAST_ANSWER_WAIT_MS;
+    return this.lastAsks.dueAt(said, this.begunAt(pre, said) + HUMAN_WAIT_MS);
   }
 
   /**
@@ -51,20 +93,12 @@ export class HumanWaits {
    * @param canAsk Whether this process can put its question now: it holds the signer it asks with.
    */
   isOver(pre: string, said: string, canAsk: boolean): boolean {
-    const now = this.clock.now();
-    if (now < this.begunAt(pre, said) + HUMAN_WAIT_MS) return false;
-    if (!canAsk) {
-      this.lastAsks.delete(said);
-      return false;
-    }
-    const asked = this.lastAsks.get(said);
-    if (asked === undefined) this.lastAsks.set(said, now);
-    return asked !== undefined && now >= asked + LAST_ANSWER_WAIT_MS;
+    return this.lastAsks.isOver(said, this.begunAt(pre, said) + HUMAN_WAIT_MS, canAsk);
   }
 
   /** Drop what is kept in memory for a workflow that is over; its stored time stays as the mark. */
   end(said: string): void {
-    this.lastAsks.delete(said);
+    this.lastAsks.forget(said);
   }
 
   /** Forget a workflow that finished or was given up, unless another workflow row still waits for the same event. */

@@ -45,6 +45,7 @@ import { runGroupDerivedIssuance } from "../../../../../tufa/src/cli/commands/ip
 import { prepareDerivedIssuance } from "../../../../../tufa/src/cli/commands/ipex-issuance.ts";
 import { runUnblind } from "../../../../../tufa/src/cli/commands/ipex-unblinding.ts";
 import type { AcdcWalkPolicy } from "../../../../src/acdc/chaining.ts";
+import { Dhke } from "../../../../src/acdc/dhking.ts";
 import { acdcmap } from "../../../../src/acdc/messaging.ts";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
@@ -576,11 +577,11 @@ class TypeScriptPeer implements DerivedIpexPeer {
     const selected = this.selected;
     assertEquals(selected?.kind, "dhke");
     if (selected?.kind !== "dhke") throw new Error("Select DH runtime");
-    const xid = selected.owner.approve(grant);
+    const owner = this.runtime.ipex!.individualDhke(this.hab), xid = owner.approve(grant);
     this.operation = { grant, xid };
     const body = this.runtime.exc.retainedInput(grant)!.serder;
     if (body.pre === this.hab.pre) {
-      for (const frame of parseBytes(selected.owner.start(grant))) await this.post(frame, body.sad!.ri as string);
+      for (const frame of parseBytes(owner.outstandingQuery(xid))) await this.post(frame, body.sad!.ri as string);
     }
     await this.drainAuxiliary();
   }
@@ -590,6 +591,8 @@ class TypeScriptPeer implements DerivedIpexPeer {
       throw new Error("Issuance requires the explicitly approved completed DH exchange");
     }
     const body = this.runtime.exc.retainedInput(grant)!.serder;
+    // The root is kept right before the update is staged from it.
+    this.runtime.ipex!.individualDhke(this.hab).commit(this.operation.xid);
     return await run(function*(this: TypeScriptPeer) {
       const author = this.author(), reg = author.registry("derived", this.hab.pre);
       const issued = yield* author.issue(reg, this.graph.nodes[0]);
@@ -602,7 +605,8 @@ class TypeScriptPeer implements DerivedIpexPeer {
     const selected = this.selected;
     if (selected?.kind !== "dhke" || this.operation?.grant !== grant) throw new Error("Select approved DH Grant");
     assertEquals((await run(() => selected.owner.finish(this.operation!.xid))).kind, "accept");
-    selected.owner.abandon(this.operation.xid);
+    // An individual's round ends by itself, for an issuer with the Admit.
+    if (selected.owner instanceof Dhke) selected.owner.abandon(this.operation.xid);
     this.operation = undefined;
   }
   async useUnblind(): Promise<void> {
