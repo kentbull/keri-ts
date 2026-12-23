@@ -89,7 +89,7 @@ while corrupt accepted storage and infrastructure failures propagate. Pending
 full sender threshold and historical member-index election still apply. Neither
 scope nor election implies disclosure consent, issued-state policy or Admit.
 `Dhke` stores its round, keys and one signed message, so a restart makes
-no second query or reply. No message names a salt suite: the issuer uses its host's
+no second query or reply. No message names a salt suite: a group uses `S0` alone, an individual issuer its host's
 (`issuerSaltSuite`), and a holder keeps an `S0` and an `S1` candidate and finds the
 suite by opening the anchored update. Judge a peer's key with `agreementKeyFrom*`
 before deriving, because noble converts and libsodium's X25519 accepts mixed-order

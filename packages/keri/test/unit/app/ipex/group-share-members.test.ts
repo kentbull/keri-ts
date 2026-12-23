@@ -17,7 +17,6 @@ import { wrapForGroup } from "../../../../src/app/multisig/dhke-wrappers.ts";
 import { MULTISIG_QRY_ROUTE } from "../../../../src/app/multisig/grouping.ts";
 import { query } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
-import type { SaltSuiteName } from "../../../../src/core/records.ts";
 import {
   type Agent,
   approveExchange,
@@ -334,25 +333,23 @@ test("a holder member with a wrong salt waits for its root, and the one that ans
   assertEquals(rootOf(world, hb), null);
 });
 
-for (const issuerSuite of ["S0", "S1"] as SaltSuiteName[]) {
-  test(`two members that answer at once both have their reply signed, and one root comes out of ${issuerSuite}`, function*() {
-    const world = yield* openWorld({ members: ["ia"], issuerSuite }, HOLDERS),
-      [ha, hb] = world.holders,
-      grant = yield* propose(world);
-    for (const holder of world.holders) yield* until(() => holdsGrant(holder, grant), "the Grant");
-    yield* until(() => world.dh.filter(({ ilk }) => ilk === "qry").length >= 2, "the query at both");
-    // Neither hears of the other's reply before it made its own.
-    const { loses } = world, isMade = () => [ha, hb].every((agent) => rowOf(agent, grant)?.proposed !== undefined);
-    loses.to = (agent) => world.holders.includes(agent);
-    yield* approveExchange(ha, grant);
-    yield* approveExchange(hb, grant);
-    yield* until(isMade, "both replies");
-    loses.to = () => false;
-    world.clock.skew += 61_000;
-    yield* completed(world, grant);
-    yield* settled(world);
-  });
-}
+test("two members that answer at once both have their reply signed, and one root comes out", function*() {
+  const world = yield* openWorld({ members: ["ia"] }, HOLDERS),
+    [ha, hb] = world.holders,
+    grant = yield* propose(world);
+  for (const holder of world.holders) yield* until(() => holdsGrant(holder, grant), "the Grant");
+  yield* until(() => world.dh.filter(({ ilk }) => ilk === "qry").length >= 2, "the query at both");
+  // Neither hears of the other's reply before it made its own.
+  const { loses } = world, isMade = () => [ha, hb].every((agent) => rowOf(agent, grant)?.proposed !== undefined);
+  loses.to = (agent) => world.holders.includes(agent);
+  yield* approveExchange(ha, grant);
+  yield* approveExchange(hb, grant);
+  yield* until(isMade, "both replies");
+  loses.to = () => false;
+  world.clock.skew += 61_000;
+  yield* completed(world, grant);
+  yield* settled(world);
+});
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Giving up

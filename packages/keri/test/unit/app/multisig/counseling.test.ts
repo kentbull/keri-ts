@@ -36,7 +36,7 @@ import {
 import { remoteGroupMembers } from "../../../../src/app/multisig/multisig-messaging.ts";
 import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.ts";
 import type { AgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
-import { LAST_ANSWER_WAIT_MS } from "../../../../src/app/runtime/human-wait.ts";
+import { LAST_ANSWER_WAIT_MS, LastAsks } from "../../../../src/app/runtime/human-wait.ts";
 import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
@@ -867,7 +867,7 @@ Deno.test("joinGroupHab replaces a local member that left the accepted key state
         xid: row,
       });
     }
-    Object.assign(issuance, { live, ended: new Map(), deps: { hby: a.hby } });
+    Object.assign(issuance, { live, ended: new Map(), lastAsks: new LastAsks(systemClock), deps: { hby: a.hby } });
     const unblinding = Object.create(UnblindingOperations.prototype) as UnblindingOperations;
     const unblinds = new Map<string, unknown>();
     for (

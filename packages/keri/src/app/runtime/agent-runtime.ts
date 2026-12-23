@@ -249,8 +249,8 @@ export interface AgentRuntimeOptions {
   parkedLimits?: Partial<ParkedLimits>;
   /**
    * The salt suite an individual identifier of this host derives under when it issues over `/ipex/dhke`; `S1` when absent
-   * (`DEFAULT_ISSUER_SUITE`). Upstream KERIpy holders open only `S0`. A keri-ts holder tries both, so nothing has to be
-   * agreed. A round goes on under the suite it derived with when the host changes this.
+   * (`DEFAULT_ISSUER_SUITE`). Upstream KERIpy holders open only `S0`. An individual keri-ts holder tries both; a group
+   * derives only `S0`, on either side, so an issuer to a group has to use it. A round goes on under the suite it derived with when the host changes this.
    */
   issuerSaltSuite?: SaltSuiteName;
   /** Milliseconds before the first repeat of an individual issuer's DH query, which then backs off; one second when absent. */

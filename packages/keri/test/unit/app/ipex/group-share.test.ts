@@ -1,7 +1,6 @@
 /** Blind sharing by groups: the four pairs of parties, each through the runtimes a wallet runs. */
 import { run } from "effection";
 import { assertEquals } from "jsr:@std/assert";
-import type { SaltSuiteName } from "../../../../src/core/records.ts";
 import { completed, consentAll, openWorld, type PartySpec, settled, type World } from "./group-share-world.ts";
 
 /** The suites the holders found their root under: nothing the issuer sends names it, nor a salt another member sent. */
@@ -22,15 +21,13 @@ const PAIRS: [string, PartySpec, PartySpec][] = [
   ["a group to a group", { members: ["ia", "ib"] }, { members: ["ha", "hb"] }],
 ];
 
-for (const issuerSuite of ["S0", "S1"] as SaltSuiteName[]) {
-  for (const [name, issuer, holder] of PAIRS) {
-    Deno.test(`blind sharing under ${issuerSuite}: ${name}`, async () => {
-      await run(function*() {
-        const world = yield* openWorld({ ...issuer, issuerSuite }, holder), grant = yield* consentAll(world);
-        yield* completed(world, grant);
-        yield* settled(world);
-        assertEquals(suitesFound(world), new Set([issuerSuite]));
-      });
+for (const [name, issuer, holder] of PAIRS) {
+  Deno.test(`blind sharing: ${name}`, async () => {
+    await run(function*() {
+      const world = yield* openWorld(issuer, holder), grant = yield* consentAll(world);
+      yield* completed(world, grant);
+      yield* settled(world);
+      assertEquals(suitesFound(world), new Set(["S0"]));
     });
-  }
+  });
 }

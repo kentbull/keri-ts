@@ -18,8 +18,9 @@
  * The core rule: the issuer's anchored update is the key confirmation. Until one opens, an issuee holds candidates and no
  * root; the issuer keeps its root when it stages the update made from it.
  *
- * No message names a salt suite. An issuer derives under the one its host set, and an issuee derives under each it knows
- * from every query it accepted; the suite whose salt opens the update is recorded with the root.
+ * No message names a salt suite. An individual issuer derives under the one its host set, and an individual issuee under
+ * each it knows from every query it accepted; the suite whose salt opens the update is recorded with the root. A group
+ * uses `S0` alone, on either side.
  *
  * An issuer derives nothing before the issuee's witnesses confirmed that the reply's signer is current
  * ({@link PeerKeyState}). A reply under superseded keys is taken back, and the issuee signs the same body again.
@@ -136,6 +137,9 @@ export const MAX_TRIED_UPDATES = 16;
 /** The salt suite an issuer derives under when its host names none. */
 export const DEFAULT_ISSUER_SUITE: SaltSuiteName = "S1";
 
+/** The one salt suite a group derives under, as an issuer and as an issuee. */
+const GROUP_SUITE: SaltSuiteName = "S0";
+
 /** The states a credential's first updates can show; an opening under any of them proves the salt. */
 const PROVING_STATES = ["issued", "revoked"];
 
@@ -181,7 +185,7 @@ export interface DhkeDeps {
   now?: () => number;
   /** False when the runtime has KRAM off: its `tmsc`/`msgc` rows never exist, so `approve` refuses. */
   kram?: boolean;
-  /** The suite this identifier derives under as an issuer; {@link DEFAULT_ISSUER_SUITE} when absent. */
+  /** The suite an individual derives under as an issuer; {@link DEFAULT_ISSUER_SUITE} when absent. A group ignores it. */
   issuerSuite?: SaltSuiteName;
   /** The identifier of the relay every query goes to; absent without one. */
   relay?: string;
@@ -257,6 +261,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
   /** The blind of each update that opened, by its SAID, until the round is finished: it is not derived twice. */
   private readonly blinds = new Map<string, string>();
   private readonly issuerSuite: SaltSuiteName;
+  /** The suites this identifier derives a candidate under as an issuee. */
+  private readonly triedSuites: readonly SaltSuiteName[];
   private readonly peerState: PeerKeyState;
 
   /** Bind concrete local owners; construction grants no consent and writes nothing. */
@@ -275,7 +281,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
     this.now = now;
     this.kram = kram;
     this.rounds = new DhkeRounds(hab.db);
-    this.issuerSuite = issuerSuite;
+    this.issuerSuite = this.isGroup ? GROUP_SUITE : issuerSuite;
+    this.triedSuites = this.isGroup ? [GROUP_SUITE] : TRIED_SUITES;
     this.peerState = new PeerKeyState({ hby: exc.hby, signer: this.member.pre!, asks, relay });
   }
 
@@ -687,8 +694,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
   /** Keep the candidate salts another member sent with its reply, in the message `said`. One that is known is not added. */
   keepSentSalts(xid: string, said: string, sent: readonly Salter[]): void {
     const { scopes } = this.hab.mgr, found: CandidateSalt[] = [], registries = this.consented(xid).registries!;
-    // An honest member sends one salt for each registry and suite; trying one costs a key stretch.
-    const salts = sent.slice(0, registries.length * TRIED_SUITES.length);
+    // An honest member sends one salt for each registry; trying one costs a key stretch.
+    const salts = sent.slice(0, registries.length);
     for (const registry of registries) {
       const known = scopes.candidates(this.scope(xid, registry)).map(({ salt }) => salt.qb64);
       const fresh = salts.filter(({ qb64 }) => !known.includes(qb64));
@@ -708,7 +715,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
     this.requireUnused(row.registries!);
     this.requireFresh(xid, row);
     const keys = sentKeys(dhkeParameters(query, "q"), row.registries!);
-    const candidates = this.derive(xid, row, { said: query.said!, keys }, TRIED_SUITES);
+    const candidates = this.derive(xid, row, { said: query.said!, keys }, this.triedSuites);
     this.hab.mgr.scopes.keepCandidates(this.aid, xid, candidates);
   }
 

@@ -204,6 +204,7 @@ No message names a salt suite, and the Grant carries no field of ours:
 
 | part                | rule                                                                                              |
 | ------------------- | ------------------------------------------------------------------------------------------------- |
+| a group             | `S0` alone, as issuer and as issuee; it reads no option                                           |
 | issuer's suite      | one host option, `AgentRuntimeOptions.issuerSaltSuite`; `S1` when absent (`DEFAULT_ISSUER_SUITE`) |
 | holder's candidates | `S0` and `S1` from every query it accepted; an update is tried with `S0` first                    |
 | cost for the holder | one Argon2id derivation for each candidate and update: two for each query, one when `S0` opens it |
@@ -251,8 +252,11 @@ custodians.
    first. So the members that sign can all read what they sign. A member that refuses says why in the status field
    `notice`: `saltMissing`, `saltUnopenable`, `anchorMismatch` or `updateMismatch`.
 
+The custodian derives under `S0`.
+
 **Holder group.** Any member that consented and saw no reply answers the query over `/multisig/rpy`, with the salts it
-derived in `salts`. Several replies do no harm: the issuer takes the first, and its update opens under the salts of that
+derived in `salts`: one for each registry, under `S0`. An issuer that derived under another suite made an update that no
+member can open, and the group stays at `awaitingRoot` until its people abandon the Grant. Several replies do no harm: the issuer takes the first, and its update opens under the salts of that
 one alone. Each member keeps the root when the update opens for it. Until then it reads `awaitingRoot` and does not sign
 the group's Admit (`AwaitingRootError`). A credential that came with its opening in public needs no root.
 

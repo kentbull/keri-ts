@@ -94,7 +94,6 @@ export interface PartySpec {
   members: string[];
   /** Signing threshold of the group; every member's signature when absent. */
   isith?: string | string[];
-  issuerSuite?: SaltSuiteName;
 }
 
 /** A DH message as it reached a peer's endpoint. */
@@ -366,8 +365,10 @@ export function* openWorld(issuer: PartySpec, holder: PartySpec): Operation<Worl
     yield* start(agent);
     hostIn(scope, agent);
   };
-  const party = function*({ members, issuerSuite }: PartySpec): Operation<Agent[]> {
+  const party = function*({ members }: PartySpec): Operation<Agent[]> {
     const opened: Agent[] = [];
+    // A group reads no suite option; an individual issuer needs the one suite a group holder derives under.
+    const issuerSuite = members.length === 1 ? "S0" : undefined;
     for (const name of members) {
       suites.set(name, issuerSuite);
       const storeName = `${name}-${crypto.randomUUID()}`;

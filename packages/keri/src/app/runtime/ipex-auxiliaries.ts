@@ -40,7 +40,7 @@ type ReplyArgs = Parameters<Dhke["processReply"]>[0] & Parameters<Unblind["proce
 export interface IpexAuxiliariesOptions {
   /** Told of every message an owner took, which is what lets the operation on it go on. */
   owners?: Outlet<WorkPacket>;
-  /** The salt suite an identifier derives under as an issuer. */
+  /** The salt suite an individual derives under as an issuer. */
   issuerSuite?: SaltSuiteName;
   /** The identifier of the relay an edge sends every query to. */
   relay?: string;

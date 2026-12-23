@@ -54,7 +54,7 @@ import {
 } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
 import { MAX_GROUP_BODIES } from "../../acdc/dhke-rounds.ts";
-import { DHKE_ROUTE, dhkeParameters, sentKeys, TRIED_SUITES } from "../../acdc/dhke-wire.ts";
+import { DHKE_ROUTE, dhkeParameters, sentKeys } from "../../acdc/dhke-wire.ts";
 import type { Dhke } from "../../acdc/dhking.ts";
 import { QueryRepeats } from "../../acdc/query-resend.ts";
 import { vet } from "../../acdc/regeventing.ts";
@@ -501,7 +501,7 @@ export function approveGroupIssuanceExchange(ops: IssuanceOperations, grant: str
   if (isAnchorRequired(retained.serder)) throw new ValidationError(GROUP_ANCHOR_REFUSAL);
   const group = localGroup(deps, retained.serder.sad!.ri), member = localGroupMember(hby, group.pre!);
   const registries = registriesOf(retained.nests ?? []);
-  requireSaltSharing(hby, member, group.pre!, registries.size * TRIED_SUITES.length);
+  requireSaltSharing(hby, member, group.pre!, registries.size);
   const xid = deps.dhkes.dhke(group).approve(grant);
   ops.begin(ops.liveEntry({ hab: group, grant, role: "holder" }, retained, new GroupPart()));
   ops.changed(grant);
