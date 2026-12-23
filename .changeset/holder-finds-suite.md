@@ -29,6 +29,7 @@ Fixes:
 - The secrets of a key exchange are deleted when it ends, also when the Grant expired or was spurned without a live operation.
 - An issuer that stopped while it took the reply takes the next copy of it, also while KRAM still remembers the first.
 - A key exchange query or reply may be dated up to KRAM's drift before its Grant, so a peer whose clock runs slightly behind is not refused.
+- Queries that name unknown keys of an issuer lead to one key-state request at a time, not one each.
 - The caps on waiting Grants also count the ones whose credential schema is unknown.
 - A Grant with a source seal is rebuilt from the store with its credentials inside their own enclosure, so a receiver can
   read it.

@@ -822,17 +822,20 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
   /**
    * Answer what was held for a consented round, once this identifier can sign. Each unproven query is tried when the key
    * state it names is here; until one is answered, the missing key state is asked for.
+   *
+   * One request about the issuer waits for its answer at a time, however many queries are held: any of them can be forged
+   * to name an event that does not exist. The lowest event they name is asked for, because the answer is the whole KEL.
    */
   answerHeld(xid: string): void {
     const row = this.rounds.open(this.aid, xid, this.now());
     const isWaiting = row !== null && isRoundOpen(row) && row.role === "issuee";
     if (!isWaiting) return this.keyAsks.forget(xid);
     if (!this.hab.canSign()) return;
-    const missing: QueryRequest[] = [];
+    let missing: QueryRequest | null = null;
     for (const held of this.rounds.held(this.aid, xid)) {
       const envelope = restoreAuxiliaryQuery(held.wire), lacks = missingKeyState(this.hab.db, envelope);
       if (lacks) {
-        missing.push(lacks);
+        missing = missing ? lowerAsk(missing, lacks) : lacks;
         continue;
       }
       this.rounds.releaseOne(this.aid, xid, held);
@@ -840,8 +843,11 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
       if (proven) this.processQuery(proven);
     }
     const isAnswered = this.rounds.own(this.aid, xid) !== null;
-    if (isAnswered) return this.keyAsks.forget(xid);
-    for (const query of this.keyAsks.retried(xid, missing, this.now())) this.asks.append({ kind: "ask", query });
+    if (isAnswered || missing === null) return this.keyAsks.forget(xid);
+    const now = this.now(), askAt = this.keyAsks.askAt(xid, null);
+    const isUnanswered = askAt !== null && askAt > now;
+    if (isUnanswered) return;
+    for (const query of this.keyAsks.retried(xid, [missing], now)) this.asks.append({ kind: "ask", query });
   }
 
   /** When the peer's key state is asked for again (epoch ms), for a held query or reply; null when nothing is missing. */
@@ -864,6 +870,17 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
     if (!input) throw new ValidationError("DH operation is unavailable, terminated or expired");
     return input;
   }
+}
+
+/** Of two requests for a KEL, the one that names the lower event. */
+function lowerAsk(left: QueryRequest, right: QueryRequest): QueryRequest {
+  return eventAsked(left) <= eventAsked(right) ? left : right;
+}
+
+/** The sequence number of the event a request for a KEL names; zero when it names none. */
+function eventAsked(request: QueryRequest): bigint {
+  const sn = request.route === "logs" ? request.q.s : undefined;
+  return BigInt(`0x${sn ?? "0"}`);
 }
 
 /** The SAIDs of the disclosed credentials of one registry. */
