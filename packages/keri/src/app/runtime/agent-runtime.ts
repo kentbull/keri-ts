@@ -1,5 +1,5 @@
 import { type Versionage, WireParseError } from "cesr-ts";
-import { call, ensure, type Operation, resource, spawn, suspend } from "npm:effection@^3.6.0";
+import { call, ensure, type Operation, resource, spawn, suspend, type Task } from "npm:effection@^3.6.0";
 import type { AcdcWalkPolicy } from "../../acdc/chaining.ts";
 import { RegistryObserver } from "../../acdc/observing.ts";
 import { createRegery as createAcdcRegery, type Regery as AcdcRegery } from "../../acdc/registraring.ts";
@@ -18,7 +18,7 @@ import {
 } from "../../core/mailbox/mailbox-topics.ts";
 import { type Fact, type FactPort, type WorkPacket, WorkPort } from "../../core/packets.ts";
 import type { ProtocolOutput } from "../../core/requests.ts";
-import { Revery } from "../../core/routing.ts";
+import { Revery, type Router } from "../../core/routing.ts";
 import { openOwner } from "../../db/core/store-owner.ts";
 import { Mailboxer } from "../../db/mailbox/mailboxing.ts";
 import { Noter } from "../../db/noting.ts";
@@ -354,7 +354,6 @@ export function* createAgentRuntime(
 ): Operation<AgentRuntime> {
   // An edge reaches only its relay: every component below, and `runtime.http`, gets the guarded client.
   if (options.relay) http = relayOnlyHttpClient(http, hby, options.relay);
-  const injectedSignaler = options.signaler ?? options.notifier?.signaler;
   if (
     (options.notifier && options.notifier.signator !== hby.signator)
     || (options.noter && options.notifier && options.noter !== options.notifier.noter)
@@ -365,40 +364,52 @@ export function* createAgentRuntime(
   if (options.relaying && !options.mailboxer && !options.enableMailboxStore) {
     throw new RangeError("Relaying requires a mailbox store for /fwd intake");
   }
-  const mailboxer = options.mailboxer
-    ?? (options.enableMailboxStore ? (yield* openRuntimeMailboxer(hby)) : null);
-  const ownsMailboxer = options.mailboxer === undefined && mailboxer !== null;
-  const ownsSignaler = injectedSignaler === undefined && hby.signator !== null;
-  const signaler = injectedSignaler ?? (ownsSignaler
-    ? (yield* resource<Signaler>(function*(provide) {
-      const owned = new Signaler({ now: () => clock.now() });
-      try {
-        yield* provide(owned);
-      } finally {
-        owned.close();
-      }
-    }))
-    : null);
-  const noter = options.noter
-    ?? options.notifier?.noter
-    ?? (!hby.readonly && hby.signator ? (yield* openRuntimeNoter(hby)) : null);
-  const ownsNoter = options.noter === undefined
-    && options.notifier === undefined
-    && noter !== null;
-  const notifier = options.notifier
-    ?? (hby.signator && noter && signaler ? new Notifier(hby.signator, { noter, signaler }) : null);
-  const reger = options.reger ?? (!hby.readonly ? (yield* openRegerForHabery(hby)) : null);
-  const ownsReger = options.reger === undefined && reger !== null;
-  const acdc = options.acdc ?? (!hby.readonly ? (yield* openAcdcRegeryForHabery(hby)) : null);
-  const ownsAcdcRegery = options.acdc === undefined && acdc !== null;
-  const acdcRegery = acdc;
+  // The runtime closes only what it opens here, so each flag is set where its store is opened.
+  let mailboxer = options.mailboxer ?? null;
+  let ownsMailboxer = false;
+  if (mailboxer === null && options.enableMailboxStore) {
+    mailboxer = yield* openRuntimeMailboxer(hby);
+    ownsMailboxer = true;
+  }
+  let signaler = options.signaler ?? options.notifier?.signaler ?? null;
+  let ownsSignaler = false;
+  if (signaler === null && hby.signator !== null) {
+    signaler = yield* openRuntimeSignaler(clock);
+    ownsSignaler = true;
+  }
+  let noter = options.noter ?? options.notifier?.noter ?? null;
+  let ownsNoter = false;
+  const canKeepNotices = !hby.readonly && hby.signator !== null;
+  if (noter === null && canKeepNotices) {
+    noter = yield* openRuntimeNoter(hby);
+    ownsNoter = true;
+  }
+  let notifier = options.notifier ?? null;
+  if (notifier === null && hby.signator && noter && signaler) {
+    notifier = new Notifier(hby.signator, { noter, signaler });
+  }
+  let reger = options.reger ?? null;
+  let ownsReger = false;
+  if (reger === null && !hby.readonly) {
+    reger = yield* openRegerForHabery(hby);
+    ownsReger = true;
+  }
+  let acdc = options.acdc ?? null;
+  let ownsAcdc = false;
+  if (acdc === null && !hby.readonly) {
+    acdc = yield* openAcdcRegeryForHabery(hby);
+    ownsAcdc = true;
+  }
   // The output of every protocol processor, and the inputs of the workers its requests go to. Made before those who
   // write to them, so a request is held from the moment it is made, whichever worker starts first.
   const output = new Deck<ProtocolOutput>();
   const responses = new Deck<ResponderPacket>(), queries = new Deck<QuerySenderPacket>();
   const revery = new Revery(hby.db, { requests: output });
-  const tvy = reger ? new Tevery({ db: hby.db, reger, requests: output, rvy: revery }) : undefined;
-  const vdr = reger ? new VdrRegery(hby, { reger, requests: output, tvy, now: () => clock.now() }) : null;
+  let vdr: VdrRegery | null = null;
+  if (reger) {
+    const tvy = new Tevery({ db: hby.db, reger, requests: output, rvy: revery });
+    vdr = new VdrRegery(hby, { reger, requests: output, tvy, now: () => clock.now() });
+  }
   // Reverse scope teardown joins borrowed output evidence before its backing stores close.
   const replyStreams = yield* resource<ReplyStreams>(function*(provide) {
     const streams = new ReplyStreams();
@@ -423,25 +434,12 @@ export function* createAgentRuntime(
   const registry = acdc ? new RegistryObserver(hby.db, acdc.store, output) : null;
   const ownerWork = new WorkPort(), pollerWork = new WorkPort();
   // Every runtime with a v2 registry store owns the per-identifier DH and Unblind owners: one dispatch path.
-  const ipex = registry
-    ? yield* resource<IpexAuxiliaries>(function*(provide) {
-      const owners = new IpexAuxiliaries(
-        exc,
-        registry,
-        revery,
-        queries,
-        now,
-        options.kram?.enabled === true,
-        ownerWork,
-      );
-      try {
-        owners.registerReplyRoutes(revery.rtr);
-        yield* provide(owners);
-      } finally {
-        owners.close();
-      }
-    })
-    : null;
+  let ipex: IpexAuxiliaries | null = null;
+  if (registry) {
+    const isKramEnabled = options.kram?.enabled === true;
+    const owners = new IpexAuxiliaries(exc, registry, revery, queries, now, isKramEnabled, ownerWork);
+    ipex = yield* openIpexAuxiliaries(owners, revery.rtr);
+  }
   const changes = changeSinkFor(options.operationStores, signaler);
   const reports = new HostReporter({ hby, notifier, changes: changes ?? null });
   const replies = new QueryReplies(), results = new ResultWatcher(clock);
@@ -470,13 +468,15 @@ export function* createAgentRuntime(
     grantWalk: options.grantWalk,
   });
   // Construction adopts stored copies an earlier handler-less Exchanger left unescrowed.
-  const registryRoot = options.registryRoots !== "refuse" && acdc
-    ? new RegistryRoot(hby, acdc, notifier, changes)
-    : null;
-  if (registryRoot) exc.addHandler(registryRoot);
+  const acceptsRootCopies = options.registryRoots !== "refuse";
+  let registryRoot: RegistryRoot | null = null;
+  if (acceptsRootCopies && acdc) {
+    registryRoot = new RegistryRoot(hby, acdc, notifier, changes);
+    exc.addHandler(registryRoot);
+  }
   const mailboxDirector = yield* resource<MailboxDirector>(function*(provide) {
     const director = new MailboxDirector(hby, {
-      ...(mailboxer ? { mailboxer } : {}),
+      mailboxer: mailboxer ?? undefined,
       poller: pollerWork,
       clock,
     });
@@ -509,7 +509,7 @@ export function* createAgentRuntime(
     }
   }
   // Copies ride the credential topic; the refuser adds no mailbox topic of its own.
-  if (options.registryRoots === "refuse") exc.addHandler(new RouteRefuser(RegistryRoot.Route));
+  if (!acceptsRootCopies) exc.addHandler(new RouteRefuser(RegistryRoot.Route));
   const kelPublisher = new KelPublisher({
     hby,
     http,
@@ -554,8 +554,10 @@ export function* createAgentRuntime(
     options.counselorReceiptRetry,
     groupEventForwarding(hby, postman),
   );
-  const owned = acdc && ipex
-    ? composeOwners({
+  let operations: RuntimeOperations | null = null;
+  let rootReplicator: RootReplicator | null = null;
+  if (acdc && ipex) {
+    const owners = composeOwners({
       hby,
       acdc,
       exc,
@@ -571,8 +573,10 @@ export function* createAgentRuntime(
       work: ownerWork,
       retry: options.operationRetry,
       queryResendMs: options.issuanceQueryResendMs,
-    }, { ...options.operationStores, changes })
-    : null;
+    }, { ...options.operationStores, changes });
+    operations = owners.operations;
+    rootReplicator = owners.rootReplicator;
+  }
   const oobiery = new Oobiery(
     hby,
     protocol,
@@ -603,8 +607,8 @@ export function* createAgentRuntime(
     ipex,
     ownerWork,
     applicationWork: new WorkPort(),
-    operations: owned?.operations ?? null,
-    rootReplicator: owned?.rootReplicator ?? null,
+    operations,
+    rootReplicator,
     oobiery,
     authenticator,
     mailboxDirector,
@@ -656,7 +660,7 @@ export function* createAgentRuntime(
           if (ownsMailboxer && mailboxer?.opened) yield* mailboxer.close(hby.temp);
         },
         function*() {
-          if (ownsAcdcRegery && acdcRegery?.store.opened) yield* acdcRegery.close();
+          if (ownsAcdc && acdc?.store.opened) yield* acdc.close();
         },
         function*() {
           if (ownsReger && reger?.opened) yield* reger.close(hby.temp);
@@ -686,6 +690,40 @@ function changeSinkFor(stores: OperationStores | undefined, signaler: Signaler |
   if (stores?.changes) return new GuardedSink(stores.changes);
   if (signaler) return signalerChangeSink(signaler);
   return undefined;
+}
+
+/**
+ * Open the runtime's own source of transient hints, closed when the current scope ends.
+ *
+ * @param clock Stamps each hint.
+ */
+function* openRuntimeSignaler(clock: RuntimeClock): Operation<Signaler> {
+  return yield* resource<Signaler>(function*(provide) {
+    const signaler = new Signaler({ now: () => clock.now() });
+    try {
+      yield* provide(signaler);
+    } finally {
+      signaler.close();
+    }
+  });
+}
+
+/**
+ * Own the DH and Unblind owners for the current scope: register their reply routes, and close them when it ends or
+ * when registration fails.
+ *
+ * @param owners Newly made owners, which only this scope closes.
+ * @param router Verifies the replies that the owners take.
+ */
+function* openIpexAuxiliaries(owners: IpexAuxiliaries, router: Router): Operation<IpexAuxiliaries> {
+  return yield* resource<IpexAuxiliaries>(function*(provide) {
+    try {
+      owners.registerReplyRoutes(router);
+      yield* provide(owners);
+    } finally {
+      owners.close();
+    }
+  });
 }
 
 /**
@@ -1074,61 +1112,39 @@ export function* runAgentRuntime(
   // the workers have halted.
   yield* ensure(() => disconnectFacts(ports));
   for (const input of startedInputs(runtime)) input.append({ kind: "started" });
-  const tasks = [
-    yield* spawn(() => factRouterDo(facts, factWiring(runtime))),
-    yield* spawn(() => runtime.results.watchDo()),
-    yield* spawn(() => runtime.querying.deliverDo()),
-    yield* spawn(() => runtime.postman.deliverDo()),
-    ...(runtime.vdr
-      ? [
-        yield* spawn(() =>
-          telPublicationDo(
-            runtime.hby,
-            runtime.vdr!.publication,
-            new Receiptor(runtime.hby, runtime.protocol, runtime.http, runtime.clock, {
-              gvrsn: runtime.witnessGvrsn,
-            }),
-            runtime.http,
-            runtime.clock,
-          )
-        ),
-      ]
-      : []),
-    yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null)),
-    yield* spawn(() => runtime.protocol.escrowDo(runtime.clock)),
-    yield* spawn(() => runtime.oobiery.oobiDo()),
-    yield* spawn(() => runtime.authenticator.authDo()),
-    ...(kramer ? [yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock))] : []),
-    ...(runtime.signaler
-      ? [
-        yield* spawn(() => runtime.signaler!.signalDo(runtime.clock)),
-      ]
-      : []),
-    ...(options.pollMailbox ?? true
-      ? [
-        yield* spawn(function*() {
-          yield* runtime.mailboxPoller.pollDo(
-            (batch) => takeMail(runtime, batch),
-          );
-        }),
-      ]
-      : []),
-    yield* spawn(() => runtime.delegating.delegateDo()),
-    yield* spawn(() => runtime.counselor.counselDo(runtime.clock)),
-    yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock)),
-    ...(runtime.operations
-      ? [
-        yield* spawn(() =>
-          operationOwnersDo({
-            operations: runtime.operations!,
-            rootReplicator: runtime.rootReplicator,
-            work: runtime.ownerWork,
-            clock: runtime.clock,
-          })
-        ),
-      ]
-      : []),
-  ];
+  const { vdr, signaler, operations } = runtime;
+  const pollMailbox = options.pollMailbox ?? true;
+  // Each worker is started where it stands in this list, and they are halted in the reverse order.
+  const tasks: Task<unknown>[] = [];
+  tasks.push(yield* spawn(() => factRouterDo(facts, factWiring(runtime))));
+  tasks.push(yield* spawn(() => runtime.results.watchDo()));
+  tasks.push(yield* spawn(() => runtime.querying.deliverDo()));
+  tasks.push(yield* spawn(() => runtime.postman.deliverDo()));
+  if (vdr) {
+    const { hby, protocol, http, clock, witnessGvrsn } = runtime;
+    tasks.push(
+      yield* spawn(() => {
+        const receiptor = new Receiptor(hby, protocol, http, clock, { gvrsn: witnessGvrsn });
+        return telPublicationDo(hby, vdr.publication, receiptor, http, clock);
+      }),
+    );
+  }
+  tasks.push(yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null)));
+  tasks.push(yield* spawn(() => runtime.protocol.escrowDo(runtime.clock)));
+  tasks.push(yield* spawn(() => runtime.oobiery.oobiDo()));
+  tasks.push(yield* spawn(() => runtime.authenticator.authDo()));
+  if (kramer) tasks.push(yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock)));
+  if (signaler) tasks.push(yield* spawn(() => signaler.signalDo(runtime.clock)));
+  if (pollMailbox) {
+    tasks.push(yield* spawn(() => runtime.mailboxPoller.pollDo((batch) => takeMail(runtime, batch))));
+  }
+  tasks.push(yield* spawn(() => runtime.delegating.delegateDo()));
+  tasks.push(yield* spawn(() => runtime.counselor.counselDo(runtime.clock)));
+  tasks.push(yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock)));
+  if (operations) {
+    const { rootReplicator, ownerWork: work, clock } = runtime;
+    tasks.push(yield* spawn(() => operationOwnersDo({ operations, rootReplicator, work, clock })));
+  }
   try {
     return yield* suspend();
   } finally {
