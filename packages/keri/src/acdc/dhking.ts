@@ -44,22 +44,26 @@ import {
 import {
   type AuxiliaryQueryProcessor,
   auxiliaryQueryWire,
-  copyAuxiliaryQuery,
   envelopeFromFrame,
   type MessageDropDecision,
   restoreAuxiliaryQuery,
 } from "../app/protocol/parsering.ts";
+import { AskSchedule } from "../core/ask-schedule.ts";
 import { Deck } from "../core/deck.ts";
 import type { KeriDispatchEnvelope, TransIdxSigGroup } from "../core/dispatch.ts";
 import { ValidationError } from "../core/errors.ts";
 import { verifyQueryAttachments } from "../core/exchange/exchange-proofing.ts";
 import { Kever } from "../core/kel/kever.ts";
+import { isTimelyQuery } from "../core/mailbox/kram-policy.ts";
+import type { Outlet } from "../core/packets.ts";
 import { query, reply } from "../core/protocol-eventing.ts";
 import { messagize } from "../core/protocol-serialization.ts";
+import type { DhkeOutcome } from "../core/records.ts";
+import { type AskRequest, DISCARD_OUTPUT, QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../core/requests.ts";
 import { fetchStoredTsgs, type ReplyProcessDecision, type Revery, unverifiedReplyDecision } from "../core/routing.ts";
-import type { Baser } from "../db/basing.ts";
-import { timestampMicros } from "../time/mod.ts";
-import { QUERY_RESEND_MS } from "./query-resend.ts";
+import { makeNowIso8601 } from "../time/mod.ts";
+import { DhkeRounds, grantTransactionId } from "./dhke-rounds.ts";
+import { MAX_QUERY_REPEATS, QUERY_RESEND_MS } from "./query-resend.ts";
 import { validateUpdate, verifyRegistryAnchor } from "./regeventing.ts";
 import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
 
@@ -120,14 +124,6 @@ interface GrantScope {
   issuee: string;
   xid: string;
   registries: readonly string[];
-}
-
-/**
- * The DH transaction id of a Grant: its own SAID when it opens the exchange (`xip`), and otherwise the exchange it
- * continues (`x`). The one definition, so the owner and any workflow that names the transaction agree.
- */
-export function grantTransactionId(grant: SerderKERI): string {
-  return grant.ilk === "xip" ? grant.said! : grant.sad!.x as string;
 }
 
 /** The parties and transaction a Grant names. */
@@ -191,6 +187,12 @@ export function registryUncommitted(registryStore: RegistryStore, registry: stri
   return true;
 }
 
+/** The fields of a DH query's `q` or reply's `a`; key material is checked separately. */
+interface DhkeParameters {
+  x: string;
+  pk: Record<string, unknown>;
+}
+
 interface DhkeOperation {
   xid: string;
   grant: string;
@@ -209,8 +211,19 @@ interface DhkeOperation {
    * duplicate: it was authenticated once and is not verified or derived again.
    */
   accepted: Uint8Array | null;
-  /** When the reply was last queued for the issuer (epoch ms); duplicates re-emit it at most once per base interval. */
+  /** Body of the last peer query this operation accepted; a copy may carry the same body under newer signatures. */
+  acceptedBody: Uint8Array | null;
+  /** When a group's reply was last queued for the issuer (epoch ms); copies re-emit it at most once per base interval. */
   repliedAt: number;
+  /** How many copies of the query an individual issuee has answered with its stored reply. */
+  repliesRepeated: number;
+  /**
+   * An individual issuee's roots by registry, one from each query it accepted, newest last. The issuer's update shows
+   * which of them the issuer used. Process memory only: after a restart the newest, which the Keeper holds, is left.
+   */
+  candidates: Map<string, Salter>[];
+  /** The establishment event an individual issuer's query is signed under. */
+  signedAt: string | null;
   proposal: Uint8Array | null;
   contribution: Uint8Array | null;
   custody: {
@@ -251,10 +264,10 @@ export class Dhke implements AuxiliaryQueryProcessor {
   static readonly Route = "/ipex/dhke";
   readonly resource = Dhke.Route;
   readonly outgoing = new Deck<DhkeOutgoing>();
-  private readonly pendingQueries = new Map<
-    string,
-    { envelope: KeriDispatchEnvelope; expires: bigint; grant: string }
-  >();
+  private readonly rounds: DhkeRounds;
+  /** When the issuer's key state is asked for again, by the transaction whose held query needs it. */
+  private readonly keyAsks = new AskSchedule();
+  private readonly asks: Outlet<AskRequest>;
   private readonly now: () => number;
   private readonly operations = new Map<string, DhkeOperation>();
   readonly hab: Hab;
@@ -265,11 +278,13 @@ export class Dhke implements AuxiliaryQueryProcessor {
   private readonly kram: boolean;
 
   /** Bind concrete local owners; construction grants no consent and writes nothing. */
-  constructor({ hab, exc, registryStore, rvy = hab.rvy, now = Date.now, kram = true }: {
+  constructor({ hab, exc, registryStore, rvy = hab.rvy, asks = DISCARD_OUTPUT, now = Date.now, kram = true }: {
     hab: Hab;
     exc: Exchanger;
     registryStore: RegistryStore;
     rvy?: Revery;
+    /** The query sender's input, asked for an issuer's key state once its Grant has consent. */
+    asks?: Outlet<AskRequest>;
     now?: () => number;
     /** False when the runtime has KRAM off: its `tmsc`/`msgc` rows never exist, so `approve` refuses. */
     kram?: boolean;
@@ -280,6 +295,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
       || exc.hby.habs.get(hab.pre!) !== hab
     ) throw new ValidationError("DH requires a local signing habitat");
     this.now = now;
+    this.asks = asks;
+    this.rounds = new DhkeRounds(hab.db);
     this.hab = hab;
     this.exc = exc;
     this.rvy = rvy;
@@ -300,10 +317,12 @@ export class Dhke implements AuxiliaryQueryProcessor {
    * or accepted the refusal is unchanged. A KERIpy peer keeps the old rule and refuses such a second
    * exchange: with a KERIpy holder the issuer needs a fresh registry. One process also refuses a second
    * live operation on a registry, so two pending Grants cannot clobber each other's root.
+   *
+   * An individual's round has one query and one reply. Once this side made its message, a restart loses the key behind
+   * it, so the Grant cannot be approved again; a held root is taken up with {@link resume}.
    */
   approve(grant: string, { coordinator, custodian }: DhkeApproval = {}): string {
     if (!this.kram) throw new ValidationError("DH requires KRAM: enable it with the runtime's kram option");
-    this.pruneQueries();
     this.hab.mgr.requireRegistryRootAccess();
     for (const op of this.operations.values()) {
       if (op.grant === grant) {
@@ -320,6 +339,11 @@ export class Dhke implements AuxiliaryQueryProcessor {
     }
     const scope = freshScope(this.hab, this.exc, grant);
     if (typeof scope === "string") throw new ValidationError(scope);
+    // The key and the message made with it were process memory. Another key would put a second body in one round.
+    const isUnfinished = !this.group && this.rounds.hasSpoken(this.hab.pre!, scope.xid, grant);
+    if (isUnfinished) {
+      throw new ValidationError("This Grant's key exchange was interrupted by a restart: it needs a new Grant");
+    }
     const op = this.frozen(scope, grant, { coordinator, custodian }, false);
     for (const other of this.operations.values()) {
       if (!other.abandoned && other.registries.some((registry) => op.registries.includes(registry))) {
@@ -332,8 +356,10 @@ export class Dhke implements AuxiliaryQueryProcessor {
       }
     }
     this.roots(op);
+    const { issuer, issuee, xid, registries } = scope, due = this.exc.exchangeDeadline(scope.input.serder)!;
+    this.rounds.agree(this.hab.pre!, { said: grant, issuer, issuee, xid, registries, due });
     this.operations.set(op.xid, op);
-    this.replayQuery(op.xid);
+    this.takeHeld(op.xid);
     return op.xid;
   }
 
@@ -347,7 +373,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
    * @throws ValidationError unless the Grant is pending and holds a root for each registry in its scope.
    */
   resume(grant: string, { coordinator, custodian }: DhkeApproval = {}): string {
-    this.pruneQueries();
     this.hab.mgr.requireRegistryRootAccess();
     for (const op of this.operations.values()) {
       if (op.grant !== grant) continue;
@@ -360,8 +385,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
     const op = this.frozen(scope, grant, { coordinator, custodian }, true);
     this.roots(op);
     this.operations.set(op.xid, op);
-    this.pendingQueries.delete(op.xid);
-    this.dropHeld(op.xid);
+    this.rounds.release(this.hab.pre!, op.xid);
     return op.xid;
   }
 
@@ -388,7 +412,11 @@ export class Dhke implements AuxiliaryQueryProcessor {
       query: null,
       reply: null,
       accepted: null,
+      acceptedBody: null,
       repliedAt: 0,
+      repliesRepeated: 0,
+      candidates: [],
+      signedAt: null,
       proposal: null,
       contribution: null,
       custody: null,
@@ -429,41 +457,53 @@ export class Dhke implements AuxiliaryQueryProcessor {
         replyRoute: Dhke.Route,
         pvrsn: Vrsn_2_0,
         kind: Kinds.json,
+        stamp: this.stamp(),
       });
       const signed = this.hab.endorse(message, { gvrsn: Vrsn_2_0 });
       if (this.group) {
         op.proposal = message.raw.slice();
         op.contribution = signed;
-      } else op.query = signed;
+      } else {
+        op.query = signed;
+        op.signedAt = this.hab.kever!.lastEst.d;
+        this.rounds.accept(this.hab.pre!, op.xid, message, "first");
+      }
     }
     return (op.query ?? op.contribution!).slice();
   }
 
   /**
-   * Re-sign this issuer's started individual query for delivery now.
+   * The individual issuer's query as it goes out now, made and dated on the first call.
    *
-   * KERIpy `Dhke.requery` (kentbull/keripy#159): a queued query can age past the
-   * issuee's KRAM timeliness window before transport begins. The renewal keeps
-   * the approved Grant, ephemeral keys and registry scope; only the query's own
-   * `dt`, SAID and signatures change, and it becomes the outstanding query. It
-   * never extends the Grant's exchange deadline. A group threshold query needs
-   * a new member proposal, so groups cannot renew here.
+   * A round has one query body. Every later call returns the same bytes, because an identical copy is the only repeat a
+   * peer takes, except after this identifier rotated: no peer accepts the old signature, so the same body, with the same
+   * date, is signed under the new keys.
    */
-  requery(xid: string): Uint8Array {
+  outstandingQuery(xid: string): Uint8Array {
     const op = this.operation(xid);
-    if (this.group) throw new ValidationError("one group member cannot renew a threshold DH query");
-    if (this.hab.pre !== op.issuer || !op.query) throw new ValidationError("DH has no started issuer query");
-    this.live(op);
-    this.roots(op);
-    if (op.completed) throw new ValidationError("DH operation has already completed");
-    const message = query(Dhke.Route, { x: op.xid, pk: op.publicKeys }, {
-      pre: this.hab.pre,
-      replyRoute: Dhke.Route,
-      pvrsn: Vrsn_2_0,
-      kind: Kinds.json,
-    });
-    op.query = this.hab.endorse(message, { gvrsn: Vrsn_2_0 });
+    if (this.group) throw new ValidationError("A group's threshold query is sent as its members signed it");
+    if (this.hab.pre !== op.issuer) throw new ValidationError("Only the issuer has a DH query");
+    if (!op.query) return this.start(op.grant);
+    if (this.isSignedByPastKeys(op)) {
+      const [{ body }] = parseBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), op.query));
+      op.query = this.hab.endorse(body as SerderKERI, { gvrsn: Vrsn_2_0 });
+      op.signedAt = this.hab.kever!.lastEst.d;
+    }
     return op.query.slice();
+  }
+
+  /** Whether this issuer rotated since it signed its outstanding query, so that the query must be signed again. */
+  needsNewSignature(xid: string): boolean {
+    return this.isSignedByPastKeys(this.operation(xid));
+  }
+
+  private isSignedByPastKeys({ query, signedAt }: DhkeOperation): boolean {
+    return query !== null && signedAt !== null && signedAt !== this.hab.kever!.lastEst.d;
+  }
+
+  /** The date of a message made now, by the clock its receiver's lifetimes are judged with here. */
+  private stamp(): string {
+    return makeNowIso8601(new Date(this.now()));
   }
 
   /** Explicitly sign one exact custodian proposal; partial proof authorizes review, never DH. */
@@ -516,7 +556,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
 
   /** Independently authenticate the full issuer threshold, even when KRAM is disabled. */
   processQuery(envelope: KeriDispatchEnvelope): { kind: "accept" } | MessageDropDecision {
-    this.pruneQueries();
     try {
       const { serder } = envelope;
       if (serder.ilk !== "qry" || serder.sad!.rr !== Dhke.Route) throw new ValidationError("Invalid DH query");
@@ -562,30 +601,19 @@ export class Dhke implements AuxiliaryQueryProcessor {
         this.retainQuery(envelope);
         return { kind: "accept" };
       }
+      if (!this.group) return this.answerQuery(op, serder, peer, wire);
       if (!op.reply) {
         if (!op.proposal) {
           this.generate(op);
-          const roots = this.derive(op, peer, "issuee");
-          const message = reply(Dhke.Route, { x: op.xid, pk: op.publicKeys }, {
-            pre: this.hab.pre!,
-            pvrsn: Vrsn_2_0,
-            kind: Kinds.json,
-          });
-          const signed = this.hab.endorse(message, { gvrsn: Vrsn_2_0 });
-          if (this.group) {
-            op.proposal = message.raw.slice();
-            op.contribution = signed;
-            op.peer = { ...peer };
-          } else {
-            this.retain(op, peer, roots);
-            op.reply = signed;
-          }
+          this.derive(op, peer, "issuee");
+          const message = this.replyBody(op);
+          op.proposal = message.raw.slice();
+          op.contribution = this.hab.endorse(message, { gvrsn: Vrsn_2_0 });
+          op.peer = { ...peer };
         }
-        if (this.group) {
-          this.outgoing.push({ kin: "sign", dest: this.hab.pre!, msg: op.contribution!.slice() });
-          op.accepted = wire;
-          return { kind: "accept" };
-        }
+        this.outgoing.push({ kin: "sign", dest: this.hab.pre!, msg: op.contribution!.slice() });
+        op.accepted = wire;
+        return { kind: "accept" };
       }
       this.emitReply(op);
       op.accepted = wire;
@@ -596,13 +624,59 @@ export class Dhke implements AuxiliaryQueryProcessor {
     }
   }
 
+  private replyBody(op: DhkeOperation): SerderKERI {
+    return reply(Dhke.Route, { x: op.xid, pk: op.publicKeys }, {
+      pre: this.hab.pre!,
+      pvrsn: Vrsn_2_0,
+      kind: Kinds.json,
+      stamp: this.stamp(),
+    });
+  }
+
+  /**
+   * An individual issuee's answer to an authenticated query.
+   *
+   * - the first query makes this side's key and its one reply
+   * - the same body under newer signatures is a copy
+   * - a later-dated query replaces the one before it: an issuer that opened its Grant again made new keys. This side
+   *   keeps its own key, so the reply stays the same bytes, and keeps the roots of every query it accepted
+   */
+  private answerQuery(
+    op: DhkeOperation,
+    query: SerderKERI,
+    peer: Record<string, string>,
+    wire: Uint8Array,
+  ): { kind: "accept" } {
+    if (op.acceptedBody && bytesEqual(op.acceptedBody, query.raw)) {
+      op.accepted = wire;
+      return this.duplicateQuery(op);
+    }
+    const standing = this.rounds.standing(this.hab.pre!, op.xid, query);
+    this.generate(op);
+    this.keepCandidate(op, peer, this.derive(op, peer, "issuee"));
+    this.rounds.accept(this.hab.pre!, op.xid, query, standing);
+    op.reply ??= this.hab.endorse(this.replyBody(op), { gvrsn: Vrsn_2_0 });
+    op.accepted = wire;
+    op.acceptedBody = query.raw.slice();
+    this.emitReply(op);
+    return { kind: "accept" };
+  }
+
   /**
    * A copy of the accepted query: nothing is verified, derived or contributed again, so a member round that
-   * already holds its `sign` contribution is not asked for another. If the reply exists it is queued again for a
-   * peer that lost it, at most once per {@link QUERY_RESEND_MS}.
+   * already holds its `sign` contribution is not asked for another. The copy means that the issuer may lack the reply,
+   * so the stored one goes again: an individual's once for each copy, at most {@link MAX_QUERY_REPEATS} times, and a
+   * group's at most once per {@link QUERY_RESEND_MS}.
    */
   private duplicateQuery(op: DhkeOperation): { kind: "accept" } {
-    if (op.reply && this.now() - op.repliedAt >= QUERY_RESEND_MS) this.emitReply(op);
+    if (!op.reply) return { kind: "accept" };
+    if (this.group) {
+      if (this.now() - op.repliedAt >= QUERY_RESEND_MS) this.emitReply(op);
+      return { kind: "accept" };
+    }
+    if (op.repliesRepeated >= MAX_QUERY_REPEATS) return { kind: "accept" };
+    op.repliesRepeated++;
+    this.emitReply(op);
     return { kind: "accept" };
   }
 
@@ -628,6 +702,8 @@ export class Dhke implements AuxiliaryQueryProcessor {
         throw new ValidationError("Own DH reply lacks exact local proposal approval");
       }
       if (!own && !op.query) throw new ValidationError("DH reply has no outstanding query");
+      const isFixed = !this.group && op.completed;
+      if (isFixed) throw new ValidationError("The first accepted DH reply fixed this round");
       const decision = this.rvy.acceptReply({ serder, saider: diger, route, aid: op.issuee, cigars, tsgs });
       if (decision.kind !== "accept") return decision;
       if (own) {
@@ -684,34 +760,59 @@ export class Dhke implements AuxiliaryQueryProcessor {
           diger: anchor?.[1],
         })
       ) throw new ValidationError("Issued registry head lacks accepted anchor evidence");
-      const root = this.hab.mgr.getRegistryRoot(this.hab.pre!, registry)!;
-      const opening = unblindBlindState({
-        said: String(head.sad!.b),
-        uuid: makeBlindUuid({ salt: root.qb64, sn: validated.event.sn }),
-        acdc: nest.body.said!,
-        states: ["issued"],
-      });
-      if (!opening || opening.ts.label !== "issued" || opening.td.nonce !== nest.body.said) {
-        throw new ValidationError("Current registry head does not open this credential as issued");
-      }
+      const opening = this.confirmedOpening(op, registry, { blid: String(head.sad!.b), sn: validated.event.sn }, nest);
+      if (!opening) throw new ValidationError("Current registry head does not open this credential as issued");
       openings.push({ nest, opening });
       found.add(registry);
     }
     if (found.size !== op.registries.length) throw new ValidationError("Approved registry scope is absent");
     // The Grant is already accepted when the other party of this Habery finished first: nothing is left to accept.
-    if (this.exc.complete(op.grant)) return { kind: "accept", said: op.grant };
+    if (this.exc.complete(op.grant)) return this.settled(op, { kind: "accept", said: op.grant });
     for (const { nest, opening } of openings) {
       nest.attachments.push(parseAttachmentGroup(publicOpeningAttachment(opening), Vrsn_2_0, "txt").group);
     }
-    return yield* this.exc.acceptPendingGrantProof(input);
+    return this.settled(op, yield* this.exc.acceptPendingGrantProof(input));
   }
 
-  /** Drop local ephemeral key references and permanently refuse this operation. */
-  abandon(xid: string): void {
-    const retained = this.pendingQueries.delete(xid);
-    this.dropHeld(xid);
-    if (retained && !this.operations.has(xid)) return;
-    const op = this.operation(xid);
+  /** An accepted Grant confirmed the round: this side's key and the roots its update did not use are of no more use. */
+  private settled(op: DhkeOperation, decision: ExchangeDecision): ExchangeDecision {
+    if (decision.kind === "accept") this.clearPrivate(op);
+    return decision;
+  }
+
+  /**
+   * The opening of a registry's head as `issued` for a credential, from the held root or else from the root of another
+   * query this side accepted, which then takes the held one's place. Null when none opens it.
+   */
+  private confirmedOpening(
+    op: DhkeOperation,
+    registry: string,
+    { blid, sn }: { blid: string; sn: bigint },
+    { body }: CesrFrame,
+  ): ReturnType<typeof unblindBlindState> {
+    const held = this.hab.mgr.getRegistryRoot(this.hab.pre!, registry)!;
+    const others = op.candidates.map((roots) => roots.get(registry)!).filter((root) => root.qb64 !== held.qb64);
+    for (const root of [held, ...others]) {
+      const uuid = makeBlindUuid({ salt: root.qb64, sn });
+      const opening = unblindBlindState({ said: blid, uuid, acdc: body.said!, states: ["issued"] });
+      const isIssued = opening?.ts.label === "issued" && opening.td.nonce === body.said;
+      if (!isIssued) continue;
+      if (root !== held) this.hab.mgr.putRegistryRoot(this.hab.pre!, registry, root, true);
+      return opening;
+    }
+    return null;
+  }
+
+  /**
+   * Drop local ephemeral key references and permanently refuse this operation. An individual's round keeps the marker
+   * that it is over until the Grant leaves the store, also across a restart; a group's members may consent again.
+   */
+  abandon(xid: string, outcome: DhkeOutcome = "abandoned"): void {
+    const wasHeld = this.rounds.release(this.hab.pre!, xid);
+    const op = wasHeld ? this.operations.get(xid) : this.operation(xid);
+    this.keyAsks.forget(xid);
+    if (!this.group) this.rounds.end(this.hab.pre!, xid, outcome, this.now());
+    if (!op) return;
     this.clearPrivate(op);
     op.abandoned = true;
   }
@@ -724,145 +825,120 @@ export class Dhke implements AuxiliaryQueryProcessor {
    * group, its own members' contributions, which KRAM must pool before this owner consents.
    */
   inTransaction(sender: string, xid: string): boolean {
-    return this.operations.has(xid) || (this.group && sender === this.hab.pre)
-      || Dhke.recipients(this.hab.db, sender, xid).includes(this.hab.pre!);
+    if (this.operations.has(xid)) return true;
+    const isOwnGroup = this.group && sender === this.hab.pre;
+    return isOwnGroup || this.receivedRound(sender, xid) !== null;
   }
 
-  /** Recipients of the pending Grants `sender` opened in DH transaction `xid`, from KRAM-accepted store rows. */
-  static recipients(db: Baser, sender: string, xid: string): string[] {
-    const recipients: string[] = [];
-    for (const [key] of db.tmsc.getTopItemIter([sender, xid])) {
-      const recipient = db.epse.get([key[2]])?.sad?.ri;
-      if (typeof recipient === "string") recipients.push(recipient);
-    }
-    return recipients;
-  }
-
-  /**
-   * Remove the stored queries nobody consented to whose Grant has ended, also those an earlier process kept.
-   *
-   * Nothing of such a Grant may be left but the query: KRAM and the exchange escrow remove their rows by themselves.
-   */
-  static dropEndedQueries(exc: Exchanger, now: number): void {
-    const { db } = exc.hby;
-    const isPending = (grant: SerderKERI | null) => {
-      const deadline = grant && timestampMicros(exc.exchangeDeadline(grant) ?? undefined);
-      return typeof deadline === "bigint" && BigInt(now) * 1000n < deadline;
-    };
-    for (const [[xid], wire] of [...db.heldq.getTopItemIter()]) {
-      const sender = restoreAuxiliaryQuery(wire).serder.pre!;
-      const grants = [...db.tmsc.getTopItemIter([sender, xid])].map(([key]) => db.epse.get([key[2]]));
-      if (!grants.some(isPending)) db.heldq.rem([xid]);
-    }
+  /** This habitat's open round under a Grant `sender` addressed to it in transaction `xid`, or null. */
+  private receivedRound(sender: string | null, xid: string) {
+    const round = this.rounds.open(this.hab.pre!, xid, this.now());
+    const isIssuee = round?.role === "issuee" && round.sender === sender;
+    return isIssuee ? round : null;
   }
 
   /** Release all process-local approvals and retry bytes; zero owned ephemeral scalar arrays. */
   close(): void {
     for (const op of this.operations.values()) this.clearPrivate(op);
     this.operations.clear();
-    this.pendingQueries.clear();
     this.outgoing.clear();
   }
 
-  /** Retain public query evidence against one exact pending Grant, without creating keys or consent. */
+  /**
+   * Hold an authenticated query for a pending Grant, without creating keys or consent, for as long as the Grant is
+   * pending. Of several, the newest is held; KRAM has seen each, so none of them comes a second time by itself.
+   */
   private retainQuery(envelope: KeriDispatchEnvelope): void {
-    const query = envelope.serder, data = this.parameters(query, "q");
+    const query = envelope.serder, data = this.heldParameters(envelope);
     if (!verifyQueryAttachments(this.hab.db, envelope)) throw new ValidationError("Unauthenticated DH query");
-    const candidates = [...this.hab.db.tmsc.getTopItemIter([query.pre!, data.x])]
-      .map(([key]) => this.hab.db.epse.get([key[2]]))
-      .filter(grant =>
-        grant && grant.pre === query.pre && grant.sad!.ri === this.hab.pre
-        && this.exc.pendingGrant(grant.said!, { xid: data.x, sender: query.pre!, recipient: this.hab.pre })
-      );
-    if (candidates.length !== 1) throw new ValidationError("DH query has no unique authenticated pending Grant");
-    const grant = candidates[0]!;
-    const scope = this.exc.pendingGrant(grant.said!, { xid: data.x, sender: query.pre!, recipient: this.hab.pre })!;
-    const entries = Object.entries(data.pk);
-    if (entries.length !== scope.registries.length || entries.some(([regid]) => !scope.registries.includes(regid))) {
-      throw new ValidationError("DH query differs from the authenticated registry scope");
-    }
+    const isAcceptedByKram = this.hab.db.msgc.get([query.pre!, query.said!]) !== null;
+    if (!isAcceptedByKram) throw new ValidationError("DH query has no accepted KRAM window");
+    const standing = this.rounds.standing(this.hab.pre!, data.x, query);
+    this.rounds.accept(this.hab.pre!, data.x, query, standing);
+    this.rounds.hold(this.hab.pre!, data.x, "authenticated", auxiliaryQueryWire(envelope));
+  }
+
+  /** The parameters of a query that may be held: it is from this round's issuer and names exactly its registries. */
+  private heldParameters(envelope: KeriDispatchEnvelope): DhkeParameters {
+    const query = envelope.serder, data = this.parameters(query, "q");
+    if (query.sad!.rr !== Dhke.Route || envelope.nests.length > 0) throw new ValidationError("Invalid DH query");
+    const round = this.receivedRound(query.pre, data.x);
+    if (!round) throw new ValidationError("DH query has no authenticated pending Grant");
+    const entries = Object.entries(data.pk), registries = round.registries ?? [];
+    const isWholeScope = entries.length === registries.length && entries.every(([regid]) => registries.includes(regid));
+    if (!isWholeScope) throw new ValidationError("DH query differs from the authenticated registry scope");
     for (const [, key] of entries) decodePublicKey(key);
-    const expires = this.retainUntil(envelope, grant);
-    // After a restart the persisted copy is the prior one, so a successor is judged as it is before one.
-    const prior = this.pendingQueries.get(data.x) ?? this.loadHeld(data.x, grant.said!);
-    if (prior && !bytesEqual(prior.envelope.serder.raw, query.raw)) {
-      // The issuer re-dates a query that aged before this side consented (`requery`): same sender, keys and
-      // Grant under a new date. It replaces the held one; any other difference is a conflict.
-      const held = this.parameters(prior.envelope.serder, "q");
-      const same = prior.envelope.serder.pre === query.pre && prior.grant === grant.said
-        && JSON.stringify(Object.entries(held.pk).sort()) === JSON.stringify(entries.sort());
-      if (!same) throw new ValidationError("Conflicting DH query");
-    }
-    if (!prior || !bytesEqual(prior.envelope.serder.raw, query.raw)) {
-      this.pendingQueries.set(data.x, { envelope: copyAuxiliaryQuery(envelope), expires, grant: grant.said! });
-      // KRAM now holds this query as seen, so a resend of it is a replay: the held copy must outlive this process.
-      if (!envelope.nests.length) this.hab.db.heldq.pin([data.x], auxiliaryQueryWire(envelope));
-    }
+    return data;
   }
 
-  /** Expired evidence cannot survive another owner interaction. */
-  private pruneQueries(): bigint {
-    const now = BigInt(this.now()) * 1000n;
-    for (const [xid, query] of this.pendingQueries) {
-      if (now < query.expires) continue;
-      this.pendingQueries.delete(xid);
-      this.dropHeld(xid);
-    }
-    return now;
-  }
-
-  /** Answer a query that was kept because this identifier could not sign when it arrived. */
-  answerHeld(xid: string): void {
-    if (this.pendingQueries.has(xid) && this.hab.canSign()) this.replayQuery(xid);
-  }
-
-  /** Consume the first authenticated request only after explicit approval; never renew either clock. */
-  private replayQuery(xid: string): void {
-    const grant = this.operations.get(xid)?.grant;
-    const pending = this.pendingQueries.get(xid) ?? (grant ? this.loadHeld(xid, grant) : undefined);
-    this.pendingQueries.delete(xid);
-    this.dropHeld(xid);
-    if (pending && pending.grant === grant && BigInt(this.now()) * 1000n < pending.expires) {
-      this.processQuery(pending.envelope);
-    }
-  }
-
-  /** The persisted query for `xid` after a restart, with its lifetime recomputed from KRAM's durable records. */
-  private loadHeld(xid: string, grant: string) {
-    const wire = this.hab.db.heldq.get([xid]);
-    const input = this.exc.retainedInput(grant, { pending: true });
-    if (!wire || !input) return undefined;
+  /**
+   * Keep a query whose sender signed it under key state this store does not have yet. Nothing may be fetched before the
+   * person consents, and the query is gone for good if it is dropped now, so its bytes wait unproven.
+   *
+   * - only a query that is timely by its own date is kept
+   * - it takes the place of an earlier unproven one, never of a proven one, and is dropped then
+   *
+   * @returns False when the query needs nothing fetched or belongs to no open round; it then takes the ordinary way.
+   */
+  holdUnread(envelope: KeriDispatchEnvelope): boolean {
+    const { serder } = envelope;
+    if (this.group || !this.missingKeyState(envelope)) return false;
+    let xid: string;
     try {
-      const envelope = restoreAuxiliaryQuery(wire);
-      return { envelope, expires: this.retainUntil(envelope, input.serder), grant };
+      xid = this.heldParameters(envelope).x;
     } catch (error) {
-      if (error instanceof ValidationError) return undefined;
+      if (error instanceof ValidationError) return false;
       throw error;
     }
+    const isAnswered = this.operations.get(xid)?.acceptedBody != null;
+    const isProvenHeld = this.rounds.held(this.hab.pre!, xid)?.kind === "authenticated";
+    if (isAnswered) return false;
+    // The proven one is what consent will answer, so nothing is fetched for this one either.
+    if (isProvenHeld) return true;
+    const isMultiKey = this.hab.db.getKever(serder.pre!)!.verfers.length > 1;
+    if (!isTimelyQuery(this.hab.db, { route: Dhke.Route, stamp: serder.stamp, isMultiKey }, this.now())) return false;
+    this.rounds.hold(this.hab.pre!, xid, "raw", auxiliaryQueryWire(envelope));
+    return true;
   }
 
-  private dropHeld(xid: string): void {
-    this.hab.db.heldq.rem([xid]);
+  /** The query for the key state a sender signed under and this store lacks, or null when it has all it needs. */
+  private missingKeyState({ serder, tsgs }: KeriDispatchEnvelope): QueryRequest | null {
+    const kever = this.hab.db.getKever(serder.pre!, { refresh: true });
+    if (!kever) return null;
+    const known = BigInt(kever.lastEst.s);
+    const newer = tsgs.find((group) => group.pre === serder.pre && group.sn > known);
+    if (!newer) return null;
+    const q = { s: newer.sn.toString(16) };
+    return { pre: serder.pre!, route: "logs", q, answerWithinMs: QUERY_ANSWER_LIMIT_MS };
   }
 
-  /** Bound process-local public evidence by the original query and accepted Grant lifetimes. */
-  private retainUntil(envelope: KeriDispatchEnvelope, grant: SerderKERI): bigint {
-    const now = this.pruneQueries();
-    const cache = this.hab.db.msgc.get([envelope.serder.pre!, envelope.serder.said!]);
-    const messageTime = cache && timestampMicros(cache.mdt);
-    const grantTime = timestampMicros(this.exc.exchangeDeadline(grant) ?? undefined);
-    if (
-      !cache || this.hab.db.pmkm.get([envelope.serder.pre!, envelope.serder.said!]) || messageTime === null
-      || messageTime === undefined || grantTime === null
-      || !Number.isSafeInteger(cache.d) || !Number.isSafeInteger(cache.ml)
-      || cache.d! < 0 || cache.ml! < 0 || !Number.isSafeInteger(cache.d! + cache.ml!)
-    ) {
-      throw new ValidationError("Query has no accepted original lifetime");
+  /** Answer the query held for a consented round, once this identifier can sign and its issuer's key state is here. */
+  answerHeld(xid: string): void {
+    this.takeHeld(xid);
+  }
+
+  /** When the key state a held query needs is asked for again (epoch ms), or null when nothing is missing. */
+  heldAskAt(xid: string): number | null {
+    return this.keyAsks.askAt(xid, null);
+  }
+
+  /** Take the held query for a round this side consented to; one that needs a fetch stays held and is asked for. */
+  private takeHeld(xid: string): void {
+    if (!this.hab.canSign()) return;
+    const held = this.operations.has(xid) ? this.rounds.held(this.hab.pre!, xid) : null;
+    if (!held) {
+      this.keyAsks.forget(xid);
+      return;
     }
-    const queryTime = messageTime + BigInt(cache.d! + cache.ml!) * 1000n;
-    const expires = queryTime < grantTime ? queryTime : grantTime;
-    if (now >= expires) throw new ValidationError("Query or Grant has expired");
-    return expires;
+    const envelope = restoreAuxiliaryQuery(held.wire), missing = this.missingKeyState(envelope);
+    if (missing) {
+      const due = this.keyAsks.retried(xid, [missing], this.now());
+      for (const query of due) this.asks.append({ kind: "ask", query });
+      return;
+    }
+    this.keyAsks.forget(xid);
+    this.rounds.release(this.hab.pre!, xid);
+    this.processQuery(envelope);
   }
 
   private operation(xid: string): DhkeOperation {
@@ -914,8 +990,11 @@ export class Dhke implements AuxiliaryQueryProcessor {
     }
   }
 
-  /** Decode only the exact DH message contract; authorization belongs to the selected operation. */
-  private parameters(serder: SerderKERI, field: "q" | "a"): { x: string; pk: Record<string, unknown> } {
+  /**
+   * Decode only the exact DH message contract, in any body kind a KERI message may have; authorization belongs to the
+   * selected operation.
+   */
+  private parameters(serder: SerderKERI, field: "q" | "a"): DhkeParameters {
     const data = serder.sad?.[field];
     if (
       !serder.verify() || serder.pvrsn.major !== 2 || serder.pvrsn.minor !== 0 || serder.route !== Dhke.Route
@@ -925,7 +1004,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
     ) {
       throw new ValidationError("Invalid DH message shape");
     }
-    return data as { x: string; pk: Record<string, unknown> };
+    return data as DhkeParameters;
   }
 
   private preflight(serder: SerderKERI, field: "q" | "a", role: "issuer" | "issuee", own = false) {
@@ -943,15 +1022,18 @@ export class Dhke implements AuxiliaryQueryProcessor {
       decodePublicKey(key);
       peer[registry] = key as string;
     }
-    if (!own && op.peer && op.registries.some((registry) => op.peer![registry] !== peer[registry])) {
-      throw new ValidationError("Conflicting DH public keys");
-    }
+    // An individual issuee takes an issuer's new keys as a replacement; see `answerQuery`.
+    const mayReplace = !this.group && role === "issuee";
+    const isChanged = op.peer !== null && op.registries.some((registry) => op.peer![registry] !== peer[registry]);
+    if (!own && isChanged && !mayReplace) throw new ValidationError("Conflicting DH public keys");
     this.roots(op);
     return { op, peer };
   }
 
   private generate(op: DhkeOperation): void {
-    // A completed operation, including a resumed one, never holds or makes ephemeral keys again.
+    // An individual issuee keeps its key until its Grant is accepted, for a query that replaces the first.
+    if (op.privateKeys.size && !this.group) return;
+    // A completed operation, including a resumed one, never makes ephemeral keys again.
     if (op.completed) throw new ValidationError("DH operation has already completed");
     this.custody(op, true);
     if (op.privateKeys.size) return;
@@ -980,6 +1062,24 @@ export class Dhke implements AuxiliaryQueryProcessor {
     ]));
   }
 
+  /**
+   * Keep the roots of one accepted query of an individual issuee. The newest are the held ones, because an issuer that
+   * asked again uses its newest key; a registry whose update has begun keeps what it holds.
+   */
+  private keepCandidate(op: DhkeOperation, peer: Record<string, string>, roots: Map<string, Salter>): void {
+    for (const [registry, root] of roots) {
+      const isUnused = registryUncommitted(this.registryStore, registry);
+      const isReplacing = op.completed || op.replaces.has(registry);
+      if (isReplacing && !isUnused && !op.completed) {
+        throw new ValidationError("Registry root conflicts with this live DH operation");
+      }
+      if (!isReplacing || isUnused) this.hab.mgr.putRegistryRoot(this.hab.pre!, registry, root, isReplacing);
+    }
+    op.candidates.push(roots);
+    op.peer = { ...peer };
+    op.completed = true;
+  }
+
   private retain(op: DhkeOperation, peer: Record<string, string>, roots: ReadonlyMap<string, Salter>): void {
     for (const [registry, root] of roots) {
       const replacing = op.replaces.has(registry);
@@ -996,6 +1096,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
 
   private clearPrivate(op: DhkeOperation): void {
     for (const key of op.privateKeys.values()) key.fill(0);
+    op.candidates.length = 0;
     op.privateKeys.clear(); // Best effort for owned arrays only; not a process-erasure guarantee.
   }
 

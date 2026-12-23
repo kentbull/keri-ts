@@ -157,6 +157,13 @@ export interface AuxiliaryQueryProcessor {
    * Evaluated before KRAM, so a refused query leaves no cache state, as for a missing receiver.
    */
   claims?(serder: SerderKERI): boolean;
+  /**
+   * Keep a claimed query whose signer's key state would have to be fetched first. True when it was kept, and then KRAM
+   * never sees it and asks for nothing.
+   */
+  holdUnread?(envelope: KeriDispatchEnvelope): boolean;
+  /** Whether an identical copy of a query that was accepted before reaches {@link processQuery} instead of being a replay. */
+  takesRepeat?(serder: SerderKERI): boolean;
   processQuery(envelope: KeriDispatchEnvelope): DispatchDecision;
 }
 
@@ -312,6 +319,9 @@ export function* dispatchEnvelope(
   return { envelope, decision: undefined };
 }
 
+/** Query routes the built-in processors answer; every other route belongs to the auxiliary receiver. */
+const BUILT_IN_QUERY_ROUTES: readonly string[] = ["logs", "ksn", "mbx", "tels", "tsn"];
+
 /**
  * processMsg boundary: sender policy precedes optional KRAM and proof
  * prerequisites and delegation. Downstream processors authenticate their own
@@ -336,16 +346,16 @@ function* dispatchMessage(
       return { envelope, decision: { kind: "drop", reason: "senderNotAllowed" } };
     }
   }
-  if (
-    serder.ilk === "qry" && !["logs", "ksn", "mbx", "tels", "tsn"].includes(serder.route ?? "")
-    && !(qvy?.claims ? qvy.claims(serder) : qvy?.resource === serder.route)
-  ) {
+  const isAuxiliary = serder.ilk === "qry" && !BUILT_IN_QUERY_ROUTES.includes(serder.route ?? "");
+  if (isAuxiliary && !(qvy?.claims ? qvy.claims(serder) : qvy?.resource === serder.route)) {
     return { envelope, decision: { kind: "drop", reason: "missingProcessor" } };
   }
+  if (isAuxiliary && qvy?.holdUnread?.(envelope)) return { envelope, decision: { kind: "accept" } };
+  const takesRepeat = isAuxiliary && qvy?.takesRepeat?.(serder) === true;
   // Retained history was KRAM-admitted where it was first received; its window here has passed by design. Queries
   // and replies are never retained history and always pass KRAM.
   const history = retained && (serder.ilk === Ilks.exn || serder.ilk === Ilks.xip);
-  const result = history ? undefined : kevery.kramer?.intake(envelope);
+  const result = history ? undefined : kevery.kramer?.intake(envelope, takesRepeat);
   if (result && result.kind !== "ready") return { envelope, decision: result };
   const ready = result?.kind === "ready" ? result.envelope : envelope;
   const decision = yield* dispatchReadyMessage(
@@ -377,7 +387,7 @@ function* dispatchReadyMessage(
   const serder = envelope.serder;
   switch (serder.ilk) {
     case Ilks.qry: {
-      if (qvy && !["logs", "ksn", "mbx", "tels", "tsn"].includes(serder.route ?? "")) {
+      if (qvy && !BUILT_IN_QUERY_ROUTES.includes(serder.route ?? "")) {
         if (!envelope.sigers.length && !envelope.ssgs.length && !envelope.tsgs.length && !envelope.cigars.length) {
           return { kind: "drop", reason: "missingAuthentication" };
         }

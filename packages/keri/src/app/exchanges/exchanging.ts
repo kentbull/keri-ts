@@ -24,6 +24,7 @@ import {
   type Versionage,
 } from "cesr-ts";
 import { call, type Operation } from "npm:effection@^3.6.0";
+import { blindRegistries, DhkeRounds, grantTransactionId, type RoundGrant } from "../../acdc/dhke-rounds.ts";
 import { AskSchedule } from "../../core/ask-schedule.ts";
 import { resolveAttachmentGvrsn } from "../../core/attachment-countering.ts";
 import { PathedMaterialGroup, TransIdxSigGroup, type TransLastIdxSigGroup } from "../../core/dispatch.ts";
@@ -42,6 +43,7 @@ import { messageAttachmentGroups, serializeMessage } from "../../core/protocol-s
 import {
   askAll,
   DISCARD_OUTPUT,
+  type ParkedRefusal,
   type ProtocolOutlet,
   QUERY_ANSWER_LIMIT_MS,
   type QueryRequest,
@@ -54,6 +56,15 @@ import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupMemberHasKey } from "../multisig/group-members.ts";
 import { abortable } from "../runtime/abortable.ts";
 import { runtimeTurn } from "../runtime/runtime-turn.ts";
+import {
+  DEFAULT_PARKED_LIMITS,
+  dropThreadRow,
+  isOpener,
+  type ParkedLimits,
+  parkGrant,
+  type ParkingDecision,
+  parkOpener,
+} from "./parked-limits.ts";
 
 const textDecoder = new TextDecoder();
 const EXCHANGE_ESCROW_TIMEOUT_MS = 10_000;
@@ -244,6 +255,8 @@ interface ExchangeAdmission {
   queries: readonly QueryRequest[];
   handling?: ExchangeHandling;
   ejection?: EscrowEjection;
+  /** Set when a cap left no room for the exchange. */
+  refusal?: ParkedRefusal;
 }
 
 /** What an accepted exchange hands its route handler once the admission commits. */
@@ -282,6 +295,16 @@ interface ExchangeStage {
   /** False when the stored metadata already equals `meta`. */
   metaChanged: boolean;
   handling: ExchangeHandling;
+  /** The DH rounds a pending blind-share Grant opens for its local parties and that are not recorded yet. */
+  rounds: readonly PartyRound[];
+  /** SAID of the parked Grant that makes room for this one. */
+  evicts?: string;
+}
+
+/** A DH round to record for one local party. */
+interface PartyRound {
+  aid: string;
+  grant: RoundGrant;
 }
 
 /**
@@ -293,6 +316,7 @@ type ExchangeVerdict =
   | { kind: "obsolete" }
   | { kind: "settled"; serder: SerderKERI }
   | { kind: "retire"; serder: SerderKERI; admission: ExchangeAdmission }
+  | { kind: "refuse"; serder: SerderKERI; admission: ExchangeAdmission }
   | { kind: "retain"; input: ExchangeInput; approved: AuthenticatedExchange; admission: ExchangeAdmission }
   | { kind: "stage"; stage: ExchangeStage };
 
@@ -395,13 +419,20 @@ export class Exchanger {
   private readonly ejected = new Map<string, string>();
   /** When the queries for each pending exchange's missing evidence are due again, by SAID. */
   private readonly asks = new AskSchedule();
+  /** The DH rounds of the pending Grants, recorded and removed with them. */
+  private readonly rounds: DhkeRounds;
+  private readonly limits: Readonly<ParkedLimits>;
   /** Bind route handlers, the request output and the escrow clock to one habitat database. */
-  constructor(hby: Habery, { handlers = [], requests = DISCARD_OUTPUT, now = Date.now }: {
+  constructor(hby: Habery, { handlers = [], requests = DISCARD_OUTPUT, now = Date.now, limits }: {
     handlers?: readonly ExchangeRouteHandler[];
     requests?: ProtocolOutlet;
     now?: () => number;
+    /** Caps on the exchanges remote senders may leave waiting; {@link DEFAULT_PARKED_LIMITS} where absent. */
+    limits?: Partial<ParkedLimits>;
   } = {}) {
     this.now = now;
+    this.rounds = new DhkeRounds(hby.db);
+    this.limits = { ...DEFAULT_PARKED_LIMITS, ...limits };
     this.hby = hby;
     this.requests = requests;
     for (const handler of handlers) {
@@ -532,6 +563,7 @@ export class Exchanger {
     const changed = this.hby.db.writeVersion !== written;
     if (changed) yield* this.hby.db.flushed();
     if (!result) return undefined;
+    if (result.refusal) this.requests.append({ kind: "parkedLimit", refusal: result.refusal });
     if (!retry) askAll(this.requests, result.queries);
     if (result.handling && handler) yield* call(() => handler.handle(result.handling!));
     this.sendAdmissionFact(said, result.decision, changed, retry);
@@ -686,7 +718,7 @@ export class Exchanger {
    */
   private staysPending(stage: ExchangeStage): boolean {
     const db = this.hby.db, serder = stage.input.serder, said = serder.said!;
-    if (!stage.pending || stage.metaChanged) return false;
+    if (!stage.pending || stage.metaChanged || stage.rounds.length > 0) return false;
     if (stage.missingSchema === undefined) {
       const prior = db.epsd.get([said]);
       if (!db.epse.get([said]) || db.hasSchemaEscrow(said) || !prior || timestampMicros(prior.dts) === null) {
@@ -717,6 +749,9 @@ export class Exchanger {
         return undefined;
       case "retire":
         this.clearEscrow(verdict.serder);
+        return verdict.admission;
+      case "refuse":
+        dropThreadRow(this.hby.db, verdict.serder);
         return verdict.admission;
       case "retain":
         this.logAcceptedEvent({
@@ -808,6 +843,21 @@ export class Exchanger {
         ? { kind: "retain", input: args, approved, admission }
         : answered(admission);
     }
+    const isRemote = !this.hby.habs.has(args.serder.pre!);
+    const parking = isRemote && approved && !retained
+      ? this.parking(args.serder, nests, pending !== undefined)
+      : null;
+    if (parking?.kind === "refuse") {
+      const { route, pre } = args.serder;
+      return {
+        kind: "refuse",
+        serder: args.serder,
+        admission: {
+          ...rejection(said, `No room for another waiting exchange: ${parking.limit}.`),
+          refusal: { said, sender: pre!, route: route!, limit: parking.limit },
+        },
+      };
+    }
     const meta: ExchangeRecordShape = {
       mailboxAid,
       ...(receiverTime !== undefined ? { receiverTime } : {}),
@@ -831,8 +881,39 @@ export class Exchanger {
         metaChanged: !previous || previous.mailboxAid !== meta.mailboxAid || previous.receiverTime !== meta.receiverTime
           || JSON.stringify(previous.gvrsn) !== JSON.stringify(meta.gvrsn) || (previous.retained === true) !== retained,
         handling: retained ? { ...handling, retained } : handling,
+        rounds: approved && pending ? this.unrecordedRounds(args.serder, nests) : [],
+        ...(parking?.kind === "evict" ? { evicts: parking.grant } : {}),
       },
     };
+  }
+
+  /**
+   * Whether an authenticated exchange of a remote sender may wait here, or null when no cap applies to it: it is
+   * stored already, or it neither parks a blind-share Grant nor opens a thread.
+   */
+  private parking(serder: SerderKERI, nests: readonly CesrFrame[], isPending: boolean): ParkingDecision | null {
+    const { db } = this.hby, said = serder.said!, sender = serder.pre!;
+    const isStored = this.complete(said) || db.epse.get([said]) !== null || db.hasSchemaEscrow(said);
+    if (isStored) return null;
+    if (isOpener(serder)) return parkOpener(db, this.limits, sender);
+    if (!isPending || !this.isV2Grant(serder)) return null;
+    const registries = blindRegistries(serder, nests);
+    return registries.length > 0 ? parkGrant(db, this.rounds, this.limits, { sender, registries }) : null;
+  }
+
+  /** The DH rounds an authenticated pending Grant opens for its local parties, without those already recorded. */
+  private unrecordedRounds(serder: SerderKERI, nests: readonly CesrFrame[]): PartyRound[] {
+    if (!this.isV2Grant(serder)) return [];
+    const { pre: issuer } = serder, issuee = serder.sad!.ri, due = this.exchangeDeadline(serder);
+    // Without a KRAM lifetime no DH round can run under the Grant.
+    if (!issuer || typeof issuee !== "string" || !due) return [];
+    const local = [issuer, issuee].filter((aid) => this.hby.habs.has(aid));
+    const missing = local.filter((aid) => this.rounds.ofGrant(aid, serder) === null);
+    if (missing.length === 0) return [];
+    const registries = blindRegistries(serder, nests);
+    if (registries.length === 0) return [];
+    const grant = { said: serder.said!, issuer, issuee, xid: grantTransactionId(serder), registries, due };
+    return missing.map((aid) => ({ aid, grant }));
   }
 
   /** Write one staged attempt's evidence, escrow or acceptance, and report what a new escrow row waits on. */
@@ -842,7 +923,10 @@ export class Exchanger {
       publishNests(db, said, stage.prepared.nests);
     }
     let newEscrow = false;
+    if (stage.evicts !== undefined) this.evict(stage.evicts);
     if (!pending && approved) {
+      this.rounds.confirm(input.serder, this.now());
+      this.retireSpurned(input.serder);
       this.clearEscrow(input.serder, true);
       for (const [node, record] of stage.registryStates) db.exrs.pin([said, node], record);
       this.logAcceptedEvent({
@@ -856,12 +940,34 @@ export class Exchanger {
       newEscrow = missingSchema === undefined
         ? this.escrowPartialSigned(input.serder, factors, input.ptds ?? [])
         : this.escrowMissingSchema(input.serder, missingSchema, factors, input.ptds ?? []);
+      for (const { aid, grant } of stage.rounds) this.rounds.declare(aid, grant);
     }
     // False means an existing qualified member, not a failed write. Exceptions abort the writer.
     for (const texter of input.essrs ?? []) db.essrs.add([said], texter);
     if (stage.metaChanged) db.exchangeMeta.pin([said], stage.meta);
     if (pending) return { decision: pending, queries: newEscrow ? this.dependencyQueries(stage) : [] };
     return { decision: { kind: "accept", said }, queries: [], handling: stage.handling };
+  }
+
+  /** Remove a parked Grant to make room for one whose sender the person knows. */
+  private evict(grant: string): void {
+    const serder = this.pendingExchange(grant);
+    if (serder) this.clearEscrow(serder);
+  }
+
+  /** An accepted Spurn ends its Grant, so a Grant that was still pending leaves the store with its round. */
+  private retireSpurned(serder: SerderKERI): void {
+    if (serder.pvrsn.major < 2 || serder.route !== "/ipex/spurn") return;
+    const grant = this.hby.db.epse.get([serder.sad!.p as string]);
+    if (grant) this.clearEscrow(grant);
+  }
+
+  /** A pending exchange by SAID, whether it waits for proof or for a schema. */
+  private pendingExchange(said: string): SerderKERI | null {
+    const { epse, emse } = this.hby.db, partial = epse.get([said]);
+    if (partial || !emse) return partial;
+    for (const [, serder] of emse.getTopItemIter([said, ""])) return serder;
+    return null;
   }
 
   /** Retry escrows using ordinary LMDB evidence and retained mailbox provenance. */
@@ -1797,6 +1903,7 @@ export class Exchanger {
     const retainedIpex = accepted?.pvrsn.major === 2 && nestedIpexRoute(accepted.route ?? "");
     if (!retainedIpex) this.hby.db.epath.rem([said]);
     if (!keepEvidence) {
+      this.rounds.forget(serder);
       this.hby.db.essrs.rem([said]);
       this.hby.db.enst.rem([said]);
       this.hby.db.exchangeMeta.rem([said]);

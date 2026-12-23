@@ -7,7 +7,7 @@ import { consoleLogger, type Logger } from "../logger.ts";
 import { DISCARD_OUTPUT, type KramRefused, type ProtocolOutlet, QUERY_ANSWER_LIMIT_MS } from "../requests.ts";
 import { type KramConfig, KramPolicy } from "./kram-policy.ts";
 import { KramPruner, type KramPruneResult } from "./kram-pruning.ts";
-import { type KramStageRefusal, stageKram } from "./kram-staging.ts";
+import { type KramStageRefusal, repeatedQuery, stageKram } from "./kram-staging.ts";
 import { isKramLateReason, kramExchangeId } from "./kram-time.ts";
 
 /** Expected pending/refusal outcomes; cancellation, corruption and infrastructure failures throw. */
@@ -51,15 +51,21 @@ export class Kramer {
     return this.policy.exempts(serder);
   }
 
-  /** Decide intake synchronously; protocol dispatch consumes the returned evidence. */
-  intake(envelope: KeriDispatchEnvelope): KramIntakeResult {
+  /**
+   * Decide intake synchronously; protocol dispatch consumes the returned evidence.
+   *
+   * @param takesRepeat Whether the receiver of this query answers an identical copy of one it accepted, which is
+   *   otherwise a replay.
+   */
+  intake(envelope: KeriDispatchEnvelope, takesRepeat = false): KramIntakeResult {
     this.policy.reconcile();
     if (this.exempts(envelope.serder)) return { kind: "ready", envelope };
     const clock = this.now();
     if (!Number.isSafeInteger(clock)) throw new Error("Invalid KRAM receiver clock");
     const receipt = makeNowIso8601(new Date(clock));
     if (timestampMicros(receipt) === null) throw new Error("Invalid KRAM receiver clock");
-    const result = stageKram(this.db, this.policy, envelope, receipt);
+    const repeat = takesRepeat ? repeatedQuery(this.db, envelope, receipt) : null;
+    const result = repeat ?? stageKram(this.db, this.policy, envelope, receipt);
     if (result.kind === "missing") {
       const q = result.sn === null ? {} : { s: result.sn.toString(16) };
       this.requests.append({

@@ -56,7 +56,8 @@ import {
 import { call, type Operation } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../acdc/authoring.ts";
 import { RegistryCustody } from "../../acdc/custody.ts";
-import { Dhke, grantTransactionId } from "../../acdc/dhking.ts";
+import { grantTransactionId } from "../../acdc/dhke-rounds.ts";
+import { Dhke } from "../../acdc/dhking.ts";
 import { ThresholdQueryResend } from "../../acdc/query-resend.ts";
 import { vet } from "../../acdc/regeventing.ts";
 import { copiedRoots } from "../../acdc/salting.ts";
@@ -732,7 +733,7 @@ export class GroupIssuance {
   started = false;
   /** Exact DH message this member contributes to, once frozen. */
   frozen?: Uint8Array;
-  /** The frozen threshold query and its resend schedule; a group cannot re-date it (`Dhke.requery` refuses groups). */
+  /** The frozen threshold query and its resend schedule; a group cannot sign it again without its members. */
   readonly resend = new ThresholdQueryResend();
   /** Where the next step looks for the custodian's proof; null when there is no reason to look. */
   proofLook: WrapperLook | null = "stored";

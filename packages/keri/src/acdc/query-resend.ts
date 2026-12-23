@@ -1,12 +1,13 @@
 /**
- * Resend schedule for a group's threshold DH or Unblind query.
+ * When a DH or Unblind query goes again.
  *
- * A single signer re-dates every resend (`Dhke.requery`, `Unblind.requery`), so a resend is a new query the peer's
- * KRAM accepts. A group cannot: re-dating needs the members' signatures, so the frozen query is resent as the same
- * bytes. The peer's KRAM drops identical copies cheaply only while its replay cache row lives, and once the query's
- * `dt` is older than the multi-key acceptance window it refuses every copy as untimely. This schedule therefore
- * backs off and stops resending an unchanged query when the peer can no longer accept it. It never ends the
- * operation: the owner keeps waiting until its own deadline, exactly as before.
+ * - an individual issuer's DH query ({@link QueryRepeats}): the same bytes, backing off, a few times. A peer takes an
+ *   identical copy as a repeat and refuses a second body for one round, so nothing re-dates it
+ * - a group's threshold query ({@link ThresholdQueryResend}): the same bytes too, because re-dating needs the members'
+ *   signatures. The schedule stops once the query is older than the multi-key acceptance window
+ * - an individual's Unblind query is re-dated by its own workflow (`Unblind.requery`)
+ *
+ * Neither schedule ends the operation: the owner keeps waiting until its own deadline.
  */
 import { parseBytes, type SerderKERI } from "cesr-ts";
 import { ValidationError } from "../core/errors.ts";
@@ -15,8 +16,41 @@ import { timestampMicros } from "../time/mod.ts";
 /** Milliseconds between the first resends of a query, and the shortest gap a receiver re-sends a stored reply. */
 export const QUERY_RESEND_MS = 1000;
 
-/** The longest gap the backoff reaches, in milliseconds. */
+/** The longest gap a group's backoff reaches, in milliseconds. */
 export const QUERY_RESEND_CAP_MS = 8000;
+
+/** The longest gap between two copies of an individual issuer's query, in milliseconds. */
+export const QUERY_REPEAT_CAP_MS = 300_000;
+
+/** How many copies of its query an issuer sends after the first, and how many copies an issuee answers. */
+export const MAX_QUERY_REPEATS = 8;
+
+/** When an individual issuer's query is due: at once, then after gaps that double, for a limited number of copies. */
+export class QueryRepeats {
+  private sends = 0;
+  private next = 0;
+
+  /** @param baseMs The first gap. */
+  constructor(private readonly baseMs: number) {}
+
+  /** When the query goes (epoch ms), or null once the last copy was sent. */
+  get nextAt(): number | null {
+    return this.sends > MAX_QUERY_REPEATS ? null : this.next;
+  }
+
+  /** Record a send at `now`. */
+  sent(now: number): void {
+    const gap = this.baseMs * 2 ** this.sends;
+    this.sends++;
+    this.next = now + Math.min(gap, QUERY_REPEAT_CAP_MS);
+  }
+
+  /** The query was signed again under new keys, which no peer has seen: it goes at once and is repeated anew. */
+  restart(): void {
+    this.sends = 0;
+    this.next = 0;
+  }
+}
 
 /** One group operation's frozen threshold query and when it may next be sent; memory only. */
 export class ThresholdQueryResend {

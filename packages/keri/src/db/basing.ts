@@ -44,6 +44,7 @@ import {
   BoundStateSextuple,
   CacheTypeRecord,
   type CacheTypeRecordShape,
+  DhkeRoundRecord,
   EndpointRecord,
   type EndpointRecordShape,
   EscrowedValidatorReceiptQuintuple,
@@ -327,7 +328,8 @@ export class Baser extends StoreOwner {
   public ctyp!: Komer<CacheTypeRecord>; // KRAM cache-type records.
   public msgc!: Komer<MsgCacheRecord>; // KRAM message-cache records.
   public xdt!: CesrSuber<Dater>; // Shared KRAM exchange opener time keyed by XID.
-  public heldq!: BytesSuber; // Authenticated DH queries received before consent, keyed by XID.
+  public dhrd!: Komer<DhkeRoundRecord>; // DH rounds of the pending Grants, keyed by `(local AID, XID)`.
+  public heldq!: BytesSuber; // The one DH query held for a round, keyed as `dhrd`; the row says what it has proven.
   public heldu!: BytesSuber; // Authenticated Unblind queries a discloser owes a reply to, keyed by `(discloser, XID)`.
   public tmsc!: Komer<TxnMsgCacheRecord>; // KRAM transactioned message-cache records.
   public ulgs!: CesrIoSetSuber<Prefixer>; // Foreign last references unresolved at original receipt.
@@ -941,6 +943,7 @@ export class Baser extends StoreOwner {
       },
     );
 
+    this.dhrd = new Komer<DhkeRoundRecord>(this.store, { subkey: "dhrd.", recordClass: DhkeRoundRecord });
     this.heldq = new BytesSuber(this.store, { subkey: "heldq." });
     this.heldu = new BytesSuber(this.store, { subkey: "heldu." });
     this.ulgs = new CesrIoSetSuber<Prefixer>(this.store, { subkey: "ulgs.", ctor: Prefixer });

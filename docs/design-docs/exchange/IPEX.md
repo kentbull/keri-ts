@@ -169,7 +169,7 @@ are unchanged at `63a33e88`).
 
 `Dhke` implements individual and group issuer/issuee flows for an explicitly selected
 fresh pending Grant. For individuals, `start(grant)` is the issuer's explicit approval and returns
-stable signed query bytes; the issuee must call `approve(grant)` before query
+stable signed query bytes, which `outstandingQuery(xid)` repeats and signs again only after a rotation; the issuee must call `approve(grant)` before query
 intake. Composition injects the owner as `ProtocolProcessor.qvy`, registers
 `/ipex/dhke` on the same habitat Revery's Router, and delivers its `outgoing`
 Deck. Constructor or wire intake never supplies consent.

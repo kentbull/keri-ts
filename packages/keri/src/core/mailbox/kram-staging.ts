@@ -140,6 +140,33 @@ function candidate(
     multi,
   };
 }
+
+/**
+ * A copy of a query KRAM accepted before and still remembers, authenticated again; null when it is not one, and then
+ * {@link stageKram} decides. Nothing is written: the copy renews no window. Once the cache row is pruned a copy is a new
+ * message, which its own date makes untimely.
+ */
+export function repeatedQuery(
+  db: Baser,
+  incoming: KeriDispatchEnvelope,
+  receiverTime: string,
+): Extract<KramStageResult, { kind: "ready" }> | null {
+  const { serder } = incoming, key = [serder.pre!, serder.said!];
+  const isAccepted = db.msgc.get(key) !== null && db.pmkm.get(key) === null;
+  if (!isAccepted) return null;
+  const kever = db.getKever(serder.pre!, { refresh: true });
+  if (!kever) return null;
+  const verified = verifyKramSignatures(db, incoming, kever), { envelope, sigers } = verified;
+  if (verified.kind !== "verified") return null;
+  if (kever.verfers.length > 1) {
+    const isComplete = kever.tholder?.satisfy([...new Set(sigers.map((siger) => siger.index))]) ?? false;
+    if (!isComplete) return null;
+    const foreign = envelope.tsgs.filter((group) => group.pre !== serder.pre);
+    envelope.tsgs.splice(0, envelope.tsgs.length, establishmentGroup(kever, sigers), ...foreign);
+  }
+  return { kind: "ready", key, receiverTime, envelope };
+}
+
 /**
  * Authenticate and publish cache/factors atomically, retiring partial state on
  * threshold completion. Persist scalar proofs only; nested frames and ESSR remain

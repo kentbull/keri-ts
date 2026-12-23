@@ -5,8 +5,8 @@
  * operation with `beginIssuance`, which signs the Grant, approves the DH exchange, starts the query
  * and records that authorisation in memory. The host's runtime loop (or, in a one-shot CLI, a driver
  * under `withRuntimeWorkers`) then calls `processOnce`, which performs exactly the steps
- * `tufa ipex --issue` performed itself: send the proof support and Grant, deliver DH traffic, resend
- * a freshly dated query each second until DH completes, and once DH completes stage and anchor the registry update (BUP),
+ * `tufa ipex --issue` performed itself: send the proof support and Grant, deliver DH traffic, repeat
+ * the same query with a doubling gap while no reply came, and once DH completes stage and anchor the registry update (BUP),
  * `finish` the Grant and send the final proof support. Nothing starts an operation or signs except
  * inside an operation the user began while its in-memory authorisation lives.
  *
@@ -19,6 +19,8 @@
  *
  * | stores prove                                                              | status                                   |
  * | ------------------------------------------------------------------------- | ---------------------------------------- |
+ * | either party, of a Spurn of the Grant                                     | `spurned`                                |
+ * | pending Grant whose DH round this side gave up                            | `abandoned`                              |
  * | holder: pending Grant, no root held                                       | `awaitingExchangeConsent`                |
  * | pending Grant past its deadline                                           | `expired`                                |
  * | holder: root held, not committed otherwise; issuer: update accepted       | `active`, `rootRetained` (adopted)       |
@@ -30,9 +32,9 @@
  * | issuer: Grant accepted                                                    | `done`, `issued`                         |
  *
  * Lost on reload, by design: the phases that live only in memory (`exchangingKeys`, `awaitingAnchor`,
- * `proving` read `rootRetained` or `interrupted` afterwards), the `abandoned` and `failed` end states
- * with their reasons (an abandoned holder reads `awaitingExchangeConsent` again, an abandoned issuer
- * `interrupted`, and an abandoned operation whose root and accepted update remain is adopted and
+ * `proving` read `rootRetained` or `interrupted` afterwards), the reasons of the `abandoned` and `failed` end
+ * states (an individual's ended round reads `abandoned` and needs a new Grant; an abandoned group holder reads
+ * `awaitingExchangeConsent` again; an abandoned operation whose root and accepted update remain is adopted and
  * completed on the next start; it signs nothing and Admit stays a separate consent), the consent
  * timestamps, and whether the issuer's final proof support was delivered (an issuer whose Grant is
  * accepted reads `done` even if the process ended before that message went out). A Grant the issuer
@@ -83,8 +85,9 @@ import {
 import { call, type Operation, race } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../acdc/authoring.ts";
 import { type DerivedUpdateStore, RegistryCustody } from "../../acdc/custody.ts";
-import { Dhke, grantTransactionId, registryUncommitted, resumableExchange } from "../../acdc/dhking.ts";
-import { QUERY_RESEND_MS } from "../../acdc/query-resend.ts";
+import { DhkeRounds, grantTransactionId } from "../../acdc/dhke-rounds.ts";
+import { Dhke, registryUncommitted, resumableExchange } from "../../acdc/dhking.ts";
+import { QUERY_RESEND_MS, QueryRepeats } from "../../acdc/query-resend.ts";
 import type { Regery } from "../../acdc/registraring.ts";
 import { dueMs, HUMAN_WAIT_MS, nextAfter, timestampDueMs } from "../../core/due.ts";
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
@@ -92,7 +95,7 @@ import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
 import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
-import { timestampMicros } from "../../time/mod.ts";
+import { makeNowIso8601, timestampMicros } from "../../time/mod.ts";
 import { DELIVERY_WAIT_MS, OpenSends, type Poster } from "../delivery/forwarding.ts";
 import type { ExchangeInput, Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
@@ -132,6 +135,7 @@ import {
   storedGroupProof,
 } from "./group-issuance.ts";
 import { IpexAdmitter } from "./ipex-admitting.ts";
+import { ipexExnBody } from "./ipex-building.ts";
 import {
   exchangeWire,
   IpexDiscloser,
@@ -142,11 +146,9 @@ import {
 import { concernsExchange } from "./ipexing.ts";
 
 /**
- * Milliseconds between the first resends of the issuer query, which the holder may have lost before consenting (a
- * process that ended, or a retained query that outlived its window). A single-signer issuer re-dates every resend
- * (new date, SAID and signatures): the peer's KRAM caches every query it accepts, so an identical resend would be
- * a replay it drops. A group cannot re-date (re-signing needs the members), so it resends the same bytes, doubling
- * this interval up to a cap and stopping once the query is older than the multi-key acceptance window.
+ * Milliseconds between the first sends of the issuer query, which the holder may have lost. Every send carries the same
+ * bytes and the gap doubles: a single-signer issuer stops after a few copies ({@link QueryRepeats}), a group once the
+ * query is older than the multi-key acceptance window.
  */
 export const ISSUANCE_QUERY_RESEND_MS = QUERY_RESEND_MS;
 
@@ -167,7 +169,10 @@ export function partyKey(grant: string, role: IssuanceRole): string {
 }
 
 /** Terminal states that are not completion; each carries a reason. */
-export type IssuanceEndState = "abandoned" | "interrupted" | "expired" | "failed";
+export type IssuanceEndState = "abandoned" | "interrupted" | "expired" | "failed" | "spurned";
+
+/** What an issuance that expired still waited for: the holder's consent, or the peer's half of the key exchange. */
+export type ExpiredPhase = "declare" | "agree";
 
 /** Where an active issuance is. Group and holder phases extend this union. */
 export type IssuancePhase =
@@ -202,6 +207,8 @@ export type IssuanceStatus =
     reason: string;
     /** On `expired`: the Grant's exchange deadline (ISO 8601) that passed. */
     deadline?: string;
+    /** On `expired`, when no key exchange completed: what was still waited for. */
+    phase?: ExpiredPhase;
   };
 
 /** Delivery of signed bytes; resolves once the transport reports an outcome and throws when it failed. */
@@ -266,12 +273,12 @@ export interface IssuanceDeps extends AdmitDeps {
   /** Registry environment; `rgy.store` is the public registry store. */
   readonly rgy: Regery;
   /** Per-identifier DH owners (`runtime.ipex`), so several identifiers can issue on one runtime. */
-  readonly dhkes: Pick<IpexAuxiliaries, "dhke" | "dropEndedQueries">;
+  readonly dhkes: Pick<IpexAuxiliaries, "dhke">;
   /** Non-secret derivation coordinates of blinded registry updates. */
   readonly derived: DerivedUpdateStore;
   /** Delivery retry delays; {@link DEFAULT_RETRY_POLICY} when absent. */
   readonly retry?: Readonly<RetryPolicy>;
-  /** Milliseconds between issuer query resends; {@link ISSUANCE_QUERY_RESEND_MS} when absent. */
+  /** Milliseconds before the first repeat of an issuer query; {@link ISSUANCE_QUERY_RESEND_MS} when absent. */
   readonly queryResendMs?: number;
   /** Collaborators of group issuance; absent, this owner issues and holds as an individual only. */
   readonly group?: GroupIssuanceDeps;
@@ -302,8 +309,8 @@ export interface LiveIssuance {
     /** Grant body and nested disclosure, the input of proof support. */
     readonly raw: Uint8Array;
     readonly grantWire: Uint8Array;
-    /** The latest signed DH query; null once DH is complete (a completed issuer after a restart). */
-    query: Uint8Array | null;
+    /** When the DH query goes; null once DH is complete (a completed issuer after a restart). */
+    readonly repeats: QueryRepeats | null;
     /** Transient witness codes for the anchor. */
     readonly auths?: WitnessAuthMap;
     sent: boolean;
@@ -312,7 +319,6 @@ export interface LiveIssuance {
      * state gained since. Null for an operation rebuilt after a restart, which sends that support whole.
      */
     supportMark: ProofSupportMark | null;
-    nextQuery: number;
   };
   /** Group party state, for an operation of a local group; such an operation has no {@link issuer} part. */
   readonly group?: GroupIssuance;
@@ -350,6 +356,11 @@ export interface PreparedGrant {
 
 const UNSIGNED = "The members of the group did not sign the Grant in time";
 const EXPIRED = "The selected Grant reached its original exchange deadline";
+const NO_REPLY =
+  "The selected Grant reached its original exchange deadline with no DH reply: the peer may not implement /ipex/dhke";
+const NO_QUERY =
+  "The selected Grant reached its original exchange deadline and the issuer's DH query did not arrive in time; ask the issuer for a new Grant";
+const GIVEN_UP = "The DH round of this Grant was given up here: a new exchange needs a new Grant";
 const EXPIRED_LATE =
   "The selected Grant reached its original exchange deadline after the issuer's registry update arrived; a Grant is completed only while live, so ask the issuer for a new Grant";
 const RESTARTED =
@@ -383,6 +394,7 @@ interface EndedIssuance {
   reason: string;
   /** On `expired`: the Grant deadline that passed. */
   deadline?: string;
+  phase?: ExpiredPhase;
 }
 
 /**
@@ -467,8 +479,9 @@ export class IssuanceOperations {
 
   /** One turn of one operation: end it if its Grant did, step it if it can go on. True when the step changed it. */
   private *advanceOrEnd(op: LiveIssuance): Operation<boolean> {
+    if (this.endIfSpurned(op)) return false;
     if (this.deps.clock.now() >= endOf(op)) {
-      this.end(op, "expired", op.expires === null ? UNSIGNED : EXPIRED);
+      this.expire(op);
       return false;
     }
     // A habitat that cannot sign yet waits for its signer; only its end time ends the operation meanwhile.
@@ -479,11 +492,28 @@ export class IssuanceOperations {
       const outcome = yield* expires === null
         ? this.advance(op)
         : race([this.advance(op), this.expired(expires)]);
-      if (outcome === "expired") this.end(op, "expired", EXPIRED);
+      if (outcome === "expired") this.expire(op);
     } catch (error) {
-      this.end(op, "failed", message(error));
+      // A Spurn that arrived during the step took the Grant away under it.
+      if (!this.endIfSpurned(op)) this.end(op, "failed", message(error));
     }
     return this.state(op) !== before;
+  }
+
+  /** End an operation whose Grant the holder spurned, before it was accepted. True when it was. */
+  private endIfSpurned(op: LiveIssuance): boolean {
+    const spurn = this.deps.exc.complete(op.grant) ? null : spurnOf(this.deps.hby, op.grant);
+    if (!spurn) return false;
+    this.end(op, "spurned", spurnReason(spurn));
+    return true;
+  }
+
+  /** End an operation at its deadline, saying what an individual's unfinished key exchange waited for. */
+  private expire(op: LiveIssuance): void {
+    if (op.expires === null) return this.end(op, "expired", UNSIGNED);
+    const isAgreeing = !op.group && !op.exchanged;
+    if (!isAgreeing) return this.end(op, "expired", EXPIRED);
+    this.end(op, "expired", op.role === "issuer" ? NO_REPLY : NO_QUERY, "agree");
   }
 
   /** What a step can change and a next step can go on from; equal before and after a step that only looked. */
@@ -510,6 +540,8 @@ export class IssuanceOperations {
       if (retryAt !== null) yield retryAt;
       const resendAt = this.nextQueryAt(op);
       if (resendAt !== null) yield resendAt;
+      const askAt = op.dh.heldAskAt(op.xid);
+      if (askAt !== null) yield askAt;
     }
   }
 
@@ -517,7 +549,7 @@ export class IssuanceOperations {
   private nextQueryAt(op: LiveIssuance): number | null {
     const { issuer, group } = op;
     if (op.exchanged) return null;
-    if (issuer) return issuer.query ? issuer.nextQuery : null;
+    if (issuer) return issuer.repeats?.nextAt ?? null;
     const window = multiKeyQueryWindow(this.deps.hby.db, Dhke.Route);
     return group?.resend.nextAt(this.deps.clock.now(), window) ?? null;
   }
@@ -529,10 +561,16 @@ export class IssuanceOperations {
   }
 
   /** End a live operation: release its DH approval, remember why until the process ends, tell the sink. */
-  end(op: LiveIssuance, state: IssuanceEndState, reason: string): void {
+  end(op: LiveIssuance, state: IssuanceEndState, reason: string, phase?: ExpiredPhase): void {
     this.release(op);
     const deadline = state === "expired" ? op.deadline : null;
-    this.ended.set(partyKey(op.grant, op.role), { role: op.role, state, reason, ...(deadline && { deadline }) });
+    this.ended.set(partyKey(op.grant, op.role), {
+      role: op.role,
+      state,
+      reason,
+      ...(deadline && { deadline }),
+      ...(phase && { phase }),
+    });
     this.changed(op.grant);
   }
 
@@ -590,16 +628,12 @@ export class IssuanceOperations {
     const looksAtAll = packets.isFull || packets.has("signerHeld");
     const look: WrapperLook = packets.isFull ? "stored" : "indexed";
     const named = this.namedByFacts(packets);
-    let hasEnded = false;
     for (const [key, candidate] of [...this.candidates]) {
       const isOver = this.deps.clock.now() >= candidate.dueAt;
-      if (isOver) hasEnded = true;
       const isNamed = !candidate.awaits.isDisjointFrom(named);
       if (isOver || this.isSpokenFor(key)) this.candidates.delete(key);
       else if (looksAtAll || isNamed) yield* this.consider(key, candidate, look);
     }
-    // A Grant may have ended while no process ran, so the first pass looks too.
-    if (hasEnded || packets.isFull) this.deps.dhkes.dropEndedQueries();
   }
 
   /**
@@ -736,7 +770,7 @@ export class IssuanceOperations {
       registry: credential.regid!,
       expires,
       signBy: this.deps.clock.now() + HUMAN_WAIT_MS,
-      issuer: wires ? { credential, ...wires, query: null, sent: true, supportMark: null, nextQuery: 0 } : undefined,
+      issuer: wires ? { credential, ...wires, repeats: null, sent: true, supportMark: null } : undefined,
       phase: "rootRetained",
       exchanged: false,
       outbox: new DeliveryOutbox(this.deps.retry),
@@ -910,31 +944,26 @@ export class IssuanceOperations {
     }
     op.exchanged = op.dh.complete(op.xid);
     if (!op.exchanged) {
-      if (issuer?.query && this.deps.clock.now() >= issuer.nextQuery) {
-        this.enqueue(op, { src: op.hab.pre!, dest: op.peer, msg: () => this.renewed(op, issuer) });
-        issuer.nextQuery = this.deps.clock.now() + (this.deps.queryResendMs ?? ISSUANCE_QUERY_RESEND_MS);
-      }
+      if (issuer?.repeats) this.sendDueQuery(op, issuer.repeats);
     } else if (issuer) yield* this.finish(op, issuer);
     else yield* this.receive(op);
     return "stepped";
   }
 
   /**
-   * The query to resend now, signed afresh (`Dhke.requery`: same keys and scope, new `dt`, SAID and signatures).
-   * An unchanged resend is a KRAM replay once the peer has accepted the original, so it can never reach a peer
-   * that lost it; a new query is timely whatever window the peer runs. Re-signing happens only here, inside the
-   * live authorisation that began the operation; with the Keeper locked the last query goes again unchanged. A
-   * group threshold query cannot be re-dated by one member; group issuance is not run here.
+   * Queue the issuer's DH query when it is due. It is made and dated as it goes out, so its age is counted from its
+   * release and not from the consent; every repeat carries the same bytes. After a rotation of the issuer the same body
+   * goes again under the new keys, behind the KEL that proves them.
    */
-  private renewed(op: LiveIssuance, issuer: NonNullable<LiveIssuance["issuer"]>): Uint8Array {
-    try {
-      op.hab.mgr.requireRegistryRootAccess();
-    } catch (error) {
-      if (error instanceof ValidationError) return issuer.query!;
-      throw error;
-    }
-    issuer.query = op.dh.requery(op.xid);
-    return issuer.query;
+  private sendDueQuery(op: LiveIssuance, repeats: QueryRepeats): void {
+    const now = this.deps.clock.now(), address = { src: op.hab.pre!, dest: op.peer };
+    const hasRotated = op.dh.needsNewSignature(op.xid);
+    if (hasRotated) repeats.restart();
+    const isDue = repeats.nextAt !== null && now >= repeats.nextAt;
+    if (!isDue) return;
+    if (hasRotated) this.enqueue(op, { ...address, msg: this.discloser.kel(op.hab) });
+    this.enqueue(op, { ...address, msg: () => op.dh.outstandingQuery(op.xid) });
+    repeats.sent(now);
   }
 
   /**
@@ -1029,6 +1058,24 @@ function resumable(deps: IssuanceDeps, hab: Hab, grant: string, role: IssuanceRo
   // A group exchange resumes only on the member the stores show to be its custodian. This reads every stored
   // exchange, so it comes last.
   return !isLocalGroupHab(deps.hby, hab) || !!deriveGroupCustody(deps, hab, grant);
+}
+
+/** The accepted Spurn that answers `grant`, or null. */
+function spurnOf(hby: Habery, grant: string): SerderKERI | null {
+  const response = hby.db.erpy.get([grant]);
+  const serder = response ? hby.db.exns.get([response.qb64]) : null;
+  return serder?.route === "/ipex/spurn" && serder.pvrsn.major >= 2 ? serder : null;
+}
+
+/** What the holder said with its Spurn. */
+function spurnReason(spurn: SerderKERI): string {
+  const { m } = spurn.sad!.a as { m?: unknown };
+  return typeof m === "string" && m ? `The holder declined the Grant: ${m}` : "The holder declined the Grant";
+}
+
+/** Which party of a spurned Grant a read is for: the one asked for, else the issuer when it is local. */
+function spurnedRole(hby: Habery, spurn: SerderKERI, { role }: IssuanceParty): IssuanceRole {
+  return role ?? (hby.habs.has(spurn.sad!.ri as string) ? "issuer" : "holder");
 }
 
 /** The v2 Grant behind `grant` and the local parties to it, or null when it is not a Grant this runtime is party to. */
@@ -1168,7 +1215,7 @@ function* grantWires(retained: ExchangeInput): Operation<{ raw: Uint8Array; gran
 
 /**
  * The issuer's one "issue this credential" consent for a prepared Grant ({@link prepareIssuanceGrant}); the
- * issuer is the Grant's sender. Approves the DH exchange, signs the query and records the
+ * issuer is the Grant's sender. Approves the DH exchange and its query, which is signed as it goes out, and records the
  * authorisation, including the later KEL signature that anchors the registry
  * update, in memory. Returns after local commit; `processOnce` does the rest.
  *
@@ -1189,7 +1236,8 @@ export function* beginIssuance(
   }
   const { retained, credential, deadline, expires } = selectGrant(ops, hab, grant, "issuer");
   const { raw, grantWire } = yield* grantWires(retained);
-  const dh = deps.dhkes.dhke(hab), xid = dh.approve(grant), query = dh.start(grant);
+  const dh = deps.dhkes.dhke(hab), xid = dh.approve(grant);
+  const repeats = new QueryRepeats(deps.queryResendMs ?? ISSUANCE_QUERY_RESEND_MS);
   ops.begin({
     grant,
     xid,
@@ -1201,7 +1249,7 @@ export function* beginIssuance(
     registry: credential.regid!,
     expires,
     signBy: deps.clock.now() + HUMAN_WAIT_MS,
-    issuer: { credential, raw, grantWire, query, auths, sent: false, supportMark: null, nextQuery: 0 },
+    issuer: { credential, raw, grantWire, repeats, auths, sent: false, supportMark: null },
     phase: "exchangingKeys",
     exchanged: false,
     outbox: new DeliveryOutbox(ops.deps.retry),
@@ -1243,8 +1291,8 @@ export function issuanceStatus(
   const chosen = chooseParty(parties, party);
   const ended = ops.endedOf(grant, chosen), live = ops.liveOf(grant, chosen);
   if (ended) {
-    const { state, role, reason, deadline } = ended;
-    return { state, role, reason, ...(deadline && { deadline }) };
+    const { state, role, reason, deadline, phase } = ended;
+    return { state, role, reason, ...(deadline && { deadline }), ...(phase && { phase }) };
   }
   if (live && !reached(deps.clock, live.expires)) {
     return {
@@ -1255,6 +1303,8 @@ export function issuanceStatus(
       ...(live.outbox.failure && { failure: live.outbox.failure }),
     };
   }
+  const spurn = parties ? null : spurnOf(deps.hby, grant);
+  if (spurn) return { state: "spurned", role: spurnedRole(deps.hby, spurn, party), reason: spurnReason(spurn) };
   if (!parties) {
     refuseLapsedGrant(deps, grant);
     throw new ValidationError("No issuance was begun for this Grant");
@@ -1280,9 +1330,15 @@ export function issuanceStatus(
     const credential = deps.exc.retainedInput(grant)?.nests?.[0]?.body;
     const registry = credential instanceof SerderACDC ? credential.regid : undefined;
     const late = role === "holder" && registry && deps.rgy.store.headEvent(registry)?.ilk === "bup";
-    return { state: "expired", role, reason: late ? EXPIRED_LATE : EXPIRED, deadline };
+    const round = new DhkeRounds(db).get(hab.pre!, grantTransactionId(serder));
+    const isUnanswered = !group && round?.grant === grant && round.phase === "declare" && round.outcome === undefined;
+    const phase = role === "holder" && isUnanswered ? { phase: "declare" as const } : {};
+    return { state: "expired", role, reason: late ? EXPIRED_LATE : EXPIRED, deadline, ...phase };
   }
   if (resumable(deps, hab, grant, role)) return { state: "active", role, phase: "rootRetained", deadline };
+  const round = new DhkeRounds(db).get(hab.pre!, grantTransactionId(serder));
+  const isGivenUp = round?.grant === grant && round.outcome === "abandoned";
+  if (isGivenUp) return { state: "abandoned", role, reason: GIVEN_UP };
   // The group completed without this member: the owner follows the custodian's proof once it is stored.
   if (group && awaitsGroupProof(deps, hab, grant)) return { state: "active", role, phase: "awaitingAnchor", deadline };
   if ((role === "holder" || group) && !heldRoot(deps, hab, grant)) {
@@ -1493,6 +1549,54 @@ export function approveIssuanceExchange(ops: IssuanceOperations, grant: string):
   });
   ops.changed(grant);
   return { grant, xid };
+}
+
+/** A signed Spurn already accepted locally; delivery is the next, separate step. */
+export interface IssuanceSpurn {
+  spurn: SerderKERI;
+  /** The holder that signed it, the sender of the delivery. */
+  src: string;
+  wire: Uint8Array;
+  /** The issuer the Spurn answers. */
+  dest: string;
+}
+
+/**
+ * The holder's refusal of a Grant that still waits for its issuance: signs a Spurn, accepts it locally and removes the
+ * Grant with whatever its DH round held. An exchange the holder already consented to ends `spurned`. Returns before
+ * delivery ({@link deliverIssuanceSpurn}); the issuer accepts the Spurn only inside its own exchange lifetime.
+ *
+ * @param text What the issuer is told.
+ * @throws KramRefusedError (reason `lifetime`) for a Grant past its deadline, and ValidationError for one that is not
+ * pending for a local individual holder, or that answers an Agree and so has no rejection message.
+ */
+export function* spurnIssuance(ops: IssuanceOperations, grant: string, text = ""): Operation<IssuanceSpurn> {
+  const { deps } = ops, hab = grantParties(deps.hby, grant)?.holder;
+  const retained = hab && deps.exc.retainedInput(grant, { pending: true });
+  if (!hab || !retained) {
+    refuseLapsedGrant(deps, grant);
+    throw new ValidationError("Select a pending issuance Grant addressed to a local identifier");
+  }
+  requireIndividual(deps, hab);
+  if (retained.serder.sad!.p) {
+    throw new ValidationError("A Grant that answers an Agree has no rejection message; let it expire");
+  }
+  const date = makeNowIso8601(new Date(deps.clock.now()));
+  const spurn = ipexExnBody(hab.pre!, "/ipex/spurn", [], { message: text, prior: retained.serder, date });
+  const wire = exchangeWire(hab, spurn);
+  yield* deps.reactor.processBytes(wire, { local: true });
+  yield* deps.protocol.processEscrowsOnce();
+  if (!deps.exc.complete(spurn.said!)) throw new ValidationError("Local ACDC v2 Spurn was not accepted.");
+  const live = ops.liveOf(grant, "holder");
+  if (live) ops.end(live, "spurned", spurnReason(spurn));
+  else ops.changed(grant);
+  return { spurn, src: hab.pre!, wire, dest: spurn.sad!.ri as string };
+}
+
+/** Deliver an accepted Spurn; needs the host's delivery worker. Returns the destinations reached. */
+export function* deliverIssuanceSpurn(delivery: IssuanceDelivery, spurned: IssuanceSpurn): Operation<string[]> {
+  const { src, dest, wire } = spurned;
+  return yield* delivery.deliver({ src, dest, msg: wire, sender: src });
 }
 
 /** A signed Admit already accepted locally; delivery is the next, separate step. */

@@ -34,7 +34,8 @@ import {
 import { prepareDerivedIssuance, runDerivedIssuance } from "../../../../tufa/src/cli/commands/ipex-issuance.ts";
 import { joinWalletIpex } from "../../../../tufa/src/cli/commands/ipex.ts";
 import { loadNests } from "../../../db.ts";
-import { deriveRoot, Dhke, generateKeyPair, grantTransactionId } from "../../../src/acdc/dhking.ts";
+import { grantTransactionId } from "../../../src/acdc/dhke-rounds.ts";
+import { deriveRoot, Dhke, generateKeyPair } from "../../../src/acdc/dhking.ts";
 import { acdcmap, blindate, regcept } from "../../../src/acdc/messaging.ts";
 import { type RegistryStore } from "../../../src/acdc/registering.ts";
 import { Regery } from "../../../src/acdc/registraring.ts";
@@ -792,14 +793,8 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     assertEquals(left.dh.approve(grant.said!), grant.said!);
     const started = left.dh.start(grant.said!);
     assertEquals(left.dh.start(grant.said!), started, "retry preserves the exact signed query");
-    // A send-time renewal (KERIpy requery) keeps the keys and scope; only time, SAID and signatures change.
-    yield* sleep(2);
-    const query = left.dh.requery(grant.said!);
-    const before = envelopeFromFrame(parseBytes(started)[0]).serder;
-    const after = envelopeFromFrame(parseBytes(query)[0]).serder;
-    assertNotEquals(after.said, before.said);
-    assertEquals(after.sad!.q, before.sad!.q);
-    assertEquals(left.dh.start(grant.said!), query, "the renewal becomes the outstanding query");
+    const query = left.dh.outstandingQuery(grant.said!);
+    assertEquals(query, started, "every later send carries the same bytes");
     assertEquals(right.dh.processQuery(envelopeFromFrame(parseBytes(query)[0])).kind, "drop");
     assertEquals(right.dh.outgoing.length, 0, "receipt without consent creates no DH reply");
     assertEquals(right.dh.approve(grant.said!), grant.said!);
@@ -851,17 +846,19 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     yield* deliverPartial(left, response.msg, 1);
     assertEquals(left.dh.complete(grant.said!), true);
     assertEquals(right.dh.complete(grant.said!), true);
-    assertThrows(() => left.dh.requery(grant.said!), Error, "already completed");
-    assertThrows(() => right.dh.requery(grant.said!), Error, "no started issuer query");
+    assertThrows(() => right.dh.outstandingQuery(grant.said!), Error, "Only the issuer");
     const root = issuer.mgr.getRegistryRoot(issuer.pre, rip.said!)!;
     assertExists(root);
     assertEquals(issuee.mgr.getRegistryRoot(issuee.pre, rip.said!)!.qb64, root.qb64);
     assertNotEquals(issuer.mgr.ks.rroots.get([issuer.pre, rip.said!])!.qb64, root.qb64);
     assertEquals(new TextDecoder().decode(query).includes(root.qb64), false);
     assertEquals(new TextDecoder().decode(response.msg).includes(root.qb64), false);
-    // The registry has no staged or accepted update, so the held root is unused: a new owner may approve over it,
-    // but nothing is overwritten until that exchange retains its own root.
-    new Dhke({ hab: issuer, exc: left.exc, registryStore: left.store }).approve(grant.said!);
+    // Another process lost the key behind the query, and a second query would be a second body for one round.
+    assertThrows(
+      () => new Dhke({ hab: issuer, exc: left.exc, registryStore: left.store }).approve(grant.said!),
+      Error,
+      "needs a new Grant",
+    );
     assertEquals(issuer.mgr.getRegistryRoot(issuer.pre, rip.said!)!.qb64, root.qb64);
 
     // DH creates custody only. Exact issued evidence finishes the original Grant, then Admit is separate.
@@ -1081,8 +1078,7 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
   });
 });
 
-// A query KRAM accepted before consent is the issuer's only copy: a resend of the same bytes is a replay, and a
-// group issuer cannot re-date it. One key is the individual issuer; two keys deliver the way a group's pooled
+// A query KRAM accepted before consent is held for as long as its Grant is pending. One key is the individual issuer; two keys deliver the way a group's pooled
 // threshold query reaches the Issuee, and neither is ever re-dated here.
 for (const keys of [1, 2]) {
   Deno.test(`a DH query received before consent survives a restart of the receiving owner (${keys} signing key(s))`, async () => {
@@ -1160,9 +1156,10 @@ for (const keys of [1, 2]) {
           yield* right.runtime.reactor.processBytes(yield* call(() => collectPayload(framePayload(fragment))));
         }}
       assertEquals(right.dh.outgoing.length, 0, "no consent, no reply");
-      assertExists(right.hby.db.heldq.get([grant.said!]), "the accepted query is persisted");
+      assertExists(right.hby.db.heldq.get([issuee.pre!, grant.said!]), "the accepted query is persisted");
       const resend = yield* right.runtime.protocol.dispatch(parseBytes(query)[0]);
-      assertEquals(resend.decision, { kind: "drop", reason: "replay" }, "the issuer's identical resend cannot help");
+      assertEquals(resend.decision, { kind: "accept" }, "an identical copy is a repeat, not a replay");
+      assertEquals(right.hby.db.dhrd.get([issuee.pre!, grant.said!])!.replaced, 0, "and replaces nothing");
 
       // The owner is lost with its memory; the next one consents and still answers.
       right.runtime.ipex!.release(issuee.pre);
@@ -1170,41 +1167,46 @@ for (const keys of [1, 2]) {
       assert(reopened !== right.dh);
       if (keys === 1) {
         // A successor is judged against the persisted query as it would be against the held one.
-        const held = right.hby.db.heldq.get([grant.said!])!;
-        const sealed = (pk: Record<string, string>) =>
+        const heldKey = [issuee.pre!, grant.said!];
+        const held = right.hby.db.heldq.get(heldKey)!;
+        const sealed = (pk: Record<string, string>, ageMs: number) =>
           parseBytes(issuer.endorse(
             queryEvent(Dhke.Route, { x: grant.said!, pk }, {
               pre: issuer.pre,
               replyRoute: Dhke.Route,
               pvrsn: Vrsn_2_0,
               kind: envelope.serder.kind,
+              stamp: makeNowIso8601(new Date(Date.parse(envelope.serder.stamp!) - ageMs)),
             }),
             { gvrsn: Vrsn_2_0 },
           ))[0];
         const registries = Object.keys((envelope.serder.sad!.q as { pk: Record<string, string> }).pk);
         const other = Object.fromEntries(registries.map(regid => [regid, generateKeyPair().publicKey]));
-        yield* sleep(2);
-        const conflict = yield* right.runtime.protocol.dispatch(sealed(other));
-        assertEquals(conflict.decision, { kind: "drop", reason: "invalidQuery" }, "different keys conflict");
-        assert(bytesEqual(right.hby.db.heldq.get([grant.said!])!, held), "the persisted query is untouched");
-        yield* sleep(2);
-        const successor = yield* right.runtime.protocol.dispatch(parseBytes(left.dh.requery(grant.said!))[0]);
-        assertEquals(successor.decision, { kind: "accept" }, "a re-dated successor with the same keys is taken");
-        assert(!bytesEqual(right.hby.db.heldq.get([grant.said!])!, held), "and replaces the persisted query");
+        const older = yield* right.runtime.protocol.dispatch(sealed(other, 20));
+        assertEquals(older.decision, { kind: "drop", reason: "invalidQuery" }, "an older query replaces nothing");
+        assert(bytesEqual(right.hby.db.heldq.get(heldKey)!, held), "the persisted query is untouched");
+        for (const lateness of [20, 40, 60]) {
+          const later = yield* right.runtime.protocol.dispatch(sealed(other, -lateness));
+          assertEquals(later.decision, { kind: "accept" }, "a later-dated query replaces the held one");
+        }
+        const latest = right.hby.db.heldq.get(heldKey)!;
+        assert(!bytesEqual(latest, held));
+        const fourth = yield* right.runtime.protocol.dispatch(sealed(other, -80));
+        assertEquals(fourth.decision, { kind: "drop", reason: "invalidQuery" }, "three replacements are the limit");
+        assert(bytesEqual(right.hby.db.heldq.get(heldKey)!, latest));
       }
       assertEquals(reopened.approve(grant.said!), grant.said!);
       const response = reopened.outgoing.pull();
       assertExists(response, "consent alone produces the reply from the persisted query");
       assertEquals(response.dest, issuer.pre);
-      assertEquals(right.hby.db.heldq.get([grant.said!]), null, "consumed once");
+      assertEquals(right.hby.db.heldq.get([issuee.pre!, grant.said!]), null, "consumed once");
     });
   });
 }
 
-// KERIpy resends identical bytes every second, and a group cannot re-date its threshold query. The first copy is
-// authenticated and answered; an identical copy is a duplicate that is neither verified nor derived again, and the
-// reply it asks for is re-sent at most once per base resend interval. A re-dated query is still a new query.
-Deno.test("identical copies of an accepted DH query are duplicates: not verified again, one bounded reply, re-dated queries still process", async () => {
+// A sender repeats identical bytes when it has no reply. The first copy is authenticated and answered; each later one
+// is answered with the stored reply, a limited number of times.
+Deno.test("identical copies of an accepted DH query are each answered with the one stored reply, at most eight times", async () => {
   await run(function*() {
     let skew = 0;
     const hbys = [];
@@ -1265,9 +1267,12 @@ Deno.test("identical copies of an accepted DH query are duplicates: not verified
     const answer = right.dh.outgoing.pull()!;
     assertEquals(answer.kin, "reply");
 
-    // Nine more identical copies in the same interval are duplicates: accepted, silent.
+    // Each identical copy says that the issuer may lack the reply, up to a limit.
     for (let i = 0; i < 9; i++) assertEquals(right.dh.processQuery(copy()), { kind: "accept" });
-    assertEquals(right.dh.outgoing.length, 0, "identical copies queue nothing inside the base interval");
+    assertEquals(right.dh.outgoing.length, 8, "eight copies are answered");
+    while (right.dh.outgoing.length) {
+      assertEquals(right.dh.outgoing.pull()!.msg, answer.msg, "the stored reply, unchanged");
+    }
 
     // The same body under other signatures is not the accepted wire: it is verified and refused, never trusted on
     // its SAID.
@@ -1279,18 +1284,6 @@ Deno.test("identical copies of an accepted DH query are duplicates: not verified
     );
     assertEquals(right.dh.processQuery(forged), { kind: "drop", reason: "missingAuthentication" });
 
-    // After the base interval an identical copy re-sends the reply once, so a peer that lost it recovers.
-    skew += 1000;
-    assertEquals(right.dh.processQuery(copy()), { kind: "accept" });
-    assertEquals(right.dh.outgoing.length, 1);
-    assertEquals(right.dh.outgoing.pull()!.msg, answer.msg, "the stored reply, unchanged");
-    for (let i = 0; i < 9; i++) right.dh.processQuery(copy());
-    assertEquals(right.dh.outgoing.length, 0, "and at most once per interval");
-
-    // A re-dated query is a different wire and is processed and answered as before.
-    yield* sleep(2);
-    const redated = envelopeFromFrame(parseBytes(left.dh.requery(grant.said!))[0]);
-    assertEquals(right.dh.processQuery(redated), { kind: "accept" });
-    assertEquals(right.dh.outgoing.length, 1, "a new query is answered again");
+    assertEquals(right.dh.outgoing.length, 0);
   });
 });
