@@ -59,7 +59,7 @@ function concatMessageWithAttachmentGroup(
     return concatBytes(
       prefix,
       Counter.enclose({
-        qb64: concatBytes(body, atc),
+        qb64: concatBytes(body, atc.length > 0 ? atc : emptyAttachmentGroup(gvrsn)),
         code: "BodyWithAttachmentGroup",
         version: gvrsn,
       }),
@@ -73,12 +73,22 @@ function concatMessageWithAttachmentGroup(
       `Invalid attachment quadlet size ${atc.length} for pipelined message.`,
     );
   }
+  if (atc.length === 0) return concatBytes(prefix, serder.raw, emptyAttachmentGroup(gvrsn));
   return concatBytes(
     prefix,
     serder.raw,
     attachmentCounterQb64b("AttachmentGroup", atc.length / 4, gvrsn),
     atc,
   );
+}
+
+/**
+ * The attachment group of a message that carries none, as cesr-ts `attachmentPayload` writes it: it holds an empty
+ * ControllerIdxSigs, because WebOfTrust KERIpy drops the rest of a stream when it opens a group with nothing in it.
+ */
+function emptyAttachmentGroup(gvrsn: Versionage): Uint8Array {
+  const signatures = Counter.enclose({ qb64: new Uint8Array(), code: "ControllerIdxSigs", version: gvrsn });
+  return concatBytes(attachmentCounterQb64b("AttachmentGroup", signatures.length / 4, gvrsn), signatures);
 }
 
 function texterCodeForRaw(raw: Uint8Array): string {

@@ -94,16 +94,48 @@ Deno.test("an explicit serialization genus normalizes every compatible descendan
   }
 });
 
-Deno.test("nested children without evidence serialize as their body alone", async () => {
-  const [frame] = await parseBytes(b(vectors.rows[0].qb64));
-  frame.nests![0].attachments = [];
-  const child = await collectPayload(nestedPayload(frame.nests![0], { major: 2, minor: 0 }));
-  // The enclosing counter covers exactly the body: no placeholder signature group follows it.
-  assertEquals(child.length, 4 + frame.nests![0].body.raw.length);
-  const [roundtrip] = await parseBytes(await collectPayload(framePayload(frame)));
-  assertEquals(roundtrip.nests![0].body.raw, frame.nests![0].body.raw);
-  assertEquals(roundtrip.nests![0].attachments, []);
-  assertEquals(summary(roundtrip.nests![1]), summary(frame.nests![1]));
+Deno.test("nested children without evidence end in the empty attachments WebOfTrust KERIpy needs", async () => {
+  const [frame] = parseBytes(b(vectors.rows[0].qb64));
+  const bare = frame.nests![0];
+  bare.attachments = [];
+  const enclosing = { major: 2, minor: 0 } as const;
+
+  const text = t(await collectPayload(nestedPayload(bare, enclosing)));
+  assert(text.endsWith("-CAB-KAA"), "WebOfTrust KERIpy 81712fba ends such a node with these two counters");
+  const binary = await collectPayload(nestedPayload(bare, enclosing, { domain: "bny" }));
+  assertEquals(binary, decodeB64(text));
+
+  for (const domain of ["txt", "bny"] as const) {
+    const wire = await collectPayload(framePayload(frame, { domain }));
+    const [roundtrip] = parseBytes(wire);
+    assertEquals(roundtrip.nests![0].body.said, bare.body.said);
+    assertEquals(roundtrip.nests![0].attachments, [], "the empty counters are no evidence");
+    assertEquals(summary(roundtrip.nests![1]), summary(frame.nests![1]));
+    assertEquals(await collectPayload(framePayload(roundtrip, { domain })), wire, "the bytes are stable");
+  }
+});
+
+Deno.test("a message without attachments never ends in an empty group", async () => {
+  // WebOfTrust KERIpy 81712fba drops the rest of a stream at `-CAA`: a registry inception lost the Grant behind it.
+  const [{ nests }] = parseBytes(b(vectors.rows[0].qb64));
+  const bare = { ...nests![0], attachments: [] };
+  assertEquals(t(await collectPayload(attachmentPayload(bare))), "-CAB-KAA");
+  assertEquals(await collectPayload(attachmentPayload(bare, { domain: "bny" })), decodeB64("-CAB-KAA"));
+  const [read] = parseBytes(await collectPayload(framePayload(bare)));
+  assertEquals([read.body.said, read.attachments], [bare.body.said, []]);
+});
+
+Deno.test("every form of a node without evidence converges on the same bytes", async () => {
+  const [frame] = parseBytes(b(vectors.rows[0].qb64));
+  const bare = { ...frame.nests![0], attachments: [] };
+  const version = { major: 2, minor: 0 } as const;
+  const canonical = t(await collectPayload(nestedPayload(bare, version)));
+  const body = b(canonical.slice(4, -"-CAB-KAA".length));
+  for (const ending of ["", "-CAA", "-KAA", "-CAB-KAA"]) {
+    const child = Counter.enclose({ qb64: concatBytes(body, b(ending)), code: "BodyWithAttachmentGroup", version });
+    const [parsed] = parseBytes(concatBytes(Counter.makeGVC(version), child));
+    assertEquals(t(await collectPayload(nestedPayload(parsed, version))), canonical, ending);
+  }
 });
 Deno.test("nested ESSR serialization preserves ordered duplicates across repeated reads and both domains", async () => {
   const [frame] = parseBytes(b(vectors.rows.find((row) => row.name === "deep")!.qb64));

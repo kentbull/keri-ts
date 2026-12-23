@@ -11,7 +11,7 @@ import {
   ParserError,
   Prefixer,
   type SealSource,
-  type SerderACDC,
+  SerderACDC,
   type SerderKERI,
 } from "cesr-ts";
 import { type AcdcWalkPolicy, type ChainVerdict, DEFAULT_GRANT_WALK, evaluateChain } from "../../acdc/chaining.ts";
@@ -503,16 +503,22 @@ export class IpexV2Handler implements ExchangeRouteHandler {
     if (schemas !== true) return schemas;
     const granted = graph.nodes.get(origin)!.body;
     if (metadata.issuer !== granted.issuer || (metadata.regid && metadata.regid !== granted.regid)) return false;
+    const promises = this.withComputedSaids(metadata), fulfilment = this.withComputedSaids(granted);
     for (const label of ["s", "a", "A", "e", "r"]) {
-      const section = metadata.sad![label];
+      const section = promises[label];
       if (
         section === undefined || section === null || section === ""
         || (Array.isArray(section) && !section.length) || (record(section) && !Object.keys(section).length)
       ) continue;
       const promised = this.sectionCommitment(label, section);
-      if (!promised || promised !== this.sectionCommitment(label, granted.sad![label])) return false;
+      if (!promised || promised !== this.sectionCommitment(label, fulfilment[label])) return false;
     }
     return true;
+  }
+
+  /** The view with the SAIDs that its sections left empty; a verified node commits to the content they name. */
+  private withComputedSaids(node: SerderACDC): Record<string, unknown> {
+    return new SerderACDC({ sad: node.sad!, makify: true }).sad!;
   }
 
   /** Read only walk-verified nodes: Serder authenticates exposed d/$id/AGID claims; strings stay opaque. */

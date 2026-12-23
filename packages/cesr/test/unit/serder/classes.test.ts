@@ -1,7 +1,7 @@
 import { assertEquals, assertThrows } from "jsr:@std/assert";
 import { decodeHex } from "jsr:@std/encoding/hex";
 import { DeserializeError } from "../../../src/core/errors.ts";
-import { b } from "../../../src/index.ts";
+import { b, t } from "../../../src/index.ts";
 import { parseBytes } from "../../../src/parser/complete.ts";
 import { Matter } from "../../../src/primitives/base/matter.ts";
 import { Compactor } from "../../../src/primitives/structuring/compactor.ts";
@@ -694,4 +694,50 @@ Deno.test("Serdery owns exactly the body across suffix, shared and resizable bac
   const shared = new Uint8Array(new SharedArrayBuffer(raw.length));
   shared.set(raw);
   assertEquals(reapSerder(shared).serder.raw === shared, false);
+});
+
+// The bytes of WebOfTrust KERIpy 81712fba `acdcmap` for sections given with `d: ""`, as its wallets give them.
+const EMPTY_SAIDS_ACDC =
+  "{\"v\":\"ACDCCAACAAJSONAAHH.\",\"t\":\"acm\",\"d\":\"EL2g3DuXkFmncDkEO4Vi0TKRPE59qEA4p1RdTqDtlmom\",\"i\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\",\"rd\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\",\"s\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\",\"a\":{\"d\":\"\",\"role\":\"member\",\"home\":{\"d\":\"\",\"city\":\"Provo\"},\"i\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\"},\"e\":{\"d\":\"\",\"one\":{\"d\":\"\",\"n\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\"}},\"r\":{\"d\":\"\",\"l\":\"law\"}}";
+const EMPTY_SAIDS_AGGREGATE =
+  "{\"v\":\"ACDCCAACAAJSONAAFP.\",\"t\":\"acm\",\"d\":\"EM5bRWndCNehz-HYql5XpalRG0mgSJnxREw9hM1akrro\",\"i\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\",\"rd\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\",\"s\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\",\"A\":[\"\",{\"d\":\"\",\"i\":\"EK4n2AvC4its8s1iggS9nazb-KAhoSnBqrtFQPIfZB8B\"},{\"d\":\"\",\"city\":\"Provo\"}]}";
+
+Deno.test("serder: SerderACDC accepts a section that leaves its SAIDs empty and keeps its bytes", () => {
+  for (const wire of [EMPTY_SAIDS_ACDC, EMPTY_SAIDS_AGGREGATE]) {
+    const received = new SerderACDC({ raw: b(wire) });
+    assertEquals(t(received.raw), wire);
+    assertEquals(received.sad, JSON.parse(wire), "the received view is not filled in");
+    const rebuilt = new SerderACDC({ sad: received.sad!, makify: true });
+    assertEquals(rebuilt.said, received.said, "an empty SAID commits to the same content");
+  }
+});
+
+Deno.test("serder: SerderACDC refuses a section with a false or null SAID beside empty ones", () => {
+  const other = JSON.parse(EMPTY_SAIDS_ACDC).d as string;
+  // deno-lint-ignore no-explicit-any
+  type Change = (sad: any) => void;
+  const reason = (name: string) => name.startsWith("changed") ? "Invalid compact-form ACDC SAID" : "Invalid disclosed";
+  const changes: Record<string, Change> = {
+    "false section SAID": (sad) => sad.a.d = other,
+    "false nested SAID": (sad) => sad.a.home.d = other,
+    "false edge SAID": (sad) => sad.e.one.d = other,
+    "false rule SAID": (sad) => sad.r.d = other,
+    "null SAID": (sad) => sad.a.d = null,
+    "changed content": (sad) => sad.a.role = "owner",
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    const sad = JSON.parse(EMPTY_SAIDS_ACDC);
+    change(sad);
+    assertThrows(() => new SerderACDC({ sad }), DeserializeError, reason(name), name);
+  }
+  const aggregates: Record<string, Change> = {
+    "false AGID": (sad) => sad.A[0] = other,
+    "false element SAID": (sad) => sad.A[1].d = other,
+    "changed element": (sad) => sad.A[2].city = "Ogden",
+  };
+  for (const [name, change] of Object.entries(aggregates)) {
+    const sad = JSON.parse(EMPTY_SAIDS_AGGREGATE);
+    change(sad);
+    assertThrows(() => new SerderACDC({ sad }), DeserializeError, reason(name), name);
+  }
 });

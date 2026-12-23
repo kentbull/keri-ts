@@ -35,10 +35,9 @@ Only existing Offer/Grant handlers own nested XIP credential trees. Other XIP
 routes remain subject to the flat-frame boundary.
 
 Historical wire vectors remain pinned to `ae8284995486855809e7f4988fa1579b63e1ff91`.
-Their E1E and AND intake refusals now agree with TypeScript. Their original blank
-and stale section-claim bytes remain unchanged as historical non-parity evidence:
-that Python Serder accepted both while TS refused them, and only Python IPEX
-accepted the blank claim. Fresh graph vectors pin `c5841f30d0d830bad62e0ab91e66d98a0afac20c`, where a
+Their E1E and AND intake refusals now agree with TypeScript. So do their section claims:
+Python IPEX accepts a blank `d` and refuses a stale one, and only the stale one is refused
+in a different place, by its IPEX there and by the Serder here. Fresh graph vectors pin `c5841f30d0d830bad62e0ab91e66d98a0afac20c`, where a
 top-level leaf or Edge block list is refused as in TypeScript, and use ordinary current-Python
 `acdcmap(attribute={d: "", ...})` construction after its section repair, with no
 Compactor preparation or receiver rewriting. Each generator records its exact
@@ -59,7 +58,11 @@ requires the offered metadata body, its own schema validation, the same issuer,
 any nonempty promised registry, and matching commitments for every nonempty
 promised s/a/A/e/r section. Existing Serder verification authenticates exposed
 section claims, so compact and expanded representations compare without rewriting
-received bytes. Missing named metadata uses existing proof escrow; a known
+received bytes. A SAID in an a/A/e/r section may be the empty string, which is what
+WebOfTrust KERIpy's `acdcmap` sends for a section given with `d: ""` and what wallets on
+it issue. It claims nothing; the credential's SAID still commits to the content, and the
+Offer comparison computes the SAID. A SAID that is present must be right, and an inline
+schema must carry its `$id`. Missing named metadata uses existing proof escrow; a known
 contradiction rejects. Offers without an origin impose no credential promise.
 
 `ipexExnBody` synchronously accepts parsed credential bodies and explicit route
