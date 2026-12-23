@@ -27,12 +27,13 @@
  */
 import type { Operation } from "effection";
 import type { RegistryRoot } from "../../acdc/salting.ts";
+import { Deck } from "../../core/deck.ts";
 import { nextAfter } from "../../core/due.ts";
 import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { OpenSends, type Poster } from "../delivery/forwarding.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
-import type { PassResult } from "../runtime/doing.ts";
+import { packetOrDue, type PassResult } from "../runtime/doing.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import type { ChangeSink } from "../runtime/workflow-contract.ts";
@@ -73,6 +74,11 @@ export interface RootPassOptions {
   timeoutMs?: number;
   /** What happened since the last pass; omitted, every group is looked at. */
   packets?: PacketBatch;
+  /**
+   * Whether to wait for a due copy that another pass is sending and report its result too. A command sets it: it reports
+   * every copy, and the workers that send one stop when it returns. Absent, such a copy is skipped.
+   */
+  awaitsOpen?: boolean;
 }
 
 /** What one pass attempted, and what it leaves to do. */
@@ -82,6 +88,12 @@ export interface RootPassResult extends PassResult {
 
 interface Pending extends OwedCopyStatus {
   retryAt: number;
+}
+
+/** One copy being sent: whose turn it is, and the reply Deck of each pass that waits for its result. */
+interface OpenAttempt {
+  readonly turn: OperationTurn;
+  readonly waiting: Deck<RootCopyResult | null>[];
 }
 
 const idOf = (group: string, registry: string, recipient: string) => [group, registry, recipient].join("/");
@@ -108,7 +120,7 @@ export class RootReplicator {
   readonly #deps: RootReplicatorDeps;
   readonly #pending = new Map<string, Pending>();
   /** Who is sending each copy, so an overlapping pass skips it. */
-  readonly #turns = new Map<string, OperationTurn>();
+  readonly #turns = new Map<string, OpenAttempt>();
   /** The copies given to the Poster whose outcome is not known yet. */
   readonly #sends: OpenSends;
   readonly #dirty = new Set<string>();
@@ -136,7 +148,7 @@ export class RootReplicator {
    * on a remote failure; every attempt is returned. The host runs `postman.deliverDo`.
    */
   *processOnce(
-    { timeoutMs = RootResealBudgetMs, packets = PacketBatch.full }: RootPassOptions = {},
+    { timeoutMs = RootResealBudgetMs, packets = PacketBatch.full, awaitsOpen = false }: RootPassOptions = {},
   ): Operation<RootPassResult> {
     const { clock } = this.#deps, startedAt = clock.now(), deadline = startedAt + Math.max(timeoutMs, 0);
     this.#markDirty(packets);
@@ -144,12 +156,22 @@ export class RootReplicator {
     const sends: RootCopyResult[] = [];
     for (const entry of [...this.#pending.values()]) {
       if (sends.length >= RootSendsPerPass) break;
+      const id = idOf(entry.group, entry.registry, entry.recipient);
+      // While this pass sent or waited, another one may have sent the copy or found that it is no longer owed.
+      if (this.#pending.get(id) !== entry) continue;
       if (entry.retryAt > clock.now() || !this.#canSend(entry.group)) continue;
+      const open = this.#turns.get(id);
+      if (open && awaitsOpen) {
+        // The pass that sends it records the outcome.
+        const result = yield* this.#resultOf(open, deadline);
+        if (result) sends.push(result);
+        continue;
+      }
       const result = yield* this.#attempt(entry.group, entry.registry, entry.recipient, deadline);
       if (!result) continue;
       sends.push(result);
       if (result.kin === "sent") {
-        this.#pending.delete(idOf(entry.group, entry.registry, entry.recipient));
+        this.#pending.delete(id);
       } else {
         entry.attempts += 1;
         entry.lastFailure = result.error;
@@ -207,12 +229,13 @@ export class RootReplicator {
   /** Deliver one copy unless an overlapping call already is; record it when sent. */
   *#attempt(group: string, registry: string, recipient: string, deadline: number): Operation<RootCopyResult | null> {
     const { root, postman, clock, changes } = this.#deps, id = idOf(group, registry, recipient);
-    const turn = this.#turns.get(id) ?? new OperationTurn(this.#deps.owners);
-    if (!turn.take()) return null;
-    this.#turns.set(id, turn);
+    const open = this.#turns.get(id) ?? { turn: new OperationTurn(this.#deps.owners), waiting: [] };
+    if (!open.turn.take()) return null;
+    this.#turns.set(id, open);
+    let result: RootCopyResult | null = null;
     try {
       const key = root.contributor(group, recipient);
-      const result = yield* replicateRootCopy(root, postman, clock, group, registry, recipient, deadline, this.#sends);
+      result = yield* replicateRootCopy(root, postman, clock, group, registry, recipient, deadline, this.#sends);
       if (result.kin === "sent" && key) {
         root.hby.db.rrsn.pin([group, registry, recipient], { key, dt: new Date(clock.now()).toISOString() });
       }
@@ -220,8 +243,17 @@ export class RootReplicator {
       return result;
     } finally {
       this.#turns.delete(id);
-      turn.release();
+      open.turn.release();
+      for (const reply of open.waiting) reply.append(result);
     }
+  }
+
+  /** The result of a copy another pass is sending; null when that pass was halted or `deadline` came first. */
+  *#resultOf(open: OpenAttempt, deadline: number): Operation<RootCopyResult | null> {
+    const reply = new Deck<RootCopyResult | null>();
+    open.waiting.push(reply);
+    yield* packetOrDue(this.#deps.clock, [reply], deadline);
+    return reply.pull() ?? null;
   }
 
   /** Note the groups whose owed copies the packets may have changed. */

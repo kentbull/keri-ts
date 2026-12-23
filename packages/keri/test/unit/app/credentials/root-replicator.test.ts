@@ -6,7 +6,7 @@
  * real Poster to a capturing HTTP client; delivery to the recipient is done from the capture.
  */
 import { type Siger, Vrsn_2_0 } from "cesr-ts";
-import { type Operation, run, spawn } from "effection";
+import { call, type Operation, run, spawn } from "effection";
 import { assert, assertEquals, assertStringIncludes } from "jsr:@std/assert";
 import type { RootCopyResult } from "../../../../src/app/credentials/root-replicating.ts";
 import { replicateRootCopies } from "../../../../src/app/credentials/root-replicating.ts";
@@ -14,6 +14,7 @@ import { RootReplicator, RootSendsPerPass } from "../../../../src/app/credential
 import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
 import { MemoryChangeSink } from "../../../../src/app/runtime/workflow-contract.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
+import { resealAfterRotation } from "../../../../src/cli/messaging/multisig.ts";
 import { rootCopyLine } from "../../../../src/cli/messaging/root-copy-lines.ts";
 import { PacketBatch, type WorkPacket, WorkPort } from "../../../../src/core/packets.ts";
 import { rotate as rotateEvent } from "../../../../src/core/protocol-eventing.ts";
@@ -212,6 +213,37 @@ Deno.test("root replicator: overlapping passes and an explicit send do not doubl
       yield* delivering.halt();
     }
     assertEquals(posted.length, 1);
+  });
+});
+
+Deno.test("root replicator: a rotation command reports the copy the runtime's loop is still sending", async () => {
+  await run(function*() {
+    const arrived = Promise.withResolvers<void>(), answer = Promise.withResolvers<Response>();
+    let posts = 0;
+    const w = yield* world({
+      http: httpClient(() => {
+        posts++;
+        arrived.resolve();
+        return answer.promise;
+      }),
+    });
+    yield* seed(w);
+    yield* storeGrant(w.alice, [w.credential]);
+    reachable(w.alice, w.bob);
+    const { hby, runtime } = w.alice;
+    yield* spawn(() => runtime.postman.deliverDo());
+    const loop = yield* spawn(() => runtime.rootReplicator!.processOnce());
+    yield* call(() => arrived.promise);
+    // The loop's copy is on the wire when the command asks for its report.
+    const command = yield* spawn(() => resealAfterRotation(hby, runtime, w.gid, w.event.said!, runtime.clock.now()));
+    yield* settle();
+    answer.resolve(new Response(null, { status: 204 }));
+    const lines = yield* command;
+    assertEquals(lines.map((line) => "recipient" in line && [line.recipient, line.transmitted]), [
+      [w.bob.hab.pre, true],
+    ]);
+    assertEquals((yield* loop).sends.length, 1);
+    assertEquals(posts, 1, "the command waited for the loop's copy and sent none of its own");
   });
 });
 
