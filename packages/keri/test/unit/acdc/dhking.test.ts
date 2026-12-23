@@ -50,7 +50,7 @@ import {
   type PresentationFileDeps,
   resumePresentationFile,
 } from "../../../src/app/ipex/presentation-files.ts";
-import { acdcV2RegistryProposal } from "../../../src/app/multisig/grouping.ts";
+import { acdcV2RegistryProposal, MULTISIG_QRY_ROUTE } from "../../../src/app/multisig/grouping.ts";
 import { findGroupProposal } from "../../../src/app/multisig/proposals.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
 import type { ProtocolProcessor } from "../../../src/app/protocol/protocol-processing.ts";
@@ -70,6 +70,7 @@ import { openLmdbRegistry } from "../../../src/db/lmdb-stores.ts";
 import { makeNowIso8601 } from "../../../src/time/mod.ts";
 import vector from "../../fixtures/dhke.json" with { type: "json" };
 import { approvalDepsOf, approvePending } from "../app/multisig/approve-pending.ts";
+import { assertEstablishmentSignatures } from "./aux-query-form.ts";
 
 const unhex = (value: string) => Uint8Array.from(value.match(/../g)!, pair => parseInt(pair, 16));
 
@@ -438,6 +439,18 @@ Deno.test("v2 KERI/ACDC bilateral group DH keeps custody with approved elected m
     yield* peerHost.halt();
     assert(queries.length > 0 && responses.length > 0, "DH messages traverse real Poster HTTP delivery");
     for (const wire of queries) assertEquals(wire, queries[0], "group fanout and retries keep the exact signed query");
+    assertEstablishmentSignatures(parseBytes(queries[0])[0], issuers.map(side => side.hab));
+    // Each member signs in that same form, so its contributions combine into one group that meets the threshold.
+    const contributors = issuers.flatMap(side =>
+      [...side.hby.db.exns.getTopItemIter()].map(([, body]) => body)
+        .filter(body => body.route === MULTISIG_QRY_ROUTE)
+        .map(body => {
+          const signer = issuers.find(peer => peer.member.pre === body.pre)!;
+          assertEstablishmentSignatures(loadNests(side.hby.db, body.said!)[0], [signer.hab]);
+          return body.pre;
+        })
+    );
+    assertEquals(new Set(contributors), new Set(issuers.map(side => side.member.pre)));
     assertEquals(lead.wallet.inventory().issued[0].credential, credential.said!);
     for (const wire of [...queries, ...responses]) {
       assertEquals(new TextDecoder().decode(wire).includes(root.qb64), false);
@@ -795,6 +808,7 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     // A send-time renewal (KERIpy requery) keeps the keys and scope; only time, SAID and signatures change.
     yield* sleep(2);
     const query = left.dh.requery(grant.said!);
+    for (const wire of [started, query]) assertEstablishmentSignatures(parseBytes(wire)[0], [issuer]);
     const before = envelopeFromFrame(parseBytes(started)[0]).serder;
     const after = envelopeFromFrame(parseBytes(query)[0]).serder;
     assertNotEquals(after.said, before.said);
@@ -806,22 +820,13 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     const deliverPartial = function*(party: typeof left, raw: Uint8Array, index: number) {
       const frame = parseBytes(raw)[0],
         envelope = envelopeFromFrame(frame),
-        proof = envelope.tsgs[0],
-        last = envelope.ssgs[0];
-      assertEquals((proof ?? last).sigers.length, 2);
+        proof = envelope.tsgs[0];
+      assertEquals(proof.sigers.length, 2);
       const fragment: CesrFrame = {
         ...frame,
-        attachments: envelope.tsgs.length
-          ? messageAttachmentGroups({
-            tsgs: [
-              new TransIdxSigGroup(proof.prefixer, proof.seqner, proof.diger, [proof.sigers[index]]),
-            ],
-          }, Vrsn_2_0)
-          : parseBytes(messagize(envelope.serder, {
-            sigers: [last.sigers[index]],
-            seal: SealLast.fromTuple([last.prefixer]),
-            gvrsn: Vrsn_2_0,
-          }))[0].attachments,
+        attachments: messageAttachmentGroups({
+          tsgs: [new TransIdxSigGroup(proof.prefixer, proof.seqner, proof.diger, [proof.sigers[index]])],
+        }, Vrsn_2_0),
       };
       yield* party.reactor.processBytes(yield* call(() => collectPayload(framePayload(fragment))));
     };
@@ -1016,7 +1021,7 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
       "completed query replay remains rejected before route processing",
     );
     const queryProof = envelopeFromFrame(firstQuery),
-      oneSignature = (queryProof.ssgs[0] ?? queryProof.tsgs[0]).sigers[0];
+      oneSignature = queryProof.tsgs[0].sigers[0];
     const partial = yield* recipient.runtime.protocol.dispatch({
       ...firstQuery,
       attachments: messageAttachmentGroups({
@@ -1139,21 +1144,27 @@ for (const keys of [1, 2]) {
       skew += keys === 1 ? 50 : 11000;
       left.dh.approve(grant.said!);
       const query = left.dh.start(grant.said!);
+      assertEstablishmentSignatures(parseBytes(query)[0], [issuer]);
+      if (keys === 1) {
+        const { size } = envelopeFromFrame(parseBytes(query)[0]).serder;
+        assertEquals(new TextDecoder().decode(query.slice(size, size + 8)), "-CAv-XAu");
+      }
 
-      // The Issuee's runtime takes the query, one key's signature at a time, with no consent given.
+      // The Issuee's runtime takes the query, one key's signature at a time, with no consent given. The second one
+      // arrives in the last-establishment form that KERIpy's v2-spec branch sends: both forms pool together.
       const frame = parseBytes(query)[0], envelope = envelopeFromFrame(frame);
-      const proof = envelope.tsgs[0], last = envelope.ssgs[0];
+      const proof = envelope.tsgs[0];
       if (keys === 1) yield* right.runtime.reactor.processBytes(query);
       else {for (let index = 0; index < keys; index++) {
           const fragment: CesrFrame = {
             ...frame,
-            attachments: envelope.tsgs.length
+            attachments: index === 0
               ? messageAttachmentGroups({
                 tsgs: [new TransIdxSigGroup(proof.prefixer, proof.seqner, proof.diger, [proof.sigers[index]])],
               }, Vrsn_2_0)
               : parseBytes(messagize(envelope.serder, {
-                sigers: [last.sigers[index]],
-                seal: SealLast.fromTuple([last.prefixer]),
+                sigers: [proof.sigers[index]],
+                seal: SealLast.fromTuple([proof.prefixer]),
                 gvrsn: Vrsn_2_0,
               }))[0].attachments,
           };
@@ -1179,14 +1190,19 @@ for (const keys of [1, 2]) {
               pvrsn: Vrsn_2_0,
               kind: envelope.serder.kind,
             }),
-            { gvrsn: Vrsn_2_0 },
+            { gvrsn: Vrsn_2_0, last: true },
           ))[0];
-        const registries = Object.keys((envelope.serder.sad!.q as { pk: Record<string, string> }).pk);
-        const other = Object.fromEntries(registries.map(regid => [regid, generateKeyPair().publicKey]));
+        const sent = (envelope.serder.sad!.q as { pk: Record<string, string> }).pk;
+        const other = Object.fromEntries(Object.keys(sent).map(regid => [regid, generateKeyPair().publicKey]));
         yield* sleep(2);
         const conflict = yield* right.runtime.protocol.dispatch(sealed(other));
         assertEquals(conflict.decision, { kind: "drop", reason: "invalidQuery" }, "different keys conflict");
         assert(bytesEqual(right.hby.db.heldq.get([grant.said!])!, held), "the persisted query is untouched");
+        yield* sleep(2);
+        const lastForm = sealed(sent);
+        assertEquals(envelopeFromFrame(lastForm).ssgs.length, 1);
+        const received = yield* right.runtime.protocol.dispatch(lastForm);
+        assertEquals(received.decision, { kind: "accept" }, "a last-establishment signature is still received");
         yield* sleep(2);
         const successor = yield* right.runtime.protocol.dispatch(parseBytes(left.dh.requery(grant.said!))[0]);
         assertEquals(successor.decision, { kind: "accept" }, "a re-dated successor with the same keys is taken");
