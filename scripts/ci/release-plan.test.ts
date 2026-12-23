@@ -25,7 +25,7 @@ const run = (id: number, event: string, names: string[], conclusion = "success")
 
 Deno.test("a green dispatch run covering the package's shards skips the check", () => {
   const green = run(1, "workflow_dispatch", all.map((name) => `unit (${name})`));
-  for (const pkg of ["cesr", "keri", "tufa", "verifier", "multisync"]) {
+  for (const pkg of ["cesr", "keri", "tufa", "verifier"]) {
     assertEquals(decide(pkg, [green]).runCheck, false, pkg);
   }
 });
@@ -56,7 +56,6 @@ Deno.test("package coverage is derived from the PR gate shards, not a second lis
     JSON.stringify(["tufa"]),
     JSON.stringify(["verifier", "hosting"]),
   ]);
-  assertEquals(requiredJobs("multisync").length, 1);
 });
 
 /** An API that serves one dispatch run on `onSha` and trees by commit. */

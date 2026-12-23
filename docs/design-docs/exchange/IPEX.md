@@ -170,6 +170,26 @@ Election and auxiliary scope supply neither delivery consent, credential-use
 policy nor Admit. This contract follows Python `28ccfc25` (the relevant modules
 are unchanged at `63a33e88`).
 
+## Blind share of a registry
+
+A credential on a blinded registry is of use only to a holder that has the registry's root. The blind share gives it one
+between the Grant and the Admit. This section is the whole of it, for individuals and groups.
+
+| part                                            | module                                                                |
+| ----------------------------------------------- | --------------------------------------------------------------------- |
+| the operation a host begins, and its status     | `app/ipex/issuance.ts`; what a group adds: `group-issuance.ts`        |
+| the key exchange and its stored round           | `acdc/dhking.ts`, `dhke-wire.ts`, `dhke-rounds.ts`, `query-resend.ts` |
+| whether the reply's signer is current           | `acdc/peer-key-state.ts`                                              |
+| the salt sealed to a group's members            | `acdc/salt-sealing.ts`, `app/multisig/blind-approval.ts`              |
+| copies of a root for members that have none     | `acdc/salting.ts`                                                     |
+| when a holder group's member may sign the Admit | `app/ipex/group-root.ts`                                              |
+
+A host reads one status, `IssuanceStatus` from `issuanceStatus`, for either role and for an individual or a group. Its
+states, phases and end codes are in the table at the top of `app/ipex/issuance.ts`, and how long each wait lasts is in the
+[waiting-work policy](../runtime/WAITING_WORK_POLICY.md).
+
+### The round
+
 `Dhke` (`acdc/dhking.ts`) runs the key exchange of an explicitly selected fresh pending Grant, for an individual and
 for a group alike. `start(grant)` is the issuer's approval, and the issuee calls `approve(grant)`; no message and no
 constructor is a consent. Composition injects the owner as `ProtocolProcessor.qvy`, registers `/ipex/dhke` on the same
@@ -225,7 +245,7 @@ A registry takes one round: an issuer's Grant on a registry with a root is refus
 (`RegistryUsedError`), and so is a holder's consent. Nothing on the wire says which rule a peer
 follows, so a peer that keeps its root when it derives it works unchanged.
 
-#### Groups
+### Groups
 
 A group runs the same round, with the same class and the same stored row. What it adds is in `app/ipex/group-issuance.ts`.
 Every member consents to the Grant; what follows from that is signed without asking again.
@@ -265,6 +285,8 @@ signed nothing gets the root over `/registry/root`, and accepts the Grant by it 
 
 **Mixed groups.** A member that neither reads nor writes `salts` cannot take part with members that do.
 
+### Signatures of the queries
+
 Every `/ipex/dhke` and `/ipex/unblind` query is signed with a transferable indexed
 signature group naming the sender's prefix and its latest establishment event
 (sequence number and SAID). An individual and each group member sign alike, so a
@@ -288,6 +310,8 @@ child bodies through Exchanger, without re-signing, renewing expiry or authoring
 Admit. Normal remote refusals are typed decisions; corrupt storage and unexpected
 crypto/storage failures remain exceptions. A root retained before a later
 storage failure does not imply completion or distributed atomicity.
+
+### Copies of a root
 
 `RegistryRoot` separately replicates an existing root to individual members as
 the KERIpy local-profile `/registry/root` ESSR `exn`
@@ -374,6 +398,8 @@ issuance or rotation. Several signers may send the same root; receiving is
 idempotent, so duplicates are harmless. Because what is owed is derived from
 state and each sent copy is recorded, a crash between retention and sending is repaired by the
 next pass.
+
+## Disclosure graph and registry evidence
 
 Disclosure plans select every disclosed node in exactly the graph's BFS order.
 The DAG path is `/` for the origin or a rooted literal SAD path ending in `_/`.

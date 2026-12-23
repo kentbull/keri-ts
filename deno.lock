@@ -575,17 +575,6 @@
           ]
         }
       },
-      "packages/multisync": {
-        "dependencies": [
-          "jsr:@deno/dnt@~0.42.3"
-        ],
-        "packageJson": {
-          "dependencies": [
-            "npm:cesr-ts@2.2.1",
-            "npm:keri-ts@2.2.11"
-          ]
-        }
-      },
       "packages/observer": {
         "dependencies": [
           "jsr:@deno/dnt@~0.42.3",

@@ -1,5 +1,4 @@
 import { createProtocolHandler } from "@keri-ts/hosting";
-import { selectNewcomerCopies } from "@keri-ts/multisync/v2";
 import { Wallet, WalletAuthor, WalletDerivedUpdates } from "@keri-ts/wallet";
 import { createWalletBaser } from "@keri-ts/wallet/lmdb";
 import {

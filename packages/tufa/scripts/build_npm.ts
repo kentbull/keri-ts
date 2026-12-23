@@ -53,7 +53,6 @@ const BUNDLED_WORKSPACE_SOURCE_PATTERNS = [
   "/cesr/src/",
   "/verifier/src/",
   "/hosting/src/",
-  "/multisync/v2/",
   "/wallet/src/",
   "/registrar/src/",
   "/observer/src/",
@@ -299,7 +298,6 @@ await build({
     removeIfExistsSync(`${OUT_DIR}/esm/cesr`, { recursive: true });
     removeIfExistsSync(`${OUT_DIR}/esm/verifier`, { recursive: true });
     removeIfExistsSync(`${OUT_DIR}/esm/hosting`, { recursive: true });
-    removeIfExistsSync(`${OUT_DIR}/esm/multisync`, { recursive: true });
     removeIfExistsSync(`${OUT_DIR}/esm/wallet`, { recursive: true });
     removeIfExistsSync(`${OUT_DIR}/esm/registrar`, { recursive: true });
     removeIfExistsSync(`${OUT_DIR}/esm/observer`, { recursive: true });

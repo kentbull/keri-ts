@@ -149,7 +149,6 @@ jobs:
         run:  bash "$TOOLING/release-artifact.sh" build "$PACKAGE"
 
       - name: verify the built dependencies match the planned graph
-        if:   inputs.package != 'multisync'
         run:  deno run --no-config --no-lock --allow-read "$TOOLING/release-train.ts" verify "$PACKAGE"
 
       # The smoke installs the internal dependencies from npm: a publishing run waits until they are

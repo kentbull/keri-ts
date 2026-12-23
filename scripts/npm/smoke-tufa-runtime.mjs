@@ -1,11 +1,10 @@
 /**
  * Verify installed hosting/verifier/wallet/registrar/observer public imports and owned store lifecycles.
  *
- * Usage: node smoke-tufa-runtime.mjs <package root> [hosting|verifier|wallet|registrar|observer|multisync ...]
+ * Usage: node smoke-tufa-runtime.mjs <package root> [hosting|verifier|wallet|registrar|observer ...]
  * Copy this file next to the install whose packages it checks (bare imports resolve from there). With no
  * package names it checks the five Tufa depends on, as the Tufa and combined smokes do; a single package's
- * release smoke names only that package, whose install then need not contain the others. Multisync has no
- * owned store, so its check is that its public entry imports.
+ * release smoke names only that package, whose install then need not contain the others.
  */
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -14,15 +13,12 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const all = ["hosting", "verifier", "wallet", "registrar", "observer"];
-const known = [...all, "multisync"];
 const packageRoot = process.argv[2] && resolve(process.argv[2]);
 if (!packageRoot) throw new Error("Package root is required");
 const selected = process.argv.length > 3 ? process.argv.slice(3) : all;
-const unknown = selected.filter(name => !known.includes(name));
+const unknown = selected.filter(name => !all.includes(name));
 if (unknown.length) throw new Error(`No installed-package probe for ${unknown.join(", ")}`);
 const checks = new Set(selected);
-
-if (checks.has("multisync")) await import("@keri-ts/multisync/v2");
 
 if (checks.has("hosting")) {
   const hosting = await import("@keri-ts/hosting");
