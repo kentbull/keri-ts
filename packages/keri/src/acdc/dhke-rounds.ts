@@ -437,7 +437,9 @@ export class DhkeRounds {
   /**
    * The Grant was accepted.
    *
-   * - an issuer goes on waiting for the Admit, also a member of an issuer group that took no part in the round
+   * - an individual issuer that anchored its update goes on waiting for the Admit; without an update its round is
+   *   `confirmed`
+   * - an issuer group's member goes on waiting for the Admit, also one that took no part in the round
    * - an issuee whose issuer is in this Habery too is not done when the issuer is: it needs its own proof
    * - every other issuee's round is `confirmed`
    */
@@ -445,12 +447,11 @@ export class DhkeRounds {
     const xid = grantTransactionId(grant), parties = this.partiesOf(grant);
     for (const aid of parties) {
       const row = this.get(aid, xid)!;
-      if (row.role === "issuer") {
-        this.advance(aid, xid, "confirm");
-        continue;
-      }
-      const waitsForProof = parties.includes(grant.pre!) && !this.isProven(aid, xid, row);
-      if (!waitsForProof) this.end(aid, xid, "confirmed", now);
+      const isIssuer = row.role === "issuer", isGroup = !!this.db.getHab(aid)?.mid;
+      if (isIssuer && isGroup) this.advance(aid, xid, "confirm");
+      const waitsForAdmit = isIssuer && (isGroup || row.phase === "confirm");
+      const waitsForProof = !isIssuer && parties.includes(grant.pre!) && !this.isProven(aid, xid, row);
+      if (!waitsForAdmit && !waitsForProof) this.end(aid, xid, "confirmed", now);
     }
   }
 

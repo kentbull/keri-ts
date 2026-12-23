@@ -5,6 +5,7 @@
 import { concatBytes, type Kind, Kinds, parseBytes, Seqner, type SerderACDC, Vrsn_2_0 } from "cesr-ts";
 import { run } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
+import { DhkeRounds } from "../../../../src/acdc/dhke-rounds.ts";
 import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
 import { DEFAULT_PARKED_LIMITS } from "../../../../src/app/exchanges/parked-limits.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
@@ -117,6 +118,19 @@ Deno.test("five hundred copies of a query leave one unsent reply", async () => {
     dh.approve(grant);
     for (let i = 0; i < 500; i++) yield* s.holder.runtime.reactor.processBytes(queries[0].msg);
     assertEquals(dh.outgoing.length, 1);
+  });
+});
+
+Deno.test("an individual issuer without an update ends its round when its Grant is accepted, and keeps no secret", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { grant, issuer } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const { db, ks } = s.issuer.hby, secrets = () => [...ks.scand.getTopItemIter()].length;
+    const phase = () => db.dhrd.get([issuer.pre!, grant]);
+    assertEquals([phase()!.phase, secrets() > 0], ["agree", true]);
+    new DhkeRounds(db).confirm(s.issuer.runtime.exc.retainedInput(grant)!.serder, s.clock.now());
+    assertEquals(phase()!.outcome, "confirmed");
+    s.issuer.runtime.ipex!.dropEndedSecrets(issuer.pre!, grant);
+    assertEquals(secrets(), 0);
   });
 });
 
