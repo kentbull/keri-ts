@@ -112,6 +112,7 @@ import {
   type DeliveryFailure,
   type DeliveryMessage,
   DeliveryOutbox,
+  failureOf,
   type Outbound,
 } from "../runtime/delivery-outbox.ts";
 import { type PassResult, waitUntil } from "../runtime/doing.ts";
@@ -119,7 +120,7 @@ import { LastAsks } from "../runtime/human-wait.ts";
 import type { DhkeOwner, IpexAuxiliaries } from "../runtime/ipex-auxiliaries.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
 import type { ResultWatcher } from "../runtime/result-watcher.ts";
-import type { RetryPolicy } from "../runtime/retry-backoff.ts";
+import { RetryBackoff, type RetryPolicy } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import type { WatchRule } from "../runtime/watch-rule.ts";
 import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
@@ -224,7 +225,7 @@ export type IssuanceStatus =
     needs?: IssuanceNeed;
     /** The Grant's exchange deadline (ISO 8601), while the exchange is still open. */
     deadline?: string;
-    /** Present while a delivery is failing and being retried with a doubling delay. */
+    /** Present while a delivery, or the anchoring of a staged update, is failing and retried with a doubling delay. */
     failure?: DeliveryFailure;
   }
   | { state: "done"; role: IssuanceRole; phase: IssuanceDonePhase }
@@ -361,6 +362,8 @@ export interface LiveIssuance {
   exchanged: boolean;
   /** Signed bytes the steps decided to send and delivery has not yet taken; a member briefly offline is retried. */
   readonly outbox: DeliveryOutbox;
+  /** When a step that failed after the update was staged is tried again. */
+  readonly stepRetry: RetryBackoff;
   /** The steps are done; the operation ends once the outbox is empty. */
   finished: boolean;
   /** Overlapping `processOnce` calls skip an operation that another one is stepping. */
@@ -607,7 +610,8 @@ export class IssuanceOperations {
       this.lastAsks.forget(partyKey(op.grant, op.role));
       return false;
     }
-    const before = this.state(op), { expires } = op;
+    const before = this.state(op), { expires, stepRetry } = op, { clock } = this.deps;
+    if (!stepRetry.due(clock.now())) return false;
     try {
       const isBounded = expires !== null && !this.isCommitted(op);
       const outcome = yield* isBounded
@@ -615,12 +619,32 @@ export class IssuanceOperations {
         : this.advance(op);
       // The step may have committed to the update right before its time was over; the next turn then goes on with it.
       if (outcome === "expired" && this.isLapsed(op)) this.expire(op);
+      stepRetry.succeeded();
     } catch (error) {
       // A Spurn that arrived during the step took the Grant away under it.
-      if (!this.endIfSpurned(op)) this.end(op, "failed", message(error));
+      if (!this.endIfSpurned(op)) this.failStep(op, error);
     }
     if (this.isWaitOver(op)) this.end(op, "headUnopenable", NOT_OPENED);
     return this.state(op) !== before;
+  }
+
+  /**
+   * A step of an operation failed.
+   *
+   * - an update that is staged and not accepted may still be anchored, so its operation goes on and tries again. Only its
+   *   person ends it
+   * - every other operation ends as `failed`, and no later process goes on with it
+   */
+  private failStep(op: LiveIssuance, error: unknown): void {
+    if (!this.isAnchoring(op)) return this.end(op, "failed", message(error));
+    op.stepRetry.failed(this.deps.clock.now(), error);
+    this.changed(op.grant);
+  }
+
+  /** Whether an individual issuer staged its update and the registry has not accepted it yet. */
+  private isAnchoring(op: LiveIssuance): boolean {
+    const isStaged = op.role === "issuer" && this.isCommitted(op);
+    return isStaged && this.deps.rgy.store.headEvent(op.registry)?.ilk === "rip";
   }
 
   /**
@@ -681,6 +705,7 @@ export class IssuanceOperations {
       const waitsForUpdate = op.role === "holder" && this.isCommitted(op);
       yield waitsForUpdate ? this.lastAsks.dueAt(partyKey(op.grant, op.role), endOf(op)) : endOf(op);
       if (!canStep(op)) continue;
+      if (op.stepRetry.attempts > 0) yield op.stepRetry.next;
       const { retryAt } = op.outbox;
       if (retryAt !== null) yield retryAt;
       const resendAt = this.nextQueryAt(op);
@@ -897,12 +922,15 @@ export class IssuanceOperations {
    * Try this party no more in this process.
    *
    * - a refusal means the stores no longer support it, and status reads from them
-   * - any other failure is this Grant's alone and ends it `failed`, so it cannot stop the other operations
+   * - any other failure is this Grant's alone, so it cannot stop the other operations: it reads `failed`, or `interrupted`
+   *   for a stored round, which goes on when the next process starts
    */
-  private refuse({ grant, role }: GrantParty, error: unknown): void {
+  private refuse({ hab, grant, role }: GrantParty, error: unknown): void {
     this.refused.add(partyKey(grant, role));
     if (error instanceof ValidationError) return;
-    this.remember(grant, { role, state: "failed", reason: message(error) });
+    // A stored round is not over: the next process goes on with it.
+    const goesOn = isRoundOpen(roundOf(this, hab, grant));
+    this.remember(grant, { role, state: goesOn ? "interrupted" : "failed", reason: message(error) });
     this.changed(grant);
   }
 
@@ -951,6 +979,7 @@ export class IssuanceOperations {
       phase: dh.phaseOf(xid) === "agree" ? "exchangingKeys" : "awaitingAnchor",
       exchanged: false,
       outbox: new DeliveryOutbox(this.deps.retry),
+      stepRetry: new RetryBackoff(this.deps.retry),
       finished: false,
       turn: new OperationTurn(this.deps.owners),
     };
@@ -1002,6 +1031,7 @@ export class IssuanceOperations {
       phase,
       exchanged: false,
       outbox: new DeliveryOutbox(),
+      stepRetry: new RetryBackoff(),
       finished: false,
       turn: new OperationTurn(this.deps.owners),
     };
@@ -1206,8 +1236,7 @@ export class IssuanceOperations {
   /** DH is complete: stage and anchor the BUP under the live authorisation, finish the Grant, send proof support. */
   private *finish(op: LiveIssuance, issuer: IssuerPart): Operation<void> {
     const { rgy, receiptor, derived } = this.deps, dh = this.deps.dhkes.individualDhke(op.hab);
-    // From here the root stays, and the update made from it is finished also after the Grant's deadline.
-    dh.commit(op.xid);
+    dh.keepRoots(op.xid);
     // An accepted update means a restart came after the anchor: never stage a second one. `finish` below proves the
     // head opens this credential as issued against the kept root, or the issuance fails.
     if (rgy.store.headEvent(op.registry)?.ilk === "rip") {
@@ -1216,6 +1245,8 @@ export class IssuanceOperations {
       const custody = new RegistryCustody({ hby: this.deps.hby, hab: op.hab, registry: rgy.store, store: derived });
       const author = new RegistryAuthor(rgy, receiptor, custody);
       const { event } = author.stage(reg, issuer.credential, "issued", { auths: issuer.auths });
+      // From here the update is finished also after the Grant's deadline.
+      dh.markStaged(op.xid);
       yield* author.anchor(reg, event, issuer.auths);
     }
     this.setPhase(op, "proving");
@@ -1540,12 +1571,13 @@ export function issuanceStatus(
     };
   }
   if (live && !ops.isLapsed(live)) {
+    const failure = live.outbox.failure ?? failureOf(live.stepRetry);
     return {
       state: "active",
       role: live.role,
       phase: live.phase,
       deadline: live.deadline ?? undefined,
-      ...(live.outbox.failure && { failure: live.outbox.failure }),
+      ...(failure && { failure }),
     };
   }
   if (!parties) return departedStatus(ops, grant, party);
@@ -1991,7 +2023,7 @@ export function* rebuildIssuanceAdmit(deps: AdmitDeps, admit: string): Operation
  * Local abandon: release the DH approval (ephemeral keys, permanent refusal of
  * this operation) and read `abandoned` until the process ends. Does not message the peer and does
  * not undo a retained root or a registry update that was already anchored.
- * Does nothing to an issuance that is already done or ended.
+ * Does nothing to an issuance that is already done, or ended with no stored round that a later process would go on with.
  *
  * @throws ValidationError when no issuance was begun for `grant`.
  */
@@ -2002,14 +2034,16 @@ export function abandonIssuance(
   party: IssuanceParty = {},
 ): void {
   const status = issuanceStatus(ops, grant, party);
-  if (status.state !== "active") return;
+  const rounds = ops.rounds.find(grant).filter(({ row }) => (row.role === "issuer") === (status.role === "issuer"));
+  const goesOn = status.state !== "done" && rounds.some(({ row }) => isRoundOpen(row));
+  if (status.state !== "active" && !goesOn) return;
   const live = ops.liveOf(grant, status.role);
   if (live) ops.end(live, "abandoned", reason);
   else {
-    for (const { aid, xid, row } of ops.rounds.find(grant)) {
-      const hab = ops.deps.hby.habs.get(aid), isOfRole = (row.role === "issuer") === (status.role === "issuer");
+    for (const { aid, xid } of rounds) {
+      const hab = ops.deps.hby.habs.get(aid);
       const isIndividual = hab !== undefined && !isLocalGroupHab(ops.deps.hby, hab);
-      if (isOfRole && isIndividual) ops.deps.dhkes.individualDhke(hab).abandon(xid);
+      if (isIndividual) ops.deps.dhkes.individualDhke(hab).abandon(xid);
     }
     ops.remember(grant, { role: status.role, state: "abandoned", reason });
     ops.changed(grant);

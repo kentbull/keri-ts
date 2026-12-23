@@ -18,5 +18,12 @@ upstream KERIpy issuer.
 - An issuance Grant can be proposed with `anchor: true`, which writes `ax` and anchors it. A holder anchors its Admit for such a
   Grant, and a group refuses it by name. A default Grant has no `ax`.
 
-Fix: a Grant with a source seal is rebuilt from the store with its credentials inside their own enclosure, so a receiver can read
-it.
+Fixes:
+
+- An issuer that stopped, or failed, before it staged its registry update no longer signs one after the Grant's deadline, and
+  its registry can be used again.
+- An issuer whose staged update cannot be anchored yet reads `active` with a `failure` and tries again, in place of `failed`.
+  `abandonIssuance` ends such a round for good.
+- The caps on waiting Grants also count the ones whose credential schema is unknown.
+- A Grant with a source seal is rebuilt from the store with its credentials inside their own enclosure, so a receiver can
+  read it.

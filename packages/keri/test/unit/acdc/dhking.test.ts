@@ -836,7 +836,7 @@ Deno.test("DHKE requires explicit consent and complete peer proofs before encryp
     const restarted = new IndividualDhke({ hab: issuer, exc: left.exc, registryStore: left.store });
     assertEquals([restarted.approve(grant.said!), restarted.complete(grant.said!)], [grant.said!, true]);
     assertEquals(restarted.outstandingQuery(grant.said!), query);
-    left.dh.commit(grant.said!);
+    left.dh.keepRoots(grant.said!);
     const root = issuer.mgr.getRegistryRoot(issuer.pre, rip.said!)!;
     for (const [, cipher] of issuer.mgr.ks.sroot.getTopItemIter()) assertNotEquals(cipher.qb64, root.qb64);
     assertEquals(new TextDecoder().decode(query).includes(root.qb64), false);

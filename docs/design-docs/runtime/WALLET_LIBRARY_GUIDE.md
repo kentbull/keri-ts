@@ -403,7 +403,8 @@ owner pass. What does escape (a store fault, missing durable state such as a `Mi
 owner loop and `runAgentRuntime`, and the wallet reads `stopped`. A halted loop is not a fault. Issuance, presentation and Unblind (single and group) deliver
 through one `DeliveryOutbox`: a failed message keeps its signed bytes and is retried with a doubling delay until the
 Grant's deadline, or, for an operation with no deadline, until failures have lasted a bound (10 minutes), when it ends
-`failed`. An active status reports a retrying delivery as `failure` (`attempts`, `reason` with the error's `cause` chain
+`failed`. An individual issuer whose update is staged does not end that way: it stays active, tries the anchor again and reads
+the reason as `failure`, until it succeeds or `abandonIssuance` ends it. An active status reports a retrying delivery as `failure` (`attempts`, `reason` with the error's `cause` chain
 flattened, `retryAt`); presentation status has no `attempts` or `blocked` fields any more.
 
 The waits are injectable through the runtime options, with the production values as defaults: `RetryPolicy`

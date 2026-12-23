@@ -11,7 +11,8 @@
  * | issuee answers a query        | its private key and its candidate salts, then the signed reply  | `confirm` |
  * | issuer takes the reply        | the reply's keys                                                | `commit`  |
  * | the issuee's keys are current | issuer: the candidate salt; the reply's keys leave the row      | `commit`  |
- * | issuer stages its update      | the root; key and candidate are deleted                         | `confirm` |
+ * | issuer makes its update       | the root, which leaves again if nothing is staged               | `commit`  |
+ * | the update is staged          | key and candidate are deleted                                   | `confirm` |
  * | an accepted update opens      | issuee: the root; key and candidates are deleted                | over      |
  *
  * The core rule: the issuer's anchored update is the key confirmation. Until one opens, an issuee holds candidates and no
@@ -566,23 +567,34 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * Keep the issuer's root, right before its first update is staged from it. From here the root stays whatever happens to
-   * the Grant, because an update made from it may be anchored. Repeating it after a restart changes nothing.
+   * Keep the issuer's root, so that its first update can be staged from it. The round is not committed yet: a root from
+   * which nothing was staged leaves again with its round. Repeating it changes nothing.
    */
-  commit(xid: string): void {
+  keepRoots(xid: string): void {
     const row = this.consented(xid), { scopes } = this.hab.mgr;
     if (row.role !== "issuer" || row.phase === "agree") throw new ValidationError("The issuer holds no DH reply");
     if (row.heldReply) throw new ValidationError("The issuee's key state is not confirmed yet");
-    if (row.phase === "commit") {
-      for (const registry of row.registries!) {
-        const scope = this.scope(xid, registry), [candidate] = scopes.candidates(scope);
-        if (!candidate) throw new ValidationError("The candidate salt of this DH round is missing");
-        if (!scopes.holds(scope)) this.requireUnused([registry]);
-        scopes.keepRoot(scope, { root: candidate.salt, suite: candidate.suite, state: "staged", from: 1n });
-      }
-      this.rounds.advance(this.aid, xid, "confirm");
+    if (row.phase !== "commit") return;
+    for (const registry of row.registries!) {
+      const scope = this.scope(xid, registry), [candidate] = scopes.candidates(scope);
+      if (!candidate) throw new ValidationError("The candidate salt of this DH round is missing");
+      if (!scopes.holds(scope)) this.requireUnused([registry]);
+      scopes.keepRoot(scope, { root: candidate.salt, suite: candidate.suite, state: "staged", from: 1n });
     }
-    scopes.dropSecrets(this.aid, xid);
+  }
+
+  /**
+   * The issuer's update is staged. From here the round and its root stay whatever happens to the Grant, because the
+   * update may be anchored; only then are the key and the candidate deleted. Repeating it changes nothing.
+   *
+   * @throws ValidationError when no update of a registry of the round is staged or accepted.
+   */
+  markStaged(xid: string): void {
+    const { registries } = this.consented(xid);
+    const isMissing = registries!.some((registry) => registryUncommitted(this.registryStore, registry));
+    if (isMissing) throw new ValidationError("No registry update of this DH round is staged");
+    this.rounds.advance(this.aid, xid, "confirm");
+    this.hab.mgr.scopes.dropSecrets(this.aid, xid);
   }
 
   /**
@@ -652,7 +664,11 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
     const isProven = row.role === "issuer" || this.prove(xid) === "proven";
     if (!isProven) throw new ValidationError("No registry update of the issuer opens under this round's salts");
     const openings = this.issuedOpenings(row, input);
-    if (row.role === "issuer") this.acceptRoots(xid, row);
+    if (row.role === "issuer") {
+      // An accepted update was staged, whoever anchored it.
+      this.markStaged(xid);
+      this.acceptRoots(xid, row);
+    }
     // The Grant is already accepted when the other party of this Habery finished first: nothing is left to accept.
     if (!this.exc.complete(grant)) {
       for (const { nest, opening } of openings) {
@@ -699,8 +715,8 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
   /**
    * End a round: record the outcome, then delete its keys and candidates.
    *
-   * A staged update is not taken back. A round of the issuer that failed or ran out of time after staging therefore stays
-   * open, and the next process goes on with it; only a person ends it. Where nothing was staged, the root goes too.
+   * It is over for good: no later process goes on with it. An update that was staged is not taken back, so its root stays;
+   * where nothing was staged, the root goes too.
    */
   end(xid: string, outcome: DhkeOutcome, code?: SpurnCode): void {
     const row = this.rounds.get(this.aid, xid);
@@ -709,9 +725,6 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
     this.tried.delete(xid);
     this.blinds.clear();
     if (!row) return;
-    const isStaged = row.role === "issuer" && row.phase === "confirm";
-    const isGivenUp = outcome !== "failed" && outcome !== "expired";
-    if (isStaged && !isGivenUp) return;
     this.rounds.end(this.aid, xid, outcome, this.now(), code);
     this.hab.mgr.scopes.dropSecrets(this.aid, xid);
     if (row.role === "issuer") {

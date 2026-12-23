@@ -592,7 +592,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
     }
     const body = this.runtime.exc.retainedInput(grant)!.serder;
     // The root is kept right before the update is staged from it.
-    this.runtime.ipex!.individualDhke(this.hab).commit(this.operation.xid);
+    this.runtime.ipex!.individualDhke(this.hab).keepRoots(this.operation.xid);
     return await run(function*(this: TypeScriptPeer) {
       const author = this.author(), reg = author.registry("derived", this.hab.pre);
       const issued = yield* author.issue(reg, this.graph.nodes[0]);
