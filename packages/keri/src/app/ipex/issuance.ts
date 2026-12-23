@@ -110,6 +110,7 @@ import {
   followGroup,
   type GroupIssuanceDeps,
   GroupPart,
+  isApprovalAsked,
   type IssuanceNotice,
   noteGroupWrappers,
   proposeUpdate,
@@ -1120,7 +1121,7 @@ export class IssuanceOperations {
     this.changed(op.grant);
   }
 
-  /** Say whether a proposal of the round waits for this member's approval. */
+  /** Announce whether a proposal of the round waits for this member's approval, when that changed. */
   askApproval(op: LiveIssuance, isWanted: boolean): void {
     const part = op.group!;
     if (part.isApprovalWanted === isWanted) return;
@@ -1603,7 +1604,7 @@ export function issuanceStatus(
   if (live && !ops.isLapsed(live)) {
     const failure = live.outbox.failure ?? failureOf(live.stepRetry) ?? live.group?.outboxes.failure,
       notice = live.group?.notice,
-      isApprovalWanted = live.group?.isApprovalWanted === true;
+      isApprovalWanted = live.group !== undefined && isApprovalAsked(ops, live);
     return {
       state: "active",
       role: live.role,

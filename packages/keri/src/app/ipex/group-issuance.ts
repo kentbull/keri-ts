@@ -245,7 +245,7 @@ export class GroupPart {
   isGrantShared = false;
   /** The proposal of the update that was looked at last, and why it would be refused. */
   seen: SeenUpdate | null = null;
-  /** Whether a proposal waits for this member's approval. */
+  /** Whether a proposal waited for this member's approval when that was last announced. */
   isApprovalWanted = false;
   /**
    * Whether an approval is being signed and sent now. No pass steps the operation meanwhile: one that finished the round
@@ -1052,10 +1052,18 @@ function proposalsOf(step: GroupStep): GroupRoundProposal[] {
   return step.op.role === "holder" ? replyProposals(step) : [...queryProposals(step), ...updateProposals(step)];
 }
 
-/** Have the status say whether a proposal waits for this member. One that would be refused does not. */
-function noteApprovals(ops: IssuanceOperations, op: LiveIssuance): void {
+/**
+ * Whether a proposal waits for this member. One that would be refused does not. The status reads it from here at every
+ * look, so that it never asks for an approval that {@link groupRoundProposals} does not list.
+ */
+export function isApprovalAsked(ops: IssuanceOperations, op: LiveIssuance): boolean {
   const step = openStep(ops, op), proposals = step ? proposalsOf(step) : [];
-  ops.askApproval(op, proposals.some(({ approved, refusal }) => !approved && refusal === undefined));
+  return proposals.some(({ approved, refusal }) => !approved && refusal === undefined);
+}
+
+/** Announce a change of {@link isApprovalAsked}. */
+function noteApprovals(ops: IssuanceOperations, op: LiveIssuance): void {
+  ops.askApproval(op, isApprovalAsked(ops, op));
 }
 
 /**
