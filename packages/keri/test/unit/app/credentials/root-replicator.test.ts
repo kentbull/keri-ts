@@ -256,20 +256,24 @@ Deno.test("root replicator: a newcomer and a rekeyed member get a re-sealed copy
     reachable(w.alice, w.bob);
     reachable(w.alice, w.outsider);
     const replicating = replicator(w.alice);
-    assertEquals(recipients(yield* pass(w.alice, replicating)), [[w.bob.hab.pre, "sent"]]);
+    assertEquals(
+      recipients(yield* pass(w.alice, replicating)),
+      [[w.bob.hab.pre, "sent"], [w.outsider.hab.pre, "sent"]],
+      "the member that only rotates holds the root too",
+    );
     const current = [w.alice, w.bob, w.outsider];
     yield* rotate(w, current, current, "2");
     const reports = yield* pass(w.alice, replicating);
     assertEquals(
       new Set(recipients(reports).map(([aid]) => aid)),
       new Set([w.bob.hab.pre, w.outsider.hab.pre]),
-      "the rekeyed member and the newcomer",
+      "both rotated their own keys",
     );
     assertEquals(reports.map(report => report.kin), ["sent", "sent"]);
     // A restarted replicator, and further passes, owe nothing more.
     assertEquals(yield* pass(w.alice, replicator(w.alice)), []);
     assertEquals(yield* pass(w.alice, replicating), []);
-    for (const wire of posted.slice(1)) {
+    for (const wire of posted.slice(2)) {
       const to = reports.find(report => report.exchange === said(wire))!.recipient;
       yield* receive(w.sides.find(side => side.hab.pre === to)!, wire);
     }
@@ -322,14 +326,14 @@ Deno.test("root replicator: copies beyond one pass's allowance go in the next pa
   });
 });
 
-Deno.test("root replicator: markers of a departed group or recipient are pruned, and hold only identifiers and a public key", async () => {
+Deno.test("root replicator: markers of a departed group or recipient are pruned, and hold only identifiers", async () => {
   await run(function*() {
     const posted: Uint8Array[] = [];
     const w = yield* posting(posted);
     yield* seed(w);
     yield* storeGrant(w.alice, [w.credential]);
     reachable(w.alice, w.bob);
-    const rrsn = w.alice.hby.db.rrsn, stray = { key: "Dstray", dt: "2026-01-01T00:00:00.000000+00:00" };
+    const rrsn = w.alice.hby.db.rrsn, stray = { at: "Estray", dt: "2026-01-01T00:00:00.000000+00:00" };
     rrsn.pin([w.issuer.hab.pre!, w.registry, w.bob.hab.pre!], stray);
     rrsn.pin([w.gid, w.registry, w.issuer.hab.pre!], stray);
     yield* pass(w.alice, replicator(w.alice));
@@ -338,8 +342,8 @@ Deno.test("root replicator: markers of a departed group or recipient are pruned,
       rrsn.db.getVal(rrsn.sdb, new TextEncoder().encode([w.gid, w.registry, w.bob.hab.pre].join(".")))!,
     );
     const record = JSON.parse(raw);
-    assertEquals(Object.keys(record).sort(), ["dt", "key"]);
-    assertEquals(record.key, w.alice.root.contributor(w.gid, w.bob.hab.pre!));
+    assertEquals(Object.keys(record).sort(), ["at", "dt"]);
+    assertEquals(record.at, w.bob.hab.kever!.lastEst.d);
     assert(!raw.includes(w.root.qb64) && !raw.includes(w.root.qb64.slice(1)), "no root in the marker");
   });
 });
@@ -389,7 +393,11 @@ Deno.test("root replicator: a pass derives only the groups its packets give a re
     reachable(w.alice, w.bob);
     reachable(w.alice, w.outsider);
     const replicating = replicator(w.alice);
-    assertEquals(recipients(yield* pass(w.alice, replicating)), [[w.bob.hab.pre, "sent"]]);
+    assertEquals(
+      recipients(yield* pass(w.alice, replicating)),
+      [[w.bob.hab.pre, "sent"], [w.outsider.hab.pre, "sent"]],
+      "the member that only rotates holds the root too",
+    );
     const current = [w.alice, w.bob, w.outsider];
     yield* rotate(w, current, current, "2");
     const delivering = yield* spawn(() => w.alice.runtime.postman.deliverDo());

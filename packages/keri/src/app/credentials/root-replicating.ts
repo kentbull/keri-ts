@@ -115,7 +115,7 @@ export function* replicateRootCopy(
     if (clock.now() >= deadline) {
       throw new ValidationError("registry root copies did not complete within their budget");
     }
-    const key = [gid, registry, recipient, root.contributor(gid, recipient)].join("|");
+    const key = [gid, registry, recipient, root.sealedAt(recipient)].join("|");
     if (!sends.has(key)) {
       let wire: Uint8Array;
       try {

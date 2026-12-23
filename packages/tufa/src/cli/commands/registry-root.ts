@@ -253,7 +253,7 @@ export function* sendRootCopies(
   const recipients = options.recipients ?? root.members(gid).filter(aid => aid !== sender);
   const wanted = registries.flatMap(registry => recipients.map(recipient => ({ registry, recipient })));
   const sent = ({ registry, recipient }: { registry: string; recipient: string }) =>
-    runtime.hby.db.rrsn.get([gid, registry, recipient])?.key === root.contributor(gid, recipient);
+    runtime.hby.db.rrsn.get([gid, registry, recipient])?.at === root.sealedAt(recipient);
   const attempted = new Map<string, RootCopyResult>();
   const id = (copy: { registry: string; recipient: string }) => `${copy.registry}/${copy.recipient}`;
   const stop = runtime.clock.now() + options.timeoutMs;

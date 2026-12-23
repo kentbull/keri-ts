@@ -7,7 +7,7 @@ import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
 import { Baser } from "../../../src/db/basing.ts";
 
 const keys = ["EGroup", "ERegistry", "ERecipient"];
-const sent = { key: "DRecipientKey", dt: "2026-11-12T00:00:00.000000+00:00" };
+const sent = { at: "ERecipientEstablishment", dt: "2026-11-12T00:00:00.000000+00:00" };
 
 Deno.test("db/basing - rrsn markers survive closing and reopening the Habery", async () => {
   const headDirPath = Deno.makeTempDirSync({ prefix: "root-sent-" });

@@ -1608,7 +1608,7 @@ function storedMemberReplicator(hby: Habery): RootReplicator {
     throw new RootDeferred("no hint evidence in this test");
   };
   return new RootReplicator({
-    root: { ...root, contributor: () => "K", prepare } as unknown as RegistryRoot,
+    root: { ...root, sealedAt: () => "K", prepare } as unknown as RegistryRoot,
     postman: {} as Poster,
     clock: new ManualRuntimeClock(0),
   });
@@ -1807,7 +1807,7 @@ Deno.test("root copies re-derive for the new sender", async () => {
     const prepare = () => {
       throw new RootDeferred("no hint evidence in this test");
     };
-    const root = { hby: a.hby, held: () => ["Eregistry"], members: () => everyone, contributor: () => "K", prepare };
+    const root = { hby: a.hby, held: () => ["Eregistry"], members: () => everyone, sealedAt: () => "K", prepare };
     const replicator = new RootReplicator({
       root: root as unknown as RegistryRoot,
       postman: {} as Poster,

@@ -5,12 +5,12 @@
  * A group's registry root is retained by one custodian, so every other current
  * member must be sent a sealed copy (KERIpy `replicate` cue, Locksmith
  * `root_replicating`). Nothing is queued durably. A pass derives what is owed: for each
- * local group, each registry whose root this member holds, and each other current signing
- * member, a copy is owed unless `Baser.rrsn` shows one sent to the key the member
- * currently contributes to the group. A new member has no row and a rekeyed member's row
- * holds its old key, so both are owed a (re-sealed) copy after an accepted rotation. The
- * marker is written when the Poster reports a copy sent, and holds the recipient's public
- * key, never a root. A crash between send and marker costs one harmless resend, since
+ * local group, each registry whose root this member holds, and each other current
+ * member (a signing one of any weight, or one that only rotates), a copy is owed unless
+ * `Baser.rrsn` shows one sealed to the keys of the member's latest establishment event. A
+ * new member has no row and a member that rotated has a row for its earlier event, so both
+ * are owed a (re-sealed) copy. The marker is written when the Poster reports a copy sent,
+ * and names that event, never a root. A crash between send and marker costs one harmless resend, since
  * receiving is idempotent.
  *
  * A pass re-derives a group when a packet names it, and every group on its first pass:
@@ -23,16 +23,18 @@
  * current members is not a new consent, so nothing here asks anyone.
  *
  * A copy that cannot be prepared or delivered stays owed and is retried with a
- * process-local backoff; `status` reports it until it goes.
+ * process-local backoff; `status` reports it until it goes. One for a member without a key
+ * that takes a sealed box is reported once and tried again only after that member rotates.
  */
 import type { Operation } from "effection";
+import { MemberKeyUnsupportedError } from "../../acdc/salt-sealing.ts";
 import type { RegistryRoot } from "../../acdc/salting.ts";
 import { Deck } from "../../core/deck.ts";
 import { nextAfter } from "../../core/due.ts";
 import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { OpenSends, type Poster } from "../delivery/forwarding.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
-import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
+import { isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
 import { packetOrDue, type PassResult } from "../runtime/doing.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
@@ -87,6 +89,8 @@ export interface RootPassResult extends PassResult {
 }
 
 interface Pending extends OwedCopyStatus {
+  /** The recipient's establishment event when the copy became owed. */
+  at: string | null;
   retryAt: number;
 }
 
@@ -99,13 +103,13 @@ interface OpenAttempt {
 const idOf = (group: string, registry: string, recipient: string) => [group, registry, recipient].join("/");
 
 /**
- * What a group's owed copies depend on besides the roots it holds: its latest establishment event, its signing
- * members, and the key each one contributes. The members change without a new establishment event when a member's
- * KEL arrives after the event was accepted, and a member's own rotation changes its key alone.
+ * What a group's owed copies depend on besides the roots it holds: its latest establishment event, its members, and
+ * the establishment event of each. The members change without a new event of the group when a member's KEL arrives
+ * after the event was accepted, and a member's own rotation changes its keys alone.
  */
 function owedFrom(root: RegistryRoot, hab: Hab): string {
   const group = hab.pre!;
-  const members = root.members(group).map((member) => `${member}=${root.contributor(group, member)}`);
+  const members = root.members(group).map((member) => `${member}=${root.sealedAt(member)}`);
   return [hab.kever!.lastEst.d, ...members].join(" ");
 }
 
@@ -175,7 +179,10 @@ export class RootReplicator {
       } else {
         entry.attempts += 1;
         entry.lastFailure = result.error;
-        entry.retryAt = clock.now() + Math.min(RootRetryBaseMs * 2 ** (entry.attempts - 1), RootRetryMaxMs);
+        const isUnsendable = result.error instanceof MemberKeyUnsupportedError;
+        entry.retryAt = isUnsendable
+          ? Infinity
+          : clock.now() + Math.min(RootRetryBaseMs * 2 ** (entry.attempts - 1), RootRetryMaxMs);
       }
     }
     const retries = [...this.#pending.values()].filter(({ group }) => this.#canSend(group)).map(({ retryAt }) =>
@@ -194,7 +201,7 @@ export class RootReplicator {
   /**
    * Send each registry's root to each recipient now, whatever was sent before, as an
    * explicit command does; a sent copy is recorded like any other. `recipients` defaults
-   * to every other current signing member.
+   * to every other current member.
    */
   *send(
     ghab: Hab,
@@ -222,7 +229,7 @@ export class RootReplicator {
   /** Pure read: what is owed and why it has not gone yet. */
   status(): RootReplicatorStatus {
     return {
-      owed: [...this.#pending.values()].map(({ retryAt: _retryAt, ...entry }) => ({ ...entry })),
+      owed: [...this.#pending.values()].map(({ retryAt: _retryAt, at: _at, ...entry }) => ({ ...entry })),
     };
   }
 
@@ -234,10 +241,10 @@ export class RootReplicator {
     this.#turns.set(id, open);
     let result: RootCopyResult | null = null;
     try {
-      const key = root.contributor(group, recipient);
+      const at = root.sealedAt(recipient);
       result = yield* replicateRootCopy(root, postman, clock, group, registry, recipient, deadline, this.#sends);
-      if (result.kin === "sent" && key) {
-        root.hby.db.rrsn.pin([group, registry, recipient], { key, dt: new Date(clock.now()).toISOString() });
+      if (result.kin === "sent" && at) {
+        root.hby.db.rrsn.pin([group, registry, recipient], { at, dt: new Date(clock.now()).toISOString() });
       }
       changes?.push({ kind: "group", id: group });
       return result;
@@ -268,8 +275,8 @@ export class RootReplicator {
     if (changed.size === 0) return;
     for (const group of this.#localGroups()) {
       const isNamed = changed.has(group.pre!)
-        || groupSigningMembers(this.#deps.root.hby, group.pre!).some((member) => changed.has(member));
-      // Most events of a group or a member change neither who holds a copy nor the key it is sealed to.
+        || this.#deps.root.members(group.pre!).some((member) => changed.has(member));
+      // Most events of a group or a member change neither who holds a copy nor the keys it is sealed to.
       if (isNamed && this.#seen.get(group.pre!) !== owedFrom(this.#deps.root, group)) this.#dirty.add(group.pre!);
     }
   }
@@ -317,13 +324,15 @@ export class RootReplicator {
     let isChanged = false;
     for (const registry of registries) {
       for (const recipient of members) {
-        const id = idOf(group, registry, recipient);
+        const id = idOf(group, registry, recipient), at = root.sealedAt(recipient);
         wanted.add(id);
-        if (db.rrsn.get([group, registry, recipient])?.key === root.contributor(group, recipient)) {
+        // What failed for the keys a member had says nothing about its new ones.
+        const isWaiting = this.#pending.get(id)?.at === at;
+        if (db.rrsn.get([group, registry, recipient])?.at === at) {
           this.#pending.delete(id);
-        } else if (!this.#pending.has(id) && !left.has(registry)) {
+        } else if (!isWaiting && !left.has(registry)) {
           isChanged = true;
-          this.#pending.set(id, { group, registry, recipient, attempts: 0, lastFailure: null, retryAt: 0 });
+          this.#pending.set(id, { group, registry, recipient, at, attempts: 0, lastFailure: null, retryAt: 0 });
         }
       }
     }

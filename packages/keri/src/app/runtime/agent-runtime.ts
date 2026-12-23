@@ -488,7 +488,7 @@ export function* createAgentRuntime(
   const acceptsRootCopies = options.registryRoots !== "refuse";
   let registryRoot: RegistryRoot | null = null;
   if (acceptsRootCopies && acdc) {
-    registryRoot = new RegistryRoot(hby, acdc, notifier, changes);
+    registryRoot = new RegistryRoot(hby, acdc, notifier, changes, now);
     exc.addHandler(registryRoot);
   }
   const mailboxDirector = yield* resource<MailboxDirector>(function*(provide) {

@@ -17,8 +17,9 @@
  * `KramPolicy` store-and-forward exemption) and the exchange store keys them by
  * SAID. Received copies are accepted automatically, with no approval step: a
  * copy that verifies on arrival is retained at once, and one that cannot yet
- * verify because local KEL, TEL, group or opening evidence is missing waits in a
- * dependency escrow (`Baser.rrpe`, no timeout) that `processEscrows` retries.
+ * verify because local KEL, TEL, group or credential evidence is missing waits in a
+ * dependency escrow (`Baser.rrpe`) that `processEscrows` retries, for at most
+ * {@link ROOT_COPY_WAIT_MS}.
  */
 import {
   type CesrFrame,
@@ -49,11 +50,17 @@ import type { Operation } from "effection";
 import type { ExchangeRouteHandler } from "../app/exchanges/exchanging.ts";
 import type { Hab, Habery } from "../app/identity/habbing.ts";
 import type { Manager } from "../app/identity/keeping.ts";
-import { groupWitnesserSelection, isLocalGroupHab, localGroupMember } from "../app/multisig/group-members.ts";
+import {
+  groupWitnesserSelection,
+  isAcceptedGroupMember,
+  isLocalGroupHab,
+  localGroupMember,
+} from "../app/multisig/group-members.ts";
 import type { Notifier } from "../app/notifications/notifying.ts";
 import type { ResultWatcher } from "../app/runtime/result-watcher.ts";
 import type { WatchRule } from "../app/runtime/watch-rule.ts";
 import type { ChangeSink, WaitResult } from "../app/runtime/workflow-contract.ts";
+import { timestampDueMs } from "../core/due.ts";
 import { ValidationError } from "../core/errors.ts";
 import { Kever } from "../core/kel/kever.ts";
 import { exchange } from "../core/protocol-eventing.ts";
@@ -63,6 +70,7 @@ import { hasNests, loadNests } from "../db/exchange/exchange-nests.ts";
 import { makeNowIso8601 } from "../time/mod.ts";
 import { type RegistryDisclosure, validateRip, validateUpdate, verifyRegistryAnchor, vetBlind } from "./regeventing.ts";
 import type { Regery } from "./registraring.ts";
+import { MemberKeyUnsupportedError, sealingKeys, takesSealedBox } from "./salt-sealing.ts";
 
 /** A stored registry-root copy that can never be retained as received. */
 export class RootRefused extends ValidationError {
@@ -99,7 +107,9 @@ interface RootPlaintext {
   td?: string;
 }
 
-const ED25519 = new Set<string>([MtrDex.Ed25519, MtrDex.Ed25519N]);
+/** How long a copy that cannot be judged yet is kept, since it entered the escrow. Its sender still owes it then. */
+export const ROOT_COPY_WAIT_MS = 7 * 24 * 60 * 60 * 1000;
+
 const PLAIN_REQUIRED = ["i", "ri", "gid", "rd", "s", "e"];
 const PLAIN_ALLOWED = new Set([...PLAIN_REQUIRED, "td"]);
 
@@ -143,7 +153,16 @@ function essrTexter(raw: Uint8Array): Texter {
   return new Texter({ code: rem === 0 ? LabelDex.Bytes_L0 : rem === 1 ? LabelDex.Bytes_L1 : LabelDex.Bytes_L2, raw });
 }
 
-/** Concatenate ordered ESSR fragments into the sealed box bytes. */
+/**
+ * The sealed boxes of a copy: each payload fragment is one, unless the whole payload is a single box that came in
+ * fragments.
+ */
+function sealedBoxes(essrs: readonly Texter[]): Uint8Array[] {
+  const each = essrs.map(({ raw }) => raw);
+  return each.length > 1 ? [...each, essrBytes(essrs)] : each;
+}
+
+/** Concatenate ordered ESSR fragments into the sealed payload bytes. */
 function essrBytes(essrs: readonly Texter[] | null | undefined): Uint8Array {
   return concatBytes(...(essrs ?? []).map(texter => texter.raw));
 }
@@ -152,12 +171,14 @@ function essrBytes(essrs: readonly Texter[] | null | undefined): Uint8Array {
  * Return one signed v2 `/registry/root` ESSR exchange carrying `root`.
  *
  * The individual `hab` signs a bare `exn` (`x`/`p` empty) whose `a` is
- * `{essr, gid, rd}`: `essr` is the Blake3-256 digest of a libsodium sealed box
- * to `recipient`'s current first signing key. The box holds the JSON field map
+ * `{essr, gid, rd}`: `essr` is the Blake3-256 digest of the payload, one
+ * libsodium sealed box for each current Ed25519 key of `recipient`, in key order.
+ * Each box is one ESSR Texter and holds the same JSON field map
  * `{i, ri, gid, rd, s, e[, td]}`: sender, recipient, holder AID, registry,
- * Salt128 root, one accepted BUP SAID and an optional ACDC SAID hint. The box
- * travels as one ESSR payload Texter inside the message's attachment group.
- * Callers apply policy first.
+ * Salt128 root, one accepted BUP SAID and an optional ACDC SAID hint. A recipient
+ * with one key so gets one box, as KERIpy makes it. Callers apply policy first.
+ *
+ * @throws MemberKeyUnsupportedError when nothing can be sealed to the recipient.
  */
 export function rootExn(
   hab: Hab,
@@ -173,16 +194,13 @@ export function rootExn(
   if (!(root instanceof Salter) || root.code !== MtrDex.Salt_128) {
     throw new ValidationError("registry root must be a Salt128 primitive");
   }
-  const verfer = hab.db.getKever(recipient)?.verfers[0];
-  if (!verfer || !ED25519.has(verfer.code)) {
-    throw new ValidationError("recipient encryption requires a current Ed25519 key");
-  }
+  const verfers = sealingKeys(hab.db, recipient);
+  if (verfers.length === 0) throw new MemberKeyUnsupportedError(recipient, "notEd25519");
   const plain: RootPlaintext = { i: hab.pre, ri: recipient, gid, rd: registry, s: root.qb64, e: event };
   if (td) plain.td = td;
-  const sealed = new Encrypter({ verkey: verfer.qb64 }).encrypt({
-    ser: new TextEncoder().encode(JSON.stringify(plain)),
-  }).raw;
-  const texter = essrTexter(sealed);
+  const ser = new TextEncoder().encode(JSON.stringify(plain));
+  const boxes = verfers.map(({ qb64 }) => new Encrypter({ verkey: qb64 }).encrypt({ ser }).raw);
+  const sealed = concatBytes(...boxes);
   const digest = new Diger({ code: MtrDex.Blake3_256, raw: Diger.digest(sealed, MtrDex.Blake3_256) });
   const serder = exchange(RegistryRoot.Route, {
     sender: hab.pre,
@@ -192,7 +210,7 @@ export function rootExn(
     kind: Kinds.json,
   });
   const signed = hab.endorse(serder, { gvrsn: Vrsn_2_0, pipelined: false });
-  const atc = concatBytes(signed.slice(serder.raw.length), ...essrChunks([texter], { gvrsn: Vrsn_2_0 }));
+  const atc = concatBytes(signed.slice(serder.raw.length), ...essrChunks(boxes.map(essrTexter), { gvrsn: Vrsn_2_0 }));
   return concatBytes(serder.raw, Counter.enclose({ qb64: atc, code: "AttachmentGroup", version: Vrsn_2_0 }));
 }
 
@@ -205,9 +223,9 @@ export function rootExn(
  * the `credential` mailbox retains copies with no extra command. Authorization
  * uses the accepted KEL and TEL only:
  *
- * - recipient `ri`: a local individual habitat that is a current signing member
- *   of `gid` (or is `gid`, an individual holder) with a local group habitat for
- *   `gid`;
+ * - recipient `ri`: a local individual habitat that is a current signing or
+ *   rotation member of `gid` (or is `gid`, an individual holder) with a local
+ *   group habitat for `gid`;
  * - sender `i`: an individual AID, other than the recipient, that is a
  *   historical signing member of `gid`, the registry issuer, or a historical
  *   signing member of the issuer group;
@@ -217,7 +235,7 @@ export function rootExn(
  * `verify` refuses, so nothing persists, when the copy can never be retained
  * here: malformed exchange or identifiers, ESSR digest mismatch, `ri` not a
  * local individual habitat, `i == ri`, `gid` a local habitat that is not this
- * member's group, a non-Ed25519 recipient key, or a membership or
+ * member's group, a recipient without an Ed25519 key, or a membership or
  * sender-authority failure against complete local state. A SAID already
  * stored is ignored while its root is retained or the copy is still escrowed,
  * so duplicate deliveries are idempotent; an identical resend of a stored copy
@@ -225,16 +243,14 @@ export function rootExn(
  *
  * Acceptance is automatic. `handle` escrows the stored copy (exchange store plus
  * an `rrpe` entry) and immediately tries to retain it: full authorization,
- * decryption, plaintext binding and root verification against a held opening or
- * by reproducing the BUP `b` commitment. On success the root is retained and the
+ * decryption, plaintext binding and proof against the registry itself: the root
+ * has to reproduce every blinded update anchored on it, for a credential held here
+ * ({@link RegistryRoot.accept}). On success the root is retained and the
  * escrow entry removed; a newly retained root adds one informational Notifier
  * note. A copy not yet verifiable (missing registry TEL, sender, recipient or
- * holder key state, local group habitat, an unaccepted rotation that adds the
- * recipient, missing opening evidence or a locked Keeper) stays escrowed and
- * `processEscrows` retries it, which the Exchanger drives from its own
- * `processEscrows`. Like the v2 TEL dependency escrows it has no wall-clock
- * timeout: it stays escrowed until retained or refused, so a newcomer that
- * acquires the missing state much later still retains it. A copy refused on any attempt
+ * holder key state, local group habitat, a credential of the registry or a locked
+ * Keeper) stays escrowed and `processEscrows` retries it, which the Exchanger
+ * drives from its own `processEscrows`, for {@link ROOT_COPY_WAIT_MS}. A copy refused on any attempt
  * (plaintext mismatch, undecryptable, membership lost, or a different root
  * already retained, which is never replaced) is dropped from escrow; the signed
  * exchange stays in `exns`. `receive` is a manual retry that can supply a BUP or
@@ -249,7 +265,7 @@ export function rootExn(
 export class RegistryRoot implements ExchangeRouteHandler {
   static readonly Route = "/registry/root";
   static readonly Note = "/exn/registry/root";
-  static readonly States = ["issued", "revoked"] as const;
+  static readonly States = ["issued", "revoked", "presented"] as const;
   readonly resource = RegistryRoot.Route;
   readonly protocolMajor = 2;
   readonly hby: Habery;
@@ -258,12 +274,21 @@ export class RegistryRoot implements ExchangeRouteHandler {
   /** Told `{kind: "root", id: registry}` after a copy is retained, so an embedder that waited for the root can act. */
   readonly changes: ChangeSink | undefined;
 
-  constructor(hby: Habery, rgy: Regery, notifier: Notifier | null = null, changes?: ChangeSink) {
+  private readonly now: () => number;
+
+  constructor(
+    hby: Habery,
+    rgy: Regery,
+    notifier: Notifier | null = null,
+    changes?: ChangeSink,
+    now: () => number = Date.now,
+  ) {
     if (rgy.hby !== hby) throw new ValidationError("registry root replication requires the Habery's registry owner");
     this.hby = hby;
     this.rgy = rgy;
     this.notifier = notifier;
     this.changes = changes;
+    this.now = now;
     if (!hby.readonly) this.reconcile();
   }
 
@@ -285,12 +310,6 @@ export class RegistryRoot implements ExchangeRouteHandler {
   private current(member: string, group: string): boolean {
     const gkever = this.hby.db.getKever(group);
     return !!gkever && !!this.hby.db.getKever(member) && !!contribution(this.hby.db, member, gkever.verfers);
-  }
-
-  /** True when `group`'s latest next-key digests commit to `member`'s current key (an unaccepted rotation). */
-  private prospective(member: string, group: string): boolean {
-    const mkever = this.hby.db.getKever(member)!, gkever = this.hby.db.getKever(group)!;
-    return gkever.ndigers.some(diger => mkever.verfers.some(verfer => diger.verify(verfer.qb64b)));
   }
 
   /** Return the accepted, issuer-anchored `rip`; RootDeferred when not yet accepted locally. */
@@ -324,8 +343,7 @@ export class RegistryRoot implements ExchangeRouteHandler {
   /**
    * Raise ValidationError unless this KEL/TEL state authorizes the copy.
    * RootDeferred (a RootUnverified) means only local state is missing: sender,
-   * recipient or holder key state, an unaccepted group rotation that adds the
-   * recipient, or the registry TEL.
+   * recipient or holder key state, or the registry TEL.
    */
   authorize(sender: string, recipient: string, gid: string, registry: string): SerderACDC {
     RegistryRoot.identities(sender, recipient, gid, registry);
@@ -333,14 +351,12 @@ export class RegistryRoot implements ExchangeRouteHandler {
     const missing = [sender, recipient, gid].filter((aid, index, all) => all.indexOf(aid) === index)
       .filter(aid => !db.getKever(aid));
     if (missing.length) throw new RootDeferred(`key state is not yet local for ${missing.join(", ")}`);
-    if (!ED25519.has(db.getKever(recipient)!.verfers[0]?.code ?? "")) {
-      throw new ValidationError("recipient encryption requires a current Ed25519 key");
-    }
-    if (recipient !== gid && !this.current(recipient, gid)) {
-      if (this.prospective(recipient, gid)) {
-        throw new RootDeferred("the holder rotation that adds the recipient is not yet accepted");
-      }
-      throw new ValidationError("recipient is not a current signing member of the holder");
+    if (sealingKeys(db, recipient).length === 0) throw new MemberKeyUnsupportedError(recipient, "notEd25519");
+    const isMember = recipient === gid || this.current(recipient, gid) || isAcceptedGroupMember(db, gid, recipient);
+    if (!isMember) {
+      const isJoining = db.getHab(gid)?.mid === recipient && !this.historical(recipient, gid);
+      if (isJoining) throw new RootDeferred("the holder rotation that adds the recipient is not yet accepted");
+      throw new ValidationError("recipient is not a current member of the holder");
     }
     const rip = this.registry(registry), issuer = rip.issuer!;
     if (!(this.historical(sender, gid) || sender === issuer || this.historical(sender, issuer))) {
@@ -414,22 +430,23 @@ export class RegistryRoot implements ExchangeRouteHandler {
     return recipients.filter(aid => aid !== member);
   }
 
-  /** Return the current signing member AIDs of `gid` known to this Habery. */
+  /** The current members of `gid` known to this Habery: the signing ones in key order, then those that only rotate. */
   members(gid: string): string[] {
-    const db = this.hby.db, gkever = db.getKever(gid), found: [number, string][] = [];
+    const db = this.hby.db, gkever = db.getKever(gid), signing: [number, string][] = [], rotating: string[] = [];
     if (!gkever) return [];
     for (const [keys] of db.states.getTopItemIter()) {
       const aid = keys.join(".");
-      const contributed = aid === gid ? null : contribution(db, aid, gkever.verfers);
-      if (contributed) found.push([contributed.index, aid]);
+      if (aid === gid) continue;
+      const contributed = contribution(db, aid, gkever.verfers);
+      if (contributed) signing.push([contributed.index, aid]);
+      else if (isAcceptedGroupMember(db, gid, aid)) rotating.push(aid);
     }
-    return found.sort((left, right) => left[0] - right[0]).map(([, aid]) => aid);
+    return [...signing.sort((left, right) => left[0] - right[0]).map(([, aid]) => aid), ...rotating.sort()];
   }
 
-  /** Public key by which `member` currently contributes to `gid`, or null while not a known current signing member. */
-  contributor(gid: string, member: string): string | null {
-    const gkever = this.hby.db.getKever(gid);
-    return gkever ? contribution(this.hby.db, member, gkever.verfers)?.key ?? null : null;
+  /** SAID of the establishment event whose keys a copy for `member` is sealed to now, or null while its KEL is unknown. */
+  sealedAt(member: string): string | null {
+    return this.hby.db.getKever(member, { refresh: true })?.lastEst.d ?? null;
   }
 
   /**
@@ -665,37 +682,26 @@ export class RegistryRoot implements ExchangeRouteHandler {
   /** Escrow the stored copy and retain its root now when it verifies. */
   handle(args: { serder: SerderKERI; essrs?: readonly Texter[] }): void {
     const said = args.serder.said!;
-    this.hby.db.rrpe.put([said], new Dater({ dts: makeNowIso8601() }));
+    this.hby.db.rrpe.put([said], new Dater({ dts: makeNowIso8601(new Date(this.now())) }));
     this.attempt(said);
   }
 
-  private stored(said: string): [SerderKERI, Uint8Array] {
+  private stored(said: string): [SerderKERI, Texter[]] {
     const serder = this.hby.db.exns.get([said]);
     if (!serder || serder.route !== RegistryRoot.Route) throw new ValidationError("no stored registry root copy");
-    return [serder, essrBytes(this.hby.db.getEssrs(said))];
+    return [serder, this.hby.db.getEssrs(said) ?? []];
   }
 
   /** Return [gid, rd, root, plaintext] after decrypting and binding the box. */
-  private open(serder: SerderKERI, essr: Uint8Array): [string, string, Salter, RootPlaintext] {
-    const [hab, gid, registry] = this.scope(serder, essr);
+  private open(serder: SerderKERI, essrs: readonly Texter[]): [string, string, Salter, RootPlaintext] {
+    const [hab, gid, registry] = this.scope(serder, essrBytes(essrs));
     try {
       hab.mgr.requireRegistryRootAccess();
     } catch (error) {
       if (error instanceof ValidationError) throw new RootUnverified(error.message, { cause: error });
       throw error;
     }
-    // The recipient's key opens the box; without its signer the copy stays pending until the host holds it.
-    if (!hab.mgr.hasSigner(hab.kever!.verfers[0].qb64)) {
-      throw new RootUnverified("the recipient's signer is not held; the copy stays pending until it is");
-    }
-    let plain: unknown;
-    try {
-      const opened = hab.mgr.open(essr, hab.kever!.verfers[0]);
-      if (!opened) throw new Error("unopened");
-      plain = JSON.parse(new TextDecoder().decode(opened));
-    } catch {
-      throw new RootRefused("registry root cannot be decrypted with the current recipient key; resend needed");
-    }
+    const plain = this.unsealed(hab, essrs);
     const fields = plain && typeof plain === "object" && !Array.isArray(plain)
       ? plain as Record<string, unknown>
       : null;
@@ -717,6 +723,51 @@ export class RegistryRoot implements ExchangeRouteHandler {
     return [gid, registry, root, fields as unknown as RootPlaintext];
   }
 
+  /** What a copy's boxes hold, under any current key of the recipient; the key at index 0 is tried first. */
+  private unsealed(hab: Hab, essrs: readonly Texter[]): unknown {
+    const current = hab.kever!.verfers.filter(takesSealedBox);
+    const usable = current.filter(({ qb64 }) => hab.mgr.canOpen(qb64));
+    for (const verfer of usable) {
+      for (const box of sealedBoxes(essrs)) {
+        const plain = hab.mgr.open(box, verfer);
+        if (plain) return parsedPlaintext(plain);
+      }
+    }
+    // Without a key's signer the copy stays pending until the host holds it.
+    if (usable.length < current.length) {
+      throw new RootUnverified("the recipient's signer is not held; the copy stays pending until it is");
+    }
+    throw new RootRefused("registry root cannot be decrypted with a current recipient key; resend needed");
+  }
+
+  /**
+   * Refuse a root that does not account for every update anchored on the registry.
+   *
+   * No proposal comes with a copy, so the registry is the proof. The root reproduces the update a copy names, and each
+   * other one unless that was opened here under a blind of another making (a public one). The credentials are those held
+   * here, with the ones the copy or its reader names: naming one steers nothing, because the update commits to it.
+   *
+   * @throws RootUnverified for an update that nothing here explains; the credential it is about may still arrive.
+   */
+  private requireWholeRegistry(copy: OpenedCopy, named: SerderACDC, credentials: ReadonlySet<string>): void {
+    const { gid, registry, root } = copy,
+      { store } = this.rgy,
+      last = Number(BigInt(`0x${store.headEvent(registry)!.sad!.n}`));
+    for (let ordinal = 1; ordinal <= last; ordinal++) {
+      const update = store.seqEvent(registry, ordinal);
+      if (update?.ilk !== "bup") continue;
+      const [bup, sn] = this.event(registry, update.said!), blid = bup.sad!.b as string;
+      const uuid = makeBlindUuid({ salt: root.qb64, sn }).qb64;
+      const isReproduced = [...credentials].some((credential) => this.reproduces(blid, uuid, credential, gid));
+      if (isReproduced) continue;
+      const published = store.publicOpening(bup.said!);
+      const isOpenedOtherwise = published !== null && published.u.qb64 !== uuid && vetBlind(published, blid);
+      if (!isOpenedOtherwise || bup.said === named.said) {
+        throw new RootUnverified(`root does not reproduce registry update ${bup.said} for a credential held here`);
+      }
+    }
+  }
+
   /**
    * Verify one stored copy and retain its root; return true when newly retained.
    *
@@ -725,10 +776,10 @@ export class RegistryRoot implements ExchangeRouteHandler {
    * retained here.
    */
   private accept(said: string, { event, opening }: { event?: string; opening?: RegistryDisclosure } = {}): boolean {
-    const [serder, essr] = this.stored(said);
+    const [serder, essrs] = this.stored(said);
     let opened: [string, string, Salter, RootPlaintext];
     try {
-      opened = this.open(serder, essr);
+      opened = this.open(serder, essrs);
     } catch (error) {
       if (error instanceof RootDeferred) {
         throw new RootDeferred(
@@ -744,16 +795,15 @@ export class RegistryRoot implements ExchangeRouteHandler {
     if (retained && retained.qb64 !== root.qb64) {
       throw new RootRefused("a different root is already retained for this holder and registry");
     }
-    const [bup, sn] = this.event(registry, event ?? plain.e);
-    const blid = bup.sad!.b as string;
-    const uuid = makeBlindUuid({ salt: root.qb64, sn });
-    const held = opening ?? this.rgy.store.publicOpening(bup.said!);
-    if (held) {
-      if (!vetBlind(held, blid)) throw new ValidationError("held opening does not match the registry commitment");
-      if (held.u.qb64 !== uuid.qb64) throw new RootUnverified("root does not reproduce the held opening");
-    } else if (!this.reproduces(blid, uuid.qb64, plain.td ?? "", gid)) {
-      throw new RootUnverified("root does not yet reproduce the registry commitment");
+    const [bup] = this.event(registry, event ?? plain.e);
+    if (opening && !vetBlind(opening, bup.sad!.b as string)) {
+      throw new ValidationError("held opening does not match the registry commitment");
     }
+    const published = this.rgy.store.publicOpening(bup.said!);
+    const named = [plain.td, opening?.td.nonce, published?.td.nonce].filter((acdc) => acdc !== undefined);
+    // The empty one stands for an update that names no credential.
+    const credentials = new Set(["", ...named, ...this.acdcs(registry)]);
+    this.requireWholeRegistry({ gid, registry, root }, bup, credentials);
     const added = this.hby.mgr.putRegistryRoot(gid, registry, root);
     this.hby.db.rrpe.rem([said]);
     if (added && this.notifier) {
@@ -770,12 +820,19 @@ export class RegistryRoot implements ExchangeRouteHandler {
     return added;
   }
 
+  /** Whether a copy has waited its whole time in the escrow. */
+  private hasWaited(said: string): boolean {
+    const since = timestampDueMs(this.hby.db.rrpe.get([said])?.dts);
+    return since !== null && this.now() >= since + ROOT_COPY_WAIT_MS;
+  }
+
   /** Try one escrowed copy: true retained, null still pending, false dropped. */
   private attempt(said: string): boolean | null {
     try {
       this.accept(said);
     } catch (error) {
-      if (error instanceof RootUnverified) return null;
+      const isKept = error instanceof RootUnverified && !this.hasWaited(said);
+      if (isKept) return null;
       if (error instanceof ValidationError) {
         this.hby.db.rrpe.rem([said]);
         return false;
@@ -803,8 +860,9 @@ export class RegistryRoot implements ExchangeRouteHandler {
    * a local individual habitat that are neither escrowed nor already retained
    * for their `(gid, rd)`, escrow each and attempt it like a fresh arrival.
    * Every attempt re-runs full authorization against current local state; a
-   * locked or unencrypted Keeper leaves the copy escrowed. Returns the SAIDs
-   * newly escrowed.
+   * locked or unencrypted Keeper leaves the copy escrowed. Its wait counts from
+   * the copy's own date, so one dropped after its wait is judged once more by
+   * each start and does not wait again. Returns the SAIDs newly escrowed.
    */
   reconcile(): string[] {
     const db = this.hby.db, adopted: string[] = [];
@@ -815,7 +873,8 @@ export class RegistryRoot implements ExchangeRouteHandler {
       const recipient = serder.sad?.ri;
       const hab = typeof recipient === "string" ? this.hby.habs.get(recipient) : undefined;
       if (!hab || isLocalGroupHab(this.hby, hab)) continue;
-      db.rrpe.put([said], new Dater({ dts: makeNowIso8601() }));
+      const sentAt = Math.min(timestampDueMs(serder.stamp) ?? this.now(), this.now());
+      db.rrpe.put([said], new Dater({ dts: makeNowIso8601(new Date(sentAt)) }));
       adopted.push(said);
       this.attempt(said);
     }
@@ -872,6 +931,23 @@ export class RegistryRoot implements ExchangeRouteHandler {
       });
     }
     return items;
+  }
+}
+
+/** A copy's own claim, before it is checked. */
+interface OpenedCopy {
+  gid: string;
+  registry: string;
+  root: Salter;
+}
+
+/** The JSON a box held; anything else reads as no field map and is refused as unbound. */
+function parsedPlaintext(plain: Uint8Array): unknown {
+  try {
+    return JSON.parse(new TextDecoder().decode(plain));
+  } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
   }
 }
 
