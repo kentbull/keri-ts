@@ -86,7 +86,9 @@ export function verifyKramSignatures(db: Baser, incoming: KeriDispatchEnvelope, 
     const kept = group.sigers.filter((siger) => verified.has(siger.qb64));
     return kept.length ? [new TransIdxSigGroup(group.prefixer, group.seqner, group.diger, kept)] : [];
   });
-  if (envelope.serder.ilk === "exn" && sigers.length) {
+  // An exchange opener (xip) or continuation (exn) leaves KRAM with its verified signatures bound to the sender's
+  // current establishment, as KERIpy Kramer does for both ilks; Exchanger authenticates sender groups, not bare sigers.
+  if ((envelope.serder.ilk === "xip" || envelope.serder.ilk === "exn") && sigers.length) {
     groups.splice(
       0,
       groups.length,
