@@ -100,8 +100,8 @@ import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
 /** How many accepted updates of a registry are tried before an issuee gives its candidates up. */
 export const MAX_TRIED_UPDATES = 16;
 
-/** The salt suite an issuer derives under when its host names none. */
-export const DEFAULT_ISSUER_SUITE: SaltSuiteName = "S1";
+/** The salt suite an issuer derives under when its host names none: the only one an upstream KERIpy holder opens. */
+export const DEFAULT_ISSUER_SUITE: SaltSuiteName = "S0";
 
 /** The states a credential's first updates can show; an opening under any of them proves the salt. */
 const PROVING_STATES = ["issued", "revoked"];

@@ -226,7 +226,7 @@ No message names a salt suite, and the Grant carries no field of ours:
 
 | part                | rule                                                                                              |
 | ------------------- | ------------------------------------------------------------------------------------------------- |
-| issuer's suite      | one host option, `AgentRuntimeOptions.issuerSaltSuite`; `S1` when absent (`DEFAULT_ISSUER_SUITE`) |
+| issuer's suite      | one host option, `AgentRuntimeOptions.issuerSaltSuite`; `S0` when absent (`DEFAULT_ISSUER_SUITE`) |
 | holder's candidates | `S0` and `S1` from every query it accepted; an update is tried with `S0` first                    |
 | cost for the holder | one Argon2id derivation for each candidate and update: two for each query, one when `S0` opens it |
 | recorded            | the suite whose salt opened the update, in `scope.` beside the root                               |

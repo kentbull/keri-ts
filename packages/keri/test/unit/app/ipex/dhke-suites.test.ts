@@ -105,11 +105,11 @@ for (const [suite, stretches] of [["S0", 1], ["S1", 2]] as [SaltSuiteName, numbe
   });
 }
 
-Deno.test("an issuer without a choice derives with S1", async () => {
+Deno.test("an issuer without a choice derives with S0", async () => {
   await run(function*() {
     const s = yield* scenario(), { reg, grant } = yield* opened(s);
     yield* replyWith(s, grant, reg.regid, generateKeyPair().publicKey);
-    assertEquals(issuerSalts(s, grant, reg.regid).map(([suite]) => suite), ["S1"]);
+    assertEquals(issuerSalts(s, grant, reg.regid).map(([suite]) => suite), ["S0"]);
   });
 });
 
@@ -194,7 +194,8 @@ Deno.test("a query key no suite takes shows with the parked Grant; consent ends 
 
 Deno.test("an S1 issuer ends a round whose reply has an Ed25519 key, keeps nothing and sends nothing", async () => {
   await run(function*() {
-    const s = yield* scenario(), { issuerOps, reg, grant, issuer } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const s = yield* on({ issuerSuite: "S1" }),
+      { issuerOps, reg, grant, issuer } = yield* opened(s, (sent) => isDh(sent, "qry"));
     yield* replyWith(s, grant, reg.regid, vectors.usable[0].keys[0].qb64);
     const sent = s.log.length;
     yield* issuerOps.processOnce();

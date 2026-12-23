@@ -7,8 +7,7 @@ A holder now finds out which salt suite its issuer used, so a keri-ts wallet can
 upstream KERIpy issuer.
 
 - The holder tries the suites `S0` and `S1` against the issuer's anchored update and records the one that opens it with the root.
-- The runtime option `issuerSaltSuite` sets the suite an issuer uses. It stays `S1` by default, which upstream KERIpy holders do
-  not open.
+- The runtime option `issuerSaltSuite` sets the suite an issuer uses.
 - A peer's `D` or `B` (Ed25519) public key is converted to X25519. A key of small or mixed order, or one that is no point of the
   curve, is refused before anything is derived. `cesr-ts` exports `agreementKeyFromEd25519` and `agreementKeyFromX25519`.
 - A witness's answer to a `ksn` query is accepted while KRAM is on. KRAM refused it, because the answer names the subject as

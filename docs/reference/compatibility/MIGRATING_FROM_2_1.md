@@ -108,7 +108,7 @@ Changed:
   rounds), `Baser.scope.` and `Baser.rscope.` (which root covers a registry). Roots already in `rroots.` stay there and are
   read as before.
 - `IssuanceStatus` also has the phase `peerKeyStatePending` and the end state `suiteUnsupported` with `keyCode`. `Baser.scope.`
-  records the salt suite as `S0` or `S1`. The runtime option `issuerSaltSuite` sets the one an issuer uses.
+  records the salt suite as `S0` or `S1`. The runtime option `issuerSaltSuite` sets the one an issuer uses, `S0` by default.
 - `RegistryRoot` takes an optional `ChangeSink` and publishes `{ kind: "root", id: registry }` when it retains a copy.
 
 ## Tufa CLI
