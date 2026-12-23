@@ -1022,8 +1022,10 @@ export class GroupCredentials {
   /**
    * Begin a group issuance: the group's registry `registry` (see `groups.inceptRegistry`) issues `credential`, and the
    * other issuer members approve it through `proposals.approve`: the Grant first, then the query and the registry update
-   * that this member proposes as it exchanges the keys for the group. Waits until they signed the update and it is
-   * anchored.
+   * that this member makes as it exchanges the keys for the group.
+   *
+   * This call signs the Grant alone. It returns `needs-approval` when the query waits for this member too, in
+   * {@link Proposals.list}; approving that, and then the registry update, goes on with the issuance and records it.
    */
   async issue(hab: Hab, options: GroupIssueOptions): Promise<GroupIssueOutcome> {
     const { hby, runtime, wallet } = this.#scope.parts;
@@ -1056,9 +1058,10 @@ export class GroupCredentials {
         // A caller's notification must not break the issuance it reports.
       }
       const tracking = trackGroupIssuance(parts, hab, begun.grant, credential, registry.regk!);
-      const waited = yield* waitForIssuance(runtime.results, ops, begun.grant, { timeoutMs });
+      const waited = yield* waitForIssuance(runtime.results, ops, begun.grant, { timeoutMs, want: "approval" });
       const base = { grant: begun.grant, credential: credential.said!, registry: registry.regk! };
       if (waited.outcome === "timed-out") return { ...base, outcome: "timed-out", timeoutMs, status: waited.status };
+      if (waited.status.state === "active") return { ...base, outcome: "needs-approval", status: waited.status };
       if (waited.status.state === "done") {
         let recorded = false;
         try {
@@ -1154,6 +1157,8 @@ export type GroupIssueOutcome =
   & { grant: string; credential: string; registry: string }
   & (
     | { outcome: "issued"; recorded: boolean }
+    /** The next signature of this member waits in `proposals.list()`; approving it there goes on with the issuance. */
+    | { outcome: "needs-approval"; status: IssuanceStatus }
     | { outcome: "ended"; state: string; reason: string }
     | { outcome: "timed-out"; timeoutMs: number; status: IssuanceStatus }
   );

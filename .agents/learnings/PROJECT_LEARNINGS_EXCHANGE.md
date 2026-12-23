@@ -102,7 +102,8 @@ operation owners delete the round's secrets, so any path may end a round.
 A group uses the same `Dhke` and row. The member that proposed the Grant is its
 custodian; there is no election. The library signs nothing for a member by itself:
 its query, reply and registry update wait in `groupRoundProposals` until the host
-calls `approveGroupRoundProposal`. A host may automate that (tufa does, for its own
+calls `approveGroupRoundProposal`, also at the member that made them. An update's
+anchor is computed as the next group event and is not stored before that call. A host may automate that (tufa does, for its own
 command's Grant); no option in keri-ts may. The Grant leaves at its threshold,
 because KERIpy takes one only near its date; the query follows when approved. In a
 holder group any consenting member may reply; replies may compete, and the issuer's

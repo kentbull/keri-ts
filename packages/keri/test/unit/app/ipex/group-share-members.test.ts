@@ -259,7 +259,8 @@ test("a custodian lost after its proposal is not needed: the members finish and 
   yield* approveGrant(ib, grant);
   yield* approveGrant(ic, grant);
   yield* approveExchange(world.holders[0], grant);
-  yield* approve(ib, yield* asked(ib, grant, "qry"));
+  for (const member of [ia, ib]) yield* approve(member, yield* asked(member, grant, "qry"));
+  yield* approve(ia, yield* asked(ia, grant, "bup"));
   const updates = [yield* asked(ib, grant, "bup"), yield* asked(ic, grant, "bup")];
   yield* world.stop(ia);
   yield* approve(ib, updates[0]);
@@ -276,7 +277,7 @@ test("a custodian whose members are away for days makes one query, and sends it 
   const world = yield* openWorld(ISSUERS, { members: ["ha"] }), [ia, ib] = world.issuers;
   const grant = yield* propose(world);
   yield* approveGrant(ib, grant);
-  yield* until(() => rowOf(ia, grant)?.proposed !== undefined, "the query");
+  yield* approve(ia, yield* asked(ia, grant, "qry"));
   yield* world.stop(ib);
   const { said } = rowOf(ia, grant)!.proposed!;
   for (let day = 0; day < 5; day++) {

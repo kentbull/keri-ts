@@ -730,7 +730,9 @@ export class IssuanceOperations {
       row?.querySaid,
       group?.contributions.size,
       group?.isApprovalWanted,
-      group?.registryUpdate?.said,
+      group?.staged?.said,
+      group?.updates.size,
+      group?.sealedTo,
       group?.outboxes.sent,
     ].join();
   }

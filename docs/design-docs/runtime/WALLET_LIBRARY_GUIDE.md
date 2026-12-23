@@ -186,7 +186,7 @@ an app never calls `run(...)`.
 | `credentials.pending(pre?)`                  | pure read of Grants awaiting consent                                                  |
 | `credentials.receive(grant, opts)`           | `admitted` (with `delivery`), `ended`, `timed-out`; for a group also `needs-approval` |
 | `credentials.resendAdmit(grant)`             | `delivered` or `undelivered` delivery state                                           |
-| `credentials.issue(opts)`                    | `issued`, `ended`, `timed-out`                                                        |
+| `credentials.issue(opts)`                    | `issued`, `ended`, `timed-out`; for a group also `needs-approval`                     |
 | `credentials.present(input, opts)`           | `delivered`, `ended`, `timed-out`                                                     |
 | `credentials.requestProof(pre, options)`     | the verifier's `apply`, as `present`                                                  |
 | `credentials.presentations(pre?)`            | pure read of pending presentation Grants                                              |
@@ -242,8 +242,9 @@ The credential calls select the group path when the identifier is a local group:
 
 - `credentials.issue({ pre: group, registry, ... })`: any member may propose the Grant, and it then runs the key exchange
   for the group. The registry must already exist (`groups.inceptRegistry`). Other issuer members consent through
-  `proposals.approve`, each item by itself: the Grant, then the query, then the registry update. Nothing is signed for them
-  without that call. An app that wants to approve for its user makes the call itself.
+  `proposals.approve`, each item by itself: the Grant, then the query, then the registry update. The proposer's call signs the
+  Grant alone: it returns `needs-approval` when its query waits, and it approves that and then its registry update in
+  `proposals.list()` too, before the others see them. Nothing is signed for any member without that call. An app that wants to approve for its user makes the call itself.
 - `credentials.receive(grant)`: a holder group member approves the DH exchange, returns `needs-approval` when the group's reply
   waits in `proposals.list()` (approve it, then call `receive` again), waits for the issuer to finish the exchange, then proposes the Admit, or approves the Admit another member proposed for that Grant, waits until the group's
   Admit is accepted and records the admission. The elected lead member delivers the Admit (`delivery: by-lead`).
@@ -490,11 +491,11 @@ Group work is a set of explicit library calls plus the `Counselor`.
   unaccepted.
 - **Issuance and Admit.** A group issues or receives a v2 DH credential through `runtime.operations.issuance`. The
   group is derived from the Grant, the proposal or the credential's registry, not passed in:
-  `proposeGroupIssuance(ops, draft, options?)` (the proposer's own approval),
+  `proposeGroupIssuance(ops, draft, options?)` (the proposer's consent to the Grant),
   `approveGroupIssuance(ops, grant, options?)` (another issuer member's consent),
   `approveGroupIssuanceExchange(ops, grant)` (a holder group member) and `groupIssuanceProof`. The member that proposed the
   Grant runs the key exchange; there is nothing to choose. The query, the reply and the registry update of the round each
-  wait for `approveGroupRoundProposal(ops, id)` in every other member's host; `groupRoundProposals(ops)` lists them. A member
+  wait for `approveGroupRoundProposal(ops, id)` in every member's host, first in that of the member that made it; `groupRoundProposals(ops)` lists them. A member
   the group completed without (signing weight 0, offline, or one that left after contributing) needs no call: the owner
   follows each pending group Grant for it, signs nothing, and accepts the Grant once the member holds the registry root
   (`/registry/root`) or another member's public proof (`/multisig/ipex-proof`). A follow without either ends `expired`

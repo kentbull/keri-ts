@@ -48,10 +48,14 @@ test("each signature of a round waits for its own approval, and nothing goes on 
   const grant = yield* propose(world), { sn } = ia.hab.kever!;
   yield* approveGrant(ib, grant);
 
-  const query = yield* asked(ib, grant, "qry");
+  const query = yield* asked(ia, grant, "qry");
   assertEquals([query.proposer, query.group], [ia.member.pre!, ia.hab.pre!]);
+  assertEquals(shown(ia, grant), "active/awaitingApproval/approval", "the custodian's host approves its query too");
+  yield* passMinutes(world, 3);
+  assertEquals(pendingOf(ib, grant), [], "the others see nothing before that");
+  yield* approve(ia, query);
+  assertEquals((yield* asked(ib, grant, "qry")).id, query.id);
   assertEquals(shown(ib, grant), "active/awaitingApproval/approval");
-  assertEquals(pendingOf(ia, grant), [], "proposing it was the custodian's approval");
   yield* passMinutes(world, 3);
   assertEquals(sentOf(world, "qry"), []);
   yield* approve(ib, query);
@@ -68,8 +72,15 @@ test("each signature of a round waits for its own approval, and nothing goes on 
   assertEquals(sentOf(world, "rpy"), [], "one of two signed it");
   yield* approve(hb, pendingOf(hb, grant)[0]);
 
-  const update = yield* asked(ib, grant, "bup");
+  const update = yield* asked(ia, grant, "bup");
   assertEquals(update.event, { pre: ia.hab.pre!, sn: sn + 1, said: update.id });
+  yield* passMinutes(world, 3);
+  assertEquals(ia.hby.db.pses.getLast(ia.hab.pre!, sn + 1), null, "the custodian signed no event");
+  assertEquals(pendingOf(ib, grant), []);
+  yield* world.restart(ia);
+  assertEquals(yield* asked(ia, grant, "bup"), update, "the same event waits after a restart");
+  yield* approve(ia, update);
+  assertEquals((yield* asked(ib, grant, "bup")).id, update.id);
   yield* passMinutes(world, 3);
   assertEquals(ib.hab.kever!.sn, sn, "no event of the group was completed");
   yield* approve(ib, update);
@@ -78,14 +89,18 @@ test("each signature of a round waits for its own approval, and nothing goes on 
 });
 
 test("the Grant leaves when it is signed, and approvals that each take an hour complete the round", function*() {
-  const world = yield* openWorld(ISSUERS, HOLDERS), [, ib] = world.issuers, [ha, hb] = world.holders;
+  const world = yield* openWorld(ISSUERS, HOLDERS), [ia, ib] = world.issuers, [ha, hb] = world.holders;
   const grant = yield* propose(world);
   yield* approveGrant(ib, grant);
-  const query = yield* asked(ib, grant, "qry");
+  const own = yield* asked(ia, grant, "qry");
   for (const holder of [ha, hb]) yield* until(() => holdsGrant(holder, grant), "the Grant ahead of its query");
   assertEquals(sentOf(world, "qry"), []);
   for (const holder of [ha, hb]) yield* approveExchange(holder, grant);
 
+  world.clock.skew += HOUR_MS;
+  yield* approve(ia, own);
+  const query = yield* asked(ib, grant, "qry");
+  assertEquals(query.id, own.id);
   world.clock.skew += HOUR_MS;
   yield* sleep(100);
   assertEquals(pendingOf(ib, grant), [query], "the same query is still asked for");
@@ -96,6 +111,9 @@ test("the Grant leaves when it is signed, and approvals that each take an hour c
   yield* until(() => pendingOf(hb, grant)[0]?.id === reply.id, "the reply to reach the other member");
   world.clock.skew += HOUR_MS;
   yield* approve(hb, pendingOf(hb, grant)[0]);
+  const made = yield* asked(ia, grant, "bup");
+  world.clock.skew += HOUR_MS;
+  yield* approve(ia, made);
   const update = yield* asked(ib, grant, "bup");
   world.clock.skew += HOUR_MS;
   yield* approve(ib, update);
@@ -104,10 +122,16 @@ test("the Grant leaves when it is signed, and approvals that each take an hour c
 });
 
 test("what waits for approval still waits after a restart, and what was approved is not asked again", function*() {
-  const world = yield* openWorld(ISSUERS, HOLDERS), [, ib] = world.issuers, [ha, hb] = world.holders;
+  const world = yield* openWorld(ISSUERS, HOLDERS), [ia, ib] = world.issuers, [ha, hb] = world.holders;
   const grant = yield* propose(world);
   yield* approveGrant(ib, grant);
+  const own = yield* asked(ia, grant, "qry");
+  yield* world.restart(ia);
+  assertEquals(yield* asked(ia, grant, "qry"), own);
+  yield* approve(ia, own);
+  yield* world.restart(ia);
   const query = yield* asked(ib, grant, "qry");
+  assertEquals(pendingOf(ia, grant), []);
   yield* world.restart(ib);
   assertEquals(yield* asked(ib, grant, "qry"), query);
   yield* approve(ib, query);
@@ -121,7 +145,7 @@ test("what waits for approval still waits after a restart, and what was approved
   yield* sleep(200);
   assertEquals(pendingOf(ha, grant), []);
   yield* approve(hb, pendingOf(hb, grant)[0]);
-  yield* approve(ib, yield* asked(ib, grant, "bup"));
+  for (const issuer of [ia, ib]) yield* approve(issuer, yield* asked(issuer, grant, "bup"));
   yield* completed(world, grant);
 });
 
@@ -158,7 +182,9 @@ test("two custodians propose at one place: each member is asked for both, and si
   const first = yield* propose(world), second = yield* proposeSecond(ib);
   for (const member of [ib, ic]) yield* approveGrant(member, first);
   for (const member of [ia, ic]) yield* approveGrant(member, second);
-  for (const grant of [first, second]) yield* approve(ic, yield* asked(ic, grant, "qry"));
+  for (const [custodian, grant] of [[ia, first], [ib, second]] as const) {
+    for (const member of [custodian, ic]) yield* approve(member, yield* asked(member, grant, "qry"));
+  }
   // The custodians do not hear of each other's anchor before they made their own.
   world.loses.to = (agent) => agent === ia || agent === ib;
   for (const grant of [first, second]) yield* approveExchange(ha, grant);
@@ -167,6 +193,8 @@ test("two custodians propose at one place: each member is asked for both, and si
     return (agent === ia || agent === ib) && isFromMember;
   };
   world.clock.skew += 61_000;
+  yield* approve(ia, yield* asked(ia, first, "bup"));
+  yield* approve(ib, yield* asked(ib, second, "bup"));
   const updates = [yield* asked(ic, first, "bup"), yield* asked(ic, second, "bup")];
   assertEquals(updates.map(({ event }) => event!.sn), [sn + 1, sn + 1]);
   assertNotEquals(updates[0].id, updates[1].id);
@@ -181,6 +209,12 @@ test("two custodians propose at one place: each member is asked for both, and si
   const isPassed = (agent: Agent) => agent.hab.kever!.sn === sn + 1;
   for (let minutes = 0; minutes < 10 && !world.issuers.every(isPassed); minutes++) yield* passMinutes(world, 1);
   assert(world.issuers.every(isPassed), "the approved update is accepted by all, and the other is not");
+  // The custodian signs no other event by itself: its host approves the one at the next place first.
+  const next = yield* asked(ib, second, "bup");
+  assertEquals([next.event!.sn, next.proposer], [sn + 2, ib.member.pre!]);
+  yield* passMinutes(world, 2);
+  assertEquals(pendingOf(ic, second), []);
+  yield* approve(ib, next);
   const again = () => pendingOf(ic, second)[0];
   for (let minutes = 0; minutes < 10 && again()?.event?.sn !== sn + 2; minutes++) yield* passMinutes(world, 1);
   assertEquals(again().event!.sn, sn + 2, "its custodian proposes the other update at the next place");

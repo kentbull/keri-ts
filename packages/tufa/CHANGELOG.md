@@ -41,7 +41,8 @@
   - The member that proposes the group's Grant runs the key exchange. There is no election, and no `coordinator` or `custodian`
     option any more, neither in the API nor in `tufa ipex`.
   - A member signs nothing without its host's call. `groupRoundProposals` lists the key exchange query or reply and the registry
-    update of a Grant that wait for it, and `approveGroupRoundProposal` signs one of them. An update is signed only if it says
+    update of a Grant that wait for it, also those the
+    member made itself, and `approveGroupRoundProposal` signs one of them. An update is signed only if it says
     what the group approved. `tufa ipex` approves them for the Grant its command was run for.
   - The registry salt travels sealed to every current key of every member, in the field `salts` of `/multisig/bup` and
     `/multisig/rpy`. Members that sign without reading and writing `salts` cannot take part in such a group.

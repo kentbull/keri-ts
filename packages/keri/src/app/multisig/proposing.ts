@@ -11,7 +11,7 @@
  *
  * Dependencies are declared collaborators, not an AgentRuntime (ADR-0013).
  */
-import type { SerderACDC } from "cesr-ts";
+import type { SerderACDC, SerderKERI } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
 import type { RegistryDisclosure } from "../../acdc/regeventing.ts";
 import type { RegistryStore } from "../../acdc/registering.ts";
@@ -196,6 +196,8 @@ export interface RegistryEventResult extends ApprovalResult {
  * member holds: the first one brings the root to every signing member, sealed. Proposing it again seals the root to the
  * keys the members have then.
  *
+ * @param prepared The exact group event to anchor it with, for a caller that showed it to its host first. Without one the
+ * accepted, the pending or a new anchor is used.
  * @throws ValidationError for a group that is not joined and accepted, or a TEL event the group cannot propose.
  */
 export function* proposeRegistryEvent(
@@ -204,11 +206,17 @@ export function* proposeRegistryEvent(
   event: SerderACDC,
   opening?: RegistryDisclosure,
   inputs?: CounselInputs,
+  prepared?: SerderKERI,
 ): Operation<RegistryEventResult> {
   const { hby } = deps;
   const isBlinded = event.ilk === "bup" && !opening;
   const salts = isBlinded && deps.registryStore ? saltsFor(hby, deps.registryStore, group.pre, event) : null;
-  const approval = yield* approveAcdcV2Registry(hby, deps.protocol, group, event, { opening, salts, resume: true });
+  const approval = yield* approveAcdcV2Registry(hby, deps.protocol, group, event, {
+    anchor: prepared,
+    opening,
+    salts,
+    resume: true,
+  });
   const anchorSaid = (approval[0].sad?.a as { anc?: string } | undefined)?.anc;
   const anchor = anchorSaid ? hby.db.getEvtSerder(group.pre, anchorSaid) : null;
   if (!anchor || anchor.sn === null) throw new ValidationError("Registry proposal lost its group anchor.");

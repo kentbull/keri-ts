@@ -250,11 +250,21 @@ follows, so a peer that keeps its root when it derives it works unchanged.
 
 A group runs the same round, with the same class and the same stored row. What it adds is in `app/ipex/group-issuance.ts`.
 
-**A member signs nothing without its host's explicit call.** Another member's proposal only waits here, as in KERIpy. Consent
+**A member signs nothing for its group without its host's explicit call.** What a round needs next only waits here, whoever made it. Consent
 to a Grant signs the Grant alone. Each query, reply and registry update of its round is one more proposal, which
 `groupRoundProposals(ops, { grant?, group? })` lists and `approveGroupRoundProposal(ops, id, { anchor? })` signs. The issuance
-status reads phase `awaitingApproval`, with `needs: "approval"`, while one waits. The member that makes a proposal as the
-custodian has approved it by making it. A holder member's reply is only prepared, and is signed when its host approves it.
+status reads phase `awaitingApproval`, with `needs: "approval"`, while one waits. This holds for
+the member that makes a query, a reply or an update too: its runtime prepares it unsigned, and no other member sees it
+before its own host approved it.
+
+| signature for the group                      | the member that makes it           | every other member                 |
+| -------------------------------------------- | ---------------------------------- | ---------------------------------- |
+| Grant                                        | `proposeGroupIssuance`             | `approveGroupIssuance`             |
+| DH query                                     | `approveGroupRoundProposal`        | `approveGroupRoundProposal`        |
+| DH reply                                     | `approveGroupRoundProposal`        | `approveGroupRoundProposal`        |
+| registry update with its anchoring KEL event | `approveGroupRoundProposal`        | `approveGroupRoundProposal`        |
+| the same update under another KEL event      | `approveGroupRoundProposal`, again | `approveGroupRoundProposal`, again |
+| Admit                                        | `proposeGroupAdmit`                | `approveGroupIpex`                 |
 
 The library has no policy and no option that approves. Whether to sign for a person is for the host to decide, because
 two approved updates at one sequence number can fork the group's KEL: a member may sign both, and keri-ts does not stop it.
@@ -265,17 +275,18 @@ A host may approve on behalf of its user. `tufa` does so for the Grant its comma
 custodians.
 
 1. When the Grant has the group's threshold, the custodian sends it to the peer at once, because a KERIpy peer takes a
-   Grant only near its date. It makes the keys and proposes the query over `/multisig/qry`. The query follows when enough
+   Grant only near its date. It makes the keys and the query, and proposes that over `/multisig/qry` once its own host approved it. The query follows when enough
    members approved it, at any time in the Grant's life. There is one query body, however long that takes.
-2. From the reply the custodian derives the salt and stages the registry update. It proposes the update over
+2. From the reply the custodian derives the salt and stages the registry update, with the group event that would anchor
+   it. Once its own host approved that event, it signs it and proposes the update over
    `/multisig/bup`. The field `salts` holds the salt sealed to every current key of every member, including weight 0.
-3. A member's approval of the update makes three checks before it signs: the anchor seals exactly this update; registry, group and Grant agree;
+3. Another member's approval of the update makes three checks before it signs: the anchor seals exactly this update; registry, group and Grant agree;
    and a salt it opened gives the update's blinded state for the credential and state it approved. It keeps the root
    first. So the members that sign can all read what they sign. Approval of an update that fails throws
    `RoundProposalRefused`; its `reason`, also in the proposal's `refusal` and the status field `notice`, is `saltMissing`, `saltUnopenable`, `anchorMismatch` or `updateMismatch`.
    An unapproved update does not end at the Grant's deadline: the round waits for the approval as for the anchor.
-4. When another group event takes the place of the update's anchor, the custodian proposes the same update under a new
-   event, and the members approve that event anew.
+4. When another group event takes the place of the update's anchor, the same update waits under a new event. It is a new
+   proposal: the custodian's host approves it first, then the other members.
 
 **Holder group.** A member that consented and saw no reply prepares one. When its host approves, it goes to the others over
 `/multisig/rpy`, with the salts it derived in `salts`: one for each registry. The others approve it or another one. An issuer that derived in another way made an update that no
@@ -290,8 +301,8 @@ proposal. A member whose key is of another code, or is held where this process c
 (`MemberKeyUnsupportedError`) before the group anchors a registry
 ([keri-ts#1178](https://github.com/kentbull/keri-ts/issues/1178)).
 
-**New keys.** An approval covers one body. After a group rotation a member approves another member's body again; what it proposed
-itself the runtime signs again under the new keys.
+**New keys.** An approval covers one body. After a group rotation a member approves another member's body again. The query or
+reply that a member made and approved, its runtime signs again under the new keys: the same body, never a key event.
 
 **Lost and late members.** Signatures are read from the stored wrappers, so a restarted member finds the same threshold and
 sends its own again. A custodian that is lost before its update is proposed cannot be replaced: the round ends at its

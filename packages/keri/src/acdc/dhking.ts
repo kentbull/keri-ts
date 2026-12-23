@@ -31,7 +31,8 @@
  * | ---------------------------------------- | --------------------------------------------------- | --------- |
  * | issuer: consent to the Grant             | the row, with the member that proposed the Grant    | `sign`    |
  * | the members' threshold signed the Grant  | its deadline                                        | `agree`   |
- * | custodian: makes the query               | its private key, then the body with its signature   | `agree`   |
+ * | custodian: makes the query               | its private key, then the body without a signature  | `agree`   |
+ * | custodian: its host approves the query   | its signature on the body                           | `agree`   |
  * | custodian: the threshold signed the body | the signed query, which may now go out              | `agree`   |
  * | other issuer member: its update arrived  | the root it brought, then the row                   | `confirm` |
  * | issuee: makes a reply                    | its key and candidates, then the body               | `confirm` |
@@ -407,19 +408,35 @@ export class Dhke implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * The custodian's query body for its group to sign, made and dated once. Its members may approve it days later: a peer
-   * takes it for as long as the Grant lives, and a second body would waste the approvals of the first.
+   * Make the custodian's query body, once, and store it without a signature. It goes to nobody until its host approves it
+   * ({@link proposeQuery}). The members may approve it days later: a peer takes it for as long as the Grant lives, and a
+   * second body would waste the approvals of the first. Repeating it changes nothing.
    *
    * @throws ValidationError when this member is not the custodian.
    */
-  proposeQuery(xid: string): GroupBodyShape {
+  prepareQuery(xid: string): void {
     const row = this.consented(xid);
     const isCustodian = row.role === "issuer" && row.custodian === this.member.pre;
     if (!isCustodian) throw new ValidationError("Only the member that proposed the Grant makes its DH query");
-    return this.proposal(xid) ?? this.propose(xid, this.queryBody(xid, row));
+    if (!row.proposed) this.prepare(xid, this.queryBody(xid, row));
   }
 
-  /** The body this member asks its group to sign, signed under the group's present keys, or null when it made none. */
+  /** The custodian's host approved the prepared query: sign it. */
+  proposeQuery(xid: string): GroupBodyShape {
+    const { role, proposed } = this.consented(xid);
+    if (role !== "issuer" || !proposed) throw new ValidationError("No DH query is prepared for this group");
+    return this.proposal(xid) ?? this.propose(xid, parseBody(proposed.wire));
+  }
+
+  /** Store a body this member made, without a signature. */
+  private prepare(xid: string, body: SerderKERI): void {
+    this.rounds.propose(this.aid, xid, { said: body.said!, wire: new TextDecoder().decode(body.raw) });
+  }
+
+  /**
+   * The body this member made and its host approved, or null while there is none. After a change of the group's keys the
+   * same body is signed again: it is a query or a reply, never a key event.
+   */
   proposal(xid: string): GroupBodyShape | null {
     const proposed = this.consented(xid).proposed;
     if (proposed?.signedAt === undefined) return null;
@@ -650,12 +667,11 @@ export class Dhke implements AuxiliaryQueryProcessor {
   prepareReply(xid: string): void {
     const row = this.consented(xid);
     if (row.proposed) return;
-    const body = this.replyBody(xid, row);
-    this.rounds.propose(this.aid, xid, { said: body.said!, wire: new TextDecoder().decode(body.raw) });
+    this.prepare(xid, this.replyBody(xid, row));
   }
 
-  /** The SAID of the reply that waits for this member's approval, or null. */
-  preparedReply(xid: string): string | null {
+  /** The SAID of the query or reply this member made and has not approved, or null. */
+  preparedBody(xid: string): string | null {
     const proposed = this.consented(xid).proposed;
     return proposed && proposed.signedAt === undefined ? proposed.said : null;
   }
