@@ -4,24 +4,27 @@ import { assertEquals } from "jsr:@std/assert";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { KEL_PUBLISH_BUDGET_MS, KelPublisher, kelPublisherDo } from "../../../../src/app/mailbox/kel-publisher.ts";
 import { pinKelPublished } from "../../../../src/app/mailbox/kel-publishing.ts";
-import type { PacketPort } from "../../../../src/core/packets.ts";
+import type { Outlet } from "../../../../src/core/packets.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
-import { counted, routeStores, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { counted, routeStores, settle, temporaryHabery, wiringOnly } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** A publisher loop over a fresh store whose committed facts all reach it, as in a runtime. */
 function* publishing() {
   const hby = yield* temporaryHabery(), clock = new ManualRuntimeClock(Date.now()), http = new FakeRuntimeHttpClient();
   const publisher = new KelPublisher({ hby, http, clock });
-  const passes = counted(publisher, "processOnce"), posts: string[] = [], input: PacketPort<never>[] = [publisher.work];
-  yield* routeStores([hby.db.facts, hby.mgr.facts], {
-    kel: input,
-    receipt: input,
-    location: input,
-    endRole: input,
-    anchored: input,
-    habitat: input,
-  });
+  const passes = counted(publisher, "processOnce"), posts: string[] = [], input: Outlet<never>[] = [publisher.work];
+  yield* routeStores(
+    [hby.db.facts, hby.mgr.facts],
+    wiringOnly({
+      kel: input,
+      receipt: input,
+      location: input,
+      endRole: input,
+      anchored: input,
+      habitat: input,
+    }),
+  );
   const answers: Record<string, number> = {};
   return {
     hby,

@@ -42,7 +42,7 @@ import {
   issue as issueEvent,
 } from "../core/protocol-vdr-eventing.ts";
 import { RegistryRecord } from "../core/records.ts";
-import type { RequestPort } from "../core/requests.ts";
+import type { ProtocolOutlet } from "../core/requests.ts";
 import { dgKey } from "../db/core/keys.ts";
 import type { Reger } from "../db/reger.ts";
 import { makeNowIso8601 } from "../time/mod.ts";
@@ -56,7 +56,7 @@ export interface RegeryOptions {
   tvy?: Tevery;
   vry?: Verifier;
   /** Where this collection's own TEL processor asks for missing evidence; dropped when absent. */
-  requests?: RequestPort;
+  requests?: ProtocolOutlet;
   /** The runtime clock's epoch milliseconds for the credential verifier's escrows; the system time when absent. */
   now?: () => number;
 }

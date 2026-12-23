@@ -16,8 +16,8 @@ import { approveIssuanceExchange, proposeIssuance } from "../../../../src/app/ip
 import { requestUnblind, unblindingStatus } from "../../../../src/app/ipex/unblinding-workflow.ts";
 import { type AgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
 import { operationOwnersDo, type RuntimeOperations } from "../../../../src/app/runtime/operation-owners.ts";
-import type { Fact } from "../../../../src/core/packets.ts";
-import { routeFacts, settle } from "../../../support/packet-runtime.ts";
+import type { FactKind } from "../../../../src/core/packets.ts";
+import { routeFacts, settle, wiringOnly } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import { carry, openGroup } from "./group-ipex-fixtures.ts";
 import { scenarioOn } from "./issuance-fixtures.ts";
@@ -38,15 +38,15 @@ function stillClock(): ManualRuntimeClock {
 
 /** Whether the owners, run alone with only `kind` routed (or nothing), move the work after the action. */
 function* moved(
-  kind: Fact["kind"],
+  kind: FactKind,
   routed: boolean,
-  arrange: (clock: ManualRuntimeClock) => Operation<Waiting>,
+  arrange: Arrange,
 ): Operation<boolean> {
   return yield* scoped(function*() {
     const clock = stillClock(), { runtime, operations, act, done } = yield* arrange(clock);
-    const receivers = factWiring(runtime)[kind]!.filter((receiver) => receiver === runtime.ownerWork);
+    const receivers = factWiring(runtime)[kind].filter((receiver) => receiver === runtime.ownerWork);
     assertEquals(receivers.length, 1, `factWiring sends ${kind} to the owners`);
-    yield* routeFacts(runtime, routed ? { [kind]: receivers } : {});
+    yield* routeFacts(runtime, wiringOnly(routed ? { [kind]: receivers } : {}));
     yield* spawn(() => operationOwnersDo({ operations, rootReplicator: null, work: runtime.ownerWork, clock }));
     yield* settle();
     assertEquals(done(), false, "the work waits before the action");
@@ -72,7 +72,7 @@ function* grantAndRoot(clock: ManualRuntimeClock) {
   s.fail.on = false;
   const { runtime } = s.holder;
   const root = new Salter({ raw: crypto.getRandomValues(new Uint8Array(16)), code: MtrDex.Salt_128 });
-  const operations = { ...runtime.operations!, issuance: s.holderOwner({ work: runtime.ownerWork }) };
+  const operations = { ...runtime.operations!, issuance: s.holderOwner({ owners: runtime.ownerWork }) };
   return {
     holder,
     arrive: () => runtime.reactor.processBytes(granted.msg),
@@ -94,13 +94,16 @@ function lock({ mgr }: Hab): () => void {
   };
 }
 
-const cells: Record<string, (clock: ManualRuntimeClock) => Operation<Waiting>> = {
+type Arrange = (clock: ManualRuntimeClock) => Operation<Waiting>;
+
+/** The operation that waits for each kind of fact. */
+const cells: Partial<Record<FactKind, Arrange>> = {
   *escrowed(clock) {
     const { arrive, retain, waiting } = yield* grantAndRoot(clock);
     yield* retain();
     return { ...waiting, act: arrive };
   },
-  *root(clock) {
+  *registryRoot(clock) {
     const { arrive, retain, waiting } = yield* grantAndRoot(clock);
     yield* arrive();
     return { ...waiting, act: retain };
@@ -117,7 +120,7 @@ const cells: Record<string, (clock: ManualRuntimeClock) => Operation<Waiting>> =
     yield* holderOps.processOnce();
     // The issuer holds its root, and ended before its registry update was accepted.
     runtime.ipex!.release(issuer.pre);
-    const operations = { ...runtime.operations!, issuance: s.owner({ work: runtime.ownerWork }) };
+    const operations = { ...runtime.operations!, issuance: s.owner({ owners: runtime.ownerWork }) };
     return {
       runtime,
       operations,
@@ -167,8 +170,8 @@ const cells: Record<string, (clock: ManualRuntimeClock) => Operation<Waiting>> =
 for (const [kind, arrange] of Object.entries(cells)) {
   Deno.test(`a ${kind} fact alone moves the owners worker's waiting work`, async () => {
     await run(function*() {
-      assertEquals(yield* moved(kind as Fact["kind"], true, arrange), true, "routed, the action's packet moves it");
-      assertEquals(yield* moved(kind as Fact["kind"], false, arrange), false, "unrouted, it stays where it was");
+      assertEquals(yield* moved(kind as FactKind, true, arrange), true, "routed, the action's packet moves it");
+      assertEquals(yield* moved(kind as FactKind, false, arrange), false, "unrouted, it stays where it was");
     });
   });
 }

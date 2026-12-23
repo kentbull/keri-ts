@@ -47,7 +47,7 @@ import { dueMs, earliest } from "../core/due.ts";
 import { PresentationClosedError, ValidationError } from "../core/errors.ts";
 import { verifyExchangeProofs, verifyQueryAttachments } from "../core/exchange/exchange-proofing.ts";
 import { Kever } from "../core/kel/kever.ts";
-import type { PacketPort } from "../core/packets.ts";
+import type { Outlet } from "../core/packets.ts";
 import { query, reply } from "../core/protocol-eventing.ts";
 import { messagize } from "../core/protocol-serialization.ts";
 import { type AskRequest, QUERY_ANSWER_LIMIT_MS } from "../core/requests.ts";
@@ -190,7 +190,7 @@ export class Unblind implements AuxiliaryQueryProcessor {
   readonly hab: Hab;
   readonly exc: Exchanger;
   readonly rvy: Revery;
-  private readonly asks: PacketPort<AskRequest>;
+  private readonly asks: Outlet<AskRequest>;
   readonly registry: RegistryObserver;
   readonly group: boolean;
   private readonly kram: boolean;
@@ -206,7 +206,7 @@ export class Unblind implements AuxiliaryQueryProcessor {
      * Where this owner puts its questions for an issuer's KEL. One is due by time, with no message being processed, so
      * a runtime passes the query sender's own input and not the protocol's output, which only processing empties.
      */
-    asks?: PacketPort<AskRequest>;
+    asks?: Outlet<AskRequest>;
     /** Epoch-millisecond clock of every deadline and repeat of this owner. */
     now?: () => number;
     /** False when the runtime has KRAM off: its `tmsc`/`msgc` rows never exist, so `approve` refuses. */
@@ -544,7 +544,7 @@ export class Unblind implements AuxiliaryQueryProcessor {
     const q = { s: held.sn.toString(16) };
     this.asks.append({
       kind: "ask",
-      request: { pre: held.issuer, route: "logs", q, answerWithinMs: QUERY_ANSWER_LIMIT_MS },
+      query: { pre: held.issuer, route: "logs", q, answerWithinMs: QUERY_ANSWER_LIMIT_MS },
     });
   }
 

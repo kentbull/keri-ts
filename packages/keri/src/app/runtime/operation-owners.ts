@@ -90,7 +90,7 @@ export interface OwnerParts {
   /** Counsels the group anchor of a custodian's registry update. */
   counselor: Counselor;
   /** Input of the owners' loop; the owners tell it what they begin. */
-  work: WorkPort;
+  owners: WorkPort;
   /** Delivery retry delays of the owners; the production policy when absent. */
   retry?: Readonly<RetryPolicy>;
   /** Milliseconds between issuer query resends; one second when absent. */
@@ -103,7 +103,7 @@ export interface OwnerParts {
  * @param stores What the embedder supplied, with `changes` replaced by the runtime's own sink, which does not throw.
  */
 export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): ComposedOwners {
-  const { hby, acdc, exc, protocol, reactor, postman, receiptor, ipex, clock, registryRoot, mux, counselor, work } =
+  const { hby, acdc, exc, protocol, reactor, postman, receiptor, ipex, clock, registryRoot, mux, counselor, owners } =
     parts;
   const { changes } = stores, delivery = posterDelivery(postman);
   const issuance: IssuanceDeps = {
@@ -120,7 +120,7 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
     changes,
     retry: parts.retry,
     queryResendMs: parts.queryResendMs,
-    work,
+    owners,
     group: { mux, registry: { hby, protocol, postman, counselor, registryStore: acdc.store } },
   };
   const operations: RuntimeOperations = {
@@ -134,7 +134,7 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
       clock,
       registry: { hby, protocol, postman, counselor, registryStore: acdc.store },
       changes,
-      work,
+      owners,
     }),
     presentation: new PresentationOperations({
       hby,
@@ -149,7 +149,7 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
       views: stores.views,
       retry: parts.retry,
       changes,
-      work,
+      owners,
     }),
     unblinding: new UnblindingOperations({
       hby,
@@ -161,11 +161,11 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
       clock,
       retry: parts.retry,
       changes,
-      work,
+      owners,
     }),
   };
   const rootReplicator = registryRoot
-    ? new RootReplicator({ root: registryRoot, postman, clock, changes, work })
+    ? new RootReplicator({ root: registryRoot, postman, clock, changes, owners })
     : null;
   return { operations, rootReplicator };
 }

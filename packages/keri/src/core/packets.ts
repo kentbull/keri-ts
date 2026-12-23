@@ -7,8 +7,8 @@
  *   after the change they name
  * - the fact router is the only reader of those ports, and copies each fact to the inputs of the workers that
  *   depend on its kind
- * - a request packet is a component telling a worker about work it just gave it. The work a protocol processor decides
- *   somebody must do, which no store holds, is in `requests.ts`
+ * - a nudge is a component telling a worker to look at work it was just given; the packet carries none of that work.
+ *   The work a protocol processor decides somebody must do, which no store holds, is in `requests.ts`
  * - a worker's own input Deck is read by that worker alone
  */
 import type { Deck } from "./deck.ts";
@@ -78,8 +78,8 @@ export interface CredentialFact {
 }
 
 /** A registry root was retained. */
-export interface RootFact {
-  kind: "root";
+export interface RegistryRootFact {
+  kind: "registryRoot";
   aid: string;
 }
 
@@ -95,8 +95,8 @@ export interface HabitatFact {
  * It says what the attester `aid` holds, not that the KEL grew here: the notice may be ahead of it. It is sent for every
  * accepted notice, even one that repeats what is stored, because a key-state query waits for the notice itself.
  */
-export interface KeyStateFact {
-  kind: "keyState";
+export interface KeyStateNoticeFact {
+  kind: "keyStateNotice";
   pre: string;
   aid: string;
   /** Sequence number and SAID of the event the notice names. */
@@ -119,14 +119,14 @@ export interface AnchoredFact {
 }
 
 /** KRAM stored a cache row that expires at `due` (epoch milliseconds). */
-export interface StagedFact {
-  kind: "staged";
+export interface KramStagedFact {
+  kind: "kramStaged";
   due: number;
 }
 
 /** The delegation worker finished a step that group counseling waits on. */
-export interface Delegated {
-  kind: "delegated";
+export interface DelegationAdvanced {
+  kind: "delegationAdvanced";
   pre: string;
   said: string;
 }
@@ -203,7 +203,7 @@ export interface KelPublicationFact {
 /** Something committed that a worker may be waiting on. */
 export type Fact =
   | KelFact
-  | KeyStateFact
+  | KeyStateNoticeFact
   | ReceiptFact
   | LocationFact
   | EndRoleFact
@@ -213,12 +213,12 @@ export type Fact =
   | EscrowedFact
   | RegistryFact
   | CredentialFact
-  | RootFact
+  | RegistryRootFact
   | HabitatFact
   | SignerHeld
   | AnchoredFact
-  | StagedFact
-  | Delegated
+  | KramStagedFact
+  | DelegationAdvanced
   | DelegationEnded
   | OobiEnded
   | TelPublished
@@ -230,6 +230,9 @@ export type Fact =
   | UnblindingFact
   | GroupEventFact
   | KelPublicationFact;
+
+/** What a {@link Fact} says changed. */
+export type FactKind = Fact["kind"];
 
 /**
  * A worker was given work by a local component.
@@ -244,7 +247,7 @@ export type Fact =
  * - `signalPushed`: a signal, which has an expiry to learn
  * - `watched`: a watch on stored state, which has a deadline to learn
  */
-export interface Requested {
+export interface Nudge {
   kind:
     | "begun"
     | "released"
@@ -258,7 +261,7 @@ export interface Requested {
 }
 
 /** A caller asked a worker to look at one identifier again; what it asked for is kept in the worker. */
-export interface PromptedPacket {
+export interface PromptNudge {
   kind: "prompted";
   pre: string;
 }
@@ -280,12 +283,12 @@ export interface PolledPacket {
 }
 
 /** A packet a worker puts on its own Deck or composition puts there first: start, or the last pass got somewhere. */
-export interface OwnPacket {
+export interface OwnNudge {
   kind: "started" | "progressed";
 }
 
 /** What a worker's input Deck carries. */
-export type WorkPacket = Fact | Requested | PromptedPacket | PolledPacket | OwnPacket;
+export type WorkPacket = Fact | Nudge | PromptNudge | PolledPacket | OwnNudge;
 
 /** One kind of packet, picked out of {@link WorkPacket}. */
 export type PacketOf<K extends WorkPacket["kind"]> = Extract<WorkPacket, { kind: K }>;
@@ -318,7 +321,7 @@ export class PacketBatch {
 }
 
 /** An output connection: the append end of another component's input Deck. */
-export type PacketPort<T> = Pick<Deck<T>, "append">;
+export type Outlet<T> = Pick<Deck<T>, "append">;
 
 /**
  * The output of a store object for its facts, with at most one reader.
@@ -327,10 +330,10 @@ export type PacketPort<T> = Pick<Deck<T>, "append">;
  * starts later reads the stored rows because of `started`.
  */
 export class FactPort {
-  private reader: PacketPort<Fact> | null = null;
+  private reader: Outlet<Fact> | null = null;
 
   /** Connect the one reader; a second is a composition error. */
-  connect(reader: PacketPort<Fact>): void {
+  connect(reader: Outlet<Fact>): void {
     if (this.reader) throw new Error("A fact port has one reader, and this one is already connected.");
     this.reader = reader;
   }
@@ -352,7 +355,7 @@ export class FactPort {
  * The loop connects its own Deck. With no loop a packet is discarded, so a process that begins operations and runs no
  * workers accumulates nothing, and a loop that starts later finds them because it looks at everything first.
  */
-export class WorkPort implements PacketPort<WorkPacket> {
+export class WorkPort implements Outlet<WorkPacket> {
   private reader: Deck<WorkPacket> | null = null;
 
   /** Connect the one reader; a second loop over the same input is a composition error. */

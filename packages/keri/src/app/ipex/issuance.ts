@@ -90,7 +90,7 @@ import { dueMs, HUMAN_WAIT_MS, nextAfter, timestampDueMs } from "../../core/due.
 import { KramRefusedError, ValidationError } from "../../core/errors.ts";
 import { multiKeyQueryWindow } from "../../core/mailbox/kram-policy.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
-import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
+import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
 import { timestampMicros } from "../../time/mod.ts";
 import { DELIVERY_WAIT_MS, OpenSends, type Poster } from "../delivery/forwarding.ts";
@@ -276,7 +276,7 @@ export interface IssuanceDeps extends AdmitDeps {
   /** Collaborators of group issuance; absent, this owner issues and holds as an individual only. */
   readonly group?: GroupIssuanceDeps;
   /** Input of the loop that runs the passes, told of every operation begun; absent when the caller runs them. */
-  readonly work?: PacketPort<WorkPacket>;
+  readonly owners?: Outlet<WorkPacket>;
 }
 
 /** One operation the user began or adopted; exists only while it is live in this process. */
@@ -430,7 +430,7 @@ export class IssuanceOperations {
   begin(op: LiveIssuance): void {
     this.ended.delete(partyKey(op.grant, op.role));
     this.live.set(partyKey(op.grant, op.role), op);
-    this.deps.work?.append({ kind: "begun" });
+    this.deps.owners?.append({ kind: "begun" });
   }
 
   /** Remember how a party's operation on `grant` ended without a live operation to end. */
@@ -608,7 +608,7 @@ export class IssuanceOperations {
    * - `escrowed`: the Grant arrived, or arrived again with more signatures
    * - `exn`: the Grant was accepted
    * - `exn` of a custodian's final proof, and `registry`: {@link provable}
-   * - `root`: the holder's root, or a member's copy, was retained
+   * - `registryRoot`: the holder's root, or a member's copy, was retained
    * - `kel`, `receipt`: a party's or an issuer's key state arrived
    * - `habitat`: a local identifier or its member list changed
    */
@@ -617,7 +617,7 @@ export class IssuanceOperations {
       ...packets.of("escrowed").map(({ id }) => id),
       ...packets.of("exn").map(({ said }) => said),
       ...this.provable(packets),
-      ...packets.of("root").map(({ aid }) => aid),
+      ...packets.of("registryRoot").map(({ aid }) => aid),
       ...packets.of("kel").map(({ pre }) => pre),
       ...packets.of("receipt").map(({ pre }) => pre),
       ...packets.of("habitat").map(({ pre }) => pre),
@@ -741,7 +741,7 @@ export class IssuanceOperations {
       exchanged: false,
       outbox: new DeliveryOutbox(this.deps.retry),
       finished: false,
-      turn: new OperationTurn(this.deps.work),
+      turn: new OperationTurn(this.deps.owners),
     });
     this.changed(grant);
   }
@@ -781,7 +781,7 @@ export class IssuanceOperations {
       exchanged: false,
       outbox: new DeliveryOutbox(),
       finished: false,
-      turn: new OperationTurn(this.deps.work),
+      turn: new OperationTurn(this.deps.owners),
     };
   }
 
@@ -874,7 +874,7 @@ export class IssuanceOperations {
       : "exchangingKeys";
     this.ended.delete(partyKey(group.said, group.role));
     this.live.set(partyKey(group.said, group.role), this.liveGroup(group, dh, xid, phase));
-    deps.work?.append({ kind: "begun" });
+    deps.owners?.append({ kind: "begun" });
     this.changed(group.said);
     return { grant: group.said, xid };
   }
@@ -1206,7 +1206,7 @@ export function* beginIssuance(
     exchanged: false,
     outbox: new DeliveryOutbox(ops.deps.retry),
     finished: false,
-    turn: new OperationTurn(deps.work),
+    turn: new OperationTurn(deps.owners),
   });
   ops.changed(grant);
   return { grant, xid };
@@ -1489,7 +1489,7 @@ export function approveIssuanceExchange(ops: IssuanceOperations, grant: string):
     exchanged: false,
     outbox: new DeliveryOutbox(ops.deps.retry),
     finished: false,
-    turn: new OperationTurn(deps.work),
+    turn: new OperationTurn(deps.owners),
   });
   ops.changed(grant);
   return { grant, xid };

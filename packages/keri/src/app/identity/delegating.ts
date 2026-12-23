@@ -737,7 +737,7 @@ export class Anchorer {
   /** Finish one workflow durably and tell group counseling, which waits on it. */
   private sendDelegated(pre: string, serder: SerderKERI): void {
     this.hby.db.cdel.appendOn(pre, completionDiger(serder));
-    this.hby.db.facts.send({ kind: "delegated", pre, said: workflowSaid(serder) });
+    this.hby.db.facts.send({ kind: "delegationAdvanced", pre, said: workflowSaid(serder) });
     this.clearWorkflowPins(serder);
     this.waits.finish(pre, workflowSaid(serder));
     this.changes?.push({ kind: "delegation", id: `${pre}:${serder.sn}` });

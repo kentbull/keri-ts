@@ -96,14 +96,14 @@ export function* presentationOn<Clock extends RuntimeClock>(clock: Clock, kram?:
   assert(presenter.runtime.exc.complete(grant.said!));
   assert(!observer.runtime.exc.complete(grant.said!), "the verifier holds the Grant pending");
   const delivery = route([presenter, observer], s.log);
-  const mk = (p: Party, work?: WorkPort) =>
+  const mk = (p: Party, owners?: WorkPort) =>
     new UnblindingOperations({
       hby: p.hby,
       exc: p.runtime.exc,
       unblinds: p.runtime.ipex!,
       delivery: { deliver: delivery },
       clock: s.clock,
-      work,
+      owners,
     });
   const head = presenter.rgy.store.head(rip.said!)!.qb64;
   return { head, s, presenter, observer, sender, verifier, grant, root, rip, mk, delivery, sent: s.log };

@@ -121,7 +121,7 @@ Deno.test("what an escrow pass asked for is handed out although the pass fails",
       const location = hab.makeLocScheme("http://127.0.0.1:5642/", hab.pre, "http");
       const failure = yield* failureOf(() => runtime.reactor.processBytes(location, { escrows: true }));
       assertEquals(failure.message, "handler failed");
-      assertEquals(takeQueries(runtime), [owed.request]);
+      assertEquals(takeQueries(runtime), [owed.query]);
     } finally {
       yield* runtime.close();
       yield* hby.close(true);

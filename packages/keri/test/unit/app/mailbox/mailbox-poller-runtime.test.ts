@@ -40,7 +40,7 @@ import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { waitForTaskHalt } from "../../../effection-http.ts";
 import { httpClient } from "../../../support/http-client.ts";
-import { routeStores, settle } from "../../../support/packet-runtime.ts";
+import { routeStores, settle, wiringOnly } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /**
@@ -639,7 +639,7 @@ Deno.test("poller worker polls as soon as its signer is held", async () => {
     const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null);
     poller.registerTopic("/reply");
     // A worker that threw would fail this root through its parent; the run below only ends if it does not.
-    yield* routeStores([hby.mgr.facts], { signerHeld: [poller.work] });
+    yield* routeStores([hby.mgr.facts], wiringOnly({ signerHeld: [poller.work] }));
     const worker = yield* spawn(() => poller.pollDo(() => {}));
     try {
       yield* settle();
@@ -1006,7 +1006,7 @@ Deno.test("a witness rotated in is polled once its event is accepted", async () 
     const clock = new ManualRuntimeClock();
     const poller = new MailboxPoller(hby, new MailboxDirector(hby), http, clock, null);
     poller.registerTopic("/challenge");
-    yield* routeStores([hby.db.facts], { kel: [poller.work] });
+    yield* routeStores([hby.db.facts], wiringOnly({ kel: [poller.work] }));
     const worker = yield* spawn(() => poller.pollDo(() => {}));
     try {
       yield* settle();

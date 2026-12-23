@@ -21,7 +21,7 @@ import type { RegistryObserver } from "../../acdc/observing.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { ValidationError } from "../../core/errors.ts";
-import type { PacketPort, WorkPacket } from "../../core/packets.ts";
+import type { Outlet, WorkPacket } from "../../core/packets.ts";
 import type { AskRequest } from "../../core/requests.ts";
 import type { Revery, Router } from "../../core/routing.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
@@ -52,12 +52,12 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     private readonly exc: Exchanger,
     private readonly registry: RegistryObserver,
     private readonly rvy: Revery,
-    private readonly asks: PacketPort<AskRequest>,
+    private readonly asks: Outlet<AskRequest>,
     private readonly now: () => number,
     /** Whether the runtime's KRAM is on; DH and Unblind approval need the rows only KRAM writes. */
     private readonly kram: boolean,
     /** Told of every message an owner took, which is what lets the operation on it go on. */
-    private readonly work?: PacketPort<WorkPacket>,
+    private readonly owners?: Outlet<WorkPacket>,
   ) {}
 
   /** Every live DH owner. */
@@ -170,7 +170,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     });
     const accepted = decisions.find((decision) => decision?.kind === "accept");
     // A copy counts too: the owner may have queued its stored reply again.
-    if (accepted) this.work?.append({ kind: "answered" });
+    if (accepted) this.owners?.append({ kind: "answered" });
     return accepted ?? decisions[0] ?? { kind: "drop", reason: "missingProcessor" };
   }
 
@@ -187,7 +187,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       }
     }
     if (accepted === undefined) throw failure;
-    this.work?.append({ kind: "answered" });
+    this.owners?.append({ kind: "answered" });
     return accepted;
   }
 

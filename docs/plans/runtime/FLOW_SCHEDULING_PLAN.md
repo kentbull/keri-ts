@@ -55,7 +55,7 @@ for PR 3b.
 There are no cues and no shared Deck. A committed change is a fact, work for somebody is a typed request with one
 consumer that holds it from birth, and what only the host may want to know is a report
 ([facts and requests](../../design-docs/runtime/FACTS_AND_REQUESTS.md)). Cues nobody read are gone. The command noticers
-wait through the result watcher, for the `keyState` fact.
+wait through the result watcher, for the `keyStateNotice` fact.
 
 ## PR 3a: waiting-work policy (done)
 

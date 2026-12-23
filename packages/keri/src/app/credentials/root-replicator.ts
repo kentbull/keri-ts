@@ -15,7 +15,7 @@
  *
  * A pass re-derives a group when a packet names it, and every group on its first pass:
  *
- * - `root`: the group's root was retained
+ * - `registryRoot`: the group's root was retained
  * - `kel`: the group's latest establishment changed (an accepted rotation), or a member's did
  * - `habitat`: the group's stored members changed; they follow accepted state once every member's KEL is known
  *
@@ -29,7 +29,7 @@ import type { Operation } from "effection";
 import type { RegistryRoot } from "../../acdc/salting.ts";
 import { Deck } from "../../core/deck.ts";
 import { nextAfter } from "../../core/due.ts";
-import { PacketBatch, type PacketPort, type WorkPacket } from "../../core/packets.ts";
+import { type Outlet, PacketBatch, type WorkPacket } from "../../core/packets.ts";
 import { OpenSends, type Poster } from "../delivery/forwarding.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { groupSigningMembers, isLocalGroupHab, localGroupMember } from "../multisig/group-members.ts";
@@ -65,7 +65,7 @@ export interface RootReplicatorDeps {
   clock: RuntimeClock;
   changes?: ChangeSink;
   /** Input of the loop that runs the passes, told of a prompted group; absent when the caller runs them. */
-  work?: PacketPort<WorkPacket>;
+  owners?: Outlet<WorkPacket>;
 }
 
 /** Choices of one pass. */
@@ -139,7 +139,7 @@ export class RootReplicator {
   prompt(group: string): void {
     this.#dirty.add(group);
     for (const entry of this.#pending.values()) if (entry.group === group) entry.retryAt = 0;
-    this.#deps.work?.append({ kind: "prompted", pre: group });
+    this.#deps.owners?.append({ kind: "prompted", pre: group });
   }
 
   /**
@@ -229,7 +229,7 @@ export class RootReplicator {
   /** Deliver one copy unless an overlapping call already is; record it when sent. */
   *#attempt(group: string, registry: string, recipient: string, deadline: number): Operation<RootCopyResult | null> {
     const { root, postman, clock, changes } = this.#deps, id = idOf(group, registry, recipient);
-    const open = this.#turns.get(id) ?? { turn: new OperationTurn(this.#deps.work), waiting: [] };
+    const open = this.#turns.get(id) ?? { turn: new OperationTurn(this.#deps.owners), waiting: [] };
     if (!open.turn.take()) return null;
     this.#turns.set(id, open);
     let result: RootCopyResult | null = null;
@@ -263,7 +263,7 @@ export class RootReplicator {
       for (const group of this.#localGroups()) this.#dirty.add(group.pre!);
       return;
     }
-    for (const { aid } of packets.of("root")) this.#retained.add(aid);
+    for (const { aid } of packets.of("registryRoot")) this.#retained.add(aid);
     const changed = new Set([...packets.of("kel"), ...packets.of("habitat")].map(({ pre }) => pre));
     if (changed.size === 0) return;
     for (const group of this.#localGroups()) {

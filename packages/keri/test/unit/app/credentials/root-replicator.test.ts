@@ -312,7 +312,7 @@ Deno.test("root replicator: copies beyond one pass's allowance go in the next pa
     yield* storeGrant(w.alice, acdcs);
     reachable(w.alice, w.bob);
     const clock = new ManualRuntimeClock(Date.now()), work = new WorkPort();
-    const rootReplicator = new RootReplicator({ root, postman: runtime.postman, clock, work });
+    const rootReplicator = new RootReplicator({ root, postman: runtime.postman, clock, owners: work });
     yield* spawn(() => runtime.postman.deliverDo());
     // The one packet is the loop's own `started`.
     yield* spawn(() => operationOwnersDo({ operations: runtime.operations!, rootReplicator, work, clock }));
@@ -422,7 +422,11 @@ Deno.test("root replicator: a root that arrived as a copy is left to its sender,
     const delivering = yield* spawn(() => w.alice.runtime.postman.deliverDo());
     const passOn = (packets: WorkPacket[]) => replicating.processOnce({ packets: new PacketBatch(packets) });
     try {
-      assertEquals((yield* passOn([{ kind: "root", aid: w.gid }])).sends, [], "the issuer sent every member its copy");
+      assertEquals(
+        (yield* passOn([{ kind: "registryRoot", aid: w.gid }])).sends,
+        [],
+        "the issuer sent every member its copy",
+      );
       yield* rotate(w, [w.alice, w.bob], [w.alice, w.bob], "2");
       const rotated = yield* passOn([{ kind: "kel", pre: w.gid, said: "" }]);
       assertEquals(recipients(rotated.sends), [[w.bob.hab.pre, "sent"]]);

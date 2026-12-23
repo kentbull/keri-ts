@@ -91,6 +91,43 @@ export function factPortsOf(runtime: AgentRuntime): FactPort[] {
   return ports;
 }
 
+/** A wiring table in which no kind of fact has a reader. */
+const NOTHING_WIRED: FactWiring = {
+  anchored: [],
+  credential: [],
+  delegationAdvanced: [],
+  delegationEnded: [],
+  endRole: [],
+  escrowed: [],
+  exn: [],
+  groupEvent: [],
+  groupIpex: [],
+  habitat: [],
+  issuance: [],
+  kel: [],
+  kelPublication: [],
+  keyStateNotice: [],
+  kramStaged: [],
+  location: [],
+  mailStored: [],
+  mailTaken: [],
+  oobi: [],
+  oobiEnded: [],
+  presentation: [],
+  receipt: [],
+  registry: [],
+  registryRoot: [],
+  schema: [],
+  signerHeld: [],
+  telPublished: [],
+  unblinding: [],
+};
+
+/** A wiring table with only the readers a test names, so that no other fact can move what it looks at. */
+export function wiringOnly(readers: Partial<FactWiring> = {}): FactWiring {
+  return { ...NOTHING_WIRED, ...readers };
+}
+
 /** Carry the facts committed through `ports` to the receivers of `wiring` until the scope ends. */
 export function* routeStores(ports: readonly FactPort[], wiring: FactWiring): Operation<void> {
   const facts = new Deck<Fact>();

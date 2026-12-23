@@ -68,7 +68,7 @@ Deno.test("a sink that throws loses its own report and nothing behind it", async
       output.append({ kind: "refused", refusal: refusal("ESaid") });
       output.append(wanted);
       yield* runtime.protocol.processEscrowsOnce();
-      assertEquals(runtime.querying.pending, [wanted.request]);
+      assertEquals(runtime.querying.pending, [wanted.query]);
       assertEquals(logged.length, 1);
     } finally {
       consoleLogger.error = report;

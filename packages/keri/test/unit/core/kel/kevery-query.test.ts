@@ -317,8 +317,8 @@ Deno.test("an accepted key-state notice is one fact and its missing endorsers ar
       assertEquals(takeAll(output), [
         ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: hab.pre, route: "logs", q: {} }),
       ]);
-      const noticed: Fact = { kind: "keyState", pre: hab.pre, aid: hab.pre, sn: 0, said: kever.said };
-      assertEquals(takeAll(facts).filter(({ kind }) => kind === "keyState"), [noticed]);
+      const noticed: Fact = { kind: "keyStateNotice", pre: hab.pre, aid: hab.pre, sn: 0, said: kever.said };
+      assertEquals(takeAll(facts).filter(({ kind }) => kind === "keyStateNotice"), [noticed]);
       // A later notice of the same state changes nothing stored about the event, and a waiting query needs it all the same.
       const again = makeReplySerder(route, kever.state().asDict(), "2026-10-12T00:00:00.000001+00:00");
       assertEquals(rvy.processReply({ serder: again, tsgs: [group(again)] }).kind, "accept");
@@ -331,7 +331,7 @@ Deno.test("an accepted key-state notice is one fact and its missing endorsers ar
       );
       assertExists(hby.db.rpys.get([pending.said!]));
       assertEquals(kindsOf(takeAll(output)), ["ask"]);
-      assertEquals(takeAll(facts).some(({ kind }) => kind === "keyState"), false);
+      assertEquals(takeAll(facts).some(({ kind }) => kind === "keyStateNotice"), false);
       assertEquals(hby.db.ksns.get([kever.said]), kever.state());
       const failed = makeReplySerder(route, kever.state().asDict(), "2026-10-13T00:00:00.000002+00:00");
       withPatchedMethod(hby.db.ksns, "pin", () => {

@@ -236,7 +236,7 @@ export class WitnessInquisitor {
   private readonly queued: UnsentQuery[] = [];
   /** The unsent requests, on the input, queued or parked; oldest first in each. */
   get pending(): readonly QueryRequest[] {
-    const asked = this.work.toArray().flatMap((packet) => packet.kind === "ask" ? [packet.request] : []);
+    const asked = this.work.toArray().flatMap((packet) => packet.kind === "ask" ? [packet.query] : []);
     return [...this.unsent().map(({ request }) => request), ...asked];
   }
   /** Terminal admission state; closing stops production and delivery. */
@@ -317,7 +317,7 @@ export class WitnessInquisitor {
   enqueue(request: QueryRequest): void {
     if (this.closed) throw new Error("Query sender is closed");
     const copy = { ...request, ...copyQuery(request), wits: request.wits ? [...request.wits] : undefined };
-    this.work.append({ kind: "ask", request: copy });
+    this.work.append({ kind: "ask", query: copy });
   }
 
   /**
@@ -504,7 +504,7 @@ export class WitnessInquisitor {
     const isWorthRetrying = packets.some(({ kind }) => kind !== "ask" && kind !== "progressed");
     if (isWorthRetrying) this.queued.unshift(...waiting);
     else this.parked.push(...waiting);
-    for (const packet of packets) if (packet.kind === "ask") this.admit(packet.request);
+    for (const packet of packets) if (packet.kind === "ask") this.admit(packet.query);
   }
 
   /**

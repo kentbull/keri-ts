@@ -33,7 +33,7 @@ GLEIF-IT `b8626e1d`, recorded in the [runtime contract](INGRESS_AND_EGRESS.md).
 - `Kevery` owns:
   - KEL query routes such as `logs`, `ksn`, and `mbx`
   - KEL-owned reply families such as `/ksn/{aid}` and `/watcher/{aid}/{action}`
-  - the `keyState` fact and query-not-found escrow
+  - the `keyStateNotice` fact and query-not-found escrow
 - `WitnessInquisitor` owns:
   - the correspondence step between a query request and an honest
     outbound `qry` messages
@@ -254,7 +254,7 @@ Why:
 - trust-source policy depends on KEL state and configured watchers
 - acceptance depends on consistency with accepted event state at the reported
   sequence number
-- successful acceptance sends the `keyState` fact, which a key-state query waits
+- successful acceptance sends the `keyStateNotice` fact, which a key-state query waits
   for; ordinary KEL acceptance sends `kel` instead
 
 `Revery` still verifies the reply envelope and applies BADA, but `Kevery`
@@ -293,7 +293,7 @@ Why this is not generic `Revery` ownership:
 
 Concrete operations mirror KERIpy's query doers. Their invoking scopes own
 progress and cleanup; the sender does not register, tick or count workflows.
-They wait through `runtime.results`: the noticer for an accepted notice (`keyState`), the others until accepted state
+They wait through `runtime.results`: the noticer for an accepted notice (`keyStateNotice`), the others until accepted state
 satisfies them (`kel`, `receipt`). A notice is not correlated with the request that asked for it.
 
 `KeyStateNoticer`

@@ -87,7 +87,7 @@ export interface IpexStatusDeps {
 }
 
 /** Wallet fact for a grant: the credential it carries and whether the wallet saved it. */
-export interface IpexCredentialFact {
+export interface IpexCredential {
   readonly said: string;
   readonly saved: boolean;
 }
@@ -103,12 +103,12 @@ export interface IpexCredentialFact {
  */
 export type IpexExchangeStatus =
   | { state: "unknown" }
-  | { state: "awaiting-reply"; route: string; credential?: IpexCredentialFact }
+  | { state: "awaiting-reply"; route: string; credential?: IpexCredential }
   | {
     state: "replied";
     route: string;
     reply: { said: string; route: string | null };
-    credential?: IpexCredentialFact;
+    credential?: IpexCredential;
   };
 
 /**

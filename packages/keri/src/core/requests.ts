@@ -11,7 +11,7 @@
 import type { SealEvent, SerderKERI } from "cesr-ts";
 import type { KramLateReason } from "./mailbox/kram-time.ts";
 import type { MbxTopicCursor } from "./mailbox/mailbox-topics.ts";
-import type { PacketPort } from "./packets.ts";
+import type { Outlet } from "./packets.ts";
 import type { RegStateRecord, VcStateRecord } from "./records.ts";
 
 /** KEL wire filters; the target lives in the request around them. */
@@ -143,7 +143,7 @@ export interface StreamRequest {
 /** Somebody must be asked for evidence this store lacks. */
 export interface AskRequest {
   kind: "ask";
-  request: QueryRequest;
+  query: QueryRequest;
 }
 
 /** Work a protocol processor decided somebody must do. */
@@ -194,12 +194,12 @@ export type HostReport = RefusedReport | DelegationReport;
 export type ProtocolOutput = ProtocolRequest | HostReport;
 
 /** The output of one protocol processor. Its composition owns the reader. */
-export type RequestPort = PacketPort<ProtocolOutput>;
+export type ProtocolOutlet = Outlet<ProtocolOutput>;
 
 /** The output of a processor nobody does work for, such as a Habery's own: requests are dropped and nothing is held. */
-export const DISCARD_REQUESTS: RequestPort = { append: () => 0 };
+export const DISCARD_OUTPUT: ProtocolOutlet = { append: () => 0 };
 
 /** Ask for everything in `queries`, in order. */
-export function askAll(requests: RequestPort, queries: readonly QueryRequest[]): void {
-  for (const request of queries) requests.append({ kind: "ask", request });
+export function askAll(requests: ProtocolOutlet, queries: readonly QueryRequest[]): void {
+  for (const query of queries) requests.append({ kind: "ask", query });
 }

@@ -367,8 +367,8 @@ OOBI is retried every second; TEL publication and delegation sends back off from
 query repeats every 8 s. A signal expires at its own time (`Signaler.SignalTimeoutMs` after its `dt`). A live operation
 holds its retry, resend and Grant expiry times; a mailbox publication holds its next attempt.
 
-`openWebWallet` and `runAgentRuntime` run all of these. A host that composes an owner itself gives it a `WorkPort` and
-runs `workerDo(work, clock, (packets) => owner.processOnce(packets))`. Calling `processOnce()` without packets
+`openWebWallet` and `runAgentRuntime` run all of these. A host that composes an owner itself gives it a `WorkPort` as
+`owners` and runs `workerDo(work, clock, (packets) => owner.processOnce(packets))`. Calling `processOnce()` without packets
 is one full look, for a command that runs passes by hand.
 
 ### Failures, retries and what is durable

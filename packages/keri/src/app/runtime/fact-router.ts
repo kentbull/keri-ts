@@ -6,10 +6,13 @@
  */
 import type { Operation } from "npm:effection@^3.6.0";
 import type { Deck } from "../../core/deck.ts";
-import type { Fact, FactPort, PacketPort } from "../../core/packets.ts";
+import type { Fact, FactKind, FactPort, Outlet } from "../../core/packets.ts";
 
-/** For each kind of fact, the worker inputs that receive it; a kind left out has no dependent worker. */
-export type FactWiring = Partial<Record<Fact["kind"], readonly PacketPort<Fact>[]>>;
+/** The worker inputs that receive one kind of fact. */
+export type FactReaders = readonly Outlet<Fact>[];
+
+/** The readers of every kind of fact; a kind no worker depends on is listed with none, so a new kind cannot be missed. */
+export type FactWiring = Record<FactKind, FactReaders>;
 
 /** Connect every port to the router's input. Composition does this before it sends `started`. */
 export function connectFacts(ports: readonly FactPort[], facts: Deck<Fact>): void {
@@ -31,7 +34,7 @@ export function* factRouterDo(facts: Deck<Fact>, wiring: FactWiring): Operation<
   while (true) {
     yield* facts.nonEmpty();
     for (let fact = facts.pull(); fact !== undefined; fact = facts.pull()) {
-      for (const input of wiring[fact.kind] ?? []) input.append(fact);
+      for (const input of wiring[fact.kind]) input.append(fact);
     }
   }
 }

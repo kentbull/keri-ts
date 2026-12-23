@@ -165,7 +165,7 @@ export interface DelegationWatch extends DelegationReadDeps {
 
 export const DELEGATION_WATCH: WatchRule<DelegationWatch, DelegationWorkflowStatus> = {
   wakes: {
-    delegated: (fact, watch) => fact.pre === watch.pre,
+    delegationAdvanced: (fact, watch) => fact.pre === watch.pre,
     // The time to approve is over: nothing asks the delegator any more.
     delegationEnded: (fact, watch) => fact.pre === watch.pre,
   },

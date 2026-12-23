@@ -27,7 +27,7 @@ import type { Kramer } from "../mailbox/kraming.ts";
 import { normalizeMbxTopicCursor } from "../mailbox/mailbox-topics.ts";
 import { reply as replyEvent } from "../protocol-eventing.ts";
 import { KeyStateRecord, ObservedRecord } from "../records.ts";
-import { type AcknowledgeRequest, askAll, DISCARD_REQUESTS, type RequestPort } from "../requests.ts";
+import { type AcknowledgeRequest, askAll, DISCARD_OUTPUT, type ProtocolOutlet } from "../requests.ts";
 import { acceptReplyDecision, type ReplyProcessDecision, Revery, Router, unverifiedReplyDecision } from "../routing.ts";
 import {
   kelEventFieldDefect,
@@ -227,7 +227,7 @@ export class Kevery {
 
   readonly db: Baser;
   /** Where what this processor decides somebody must do goes. */
-  readonly requests: RequestPort;
+  readonly requests: ProtocolOutlet;
   readonly lax: boolean;
   readonly local: boolean;
   readonly rvy?: Revery;
@@ -247,7 +247,7 @@ export class Kevery {
   constructor(
     db: Baser,
     {
-      requests = DISCARD_REQUESTS,
+      requests = DISCARD_OUTPUT,
       lax = true,
       local = false,
       rvy,
@@ -256,7 +256,7 @@ export class Kevery {
       now = Date.now,
     }: {
       /** Dropped when absent: nobody does work for this processor. */
-      requests?: RequestPort;
+      requests?: ProtocolOutlet;
       lax?: boolean;
       local?: boolean;
       rvy?: Revery;
@@ -1463,7 +1463,7 @@ export class Kevery {
     this.updateKeyState(args.aid, ksn, saider, dater);
     askAll(this.rvy.requests, reply.queries);
     // Sent for every accepted notice, even one that repeats what is stored: a key-state query waits for the notice.
-    this.db.facts.send({ kind: "keyState", pre, aid: args.aid, sn, said });
+    this.db.facts.send({ kind: "keyStateNotice", pre, aid: args.aid, sn, said });
     return acceptReplyDecision();
   }
 

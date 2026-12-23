@@ -80,6 +80,26 @@ export function resolveBootstrap(
       habitat: [escrows, oobis],
       signerHeld: [escrows, oobis],
       oobiEnded: [progress],
+      // No worker of a bootstrap depends on the rest.
+      anchored: [],
+      credential: [],
+      delegationAdvanced: [],
+      delegationEnded: [],
+      exn: [],
+      groupEvent: [],
+      groupIpex: [],
+      issuance: [],
+      kelPublication: [],
+      keyStateNotice: [],
+      kramStaged: [],
+      mailStored: [],
+      mailTaken: [],
+      presentation: [],
+      registry: [],
+      registryRoot: [],
+      schema: [],
+      telPublished: [],
+      unblinding: [],
     };
     const ports = [hby.db.facts, hby.mgr.facts];
     const facts = new Deck<Fact>();

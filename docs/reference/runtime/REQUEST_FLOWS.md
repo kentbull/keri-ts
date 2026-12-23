@@ -68,7 +68,7 @@ in the [query contract](../../design-docs/runtime/QUERY_REPLY.md).
    workers. It enqueues `ksn` and waits through `runtime.results` for the first
    accepted notice about the subject.
 2. The attester's `/ksn` reply arrives, on the query's connection or by mail. Kevery
-   validates and stores it, then sends the `keyState` fact.
+   validates and stores it, then sends the `keyStateNotice` fact.
 3. The noticer waits for local key state if there is none, and compares. When the
    notice is ahead, LogQuerier asks for the KEL and waits for that sequence.
 

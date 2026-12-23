@@ -276,7 +276,7 @@ Deno.test("EXN asks only for missing key state, once, and keeps its row's date t
       }
       const input = { serder, tsgs: groups, essrs: incoming, mailboxAid: sender.pre };
       assertEquals((await run(() => exchanger.processEvent(input))).kind, "escrow");
-      const asked = takeAll(output).map((packet) => packet.kind === "ask" && packet.request.q);
+      const asked = takeAll(output).map((packet) => packet.kind === "ask" && packet.query.q);
       assertEquals(asked, outcome === "sender" ? [{ s: "63" }] : [], "a schema or proof has nobody to ask");
       const date = (outcome === "schema" ? hby.db.emsd! : hby.db.epsd).get([said])!.dts;
       assertEquals((await run(() => exchanger.processEvent(input))).kind, "escrow");

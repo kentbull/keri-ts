@@ -41,10 +41,10 @@ import { exchangeWindow } from "../../core/mailbox/kram-policy.ts";
 import { messageAttachmentGroups, serializeMessage } from "../../core/protocol-serialization.ts";
 import {
   askAll,
-  DISCARD_REQUESTS,
+  DISCARD_OUTPUT,
+  type ProtocolOutlet,
   QUERY_ANSWER_LIMIT_MS,
   type QueryRequest,
-  type RequestPort,
 } from "../../core/requests.ts";
 import { readPrefixer } from "../../core/wire-fields.ts";
 import { hasNests, loadNests, prepareNests, publishNests } from "../../db/exchange/exchange-nests.ts";
@@ -382,7 +382,7 @@ export class RouteRefuser implements ExchangeRouteHandler {
 export class Exchanger {
   readonly hby: Habery;
   /** Where the queries for missing sender state go. */
-  readonly requests: RequestPort;
+  readonly requests: ProtocolOutlet;
   readonly routes = new Map<string, ExchangeRouteHandler>();
   private readonly versionedRoutes = new Map<string, Map<number, ExchangeRouteHandler>>();
   /** Borrow the runtime clock for escrow deadlines and retries. */
@@ -396,9 +396,9 @@ export class Exchanger {
   /** When the queries for each pending exchange's missing evidence are due again, by SAID. */
   private readonly asks = new AskSchedule();
   /** Bind route handlers, the request output and the escrow clock to one habitat database. */
-  constructor(hby: Habery, { handlers = [], requests = DISCARD_REQUESTS, now = Date.now }: {
+  constructor(hby: Habery, { handlers = [], requests = DISCARD_OUTPUT, now = Date.now }: {
     handlers?: readonly ExchangeRouteHandler[];
-    requests?: RequestPort;
+    requests?: ProtocolOutlet;
     now?: () => number;
   } = {}) {
     this.now = now;

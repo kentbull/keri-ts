@@ -2,7 +2,7 @@
 import { type BlindState, type BoundState, bytesEqual, Diger, Ilks, ParserError, type SerderACDC } from "cesr-ts";
 import type { Deck } from "../core/deck.ts";
 import { DatabaseNotOpenError, DatabaseOperationError } from "../core/errors.ts";
-import { DISCARD_REQUESTS, type RequestPort } from "../core/requests.ts";
+import { DISCARD_OUTPUT, type ProtocolOutlet } from "../core/requests.ts";
 import type { Baser } from "../db/basing.ts";
 import { type RegistryEventDecision, RegistryEventer } from "./regengine.ts";
 import {
@@ -36,7 +36,7 @@ export type RegistryObserverDecision =
  * `requests` receives the issuer KEL `logs` query of each event that first waits for its anchoring KEL event.
  */
 export class RegistryObserver {
-  constructor(readonly db: Baser, readonly store: RegistryStore, readonly requests: RequestPort = DISCARD_REQUESTS) {}
+  constructor(readonly db: Baser, readonly store: RegistryStore, readonly requests: ProtocolOutlet = DISCARD_OUTPUT) {}
 
   /** Stage parsed events before inception, otherwise delegate ordinary validation and acceptance. */
   processEvent(serder: SerderACDC, locators: RegistryIntakeEvidence = {}): RegistryObserverDecision {

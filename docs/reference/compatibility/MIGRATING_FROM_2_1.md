@@ -178,13 +178,16 @@ There are no aliases for the old names.
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | `runtime.cues`, `cueDo`, `processCuesOnce`, the `queryCues` option    | nothing to run or read; `runAgentRuntime` wires everything                                 |
 | reading `kramRefused` or `delegationRequested` cues                   | the `ChangeSink` you pass as `operationStores.changes`, as before                          |
-| `new Kevery(db, { cues })`, and `Revery`, `Tevery`, `Exchanger` alike | `{ requests }`, a port for `ProtocolOutput`; `DISCARD_REQUESTS` drops it                   |
+| `new Kevery(db, { cues })`, and `Revery`, `Tevery`, `Exchanger` alike | `{ requests }`, an outlet for `ProtocolOutput`; `DISCARD_OUTPUT` drops it                  |
 | `Verifier` with `cues`                                                | it has none: a saved credential is the `credential` fact                                   |
 | `respondant.owe(cue)`, `querying.enqueueCue(cue, hab)`                | `respondant.work.append(request)`; `querying.configure({ hab })` and `querying.enqueue(…)` |
 | `Hab.processCuesIter`                                                 | `Respondant` signs and sends                                                               |
 | `new KeyStateNoticer(db, inquisitor, pre, cues, options)`             | `new KeyStateNoticer(db, inquisitor, runtime.results, pre, options)`                       |
 | a `QueryRequest` without a time limit                                 | `answerWithinMs` is required; `QUERY_ANSWER_LIMIT_MS` is the usual value                   |
 | `queryKeyState({ hby, querying, cues, results }, …)`                  | the same without `cues`                                                                    |
+
+A host that composes operation owners itself passes their loop's `WorkPort` as `owners`. `IpexCredentialFact`, the
+credential in an `IpexExchangeStatus`, is now `IpexCredential`.
 
 ## Known limits
 

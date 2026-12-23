@@ -113,7 +113,7 @@ export function* openGroup(
       protocol: runtime.protocol,
       postman: poster,
       clock,
-      work: runtime.ownerWork,
+      owners: runtime.ownerWork,
     });
     return { hby, runtime, member: hab, group: creations[index].hab, ops, poster };
   });

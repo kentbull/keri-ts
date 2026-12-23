@@ -146,7 +146,7 @@ Endpoint reply handlers derive their store from Revery. Each owns evaluation,
 proof replacement and authorization/location pointer/projection writes in one
 transaction, then publishes queries. Refuse caller-owned writers before effects;
 a failed replacement preserves prior proof and sends nothing.
-KSN acceptance asks for a missing signer first, then sends `keyState`.
+KSN acceptance asks for a missing signer first, then sends `keyStateNotice`.
 Validate semantic correspondence before applying new proofs. Unverified replies
 still apply their existing escrow/query effects. Revery.decideReply returns plain
 ReplyPlan data with required accepted proof and complete signature alternatives.
