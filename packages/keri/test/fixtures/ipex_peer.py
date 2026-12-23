@@ -23,6 +23,7 @@ from keri.app import openCF, openHby
 from keri.app.indirecting import HttpEnd, createHttpServer
 from keri.app.httping import CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, CESR_DESTINATION_HEADER
 from keri.core import Codens, Counter, Diger, Kevery, Number, Parser, SealSource, SerderACDC, exchange, messagize
+from keri.kering import KeriError
 from keri.peer import Exchanger
 from keri.peer.exchanging import loadParsedNestedSubstreams, serializeMessage, serializeParsedSubstream
 
@@ -41,6 +42,23 @@ class Recorder:
 
     def add(self, attrs):
         self.items.append(attrs)
+
+
+class WatchedParser(Parser):
+    """Keep what a message handler raises besides a KERI refusal: Parser drops it, and the test would only time out."""
+    def __init__(self, *pa, **kwa):
+        super().__init__(*pa, **kwa)
+        self.failure = None
+
+    def msgProcess(self, *pa, **kwa):
+        try:
+            return super().msgProcess(*pa, **kwa)
+        except KeriError:
+            raise
+        except Exception:
+            self.failure = self.failure or traceback.format_exc()
+            traceback.print_exc()
+            raise
 
 
 class IpexPeer:
@@ -69,8 +87,8 @@ class IpexPeer:
                           enableKram=True, exc=self.exc, rvy=self.hab.rvy)
         # Only the candidate's Parser routes v2 registry events (rip/bup) to a Regery; upstream main has no such route.
         routes = dict(rgy=self.rgy) if "rgy" in inspect.signature(Parser).parameters else {}
-        self.parser = Parser(version=Vrsn_2_0, kvy=self.kvy, exc=self.exc,
-                             rvy=self.hab.rvy, framed=False, **routes)
+        self.parser = WatchedParser(version=Vrsn_2_0, kvy=self.kvy, exc=self.exc,
+                                    rvy=self.hab.rvy, framed=False, **routes)
         self.dh = self.unblind = None
         self.operation = None
         if derived:
@@ -630,6 +648,8 @@ class PeerControl:
     def on_post(self, req, rep):
         try:
             self.peer.receive()
+            if self.peer.parser.failure:
+                raise RuntimeError(f"A message handler of this peer failed:\n{self.peer.parser.failure}")
             command = req.media
             action = command.pop("action")
             if action == "connect":
