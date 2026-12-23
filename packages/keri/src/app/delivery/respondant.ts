@@ -109,7 +109,8 @@ export class Respondant {
   /**
    * Make the messages a connected requester gets on its own connection, in order.
    *
-   * When a habitat it needs cannot sign now, the whole request is left to the worker, which sends each part once it can.
+   * An acknowledgment can need two habitats. What one of them cannot sign now is left to the worker, which sends it once
+   * it can; what is returned here is not left to the worker too, so no receipt is made twice.
    *
    * @param packet The claimed answer. A `stream` has no messages: only an HTTP response can carry a mailbox stream.
    * @param hab The connection's service habitat, used when the request names no local signer.
@@ -118,9 +119,10 @@ export class Respondant {
   answer(packet: ReplyPacket, hab: Hab): Uint8Array[] {
     if (packet.kind === "stream") return [];
     const responses = this.split(packet, hab);
-    if (responses.every(canProduce)) return responses.flatMap((response) => [...messagesOf(response)]);
-    this.work.append(packet);
-    return [];
+    const ready = responses.filter(canProduce);
+    const waiting = responses.filter((response) => !ready.includes(response));
+    if (waiting.length > 0) this.work.append(requestFor(packet, waiting));
+    return ready.flatMap((response) => [...messagesOf(response)]);
   }
 
   /**
@@ -244,6 +246,17 @@ export class Respondant {
 /** Whether `packet` is work for the responder rather than news for it. */
 function isResponseRequest(packet: ResponderPacket): packet is ResponseRequest {
   return packet.kind === "acknowledge" || packet.kind === "answer";
+}
+
+/**
+ * What is left of `request` when only `waiting`, some or all of what it was split into, is still owed. An answer has one
+ * signer, so it is owed whole.
+ */
+function requestFor(request: ResponseRequest, waiting: readonly Response[]): ResponseRequest {
+  if (request.kind === "answer") return request;
+  const isReceiptOwed = waiting.some(({ kind }) => kind === "receipt");
+  const isWitnessReceiptOwed = waiting.some(({ kind }) => kind === "witness");
+  return { ...request, receipt: isReceiptOwed, witness: isWitnessReceiptOwed ? request.witness : null };
 }
 
 /** Whether the habitat can make the messages now; a replay carries already signed ones. */

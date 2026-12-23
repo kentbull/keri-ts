@@ -234,6 +234,9 @@ approval) remain excluded. Current KEL witnesses are independent of end-role row
 2. coordinator-configured `hab`
 3. the sole local habitat, if exactly one exists
 
+The choice between 2 and 3 is made when the sender takes the request from its input, and is kept while the request
+waits.
+
 A missing explicit signer never falls back to another habitat. If multiple habitats
 exist without a selection, `keri-ts` does not guess. The request remains pending
 until a caller provides enough information.

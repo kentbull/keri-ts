@@ -323,13 +323,17 @@ export class WitnessInquisitor {
   /**
    * Queue one asked query for the next pass.
    *
+   * A request that names no signer gets the configured or sole habitat of this moment as its signer, so a habitat made
+   * while it waits does not leave it without one. With no such habitat it stays open, and each pass looks again.
+   *
    * A relaying host asks for each of the many edges it serves, so there a request identical to one still unsent is left
    * out: same subject, route, filters, signer, attester and witness overrides. One already taken for delivery is no longer
    * unsent, so a later one is queued.
    */
   private admit(request: QueryRequest): void {
     if (this.protocol.relaying && this.isUnsent(request)) return;
-    this.queued.push({ request, unsendableSince: null });
+    const signer = this.signerOf(request);
+    this.queued.push({ request: { ...request, signer }, unsendableSince: null });
   }
 
   /** The requests taken from the input and not yet attempted. */
