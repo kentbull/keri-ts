@@ -67,6 +67,7 @@ import {
   type OobiRecordShape,
   ReceiptCouple,
   RootSentRecord,
+  ScopeRecord,
   SourceSealTriple,
   TopicsRecord,
   type TopicsRecordShape,
@@ -329,7 +330,9 @@ export class Baser extends StoreOwner {
   public msgc!: Komer<MsgCacheRecord>; // KRAM message-cache records.
   public xdt!: CesrSuber<Dater>; // Shared KRAM exchange opener time keyed by XID.
   public dhrd!: Komer<DhkeRoundRecord>; // DH rounds of the pending Grants, keyed by `(local AID, XID)`.
-  public heldq!: BytesSuber; // The one DH query held for a round, keyed as `dhrd`; the row says what it has proven.
+  public heldq!: BytesSuber; // DH queries held for a round, keyed by `(local AID, XID, what it has proven, SAID)`.
+  public scope!: Komer<ScopeRecord>; // Agreed registry roots by scope id; the salts are in the Keeper's `sroot.`.
+  public rscope!: Suber; // The scope of a registry's root, keyed by `(registry, first update ordinal it covers)`.
   public heldu!: BytesSuber; // Authenticated Unblind queries a discloser owes a reply to, keyed by `(discloser, XID)`.
   public tmsc!: Komer<TxnMsgCacheRecord>; // KRAM transactioned message-cache records.
   public ulgs!: CesrIoSetSuber<Prefixer>; // Foreign last references unresolved at original receipt.
@@ -945,6 +948,8 @@ export class Baser extends StoreOwner {
 
     this.dhrd = new Komer<DhkeRoundRecord>(this.store, { subkey: "dhrd.", recordClass: DhkeRoundRecord });
     this.heldq = new BytesSuber(this.store, { subkey: "heldq." });
+    this.scope = new Komer<ScopeRecord>(this.store, { subkey: "scope.", recordClass: ScopeRecord });
+    this.rscope = new Suber(this.store, { subkey: "rscope." });
     this.heldu = new BytesSuber(this.store, { subkey: "heldu." });
     this.ulgs = new CesrIoSetSuber<Prefixer>(this.store, { subkey: "ulgs.", ctor: Prefixer });
     this.cigs = new CatCesrIoSetSuber<VerferCigarCouple>(this.store, { subkey: "cigs.", ctor: [Verfer, Cigar] });

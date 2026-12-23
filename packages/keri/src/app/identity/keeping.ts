@@ -22,7 +22,9 @@ import {
 import { b, ParserError } from "cesr-ts";
 import { ValidationError } from "../../core/errors.ts";
 import { FactPort } from "../../core/packets.ts";
+import type { Baser } from "../../db/basing.ts";
 import { Keeper, type PrePrm, type PrePrmShape, type PreSit, type PreSitShape, PubLot } from "../../db/keeping.ts";
+import { type RootCrypto, ScopeLedger } from "./scope-ledger.ts";
 
 /**
  * Root key-creation strategy selectors stored in keeper globals.
@@ -46,6 +48,8 @@ export enum Algos {
  */
 export interface ManagerArgs {
   ks: Keeper;
+  /** The Baser beside the Keeper. Without it the manager keeps no secrets of DH rounds and reads no root they agreed. */
+  db?: Baser;
   seed?: string;
   aeid?: string;
   pidx?: number;
@@ -498,6 +502,7 @@ export class Manager {
   private readonly held = new Map<string, Signer>();
   /** What was held here that a worker may wait on. The runtime's fact router is its only reader. */
   readonly facts = new FactPort();
+  private readonly ledger: ScopeLedger | null;
 
   constructor(args: ManagerArgs) {
     // Before any default pin below can write over lost state.
@@ -514,6 +519,7 @@ export class Manager {
 
     this._ks = ks;
     this._seed = seed;
+    this.ledger = args.db ? new ScopeLedger(ks, args.db, this) : null;
 
     if (!this.ks.readonly) {
       if (this.pidx === null) this.pidx = pidx;
@@ -699,7 +705,7 @@ export class Manager {
   }
 
   /** Authenticate live policy as well as process-local crypto, refusing stale managers. */
-  private registryRootCrypto() {
+  rootCrypto(): RootCrypto {
     const aeid = this.aeid;
     if (!aeid || !this.encrypter || !this.decrypter || !new Encrypter({ verkey: aeid }).verifySeed(this.seed)) {
       throw new ValidationError("Registry roots require an authenticated encrypted unlocked Keeper");
@@ -709,16 +715,27 @@ export class Manager {
 
   /** Assert encrypted, unlocked current policy before authorizing an operation with no root yet. */
   requireRegistryRootAccess(): void {
-    this.registryRootCrypto();
+    this.rootCrypto();
   }
 
-  /** Return the retained Salt128 root; absent reads require no encryption. */
+  /** The secrets of DH rounds and the roots they agreed. */
+  get scopes(): ScopeLedger {
+    if (!this.ledger) throw new ValidationError("This Manager was made without the store that DH rounds need");
+    return this.ledger;
+  }
+
+  /**
+   * Return the retained Salt128 root; absent reads require no encryption. The one lookup for every reader: a root an
+   * individual agreed in a DH round is in its scope, and one made without DH, or for a local group, in `rroots.`.
+   */
   getRegistryRoot(aid: string, regid: string): Salter | null {
     // No root is stored under a key that is not canonical (see `canonicalRegistryRootKeys`).
     if (!canonicalRegistryRootKeys(aid, regid)) return null;
+    const agreed = this.ledger?.root(aid, regid);
+    if (agreed) return agreed;
     const cipher = this.ks.rroots.get([aid, regid]);
     if (!cipher) return null;
-    const { decrypter } = this.registryRootCrypto();
+    const { decrypter } = this.rootCrypto();
     const root = decrypter.decrypt({ cipher, ctor: Salter }) as Salter;
     if (!(root instanceof Salter) || root.code !== MtrDex.Salt_128) {
       throw new Error("Retained registry root is not Salt128");
@@ -734,7 +751,7 @@ export class Manager {
   putRegistryRoot(aid: string, regid: string, root: Salter, overwrite = false): boolean {
     const keys = this.registryRootKeys(aid, regid);
     if (!(root instanceof Salter) || root.code !== MtrDex.Salt_128) throw new Error("Registry root must be Salt128");
-    const { aeid, encrypter, decrypter } = this.registryRootCrypto();
+    const { aeid, encrypter, decrypter } = this.rootCrypto();
     const retained = this.ks.retainRegistryRoot(keys, root, aeid, encrypter, decrypter, overwrite);
     if (retained) this.facts.send({ kind: "registryRoot", aid });
     return retained;
@@ -745,7 +762,15 @@ export class Manager {
    * a key that is not canonical, since no root is stored under one (see `canonicalRegistryRootKeys`).
    */
   hasRegistryRoot(aid: string, regid: string): boolean {
-    return canonicalRegistryRootKeys(aid, regid) && !!this.ks.rroots.get([aid, regid]);
+    if (!canonicalRegistryRootKeys(aid, regid)) return false;
+    return (this.ledger?.has(aid, regid) ?? false) || this.ks.rroots.get([aid, regid]) !== null;
+  }
+
+  /** The SAIDs of the registries `aid` holds a root for, sorted; from the same two stores as {@link getRegistryRoot}. */
+  registriesWithRoot(aid: string): string[] {
+    const registries = new Set(this.ledger?.registries(aid) ?? []);
+    for (const [[, regid]] of this.ks.rroots.getTopItemIter([aid, ""])) registries.add(regid);
+    return [...registries].sort();
   }
 
   private signerDecrypter(): Decrypter | undefined {
