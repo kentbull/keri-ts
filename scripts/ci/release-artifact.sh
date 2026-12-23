@@ -36,7 +36,7 @@ npm_name() {
   case "$1" in
     cesr) echo "cesr-ts" ;;
     keri) echo "keri-ts" ;;
-    tufa | verifier | hosting | wallet | registrar | observer | multisync) echo "@keri-ts/$1" ;;
+    tufa | verifier | hosting | wallet | registrar | observer) echo "@keri-ts/$1" ;;
     *) fail "unknown package $1" ;;
   esac
 }

@@ -16,7 +16,7 @@ ToIP KSWG specification revision a release line implements.
 
 The coordinated 2.0.0 release covers cesr-ts, keri-ts, @keri-ts/tufa,
 @keri-ts/verifier, @keri-ts/hosting, @keri-ts/wallet, @keri-ts/registrar and
-@keri-ts/observer. @keri-ts/multisync remains unpublished at 0.1.0.
+@keri-ts/observer. @keri-ts/multisync was never published and is removed.
 
 ## Manifests and Changesets
 
@@ -91,8 +91,7 @@ runner builds. The package's release check is skipped, as a whole job, when a
   gate always covers every unit shard.
 
 The package-to-shard mapping comes from the same unit shards the PR gate uses
-(`unitShards` in `scripts/ci/pr-test-scope.ts`; multisync maps to the suite owning
-its one test). Any API error or ambiguity runs the check. The lookup lists the gate's
+(`unitShards` in `scripts/ci/pr-test-scope.ts`). Any API error or ambiguity runs the check. The lookup lists the gate's
 runs without the API's `status=success` filter and checks the conclusion itself: that
 filtered listing omitted a green dispatched run the train had just waited for. When the check runs it
 is sharded the same way (`release check (<shard>)` jobs) and the artifact job

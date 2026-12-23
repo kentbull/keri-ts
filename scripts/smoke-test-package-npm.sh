@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Smoke-test one packed @keri-ts library or service package (hosting, wallet, registrar, verifier, observer,
-# multisync) the way a user installs it: the tarball alone in a fresh Node container, its internal
+# Smoke-test one packed @keri-ts library or service package (hosting, wallet, registrar, verifier,
+# observer) the way a user installs it: the tarball alone in a fresh Node container, its internal
 # dependencies from the npm registry at the exact versions it pins.
 #
 # Usage: smoke-test-package-npm.sh <package> <package.tgz> [local dependency .tgz...]

@@ -19,8 +19,7 @@
  * definitions may lack a suite or deno task the shards call; the check then runs the package's historical
  * command list serially with what the tag has ("legacy"), and a tag lacking even that fails the plan.
  */
-import { suites } from "./keri-test-suites.ts";
-import { multisyncTest, selectUnitShards, type UnitShard, type UnitTarget } from "./pr-test-scope.ts";
+import { selectUnitShards, type UnitShard, type UnitTarget } from "./pr-test-scope.ts";
 
 /** The unit targets each package's release check runs. */
 export const releaseTargets: Record<string, readonly UnitTarget[]> = {
@@ -32,19 +31,11 @@ export const releaseTargets: Record<string, readonly UnitTarget[]> = {
   wallet: ["wallet"],
   registrar: ["registrar"],
   observer: ["observer"],
-  multisync: ["multisync"],
 };
-
-/** The PR gate suite that owns multisync's single test, so a gate run that passed it covers multisync. */
-function multisyncCoverage(): UnitTarget[] {
-  const owner = Object.entries(suites).find(([, suite]) => suite.files.includes("test/unit/acdc/dhking.test.ts"));
-  if (!owner) throw new Error("No suite owns test/unit/acdc/dhking.test.ts.");
-  return [owner[0] as UnitTarget];
-}
 
 /** Gate unit jobs whose success proves this package's tests passed. */
 export function requiredJobs(pkg: string): string[] {
-  const targets = pkg === "multisync" ? multisyncCoverage() : releaseTargets[pkg];
+  const targets = releaseTargets[pkg];
   if (!targets) throw new Error(`Unknown package ${pkg}.`);
   return selectUnitShards(targets).map((shard) => `unit (${shard.name})`);
 }
@@ -84,14 +75,6 @@ export function legacyCommands(pkg: string): string[][] {
     wallet: [task("test:wallet")],
     registrar: [task("test:registrar")],
     observer: [task("test:observer")],
-    multisync: [[
-      "deno",
-      "test",
-      "-A",
-      "--filter",
-      multisyncTest.name,
-      multisyncTest.file,
-    ]],
   };
   const found = commands[pkg];
   if (!found) throw new Error(`Unknown package ${pkg}.`);
@@ -119,15 +102,13 @@ export async function missingForShards(pkg: string, tree: Tree): Promise<string[
     cesr: "test:cesr",
   };
   for (const target of needs) {
-    if (target === "multisync") {
-      if ((await tree.read(multisyncTest.file)) === null) missing.push(multisyncTest.file);
-    } else if (taskFor[target]) {
+    if (taskFor[target]) {
       if (!denoJson?.includes(`"${taskFor[target]}":`)) missing.push(`deno task ${taskFor[target]}`);
     } else if (!suiteFile?.includes(`"${target}": {`)) {
       missing.push(`suite ${target}`);
     }
   }
-  if (needs.some((target) => !taskFor[target] && target !== "multisync")) {
+  if (needs.some((target) => !taskFor[target])) {
     if ((await tree.read("scripts/ci/run-keri-test-group.ts")) === null) {
       missing.push("scripts/ci/run-keri-test-group.ts");
     }
