@@ -9,11 +9,9 @@
  * host's runtime has learned the delegator's anchor. Begin is separate from
  * wait so that a host without a blocking caller can begin, return to its user
  * interface and read `delegationStatus` later. `completeEvent` is the
- * convenience that runs both steps in order. A completed rotation (`rot` or `drt`) is then announced with a
- * {@link RotatedCue} to the host's `KelPublisher`, which tells the identifier's mailboxes (a mailbox
- * authenticates the identifier's polls against the key state it holds). The announcement is a prompt:
- * the publisher derives what is owed from state, so a host without one loses nothing durable. An interaction
- * event changes no keys, so it announces nothing.
+ * convenience that runs both steps in order. Neither tells the identifier's mailboxes
+ * about new keys: a runtime's `KelPublisher` sees the accepted event itself, and a host without a running one
+ * runs a publisher pass after a rotation.
  *
  * Boundaries:
  * - Dependencies are narrow collaborators, not an AgentRuntime (ADR-0013). The
@@ -25,14 +23,14 @@
  * - Delegation state is the Anchorer's durable escrow membership; this module
  *   adds none.
  */
-import { Ilks } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
-import type { RotatedCue } from "../../core/cues.ts";
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor, type WitnessAuthMap, WitnessReceiptor } from "../witness/receipting.ts";
 import type { Anchorer, DelegationWorkflowStatus } from "./delegating.ts";
@@ -62,7 +60,9 @@ export interface ReceiptingDeps {
 export interface DelegationCollaborator {
   /** Durable delegating workflow (begin, status, completion reads). */
   readonly anchorer: Pick<Anchorer, "beginLatest" | "workflowStatus" | "complete">;
-  /** Optional sink told `{kind:"delegation", id:"<pre>:<sn>"}` on begin and completion. */
+  /** The runtime's result watcher, which the wait uses. */
+  readonly results: ResultWatcher;
+  /** Optional sink told `{kind:"delegation", id:"<pre>:<sn>"}` on begin; the Anchorer tells its own at the end. */
   readonly changes?: ChangeSink;
 }
 
@@ -74,8 +74,6 @@ export interface EventCompletionDeps extends ReceiptingDeps {
    * workers (signing as `hab`) for that scope. Called only for delegated events.
    */
   withDelegation<T>(hab: Hab, use: (delegation: DelegationCollaborator) => Operation<T>): Operation<T>;
-  /** Where a completed rotation is announced; the runtime's `kelPublisher.rotated` fits. */
-  readonly rotated?: { push(cue: RotatedCue): unknown };
 }
 
 /** Witness receipting choices for one event. */
@@ -135,33 +133,60 @@ export function beginDelegation(
   delegation.changes?.push({ kind: "delegation", id: `${pre}:${sn}` });
 }
 
+/** Collaborator of the delegation reads. */
+export interface DelegationReadDeps {
+  readonly anchorer: Pick<Anchorer, "workflowStatus" | "complete">;
+}
+
 /** Read the durable workflow state for one delegated event; mutates nothing. */
 export function delegationStatus(
-  delegation: DelegationCollaborator,
+  delegation: DelegationReadDeps,
   pre: string,
   sn: number,
 ): DelegationWorkflowStatus {
   return delegation.anchorer.workflowStatus(pre, snKey(sn));
 }
 
+/** Wait choices. */
+export interface DelegationWaitOptions {
+  /** Wall-clock budget; defaults to {@link DELEGATION_WAIT_TIMEOUT_MS}. */
+  timeoutMs?: number;
+}
+
 /** Outcome of waiting for a delegator's anchor. */
 export type DelegationWaitResult = WaitResult<DelegationWorkflowStatus>;
 
+/** Wait until the delegating workflow of one event is complete, or has ended without an approval. */
+export interface DelegationWatch extends DelegationReadDeps {
+  readonly kind: "delegation";
+  readonly pre: string;
+  readonly sn: number;
+}
+
+export const DELEGATION_WATCH: WatchRule<DelegationWatch, DelegationWorkflowStatus> = {
+  wakes: {
+    delegated: (fact, watch) => fact.pre === watch.pre,
+    // The time to approve is over: nothing asks the delegator any more.
+    delegationEnded: (fact, watch) => fact.pre === watch.pre,
+  },
+  key: ({ pre, sn }) => `${pre}:${sn}`,
+  read(watch) {
+    const status = delegationStatus(watch, watch.pre, watch.sn);
+    return { status, isReached: status.complete || status.ended };
+  },
+};
+
 /**
- * Observe the delegated event until the delegator's anchor is learned or the
- * deadline passes. Starts no worker.
+ * Observe the delegated event until the delegator's anchor is learned, the workflow ends unapproved (`status.ended`)
+ * or the budget expires. Starts no worker.
  */
 export function* waitForDelegation(
-  delegation: DelegationCollaborator,
+  { anchorer, results }: DelegationCollaborator,
   hab: Hab,
   sn: number,
-  { timeoutMs = DELEGATION_WAIT_TIMEOUT_MS }: { timeoutMs?: number } = {},
+  { timeoutMs = DELEGATION_WAIT_TIMEOUT_MS }: DelegationWaitOptions = {},
 ): Operation<DelegationWaitResult> {
-  const done = yield* observeUntil(() => delegation.anchorer.complete(hab.pre, sn), { timeoutMs });
-  const status = delegationStatus(delegation, hab.pre, sn);
-  if (!done) return { outcome: "timed-out", status, timeoutMs };
-  delegation.changes?.push({ kind: "delegation", id: `${hab.pre}:${sn}` });
-  return { outcome: "settled", status };
+  return yield* results.wait({ kind: "delegation", anchorer, pre: hab.pre, sn }, timeoutMs);
 }
 
 /** Delegation choices for `completeEvent`; present only for delegated events. */
@@ -183,21 +208,14 @@ export interface CompleteEventOptions extends ReceiptOptions {
 
 /**
  * What completion observed. `status` is the {@link EventStatus} read at return;
- * a delegation wait that expires is `timed-out`, not an exception.
+ * a delegation wait that expires is `timed-out`, not an exception, and a delegation that ended
+ * unapproved is `settled` with the status `expired`.
  * `delegationPhase` is the delegating workflow phase after waiting, null when not
  * delegated or finished.
  */
 export type EventCompletion =
   & WaitResult<EventStatus>
   & { readonly delegationPhase: DelegationWorkflowStatus["phase"] | null };
-
-/** Announce a completed rotation so its mailboxes are told; any other event announces nothing. */
-function announceRotation(deps: EventCompletionDeps, pre: string, sn: number, status: EventStatus): void {
-  if (status.state !== "complete" || !deps.rotated) return;
-  const said = deps.hby.db.kels.getLast(pre, sn);
-  const ilk = said ? deps.hby.db.getEvtSerder(pre, said)?.ilk : null;
-  if (said && (ilk === Ilks.rot || ilk === Ilks.drt)) deps.rotated.push({ kin: "rotated", pre, sn, said });
-}
 
 /**
  * Complete a freshly authored event: witness receipts, then, for delegated
@@ -214,7 +232,6 @@ export function* completeEvent(
   yield* receiptEvent(deps, hab.pre, { ...receipt, sn });
   if (!delegation) {
     const status = eventStatus(deps.hby, hab.pre, sn);
-    announceRotation(deps, hab.pre, sn, status);
     return { outcome: "settled", status, delegationPhase: null };
   }
 
@@ -231,7 +248,6 @@ export function* completeEvent(
         delegationPhase: result.status.phase,
       };
     }
-    announceRotation(deps, hab.pre, sn, status);
     return { outcome: "settled", status, delegationPhase: result.status.phase };
   });
 }
@@ -256,6 +272,8 @@ export type EventStatus =
     blocked?: { missing: "witnessReceipts"; have: number; of: number };
   }
   | { state: "complete" }
+  /** The delegator did not approve in time and nobody is asked any more; `beginDelegation` asks again. */
+  | { state: "expired" }
   | { state: "unknown"; reason: "no-accepted-event" };
 
 /**
@@ -263,8 +281,9 @@ export type EventStatus =
  *
  * Receipts are judged against the witness set of THAT event (not the current
  * key state) via stored `wigs`. A delegating-workflow escrow phase takes
- * precedence; a delegated event with no escrow and no anchor yet reads as
- * waiting for the delegator's anchor. Group events are not covered.
+ * precedence; a delegated event whose workflow ended unapproved is `expired`,
+ * and one whose workflow was never begun reads as waiting for the delegator's
+ * anchor. Group events are not covered.
  */
 export function eventStatus(deps: EventStatusDeps, pre: string, sn: number): EventStatus {
   const workflow = deps.anchorer?.workflowStatus(pre, snKey(sn));
@@ -273,6 +292,8 @@ export function eventStatus(deps: EventStatusDeps, pre: string, sn: number): Eve
   const said = deps.db.kels.getLast(pre, sn);
   const serder = said ? deps.db.getEvtSerder(pre, said) : null;
   if (!said || !serder) return { state: "unknown", reason: "no-accepted-event" };
+
+  if (workflow?.ended) return { state: "expired" };
 
   if (!deps.db.fullyWitnessed(serder)) {
     return {

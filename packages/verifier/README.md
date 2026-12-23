@@ -10,10 +10,35 @@ protocol acceptance. The agent retains its legacy credential/TEL workflow and op
 import { createVerifierCueBaser, VerifierAgent } from "@keri-ts/verifier";
 ```
 
-Composition supplies the Habery, Reger, protocol processor, application cue Deck,
-scoped HTTP client and epoch-millisecond clock. The caller owns scheduling and
-closes the cue sidecar before its enclosing protocol stores. `VerifierAgent`
-keeps pending/ready issuance and revocation webhook work in `VerifierCueBaser`;
+Composition supplies the Habery, Reger, protocol processor, scoped HTTP client and
+epoch-millisecond clock, and closes the cue sidecar before its enclosing protocol
+stores. A host that runs the runtime's workers connects `runtime.applicationWork` to
+`agent.work` and loops over `agent.nextPass()`, which sleeps until accepted state changes
+or a webhook is due. A host without workers calls `processOnce()`. `VerifierAgent`
+keeps pending/ready issuance and revocation webhook work in `VerifierCueBaser`. A
+refused webhook is tried again after 1 second, doubling to 5 minutes, until 24 hours
+after its first failure (`webhookWindowMs`). When the last try fails too, it is given up
+and kept as a dead letter: `cdb.deadLetters()` lists what failed, when and why, and `tufa verifier run --once`
+prints that list as `failedWebhooks`. A new Grant for the same credential is
+delivered as usual, and the old record stays.
+
+Evidence that a Grant's credential lacks is awaited in the same way for one hour after
+the first failure (`evidenceWindowMs`), as KERIpy's credential escrows do. Then the Grant
+ends as failed: `cdb.evidenceFailures()` lists the Grant, its credential, what was missing
+and when, and `tufa verifier run --once` prints that list as `failedEvidence`. Evidence
+that arrives later does not bring it back; a new Grant for the credential starts anew.
+
+An ACDC v2 Grant that is refused ends as failed at once when nothing that arrives later can change that. The reason
+names the refusal: `noCredential`, `invalidDisclosure`, `chainRefused`, `revoked` or `unknownSchema`. A credential that
+a schema's validator refuses is checked again until the evidence window ends (`policyRefused`), because a validator may
+read evidence that arrives later. After the presentation was delivered, only a revocation is still looked for, without
+an end.
+
+| Option of `VerifierAgent` | Flag of `tufa verifier run` | Default             |
+| ------------------------- | --------------------------- | ------------------- |
+| `webhookWindowMs`         | `--webhook-window-ms`       | 86400000 (24 hours) |
+| `evidenceWindowMs`        | `--evidence-window-ms`      | 3600000 (1 hour)    |
+
 HTTP success markers are local workflow history, not KERI receipts or business
 acknowledgements. Schema-specific validators decide business policy separately
 from authenticated protocol evidence.
@@ -51,8 +76,9 @@ the same credential distinct. Every attempted ACDC v2 delivery rechecks current
 policy: a previously ready webhook cannot bypass a later opaque head. Historical
 accepted views and delivered markers remain history after revocation. ACDC v2
 payloads identify the Grant, presenter, verifier and configured observations.
-Transport failures retain ordinary pending webhook work; genuine cleanup/storage
-failures remain visible. No exactly-once delivery is claimed.
+Transport failures retain ordinary pending webhook work until its last try. A due revocation webhook that the
+observer does not confirm counts as a failed try, so it too ends as a dead letter with `webhookWindowMs`.
+Genuine cleanup/storage failures remain visible. No exactly-once delivery is claimed.
 
 `tufa verifier run --acdc-v2 --alias NAME --config verifier.json --hook URL`
 composes this owner with `runtime.http`. Observation selection and freshness are

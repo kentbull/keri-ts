@@ -207,6 +207,7 @@ export function* oobiResolveCommand(
         { pollMailbox: false },
         () =>
           resolveOobi(
+            runtime.results,
             { oobiery: runtime.oobiery, db: runtime.hby.db },
             url,
             { alias: commandArgs.oobiAlias, timeoutMs: 30_000 },

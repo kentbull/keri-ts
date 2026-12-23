@@ -29,7 +29,8 @@ first-child latency proportional to the complete group.
 Network chunk boundaries and annotation separators never delimit messages.
 Explicit framing must complete without waiting for connection EOF. Buffering a
 group does not create a database transaction or rollback accepted siblings.
-`parseBytes` returns the complete ordered array or throws; it has no asynchronous
+`parseFirst` decodes one message, or the counted group in its place, and returns the bytes it took; `parseBytes`
+repeats it to the end of its input. `parseBytes` returns the complete ordered array or throws; it has no asynchronous
 I/O or disposal lifecycle. Each invocation starts with fresh genus selection.
 
 ## Evidence and versions

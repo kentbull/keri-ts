@@ -9,19 +9,15 @@
  * `waitForIpexArrival` only observes: it starts no worker and returns a
  * {@link WaitResult} instead of throwing on its deadline.
  *
- * How hosts use it:
- * - A wallet's runtime already polls its mailboxes continuously, so it takes a
- *   baseline, then calls `ipexArrivalStatus` from its UI or `waitForIpexArrival`
- *   (passing `settle` bound to `settleStoredGrants` when it wants stored grants
- *   replayed). It runs no workers and no poller of its own.
- * - `tufa ipex poll` has no running runtime, so it runs the workers itself
- *   (`withRuntimeWorkers` plus a mailbox poller whose batches pass through
- *   {@link MailboxIntakeTally.track}) around the same wait.
+ * How hosts use it: take a baseline, call `settleStoredGrants` for the grants already here, then read
+ * `ipexArrivalStatus` from a UI or call `receiveIpex`. The runtime's own mailbox poller brings the mail in and
+ * counts it in the runtime's {@link MailboxIntakeTally}. A wallet's runtime runs already; `tufa ipex poll` runs one
+ * around the call (`withRuntimeWorkers`).
  *
  * Dependencies are narrow collaborators, not an AgentRuntime (ADR-0013).
  */
 import type { SerderKERI, Versionage } from "cesr-ts";
-import { type Operation, sleep } from "npm:effection@^3.6.0";
+import type { Operation } from "npm:effection@^3.6.0";
 import type { Reger } from "../../db/reger.ts";
 import type { Habery } from "../identity/habbing.ts";
 import {
@@ -31,7 +27,8 @@ import {
 } from "../ipex/ipex-credentialing.ts";
 import { IPEX_GRANT_ROUTE } from "../ipex/ipexing.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
-import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
 import type { WaitResult } from "../runtime/workflow-contract.ts";
 import type { MailboxPollBatch } from "./mailbox-poller.ts";
 
@@ -58,16 +55,15 @@ export interface IpexBaseline {
 }
 
 /**
- * Counts mailbox batches a host has consumed and whether one is still settling.
- * Process-local: it describes this host's intake, so it is not part of any durable
- * status. A wallet that does not track batches simply omits it.
+ * Counts the mailbox batches a runtime has taken in and whether one is still being processed.
+ * Process-local, so it is not part of any durable status.
  */
 export class MailboxIntakeTally {
   receiving = 0;
   batches = 0;
   messages = 0;
 
-  /** Run the host's settle step for one batch, counting it when settled. */
+  /** Process one batch, counting it when that is done. */
   *track(batch: MailboxPollBatch, settle: () => Operation<void>): Operation<void> {
     this.receiving++;
     try {
@@ -95,18 +91,31 @@ export interface IpexArrivalStatus {
 export interface WaitForIpexArrivalOptions {
   /** Wall-clock budget. */
   timeoutMs: number;
-  /** Host intake tally; when omitted no batch is ever considered mid-settle. */
+  /** The runtime's intake tally; when omitted no batch is ever considered mid-settle. */
   tally?: MailboxIntakeTally;
-  /** Elapsed milliseconds between reads. */
-  pollMs?: number;
-  clock?: RuntimeClock;
 }
 
-/** Deps and host hook for {@link waitForIpexArrival}. */
-export interface IpexArrivalWaitDeps extends IpexArrivalDeps {
-  /** Host-supplied step run before each read, such as `settleStoredGrants`. */
-  readonly settle?: () => Operation<void>;
+/** Wait until new IPEX state has arrived and no batch is being processed. */
+export interface IpexArrivalWatch {
+  readonly kind: "ipexArrival";
+  readonly deps: IpexArrivalDeps;
+  readonly baseline: IpexBaseline;
+  readonly tally?: MailboxIntakeTally;
 }
+
+export const IPEX_ARRIVAL_WATCH: WatchRule<IpexArrivalWatch, IpexArrivalStatus> = {
+  wakes: {
+    exn: () => true,
+    credential: () => true,
+    // What a batch brought counts once the whole batch has been processed.
+    mailTaken: () => true,
+  },
+  key: () => "any",
+  read({ deps, baseline, tally }) {
+    const status = ipexArrivalStatus(deps, baseline, tally);
+    return { status, isReached: status.state === "arrived" };
+  },
+};
 
 function accepted(deps: IpexArrivalDeps): SerderKERI[] {
   return [...deps.hby.db.exns.getTopItemIter()].map(([, exn]) => exn);
@@ -157,24 +166,39 @@ export function* settleStoredGrants(deps: StoredGrantSettleDeps, gvrsn?: Version
 }
 
 /**
- * Observe until new IPEX state has arrived and settled, or the budget expires.
- * Runs `deps.settle` before each read; starts no worker.
+ * Observe until new IPEX state has arrived and was processed, or the budget expires. Starts no worker.
  *
  * @returns `settled` with the arrival, or `timed-out` with the last read (which
  * may already hold arrivals that were still mid-settle).
  */
 export function* waitForIpexArrival(
-  deps: IpexArrivalWaitDeps,
+  results: ResultWatcher,
+  { hby, reger }: IpexArrivalDeps,
   baseline: IpexBaseline,
-  { timeoutMs, tally, pollMs = 250, clock = systemClock }: WaitForIpexArrivalOptions,
+  { timeoutMs, tally }: WaitForIpexArrivalOptions,
 ): Operation<WaitResult<IpexArrivalStatus>> {
-  const deadline = clock.now() + timeoutMs;
-  while (true) {
-    if (deps.settle) yield* deps.settle();
-    const status = ipexArrivalStatus(deps, baseline, tally);
-    if (status.state === "arrived") return { outcome: "settled", status };
-    const remaining = deadline - clock.now();
-    if (remaining <= 0) return { outcome: "timed-out", status, timeoutMs };
-    yield* sleep(Math.min(pollMs, remaining));
-  }
+  return yield* results.wait({ kind: "ipexArrival", deps: { hby, reger }, baseline, tally }, timeoutMs);
+}
+
+/** Options for {@link receiveIpex}. */
+export interface ReceiveIpexOptions extends WaitForIpexArrivalOptions {
+  /** Attachment genus the stored grants are rebuilt in. */
+  gvrsn?: Versionage;
+}
+
+/**
+ * Settle the grants stored already, wait for new IPEX state, and settle a grant that has just arrived: the credential
+ * it carries is taken in here, once, and what still lacks evidence stays in the ordinary escrows.
+ */
+export function* receiveIpex(
+  results: ResultWatcher,
+  deps: StoredGrantSettleDeps,
+  baseline: IpexBaseline,
+  { gvrsn, ...options }: ReceiveIpexOptions,
+): Operation<WaitResult<IpexArrivalStatus>> {
+  yield* settleStoredGrants(deps, gvrsn);
+  const waited = yield* waitForIpexArrival(results, deps, baseline, options);
+  if (waited.outcome === "timed-out") return waited;
+  yield* settleStoredGrants(deps, gvrsn);
+  return { outcome: "settled", status: ipexArrivalStatus(deps, baseline, options.tally) };
 }

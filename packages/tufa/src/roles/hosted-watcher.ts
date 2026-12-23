@@ -1,13 +1,15 @@
 /** KF watcher backend: independent allocations, authenticated introductions and actual witness observations. */
 import { createProtocolHandler, type ProtocolHandler, startServer } from "@keri-ts/hosting";
 import { parseBytes, ParserError, Prefixer, SerderKERI, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, race, run, type Scope, sleep, spawn, suspend, type Task, useScope } from "effection";
+import { call, type Operation, race, run, type Scope, spawn, suspend, type Task, useScope } from "effection";
 import { createHabery } from "keri-ts/db/lmdb";
 import {
   type AgentRuntime,
+  type AnswerRequest,
   CESR_DESTINATION_HEADER,
   consoleLogger,
   createAgentRuntime,
+  Deck,
   EndpointRoles,
   envelopeFromFrame,
   type Hab,
@@ -15,11 +17,13 @@ import {
   queryEnvelopeFromDispatch,
   readRequiredCesrRequestBytes,
   reply,
+  type ReplyPacket,
   runAgentRuntime,
   SeqNoQuerier,
   settleRuntimeIngress,
   systemClock,
   ValidationError,
+  waitOnClock,
 } from "keri-ts/runtime";
 import { NodeHttpClient } from "keri-ts/runtime/node";
 import { join } from "node:path";
@@ -48,6 +52,26 @@ class RequestError extends Error {
     super(message);
   }
 }
+/** The body that carries one accepted query's answer: a replay as it is, or key state as watcher-hk sends it. */
+function watcherResponse(runtime: AgentRuntime, hab: Hab, { parts }: AnswerRequest): Response | null {
+  const [part] = parts;
+  const headers = { "Content-Type": "application/cesr" };
+  switch (part?.form) {
+    case "messages":
+      return new Response(runtime.replyStreams.open(part.msgs), { headers });
+    case "reply": {
+      // watcher-hk normalizes KSN query replies to v2 with the actual watcher signer.
+      const body = reply(`/ksn/${hab.pre}`, part.serder.sad!.a as Record<string, unknown>, {
+        pre: hab.pre,
+        pvrsn: Vrsn_2_0,
+        gvrsn: Vrsn_2_0,
+      });
+      return new Response(new Uint8Array(hab.endorse(body, { gvrsn: Vrsn_2_0 })), { headers });
+    }
+    default:
+      return null;
+  }
+}
 /** Map only malformed client input; unexpected failures retain their actual owner. */
 function refusal(error: unknown): Response {
   if (error instanceof RequestError) return new Response(error.message, { status: error.status });
@@ -56,6 +80,9 @@ function refusal(error: unknown): Response {
   }
   throw error;
 }
+/** How long the KEL of an identifier whose witness is ahead may take to arrive, in milliseconds. */
+const AHEAD_KEL_TIMEOUT_MS = 10_000;
+
 /** One allocated watcher owns its controller policy and joins requests before closing its stores. */
 class HostedWatcher {
   private readonly stopping = new AbortController();
@@ -119,34 +146,22 @@ class HostedWatcher {
     const task = run(function*() {
       let response: Response | undefined;
       for (const frame of frames) {
-        const slot = frame.body.ilk === "qry" ? runtime.protocol.replies.reserve(frame.body.said!) : undefined;
+        const answer = new Deck<ReplyPacket>();
+        const key = frame.body.ilk === "qry" ? runtime.protocol.requestKey(frame) : null;
+        const claim = key === null ? null : runtime.replies.claim(key, answer);
         try {
           const result = yield* runtime.protocol.dispatch(frame, { local: false, escrows: true });
           if (frame.body.ilk === "qry") {
             if (result.decision?.kind !== "accept") {
               throw new RequestError(403, "Query did not authenticate or resolve");
             }
-            const cues = slot!.takeAll()?.cues ?? [];
-            for (const cue of cues) {
-              if (cue.kin === "replay") {
-                response = new Response(runtime.replyStreams.open(cue.msgs), {
-                  headers: { "Content-Type": "application/cesr" },
-                });
-              } else if (cue.kin === "reply" && cue.serder) {
-                // watcher-hk normalizes KSN query replies to v2 with the actual watcher signer.
-                const body = reply(`/ksn/${hab.pre}`, cue.serder.sad!.a as Record<string, unknown>, {
-                  pre: hab.pre,
-                  pvrsn: Vrsn_2_0,
-                  gvrsn: Vrsn_2_0,
-                });
-                response = new Response(new Uint8Array(hab.endorse(body, { gvrsn: Vrsn_2_0 })), {
-                  headers: { "Content-Type": "application/cesr" },
-                });
-              }
-            }
+            // An accepted query published its answer before dispatch returned; with nothing to replay it has none.
+            const packet = answer.pull();
+            if (packet?.kind === "answer") response = watcherResponse(runtime, hab, packet) ?? response;
           }
         } finally {
-          slot?.close();
+          claim?.close();
+          runtime.respondant.oweUnused(answer);
         }
       }
       return response ?? new Response(null, { status: 204 });
@@ -175,7 +190,7 @@ class HostedWatcher {
         if (!state) continue;
         for (const witness of state.wits) yield* this.observe(aid, witness);
       }
-      yield* sleep(this.pollIntervalMs);
+      yield* waitOnClock(this.runtime.clock, this.pollIntervalMs);
     }
   }
   /** Authenticate this response before recording it; acquire ahead KEL through the normal query owner. */
@@ -237,14 +252,11 @@ class HostedWatcher {
         ? "even"
         : "duplicitous";
       if (record.state === "ahead") {
-        yield* race([
-          new SeqNoQuerier(this.hby.db, this.runtime.querying, aid, sn, { signer: this.hab.pre, wits: [witness] })
-            .queryDo(),
-          (function*() {
-            yield* sleep(10_000);
-            throw new RequestError(408, "Ahead KEL acquisition timed out");
-          })(),
-        ]);
+        const { querying, results } = this.runtime;
+        const query = { signer: this.hab.pre, wits: [witness] };
+        const isCaughtUp = yield* new SeqNoQuerier(this.hby.db, querying, results, aid, sn, query)
+          .queryDo(AHEAD_KEL_TIMEOUT_MS);
+        if (!isCaughtUp) throw new RequestError(408, "Ahead KEL acquisition timed out");
       }
     } catch (error) {
       if (this.stopping.signal.aborted) return;
@@ -320,7 +332,7 @@ class HostedWatcher {
       const close of [
         () => call(() => this.publicHandler.close?.()),
         () => call(() => Promise.resolve(this.runtime.replyStreams.close())),
-        () => call(() => this.runtime.mailboxDirector.close()),
+        () => this.runtime.mailboxDirector.close(),
         () => call(() => Promise.allSettled([...this.requests])),
         () => this.runtime.close(),
         () => this.hby.close(),

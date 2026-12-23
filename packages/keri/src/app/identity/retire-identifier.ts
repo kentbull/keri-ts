@@ -13,12 +13,12 @@
  * `retireHab` drops the held signers of the identifier's current keys with its stored keys. After it commits,
  * this deletes the identifier's mailbox poll cursors (`Baser.tops`, keyed by subject and endpoint) and its KEL
  * publisher bookkeeping (`Baser.kpub`), and prompts the mailbox poller and the KEL publisher. The poller halts
- * the identifier's workers on its next tock; the publisher drops the identifier's budgets and derives nothing
+ * the identifier's workers on its next pass; the publisher drops the identifier's budgets and derives nothing
  * for it, since it is no longer local.
  *
  * Deleted, and why none of it is acceptance state: `tops.` is this consumer's own poll progress against a
  * remote mailbox, not a record of anything accepted; `kpub.` records which mailboxes were told the
- * identifier's KEL, the publisher's own bookkeeping (its sweep prunes rows of non-local identifiers anyway).
+ * identifier's KEL, the publisher's own bookkeeping (it prunes the rows of an identifier that is no longer local anyway).
  * Neither takes part in reply acceptance (BADA/RUN) or replay protection.
  *
  * Kept, deliberately (BADA/RUN): the KEL and its attachments, `states.` and key-state notices, every accepted
@@ -77,8 +77,8 @@ export function retireIdentifierRefusal(runtime: AgentRuntime, pre: string): str
 }
 
 /**
- * Retire `pre`: `Habery.retireHab` (which drops its held signers), then delete its mailbox cursors and KEL
- * publisher rows, and prompt the mailbox poller and KEL publisher. Makes no event and signs nothing.
+ * Retire `pre`: `Habery.retireHab` (which drops its held signers), then delete its mailbox cursors, KEL
+ * publisher rows and workflow begin times. The habitat's removal is what stops its mailbox workers. Makes no event and signs nothing.
  *
  * @throws ValidationError with {@link retireIdentifierRefusal}'s reason, before any write.
  */
@@ -94,8 +94,7 @@ export function retireIdentifier(runtime: AgentRuntime, pre: string): RetiredIde
   hby.db.transaction(() => {
     hby.db.tops.trim([pre], { topive: true });
     hby.db.kpub.trim([pre], { topive: true });
+    hby.db.wbeg.trim([pre], { topive: true });
   });
-  runtime.mailboxPoller.prompt(pre);
-  runtime.kelPublisher.prompt(pre);
   return { pre, name, released, mailboxes };
 }

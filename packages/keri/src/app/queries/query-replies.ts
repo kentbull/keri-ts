@@ -1,161 +1,87 @@
-import type { AgentCue } from "../../core/cues.ts";
-import type { ReceiptCue, ReplayCue, ReplyCue, WitnessCue } from "../../core/cues.ts";
 import type { Deck } from "../../core/deck.ts";
+import type { AcknowledgeRequest, AnswerRequest, StreamRequest } from "../../core/requests.ts";
 
-/** One request's direct proof/reply. Duplicate requests may share immutable evidence. */
-type DirectReply = ReplayCue | ReplyCue | ReceiptCue | WitnessCue;
 /**
- * One request's retained evidence.
- * The first reply may gain one ordered companion; duplicate requests have separate
- * slots while sharing the same immutable cue records.
+ * The whole answer to one claimed request: a query's messages, the permission to stream a mailbox, or what is owed for an
+ * event. One decision makes one packet, so a requester that holds one waits for nothing more.
  */
-type Slot = {
-  /** First immutable captured cue, absent until matching protocol output arrives. */
-  reply?: DirectReply;
-  /** Optional second TSN cue, ordered after the registry reply. */
-  companion?: DirectReply;
-};
+export type ReplyPacket = AnswerRequest | StreamRequest | AcknowledgeRequest;
 
-/** One correlated response or ordered protocol pair. */
-interface QueryReplyBatch {
+/** A requester's hold on the answer to its request. */
+export interface ReplyClaim {
   /**
-   * Borrowed immutable evidence in response order: one reply, or registry before credential TSN.
+   * Give the claim up; a later answer goes to the background workers. Safe to repeat. An answer already on the Deck
+   * stays there, for the requester to use or to hand to `Respondant.oweUnused`.
    */
-  readonly cues: readonly DirectReply[];
-}
-
-/**
- * A request correlation slot; close it when its HTTP/TCP request completes or is cancelled.
- * A request that waits for its reply reads `ready` on its own loop; the slot tells nobody.
- */
-export interface QueryReply {
-  /** Whether a captured batch is available for request-owned consumption. */
-  readonly ready: boolean;
-  /** Take the receipt/witness or ordered TSN pair. */
-  takeAll(): QueryReplyBatch | undefined;
-  /** Inspect the current ordered batch without removing its correlation records. */
-  peekAll(): QueryReplyBatch | undefined;
-  /** Remove this request from correlation and discard untaken records. Safe to repeat. */
   close(): void;
 }
 
 /**
- * Capture connection-owned proof/reply cues before background output consumes them.
- * Direct TCP queries and request-owned event receipts need this correlation;
- * ordinary HTTP queries use independent output/receive paths instead. Reserving
- * a SAID creates a lifetime slot, never authorization to read a mailbox or proof
- * that protocol processing accepted the request. Each borrower must close its slot.
+ * The claim key of the query `said` signed by `requester`.
+ *
+ * A SAID does not cover who signed, and an answer is addressed to the signer. Without the requester, somebody who signs
+ * another asker's query as its own would take the asker's answer beside its own.
+ */
+export function queryKey(said: string, requester: string | null = null): string {
+  return `query:${said}:${requester ?? ""}`;
+}
+
+/** The claim key of what is owed for the event `said` of `pre`. */
+export function eventKey(pre: string, said: string): string {
+  return `event:${pre}:${said}`;
+}
+
+/** The key a requester would claim `packet` with. */
+function answerKey(packet: ReplyPacket): string {
+  if (packet.kind === "acknowledge") return eventKey(packet.serder.pre!, packet.serder.said!);
+  return queryKey(packet.query, packet.dest);
+}
+
+/**
+ * The requests in flight that take their own answer, each with the reply Deck it made for it.
+ *
+ * - the requester makes the Deck, claims its key before it dispatches the request, and is the Deck's only reader
+ * - `ProtocolProcessor` is the one producer: it offers each answer here before it goes to any other reader
+ * - the table is needed because an escrowed query is answered later, from a stored row that cannot hold a Deck
+ * - copies of one query by one signer share one escrowed row and one answer, which every open claim gets. The signer has
+ *   its answer then, so an earlier copy of it that claimed nothing is not answered again by the background workers
+ * - a claim is correlation, not authorization: a SAID does not cover signatures, so a requester uses its answer only
+ *   when its own dispatch decision allows it
+ * - the requester closes its claim when it completes or is cancelled, and hands every answer it did not use to the
+ *   responder (`Respondant.oweUnused`): taking the answer took it from everybody else
  */
 export class QueryReplies {
-  /** One replay or a registry/credential pair per request, grouped by query SAID for fanout. */
-  private readonly active = new Map<string, Set<Slot>>();
-  /**
-   * Borrow the application output flow so a late request claims matching queued replies synchronously.
-   *
-   * @param published Borrowed application cue Deck, synchronously scanned when a late request reserves a slot.
-   */
-  constructor(private readonly published: Deck<AgentCue>) {}
+  private readonly claims = new Map<string, Set<Deck<ReplyPacket>>>();
 
   /**
-   * Reserve one response; duplicate arrivals never add another retained batch.
+   * Have the answer to one request appended to `reply`, until the claim is closed.
    *
-   * @param said Query SAID used for correlation, never sufficient proof of request authorization.
-   * @returns A new request-owned slot; close it on request completion/cancellation.
+   * @param key `ProtocolProcessor.requestKey` of the request, or {@link eventKey} of its event.
+   * @param reply The requester's own Deck. Requests with the same key each get the answer on their own Deck.
    */
-  reserve(said: string): QueryReply {
-    return this.reserveKey(`query:${said}`);
-  }
-
-  /**
-   * A connection owns only receipts for its exact event; unrelated runtime cues stay routed normally.
-   *
-   * @param pre Subject event AID.
-   * @param said Exact event SAID whose receipt/witness output belongs to the connection.
-   * @returns A request-owned event-proof slot.
-   */
-  reserveEvent(pre: string, said: string): QueryReply {
-    return this.reserveKey(`event:${pre}:${said}`);
-  }
-
-  /**
-   * Reuse the request slot for queries and accepted-event proofs.
-   *
-   * @param said Internal query:/event: correlation key.
-   * @returns An independent slot, immediately capturing any already-published matching output.
-   */
-  private reserveKey(said: string): QueryReply {
-    const slot: Slot = { reply: undefined, companion: undefined };
-    const group = this.active.get(said) ?? new Set<Slot>();
-    group.add(slot);
-    this.active.set(said, group);
-    let closed = false;
-    this.capture(this.published);
+  claim(key: string, reply: Deck<ReplyPacket>): ReplyClaim {
+    const claimed = this.claims.get(key) ?? new Set<Deck<ReplyPacket>>();
+    claimed.add(reply);
+    this.claims.set(key, claimed);
     return {
-      /**
-       * Expose whether this request has captured evidence.
-       *
-       * @returns True when a first reply is retained; does not itself authorize the request.
-       */
-      get ready() {
-        return slot.reply !== undefined;
-      },
-      /**
-       * Inspect evidence without consuming it so callers can finish construction first.
-       *
-       * @returns Borrowed ordered cue batch, or undefined without a first reply.
-       */
-      peekAll() {
-        if (!slot.reply) return;
-        return { cues: slot.companion ? [slot.reply, slot.companion] : [slot.reply] };
-      },
-      /**
-       * Consume this slot only after its caller has prepared the complete output.
-       *
-       * @returns Current batch, clearing this slot's retained references.
-       */
-      takeAll() {
-        const batch = this.peekAll();
-        slot.reply = slot.companion = undefined;
-        return batch;
-      },
       close: () => {
-        if (closed) return;
-        closed = true;
-        slot.reply = slot.companion = undefined;
-        group.delete(slot);
-        if (group.size === 0) this.active.delete(said);
+        claimed.delete(reply);
+        const isCurrent = this.claims.get(key) === claimed;
+        if (claimed.size === 0 && isCurrent) this.claims.delete(key);
       },
     };
   }
 
-  /**
-   * Capture correlated reply pairs and share their ordinary records among matching requests.
-   *
-   * @param source Cue Deck to scan through its initial extent; unmatched cues retain their order.
-   */
-  capture(source: Deck<AgentCue>): void {
-    const count = source.length;
-    for (let i = 0; i < count; i++) {
-      const cue = source.pull()!;
-      const group = (cue.kin === "replay" || cue.kin === "reply") && cue.querySaid
-        ? this.active.get(`query:${cue.querySaid}`)
-        : (cue.kin === "receipt" || cue.kin === "witness")
-        ? this.active.get(`event:${cue.serder.pre}:${cue.serder.said}`)
-        : undefined;
-      if (!group || (cue.kin !== "replay" && cue.kin !== "reply" && cue.kin !== "receipt" && cue.kin !== "witness")) {
-        source.push(cue);
-        continue;
-      }
-      for (const slot of [...group]) {
-        if (!slot.reply) slot.reply = cue;
-        else if (
-          !slot.companion && (
-            slot.reply.kin === "reply" && slot.reply.route === "/tsn/registry"
-              && cue.kin === "reply" && cue.route === "/tsn/credential"
-            || slot.reply.kin === "receipt" && cue.kin === "witness"
-          )
-        ) slot.companion = cue;
-      }
-    }
+  /** How many request keys are claimed now. */
+  get size(): number {
+    return this.claims.size;
+  }
+
+  /** Give `packet` to every requester that claimed it, and say whether there was one. */
+  answer(packet: ReplyPacket): boolean {
+    const claimed = this.claims.get(answerKey(packet));
+    if (!claimed) return false;
+    for (const reply of claimed) reply.append(packet);
+    return true;
   }
 }

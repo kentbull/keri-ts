@@ -58,6 +58,7 @@ import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/p
 import { loadNests } from "../../../src/db/exchange/exchange-nests.ts";
 import { openLmdbRegistry } from "../../../src/db/lmdb-stores.ts";
 import {
+  linkLibsodiumIntoHome,
   randomPort,
   resolveKeripyRuntime,
   spawnChild,
@@ -159,9 +160,9 @@ function adminDeps(runtime: AgentRuntime): MailboxAdminDeps {
   return {
     hby: runtime.hby,
     http: runtime.http,
+    clock: runtime.clock,
     reactor: runtime.reactor,
     protocol: runtime.protocol,
-    publisher: runtime.kelPublisher,
   };
 }
 
@@ -265,6 +266,7 @@ async function withKeriPyPeer(body: (peer: KeriPyRelayPeer) => Promise<void>): P
   if (!root || !python) throw new Error("The candidate KERIpy peer requires KERIPY_CANDIDATE_ROOT and _PYTHON.");
   const home = await Deno.makeTempDir({ prefix: "relay-keripy-chain-" });
   try {
+    await linkLibsodiumIntoHome(home);
     const env: Record<string, string> = {
       ...Deno.env.toObject(),
       HOME: home,
@@ -501,7 +503,10 @@ function* singleSigHolds(py: KeriPyRelayPeer): Operation<Held> {
     () => !!runtime.exc.retainedInput(grant, { pending: true }) || runtime.exc.complete(grant),
     "the edge to poll the KERIpy Grant from its mailbox at the agent",
   );
-  const outcome = yield* receiveIssuance(runtime.operations!.issuance, { grant, timeoutMs: BUDGET_MS });
+  const outcome = yield* receiveIssuance(runtime.results, runtime.operations!.issuance, {
+    grant,
+    timeoutMs: BUDGET_MS,
+  });
   assertEquals(outcome.outcome, "admitted", JSON.stringify(outcome));
   return { party, issued: issued!, transferred: yield* transferredView(party, grant) };
 }
@@ -522,7 +527,8 @@ function* groupHolds(py: KeriPyRelayPeer): Operation<Held> {
     message: "Relay group admit",
   });
   assertEquals(
-    (yield* waitForGroupIpex(edge.runtime.operations!.groupIpex, admit, { timeoutMs: BUDGET_MS })).status,
+    (yield* waitForGroupIpex(edge.runtime.results, edge.runtime.operations!.groupIpex, admit, { timeoutMs: BUDGET_MS }))
+      .status,
     { state: "done", phase: "accepted" },
   );
   yield* observe("the KERIpy peer to accept the group's Admit", async () => {
@@ -692,7 +698,9 @@ Deno.test("relay single-sig and KERIpy candidate complete the whole IPEX chain",
       }, function*(agree) {
         const options = { priorSaid: agree, recipient: py.pre, message: "Relay grant" };
         const { said } = yield* present(presentation, { verb: "grant", hab: party.hab, selection, options });
-        const delivered = yield* waitForPresentation(presentation, said, { timeoutMs: BUDGET_MS });
+        const delivered = yield* waitForPresentation(party.edge.runtime.results, presentation, said, {
+          timeoutMs: BUDGET_MS,
+        });
         assertEquals(delivered.status.state, "done", JSON.stringify(delivered.status));
         return said;
       });
@@ -710,7 +718,7 @@ Deno.test("relay group and KERIpy candidate complete the whole IPEX chain", asyn
       // The edge member's weight satisfies the group's threshold: the weight-0 custodian approves nothing.
       const accepted = function*(said: string) {
         assertEquals(
-          (yield* waitForGroupIpex(groupIpex, said, { timeoutMs: BUDGET_MS })).status,
+          (yield* waitForGroupIpex(party.edge.runtime.results, groupIpex, said, { timeoutMs: BUDGET_MS })).status,
           { state: "done", phase: "accepted" },
         );
         return said;
@@ -771,7 +779,7 @@ Deno.test("a group's Apply answered with a Spurn ends the exchange", async () =>
           options,
         });
         assertEquals(
-          (yield* waitForGroupIpex(groupIpex, said, { timeoutMs: BUDGET_MS })).status,
+          (yield* waitForGroupIpex(party.edge.runtime.results, groupIpex, said, { timeoutMs: BUDGET_MS })).status,
           { state: "done", phase: "accepted" },
         );
         return said;

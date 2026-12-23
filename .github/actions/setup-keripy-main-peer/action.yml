@@ -48,12 +48,18 @@ runs:
       shell: bash
       env:
         HIO: ${{ steps.pin.outputs.hio }}
+        HIO_SOURCE: ${{ steps.pin.outputs.hioSource }}
         LMDB: ${{ steps.pin.outputs.lmdb }}
         FALCON: ${{ steps.pin.outputs.falcon }}
         PEER_PROFILE: ${{ inputs.profile }}
       run: |
         python3.14 -m venv "$RUNNER_TEMP/keripy-$PEER_PROFILE-venv"
-        "$RUNNER_TEMP/keripy-$PEER_PROFILE-venv/bin/python" -m pip install -e ".cache/keripy-$PEER_PROFILE" "hio==$HIO" "lmdb==$LMDB" "falcon==$FALCON"
+        # A profile whose hio is not on PyPI names its source; pip needs that URL as a direct requirement.
+        HIO_REQUIREMENT="hio==$HIO"
+        if [[ -n "$HIO_SOURCE" ]]; then
+          HIO_REQUIREMENT="hio @ $HIO_SOURCE"
+        fi
+        "$RUNNER_TEMP/keripy-$PEER_PROFILE-venv/bin/python" -m pip install -e ".cache/keripy-$PEER_PROFILE" "$HIO_REQUIREMENT" "lmdb==$LMDB" "falcon==$FALCON"
         if [[ "$PEER_PROFILE" == candidate ]]; then
           PEER_ENV_PREFIX=KERIPY_CANDIDATE
         else

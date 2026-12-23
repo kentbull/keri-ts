@@ -21,8 +21,8 @@ export interface IngressOptions extends IntakeOptions {
  * no stores, queues, transport services or background workers here.
  *
  * @param source Creates the input byte source with this operation's abort signal; each source must honor cancellation.
- * @param protocol Borrowed dispatcher over synchronous domain commits and correlated cue publication.
- * @param kvy Input-owned KEL processor bound to the same store, reply verifier and cue flow.
+ * @param protocol Borrowed dispatcher over synchronous domain commits and claimed answers.
+ * @param kvy Input-owned KEL processor bound to the same store, reply verifier and output.
  * @param options Dispatch policy and optional upstream cancellation; defaults follow the shared processor.
  * @throws Parsing, infrastructure dispatch and cleanup failures propagate after the pending pull and iterator cleanup join; one invalid message does not.
  */

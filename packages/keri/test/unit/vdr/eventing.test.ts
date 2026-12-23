@@ -19,11 +19,11 @@ import {
 import { type Hab } from "../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../src/app/identity/lmdb-habery.ts";
 import { envelopeFromFrame, queryEnvelopeFromDispatch } from "../../../src/app/protocol/parsering.ts";
-import { type AgentRuntime, createAgentRuntime, runAgentRuntimeUntil } from "../../../src/app/runtime/agent-runtime.ts";
+import { queryKey, type ReplyPacket } from "../../../src/app/queries/query-replies.ts";
+import { type AgentRuntime, createAgentRuntime } from "../../../src/app/runtime/agent-runtime.ts";
 import { systemClock } from "../../../src/app/runtime/runtime-clock.ts";
 import { inspectCesrStream, readCesrRequestBytes } from "../../../src/app/transport/cesr-http.ts";
 import { FetchHttpClient } from "../../../src/app/transport/http-client.ts";
-import type { AgentCue } from "../../../src/core/cues.ts";
 import { Deck } from "../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../src/core/dispatch.ts";
 import { ValidationError } from "../../../src/core/errors.ts";
@@ -38,6 +38,7 @@ import {
   revoke,
   rotate as rotateRegistry,
 } from "../../../src/core/protocol-vdr-eventing.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../src/core/requests.ts";
 import { Revery, Router } from "../../../src/core/routing.ts";
 import { dgKey } from "../../../src/db/core/keys.ts";
 import { createReger } from "../../../src/db/lmdb-stores.ts";
@@ -46,13 +47,19 @@ import { makeNowIso8601 } from "../../../src/time/mod.ts";
 import { Tevery } from "../../../src/vdr/eventing.ts";
 import { prepareTsnQuery } from "../../../src/vdr/tsn-query.ts";
 import { expectKind } from "../../private-access.ts";
+import { runAgentRuntimeUntil } from "../../support/converging.ts";
 import { httpClient } from "../../support/http-client.ts";
-
-/** Consume one ordinary runtime cue and assert its protocol meaning. */
-function assertRuntimeCue(runtime: AgentRuntime, expected: AgentCue | AgentCue["kin"], message?: string): void {
-  const cue = runtime.cues.pull();
-  assertEquals(typeof expected === "string" ? cue?.kin : cue, expected, message);
-}
+import {
+  ask,
+  kindsOf,
+  outputDeck,
+  replayIn,
+  takeAll,
+  takeAnswer,
+  takeOwed,
+  takeQueries,
+  undelivered,
+} from "../../support/requests.ts";
 
 const SCHEMA_SAID = "Eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -136,18 +143,17 @@ Deno.test("vdr/eventing - accepts backerless registry inception and pins state",
   });
 });
 
-Deno.test("vdr/eventing - shared accepted state does not retain another input's backer policy or cues", async () => {
+Deno.test("vdr/eventing - shared accepted state does not retain another input's backer policy", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const reger = yield* createReger({ name: crypto.randomUUID(), temp: true });
     try {
       const issuer = hby.makeHab("issuer");
       const backer = hby.makeHab("backer", undefined, { transferable: false });
-      const localCues = new Deck<AgentCue>(), remoteCues = new Deck<AgentCue>();
-      const local = new Tevery({ db: hby.db, reger, local: true, cues: localCues });
+      const local = new Tevery({ db: hby.db, reger, local: true });
       const vcp = inceptRegistry(issuer.pre, { baks: [backer.pre], toad: 1 });
       assertEquals(local.processEvent({ serder: vcp, ...anchorTel(issuer, vcp) }).kind, "accept");
-      const remote = new Tevery({ db: hby.db, reger, cues: remoteCues });
+      const remote = new Tevery({ db: hby.db, reger });
       const credential = makeCredential(issuer.pre);
       const issued = backerIssue(credential.said!, vcp.pre!, 0, vcp.said!);
       const anchor = anchorTel(issuer, issued);
@@ -168,8 +174,6 @@ Deno.test("vdr/eventing - shared accepted state does not retain another input's 
         }).kind,
         "accept",
       );
-      assertEquals(remoteCues.pull()?.kin, "revoked");
-      assertEquals(localCues.empty, true);
     } finally {
       yield* reger.close(true);
       yield* hby.close(true);
@@ -426,7 +430,7 @@ Deno.test("vdr/eventing - rejects simple issue against a backer registry", async
 });
 
 for (const backed of [false, true]) {
-  Deno.test(`vdr/eventing - records ${backed ? "backer" : "simple"} revoke with ordinary cues`, async () => {
+  Deno.test(`vdr/eventing - records ${backed ? "backer" : "simple"} revoke`, async () => {
     await run(function*() {
       const hby = yield* createHabery({
         name: `tvy-vcstate-${crypto.randomUUID()}`,
@@ -445,9 +449,8 @@ for (const backed of [false, true]) {
           nsith: "1",
           toad: 0,
         });
-        const cues = new Deck<AgentCue>();
         const backer = backed ? hby.makeHab("backer", undefined, { transferable: false }) : undefined;
-        const tvy = new Tevery({ db: hby.db, reger, cues });
+        const tvy = new Tevery({ db: hby.db, reger });
         const vcp = inceptRegistry(
           hab.pre,
           backer ? { baks: [backer.pre], toad: 1 } : { cnfg: [TraitDex.NoBackers] },
@@ -495,7 +498,6 @@ for (const backed of [false, true]) {
         assertEquals(state?.et, backed ? "brv" : "rev");
         assertEquals(state?.s, "1");
         assertEquals(reger.tels.getOn(creder.said!, 1)?.qb64, rev.said);
-        assertEquals(cues.pull()?.kin, "revoked");
       } finally {
         yield* reger.close(true);
         yield* hby.close(true);
@@ -533,7 +535,8 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
       const responses: { messages: Iterable<Uint8Array>; genus: Versionage }[] = [];
       for (const [pvrsn, gvrsn] of [[Vrsn_1_0, Vrsn_1_0], [Vrsn_1_0, Vrsn_2_0], [Vrsn_2_0, Vrsn_2_0]]) {
         const request = query("tels", { ri: vcp.pre!, src: issuer.pre, i: iss.pre! }, { pre: issuer.pre, pvrsn });
-        const reply = runtime.replies.reserve(request.said!);
+        const answer = new Deck<ReplyPacket>();
+        const claim = runtime.replies.claim(queryKey(request.said!, issuer.pre), answer);
         try {
           const signed = messagize(request, {
             sigers: issuer.sign(request.raw, true),
@@ -544,30 +547,28 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
           const parsed = queryEnvelopeFromDispatch(envelopeFromFrame(parseBytes(wire)[0]));
           assertEquals(parsed.gvrsn, gvrsn, "Query normalization retains the actual wire genus");
           yield* runtime.reactor.processBytes(wire);
-          const batch = reply.takeAll();
-          assertExists(batch);
-          const [cue] = batch.cues;
-          assertExists(cue);
-          if (cue.kin !== "replay") throw new Error("Expected TEL replay");
-          assertEquals([cue.querySaid, cue.src, cue.dest], [request.said, issuer.pre, issuer.pre]);
-          const admitted = new Deck<AgentCue>();
+          const replay = answer.pull();
+          assertExists(replay);
+          if (replay.kind !== "answer" || replay.parts[0].form !== "messages") throw new Error("Expected TEL replay");
+          assertEquals([replay.query, replay.src, replay.dest], [request.said, issuer.pre, issuer.pre]);
+          const admitted = outputDeck();
           const clone = reger.cloneTvt;
           let reads = 0;
           try {
             reger.cloneTvt = () => {
               reads++;
-              throw new Error("Unexpected TEL body read during cue publication");
+              throw new Error("Unexpected TEL body read while the answer is made");
             };
-            const producing = new Tevery({ db: hby.db, reger, cues: admitted });
+            const producing = new Tevery({ db: hby.db, reger, requests: admitted });
             producing.processQuery({ serder: request, source: issuer.kever!.prefixer });
-            assertEquals(admitted.pull()?.kin, "replay");
+            assertEquals(kindsOf(admitted), ["answer"]);
             assertEquals(reads, 0);
           } finally {
             reger.cloneTvt = clone;
           }
-          responses.push({ messages: cue.msgs, genus: gvrsn });
+          responses.push({ messages: replay.parts[0].msgs, genus: gvrsn });
         } finally {
-          reply.close();
+          claim.close();
         }
       }
       const rev = revoke(iss.pre!, vcp.pre!, iss.said!);
@@ -588,20 +589,21 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
           }
         }
       }
-      yield* runtime.protocol.processEscrowsOnce();
-      assertRuntimeCue(runtime, "revoked", "Accepted later revocation keeps its independent cue");
+      const output = undelivered(runtime);
       const request = (ri = vcp.pre!, i = "", route = "tels") =>
         query(route, { ri, src: issuer.pre, i }, { pre: issuer.pre, pvrsn: Vrsn_2_0 });
       const source = new Prefixer({ qb64: issuer.pre });
       assertEquals(tvy.processQuery({ serder: request(), source }), undefined);
-      assertEquals(tvy.cues.pull()?.kin, "replay");
+      assertEquals(kindsOf(takeAll(output)), ["answer"]);
       tvy.processQuery({ serder: request(vcp.pre!, vcp.pre!), source });
-      const duplicate = tvy.cues.pull();
-      if (duplicate?.kin !== "replay") throw new Error("Expected duplicate TEL replay");
       const first = [...responses[1].messages][0];
-      assertEquals([...duplicate.msgs], [first, first], "Repeated ranges preserve management/credential order");
+      assertEquals(
+        replayIn(takeAnswer(output)),
+        [first, first],
+        "Repeated ranges preserve management/credential order",
+      );
       assertEquals(tvy.processQuery({ serder: request(issuer.pre), source }), undefined);
-      assertEquals(tvy.cues.length, 0, "Unknown TEL has no response or query escrow");
+      assertEquals(output.length, 0, "Unknown TEL has no response or query escrow");
       assertEquals(tvy.processQuery({ serder: request(), source: undefined }), {
         kind: "drop",
         reason: "missingAuthentication",
@@ -611,13 +613,13 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
         const malformed = new SerderKERI({ sad: { ...request().ked, q }, makify: true });
         assertEquals(tvy.processQuery({ serder: malformed, source }), { kind: "drop", reason: "invalidQuery" });
       }
-      assertEquals(tvy.cues.length, 0);
+      assertEquals(output.length, 0);
       assertEquals(tvy.processQuery({ serder: request(vcp.pre!, "", "tsn"), source }), undefined);
-      assertEquals(tvy.cues.pull()?.kin, "reply");
+      assertEquals(takeAnswer(output)?.topic, "/reply");
       const unsigned = hby.makeHab("nontransferable", undefined, { transferable: false });
       const serder = request();
       assertEquals(tvy.processQuery({ serder, cigars: unsigned.sign(serder.raw, false) }), undefined);
-      assertEquals(tvy.cues.pull()?.kin, "replay");
+      assertEquals(kindsOf(takeAll(output)), ["answer"]);
       yield* reger.close();
       assertThrows(() => [...responses[0].messages], Error, "not open");
       yield* reger.reopen();
@@ -628,13 +630,13 @@ Deno.test("tels queries reach the built-in owner and retain captured management/
     }
   });
 });
-Deno.test("TSN producer prepares ordered independent state replies without publishing cues", async () => {
+Deno.test("TSN producer prepares ordered independent state replies in one answer, and publishes nothing", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const reger = yield* createReger({ name: crypto.randomUUID(), temp: true });
     try {
       const issuer = hby.makeHab("issuer");
-      const tvy = new Tevery({ db: hby.db, reger });
+      const output = outputDeck(), tvy = new Tevery({ db: hby.db, reger, requests: output });
       const vcp = inceptRegistry(issuer.pre, { cnfg: [TraitDex.NoBackers] });
       const credential = makeCredential(issuer.pre);
       const iss = issue(credential.said!, vcp.pre!);
@@ -657,11 +659,20 @@ Deno.test("TSN producer prepares ordered independent state replies without publi
         const result = prepareTsnQuery(queryEnvelopeFromDispatch(envelopeFromFrame(frame)), tvy.tevers);
         if (result.kind !== "reply") throw new Error("Expected TSN replies");
         // Actual714 parsed query emits registry then hits vcpre= TypeError; positional vcState proves this record.
-        assertEquals(result.replies.map((reply) => [reply.route, reply.dest, reply.querySaid]), [
-          ["/tsn/registry", issuer.pre, serder.said!],
-          ["/tsn/credential", issuer.pre, serder.said!],
-        ]);
-        const { dt, ...registry } = result.replies[0].data.asDict();
+        const { parts, ...addressed } = result.answer;
+        assertEquals(addressed, {
+          kind: "answer",
+          query: serder.said!,
+          src: addressed.src,
+          dest: issuer.pre,
+          topic: "/reply",
+        });
+        const [first, second] = parts;
+        if (first?.form !== "state" || first.route !== "/tsn/registry" || second?.form !== "state") {
+          throw new Error("Expected two parts to sign");
+        }
+        assertEquals([first.route, second.route], ["/tsn/registry", "/tsn/credential"]);
+        const { dt, ...registry } = first.data.asDict();
         assertEquals(typeof dt, "string");
         assertEquals(registry, {
           vn: [1, 0],
@@ -674,7 +685,7 @@ Deno.test("TSN producer prepares ordered independent state replies without publi
           b: [],
           c: [TraitDex.NoBackers],
         });
-        assertEquals(result.replies[1]!.data.asDict(), {
+        assertEquals(second.data.asDict(), {
           vn: [1, 0],
           i: credential.said,
           s: "0",
@@ -685,15 +696,15 @@ Deno.test("TSN producer prepares ordered independent state replies without publi
           dt: iss.ked!.dt,
           et: "iss",
         });
-        result.replies[0].data.b = ["foreign"];
+        first.data.b = ["foreign"];
         assertEquals(tvy.tevers.get(vcp.pre!)!.baks, [], "Replies are detached record data");
       }
       const partial = prepareTsnQuery({ serder: request(vcp.pre!, issuer.pre), source }, tvy.tevers);
       if (partial.kind !== "reply") throw new Error("Expected registry reply");
-      assertEquals(partial.replies.length, 1, "Missing credential retains the registry reply");
+      assertEquals(partial.answer.parts.length, 1, "Missing credential retains the registry reply");
       const registryOnly = prepareTsnQuery({ serder: request(vcp.pre!, ""), source }, tvy.tevers);
       if (registryOnly.kind !== "reply") throw new Error("Expected registry reply");
-      assertEquals(registryOnly.replies.length, 1);
+      assertEquals(registryOnly.answer.parts.length, 1);
       assertEquals(prepareTsnQuery({ serder: request(issuer.pre), source }, tvy.tevers), {
         kind: "unavailable",
       });
@@ -721,11 +732,15 @@ Deno.test("TSN producer prepares ordered independent state replies without publi
       const nontrans = request(vcp.pre!, "");
       const cigarResult = prepareTsnQuery({ serder: nontrans, cigars: outsider.sign(nontrans.raw, false) }, tvy.tevers);
       if (cigarResult.kind !== "reply") throw new Error("Expected cigar destination");
-      assertEquals(cigarResult.replies[0].dest, outsider.pre);
-      assertEquals(tvy.cues.length, 0, "Preparing replies publishes nothing");
+      assertEquals(cigarResult.answer.dest, outsider.pre);
+      assertEquals(output.length, 0, "Preparing replies publishes nothing");
       tvy.processQuery({ serder: request(), source });
-      assertEquals(tvy.cues.toArray().map((cue) => cue.kin), ["reply", "reply"]);
-      tvy.cues.clear();
+      assertEquals(
+        takeAnswer(output)?.parts.map((part) => part.form === "state" ? part.route : part.form),
+        ["/tsn/registry", "/tsn/credential"],
+        "One query gets one answer, the registry's part first",
+      );
+      assertEquals(output.length, 0);
       yield* reger.close();
       assertThrows(() => prepareTsnQuery({ serder: request(), source }, tvy.tevers), Error, "not open");
       yield* reger.reopen();
@@ -757,8 +772,6 @@ Deno.test("registry TSN runtime verifies independent proof, accepted trust and m
       const valid = notice();
       yield* runtime.reactor.processBytes(issuer.endorse(valid));
       assertEquals(reger.txnsb.current([vcp.pre!, issuer.pre])?.qb64, valid.said, "Pointer is outer reply SAID");
-      assertRuntimeCue(runtime, "txnStateSaved");
-      assertEquals(tvy.cues.length, 0, "Borrowed Tevery does not capture reply-owned notifications");
       yield* runtime.reactor.processBytes(issuer.endorse(notice(state, oldStamp)));
       assertEquals(
         reger.txnsb.current([vcp.pre!, issuer.pre])?.qb64,
@@ -766,12 +779,10 @@ Deno.test("registry TSN runtime verifies independent proof, accepted trust and m
         "Older microsecond cannot replace it",
       );
       yield* runtime.reactor.processBytes(outsider.endorse(notice()));
-      assertEquals(runtime.cues.length, 0, "A foreign endorsement does not authenticate the claimed attester");
       // Actual714 accepts this signed self-listing in strict mode; accepted configuration must supply trust.
       const fabricated = notice({ ...state, c: [], b: [outsider.pre] }, newStamp, outsider);
       yield* runtime.reactor.processBytes(outsider.endorse(fabricated));
       assertEquals(reger.txnsb.current([vcp.pre!, outsider.pre]), null);
-      assertEquals(runtime.cues.length, 0);
       for (
         const malformed of [
           notice({ ...state, i: `${vcp.pre}suffix` }),
@@ -785,16 +796,12 @@ Deno.test("registry TSN runtime verifies independent proof, accepted trust and m
         yield* runtime.reactor.processBytes(issuer.endorse(malformed));
       }
       assertEquals(reger.txnsb.escrowdb.cnt(), 0, "Malformed qualified coordinates never reach storage");
-      assertEquals(runtime.cues.length, 0);
       const habRecord = hby.db.getHab(issuer.pre)!;
       habRecord.watchers = [outsider.pre];
       hby.db.habs.pin(issuer.pre, habRecord);
       const watcher = notice(state, newStamp, outsider);
       yield* runtime.reactor.processBytes(outsider.endorse(watcher));
       assertEquals(reger.txnsb.current([vcp.pre!, outsider.pre])?.qb64, watcher.said);
-      const notification = runtime.cues.pull()!;
-      assertEquals(notification.kin, "txnStateSaved");
-      assertEquals([...issuer.processCuesIter([notification])], []);
       habRecord.watchers = [];
       hby.db.habs.pin(issuer.pre, habRecord);
       const backed = inceptRegistry(issuer.pre, { baks: [outsider.pre], toad: 1 });
@@ -812,7 +819,6 @@ Deno.test("registry TSN runtime verifies independent proof, accepted trust and m
         backerNotice.said,
         "Accepted registry backers supply trust independently of watcher configuration",
       );
-      assertRuntimeCue(runtime, "txnStateSaved");
       const wrong = notice(
         {
           ...state,
@@ -828,13 +834,6 @@ Deno.test("registry TSN runtime verifies independent proof, accepted trust and m
       }
       assertEquals(reger.txnsb.current([vcp.pre!, issuer.pre])?.qb64, valid.said);
       assertExists(hby.db.sdts.get([valid.said!]), "Pending/rejected semantic state retains previous BADA metadata");
-      assertEquals(runtime.cues.length, 0);
-      tvy.processQuery({ serder: query("tsn", { ri: vcp.pre!, i: "" }), source: issuer.kever!.prefixer });
-      assertEquals(
-        tvy.cues.pull()?.kin,
-        "reply",
-        "Direct borrowed processor calls retain their supplied cue owner",
-      );
       yield* reger.close();
       let failure: unknown;
       try {
@@ -856,14 +855,14 @@ Deno.test("registry TSN runtime verifies independent proof, accepted trust and m
   });
 });
 
-Deno.test("registry TSN admits prospective state and dependency cues before proof or Broker effects", async () => {
+Deno.test("registry TSN admits prospective state and dependency queries before proof or Broker effects", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const reger = yield* createReger({ name: crypto.randomUUID(), temp: true });
     try {
       const issuer = hby.makeHab("issuer");
-      const cues = new Deck<AgentCue>();
-      const rvy = new Revery(hby.db, { cues });
+      const output = outputDeck();
+      const rvy = new Revery(hby.db, { requests: output });
       const tvy = new Tevery({ db: hby.db, reger, rvy });
       const vcp = inceptRegistry(issuer.pre, { cnfg: [TraitDex.NoBackers] });
       assertEquals(tvy.processEvent({ serder: vcp, ...anchorTel(issuer, vcp) }).kind, "accept");
@@ -890,7 +889,7 @@ Deno.test("registry TSN admits prospective state and dependency cues before proo
       };
       const prior = args(stamp), incoming = args(stamp.replace(/1\+00:00$/, "2+00:00"));
       assertEquals(tvy.processReplyRegistryTxnState(prior).kind, "accept");
-      cues.clear();
+      output.clear();
       const unchanged = () => {
         assertEquals(reger.txnsb.current([vcp.pre!, issuer.pre])?.qb64, prior.diger.qb64);
         assertEquals(hby.db.rpys.get([incoming.diger.qb64]), null);
@@ -900,22 +899,22 @@ Deno.test("registry TSN admits prospective state and dependency cues before proo
         assertEquals(reger.txnsb.daterdb.get([incoming.diger.qb64]), null);
         assertEquals(reger.txnsb.escrowdb.cnt(), 0);
         assertExists(hby.db.rpys.get([prior.diger.qb64]));
-        assertEquals(cues.length, 0);
+        assertEquals(output.length, 0);
       };
       unchanged();
       assertEquals(tvy.processReplyRegistryTxnState(incoming).kind, "accept");
       assertEquals(reger.txnsb.current([vcp.pre!, issuer.pre])?.qb64, incoming.diger.qb64);
       assertEquals(hby.db.rpys.get([prior.diger.qb64]), null);
-      assertEquals(cues.pull()?.kin, "txnStateSaved");
+      assertEquals(output.length, 0, "Accepted state is news for nobody");
 
       const target = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
       const pendingReger = yield* createReger({ name: crypto.randomUUID(), temp: true });
       try {
-        const pendingCues = new Deck<AgentCue>();
+        const asked = outputDeck();
         const pending = new Tevery({
           db: target.db,
           reger: pendingReger,
-          rvy: new Revery(target.db, { cues: pendingCues }),
+          rvy: new Revery(target.db, { requests: asked }),
         });
         assertEquals(pending.processReplyRegistryTxnState(incoming), {
           kind: "unverified",
@@ -923,14 +922,9 @@ Deno.test("registry TSN admits prospective state and dependency cues before proo
           family: "registry-mae",
           message: "Registry state dependency unavailable.",
         });
-        assertEquals(pendingCues.toArray(), [{
-          kin: "query",
-          pre: issuer.pre,
-          src: issuer.pre,
-          route: "logs",
-          q: {},
-        }]);
-        pendingCues.clear();
+        assertEquals(takeAll(asked), [
+          ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: issuer.pre, src: issuer.pre, route: "logs", q: {} }),
+        ]);
         assertEquals(
           pending.processReplyRegistryTxnState(incoming),
           {
@@ -939,10 +933,10 @@ Deno.test("registry TSN admits prospective state and dependency cues before proo
             family: "registry-mae",
             message: "Registry state dependency unavailable.",
           },
-          "existing bucket membership produces no second query cue",
+          "existing bucket membership produces no second query",
         );
         assertEquals(pendingReger.txnsb.escrowdb.cnt(), 1);
-        assertEquals(pendingCues.length, 0);
+        assertEquals(asked.length, 0);
       } finally {
         yield* pendingReger.close(true);
         yield* target.close(true);
@@ -1001,17 +995,11 @@ Deno.test("Tevery routes both signed TSNs and completes their dependencies in on
       assertEquals(received.txnsb.current([credential.said!, issuer.pre]), null);
       yield* runtime.reactor.processBytes(source.cloneTvt(vcp.pre!, vcp.said!));
       yield* runtime.reactor.processBytes(source.cloneTvt(credential.said!, iss.said!));
-      runtime.protocol.rvy.cues.clear();
       tvy.processEscrows();
       assertEquals(received.txnsb.current([vcp.pre!, issuer.pre])?.qb64, registry.said);
       assertEquals(received.txnsb.current([credential.said!, issuer.pre])?.qb64, notice.said);
       assertEquals(received.txnsb.escrowdb.cnt(), 0);
       assertEquals(target.db.rpes.cnt(), 0, "Notice dependencies retain one Broker owner");
-      assertEquals(
-        runtime.protocol.rvy.cues.toArray().flatMap((cue) => cue.kin === "txnStateSaved" ? [cue.record.i] : []),
-        [vcp.pre!, credential.said!],
-        "Registry publication precedes credential publication",
-      );
     } finally {
       yield* runtime.close();
       yield* target.close(true);
@@ -1144,7 +1132,6 @@ Deno.test("registry TSN partial proof ownership stays in finite Broker retry", a
       assertEquals(reger.txnsb.current([vcp.pre!, issuer.pre])?.qb64, serder.said);
       assertEquals(reger.txnsb.escrowdb.cnt(), 0);
       assertEquals(hby.db.rpes.cnt(), 0);
-      assertRuntimeCue(runtime, "txnStateSaved");
     } finally {
       yield* runtime.close();
       yield* hby.close(true);
@@ -1171,9 +1158,8 @@ Deno.test("credential TSN verifies current commitment, independent attester and 
       const valid = notice();
       yield* runtime.reactor.processBytes(issuer.endorse(valid));
       assertEquals(reger.txnsb.current([credential.said!, issuer.pre])?.qb64, valid.said);
-      assertRuntimeCue(runtime, "txnStateSaved");
-      const ownedCues = new Deck<AgentCue>();
-      const notices = new Tevery({ db: hby.db, reger, rvy: new Revery(hby.db, { cues: ownedCues }) });
+      const owned = outputDeck();
+      const notices = new Tevery({ db: hby.db, reger, rvy: new Revery(hby.db, { requests: owned }) });
       const est = hby.db.getEvtSerder(issuer.pre, hby.db.kels.getLast(issuer.pre, 0)!)!;
       const args = (serder: ReturnType<typeof reply>) => ({
         serder,
@@ -1200,16 +1186,14 @@ Deno.test("credential TSN verifies current commitment, independent attester and 
         assertEquals(reger.txnsb.serderdb.get([incoming.diger.qb64]), null);
         assertEquals(reger.txnsb.daterdb.get([incoming.diger.qb64]), null);
         assertEquals(reger.txnsb.escrowdb.cnt(), 0);
-        assertEquals(ownedCues.length, 0);
+        assertEquals(owned.length, 0);
       };
       unchanged();
       assertEquals(notices.processReplyCredentialTxnState(args(valid)).kind, "accept");
-      assertEquals(ownedCues.pull()?.kin, "txnStateSaved");
       yield* runtime.reactor.processBytes(issuer.endorse(notice(state, oldStamp)));
       yield* runtime.reactor.processBytes(outsider.endorse(notice()));
       yield* runtime.reactor.processBytes(outsider.endorse(notice(state, stamp, outsider)));
       assertEquals(reger.txnsb.current([credential.said!, outsider.pre]), null);
-      assertEquals(runtime.cues.length, 0);
       for (
         const data of [
           { ...state, d: vcp.said },
@@ -1241,11 +1225,9 @@ Deno.test("credential TSN verifies current commitment, independent attester and 
       const watcher = notice(state, stamp, outsider);
       yield* runtime.reactor.processBytes(outsider.endorse(watcher));
       assertEquals(reger.txnsb.current([credential.said!, outsider.pre])?.qb64, watcher.said);
-      assertRuntimeCue(runtime, "txnStateSaved");
       const rev = revoke(credential.said!, vcp.pre!, iss.said!);
       assertEquals(tvy.processEvent({ serder: rev, ...anchorTel(issuer, rev) }).kind, "accept");
       yield* runtime.protocol.processEscrowsOnce();
-      assertRuntimeCue(runtime, "revoked");
       const stale = notice(state, stamp.replace(/2\+00:00$/, "5+00:00"));
       yield* runtime.reactor.processBytes(issuer.endorse(stale));
       assertEquals(
@@ -1265,7 +1247,6 @@ Deno.test("credential TSN verifies current commitment, independent attester and 
         null,
         "Replacement releases old accepted proof only after publication",
       );
-      assertRuntimeCue(runtime, "txnStateSaved");
       const backed = inceptRegistry(issuer.pre, { baks: [outsider.pre], toad: 1 });
       assertEquals(
         tvy.processEvent({ serder: backed, ...anchorTel(issuer, backed), wigers: outsider.sign(backed.raw, true) })
@@ -1288,7 +1269,6 @@ Deno.test("credential TSN verifies current commitment, independent attester and 
         backedNotice.said,
         "Accepted backers authenticate independent credential notice",
       );
-      assertRuntimeCue(runtime, "txnStateSaved");
       yield* reger.close();
       let failure: unknown;
       try {
@@ -1329,8 +1309,8 @@ Deno.test("credential TSN missing registry, TEL and partial proofs retry through
         tvy.tevers.get(vcp.pre!)!.vcState(credential.said!)!.asDict(),
         { pre: issuer.pre },
       );
-      const cues = new Deck<AgentCue>();
-      const owned = new Tevery({ db: hby.db, reger, rvy: new Revery(hby.db, { cues }) });
+      const output = outputDeck();
+      const owned = new Tevery({ db: hby.db, reger, rvy: new Revery(hby.db, { requests: output }) });
       const first = sender.db.getEvtSerder(issuer.pre, sender.db.kels.getLast(issuer.pre, 0)!)!;
       const incoming = {
         serder: notice,
@@ -1357,50 +1337,44 @@ Deno.test("credential TSN missing registry, TEL and partial proofs retry through
         assertEquals(reger.txnsb.serderdb.get([malformed.said!]), null);
         assertEquals(reger.txnsb.daterdb.get([malformed.said!]), null);
         assertEquals(hby.db.rpys.get([malformed.said!]), null);
-        assertEquals(runtime.cues.length, 0);
+        assertEquals(takeQueries(runtime), []);
       }
       yield* runtime.reactor.processBytes(issuer.endorse(notice));
       assertEquals(reger.txnsb.escrowdb.get(["credential-mre", credential.said!, issuer.pre]).length, 1);
-      assertRuntimeCue(runtime, {
-        kin: "query",
+      assertEquals(takeQueries(runtime), [{
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: issuer.pre,
         src: issuer.pre,
         route: "tels",
         q: { ri: vcp.pre!, i: "" },
-      });
+      }]);
       assertEquals(owned.processReplyCredentialTxnState(incoming), {
         kind: "unverified",
         reason: "dependencyPending",
         family: "credential-mre",
         message: "Credential state dependency unavailable.",
       });
-      assertEquals(cues.length, 0);
+      assertEquals(output.length, 0);
       assertEquals(reger.txnsb.escrowdb.cnt(), 1);
       for (const wire of sender.db.clonePreIter(issuer.pre)) yield* runtime.reactor.processBytes(wire);
-      assertEquals([...runtime.cues].map((cue) => cue.kin), [
-        "receipt",
-        "receipt",
-        "receipt",
-      ]);
-      runtime.cues.clear();
+      assertEquals(kindsOf(takeOwed(runtime)), ["acknowledge", "acknowledge", "acknowledge"]);
       yield* runtime.reactor.processBytes(source.cloneTvt(vcp.pre!, vcp.said!));
       yield* runtime.protocol.processEscrowsOnce();
       assertEquals(reger.txnsb.escrowdb.get(["credential-mre", credential.said!, issuer.pre]).length, 0);
       assertEquals(reger.txnsb.escrowdb.get(["credential-ooo", credential.said!, issuer.pre]).length, 1);
-      assertRuntimeCue(runtime, {
-        kin: "query",
+      assertEquals(takeQueries(runtime), [{
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: issuer.pre,
         src: issuer.pre,
         route: "tels",
         q: { ri: vcp.pre!, i: credential.said! },
-      });
+      }]);
       assertExists(reger.txnsb.serderdb.get([notice.said!]));
       assertEquals(hby.db.rpys.get([notice.said!]), null, "Pending proof belongs only to Broker");
       yield* runtime.reactor.processBytes(source.cloneTvt(iss.pre!, iss.said!));
       yield* runtime.protocol.processEscrowsOnce();
       assertEquals(reger.txnsb.current([credential.said!, issuer.pre])?.qb64, notice.said);
       assertEquals(reger.txnsb.escrowdb.cnt(), 0);
-      assertRuntimeCue(runtime, "txnStateSaved");
       issuer.rotate({ ncount: 2, nsith: "2" });
       const fresh = reply(`/tsn/credential/${issuer.pre}`, notice.ked!.a as Record<string, unknown>, {
         pre: issuer.pre,
@@ -1461,17 +1435,15 @@ Deno.test("TSN runtime query delivers ordered replies with independent credentia
         q: { ri: vcp.pre!, i: credential.said! },
       });
       yield* runtime.reactor.processBytes(queryWire);
-      const cues = runtime.cues.toArray();
-      runtime.cues.clear();
+      const [answer, ...others] = takeOwed(runtime);
+      assertExists(answer);
+      assertEquals(
+        [others.length, answer.kind === "answer" && answer.dest],
+        [0, requester.pre],
+        "One query, one answer",
+      );
       {
-        const replies = [...issuer.processCuesIter(cues)];
-        assertEquals(
-          cues.map((cue) => [cue.kin, cue.kin === "reply" ? cue.dest : undefined]),
-          [["reply", requester.pre], [
-            "reply",
-            requester.pre,
-          ]],
-        );
+        const replies = runtime.respondant.answer(answer, issuer);
         const bodies = [];
         for (const msg of replies) {
           const [frame] = yield* call(() => parseBytes(msg));
@@ -1506,18 +1478,15 @@ Deno.test("TSN runtime query delivers ordered replies with independent credentia
       yield* runtime.reactor.processBytes(
         requester.query(issuer.pre, issuer.pre, { route: "tsn", q: { ri: vcp.pre!, i: requester.pre } }),
       );
-      assertEquals(
-        runtime.cues.toArray().map((cue) => cue.kin),
-        ["reply"],
-        "Unknown credential keeps registry response only",
-      );
-      runtime.cues.clear();
+      const partsOwed = () =>
+        takeOwed(runtime).map((owed) => owed.kind === "answer" ? owed.parts.map((part) => part.form) : []);
+      assertEquals(partsOwed(), [["state"]], "Unknown credential keeps registry response only");
       tvy.processQuery({
         serder: query("tsn", { ri: vcp.pre!, i: credential.said! }),
         source: requester.kever!.prefixer,
       });
       yield* runtime.protocol.processEscrowsOnce();
-      assertEquals(runtime.cues.toArray().map((cue) => cue.kin), ["reply", "reply"]);
+      assertEquals(partsOwed(), [["state", "state"]]);
     } finally {
       yield* target.close();
       yield* receiver.close(true);
@@ -1665,9 +1634,9 @@ Deno.test("registry and credential TSNs whose dt does not encode as a Dater are 
       assertEquals(tvy.processEvent({ serder: vcp, ...anchorTel(issuer, vcp) }).kind, "accept");
       const credential = makeCredential(issuer.pre), iss = issue(credential.said!, vcp.pre!);
       assertEquals(tvy.processEvent({ serder: iss, ...anchorTel(issuer, iss) }).kind, "accept");
-      const cues = new Deck<AgentCue>();
+      const output = outputDeck();
       // The receiver lacks the issuer's KEL, so each notice goes straight to dependency escrow, which stores a Dater.
-      const owned = new Tevery({ db: hby.db, reger, rvy: new Revery(hby.db, { cues }) });
+      const owned = new Tevery({ db: hby.db, reger, rvy: new Revery(hby.db, { requests: output }) });
       const est = sender.db.getEvtSerder(issuer.pre, sender.db.kels.getLast(issuer.pre, 0)!)!;
       const notice = (route: string, data: Record<string, unknown>) => {
         // A valid RFC3339 timestamp without the fixed-width fraction and offset Dater requires.
@@ -1696,7 +1665,7 @@ Deno.test("registry and credential TSNs whose dt does not encode as a Dater are 
         "unverified",
       );
       assertEquals(reger.txnsb.escrowdb.cnt(), 0, "a refused notice acquires no dependency escrow");
-      assertEquals(cues.length, 0);
+      assertEquals(output.length, 0);
     } finally {
       yield* reger.close(true);
       yield* hby.close(true);
@@ -1735,11 +1704,9 @@ Deno.test("a TEL event that does not verify or has a malformed s or ri is reject
   });
 });
 
-/** Take every cue the Tevery has published so far and keep the routed query cues. */
-function drainQueries(cues: Deck<AgentCue>): AgentCue[] {
-  const queries: AgentCue[] = [];
-  for (let cue = cues.pull(); cue; cue = cues.pull()) if (cue.kin === "query") queries.push(cue);
-  return queries;
+/** Take what `runtime`'s processors decided so far, and keep the queries. */
+function drainQueries(runtime: AgentRuntime): QueryRequest[] {
+  return takeAll(undelivered(runtime)).flatMap((packet) => packet.kind === "ask" ? [packet.request] : []);
 }
 
 Deno.test("an anchorless TEL event from an unknown issuer asks once for the whole KEL and is accepted when it arrives", async () => {
@@ -1755,8 +1722,8 @@ Deno.test("an anchorless TEL event from an unknown issuer asks once for the whol
       const { tvy, reger } = runtime.vdr!;
 
       assertEquals(tvy.processEvent({ serder: vcp, ...anchor }).kind, "escrow");
-      assertEquals(drainQueries(tvy.cues), [{
-        kin: "query",
+      assertEquals(drainQueries(runtime), [{
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: issuer.pre,
         route: "logs",
         q: { fn: "0", s: anchor.seqner.num.toString(16) },
@@ -1765,13 +1732,13 @@ Deno.test("an anchorless TEL event from an unknown issuer asks once for the whol
       tvy.processEscrows();
       tvy.processEscrows();
       assertEquals(tvy.processEvent({ serder: vcp, ...anchor }).kind, "escrow");
-      assertEquals(drainQueries(tvy.cues), [], "Escrow retries and repeat arrivals do not ask again");
+      assertEquals(drainQueries(runtime), [], "Escrow retries and repeat arrivals do not ask again");
 
       for (const wire of sender.db.clonePreIter(issuer.pre)) yield* runtime.reactor.processBytes(wire);
       tvy.processEscrows();
       assertEquals(reger.taes.getOn(vcp.pre!, 0), []);
       assertEquals(reger.tels.getOn(vcp.pre!, 0)?.qb64, vcp.said);
-      assertEquals(drainQueries(tvy.cues), []);
+      assertEquals(drainQueries(runtime), []);
     } finally {
       yield* runtime.close();
       yield* target.close(true);
@@ -1797,17 +1764,17 @@ Deno.test("an anchorless TEL event asks for the issuer's KEL from the first even
       // The recipient holds the inception and the first interaction, so the anchor at sn 2 is the one it lacks.
       for (const wire of wires.slice(0, 2)) yield* runtime.reactor.processBytes(wire);
       assertEquals(target.db.getKever(issuer.pre)?.sn, 1);
-      drainQueries(tvy.cues);
+      drainQueries(runtime);
 
       assertEquals(tvy.processEvent({ serder: vcp, ...anchor }).kind, "escrow");
-      assertEquals(drainQueries(tvy.cues), [{
-        kin: "query",
+      assertEquals(drainQueries(runtime), [{
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: issuer.pre,
         route: "logs",
         q: { fn: "2", s: "2" },
       }]);
       tvy.processEscrows();
-      assertEquals(drainQueries(tvy.cues), []);
+      assertEquals(drainQueries(runtime), []);
 
       yield* runtime.reactor.processBytes(wires[2]);
       tvy.processEscrows();
@@ -1831,12 +1798,12 @@ Deno.test("an anchorless TEL event whose anchor coordinate the recipient already
       const anchor = anchorTel(issuer, vcp);
       const { tvy } = runtime.vdr!;
       for (const wire of sender.db.clonePreIter(issuer.pre)) yield* runtime.reactor.processBytes(wire);
-      drainQueries(tvy.cues);
+      drainQueries(runtime);
 
       // The event at that sn is held but is not this one: more of the KEL cannot supply the missing seal.
       const wrong = { seqner: anchor.seqner, saider: new Diger({ qb64: vcp.said! }) };
       assertEquals(tvy.processEvent({ serder: vcp, ...wrong }).kind, "escrow");
-      assertEquals(drainQueries(tvy.cues), []);
+      assertEquals(drainQueries(runtime), []);
     } finally {
       yield* runtime.close();
       yield* target.close(true);

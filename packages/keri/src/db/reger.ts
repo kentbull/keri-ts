@@ -34,6 +34,7 @@ import {
   resolveAttachmentGvrsn,
 } from "../core/attachment-countering.ts";
 import { DatabaseNotOpenError, DatabaseOperationError, ValidationError } from "../core/errors.ts";
+import { FactPort } from "../core/packets.ts";
 import { RegistryRecord, RegStateRecord, type VerferCigarCouple } from "../core/records.ts";
 import { dgKey, splitOnKey } from "./core/keys.ts";
 import type { LMDBerOptions } from "./core/lmdber.ts";
@@ -99,6 +100,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export class Reger extends StoreOwner {
   /** Placement of this store kind. */
   static readonly Family: StoreFamily = { tail: "reg", maxTables: 96 };
+
+  /** Where this store's committed facts are sent; see `core/packets.ts`. */
+  readonly facts = new FactPort();
 
   public readonly registries = new Set<string>();
   public readonly tevers = new Map<string, unknown>();
@@ -238,8 +242,20 @@ export class Reger extends StoreOwner {
     if (!key) {
       throw new ValidationError("Cannot log credential without SAID.");
     }
-    this.cancs.pin([key], [prefixer, number, diger]);
+    // A waiting escrow logs its credential on every retry; rows that already hold it are not written again.
+    if (!this.holdsAnchor(key, prefixer, number, diger)) this.cancs.pin([key], [prefixer, number, diger]);
+    if (this.creds.get([key]) !== null) return false;
     return this.creds.put([key], creder);
+  }
+
+  /** Whether the stored anchor of credential `said` is already this one. */
+  private holdsAnchor(said: string, prefixer: Prefixer, number: NumberPrimitive, diger: Diger): boolean {
+    const anchor = this.cancs.get([said]);
+    if (anchor === null) return false;
+    const [heldPrefixer, heldNumber, heldDiger] = anchor;
+    if (heldPrefixer.qb64 !== prefixer.qb64) return false;
+    if (heldNumber.qb64 !== number.qb64) return false;
+    return heldDiger.qb64 === diger.qb64;
   }
 
   /** Load one stored credential and the event triple that anchored it. */

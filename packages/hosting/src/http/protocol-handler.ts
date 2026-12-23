@@ -57,7 +57,8 @@ export function createProtocolHandler(
 export function classifyProtocolRoute(
   context: ProtocolRequestContext,
 ): ProtocolRoute {
-  return classifyHealthRoute(context)
+  return classifyWriteRefusal(context)
+    ?? classifyHealthRoute(context)
     ?? classifyDidResolutionRoute(context)
     ?? classifyDwsArtifactRoute(context)
     ?? classifyMailboxAdminRoute(context)
@@ -65,6 +66,12 @@ export function classifyProtocolRoute(
     ?? classifyOobiRoute(context)
     ?? classifyGenericCesrIngressRoute(context)
     ?? { kind: "notFound" };
+}
+
+/** Refuse writes on a read-only host before any endpoint can take one. */
+function classifyWriteRefusal(context: ProtocolRequestContext): ProtocolRoute | null {
+  const isWrite = context.method === "POST" || context.method === "PUT";
+  return context.policy.readOnly && isWrite ? { kind: "writeRefused" } : null;
 }
 
 /** Dispatch one already-classified route to its concrete response. */
@@ -80,6 +87,11 @@ async function dispatchProtocolRoute(
       return await handleDidResolutionRoute(context, route.did);
     case "dwsArtifact":
       return await handleDwsArtifactRoute(context, route, files);
+    case "writeRefused":
+      return new Response("This host accepts no messages", {
+        status: 405,
+        headers: { "Content-Type": "text/plain", "Allow": "GET, HEAD" },
+      });
     case "ambiguousHostedPath":
       return new Response(route.message, {
         status: 409,

@@ -1,7 +1,12 @@
+import { Ilks } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
 import type { DelegationWorkflowStatus } from "../../app/identity/delegating.ts";
-import { completeEvent, type EventCompletionDeps } from "../../app/identity/event-completion.ts";
-import type { Habery } from "../../app/identity/habbing.ts";
+import {
+  completeEvent,
+  type CompleteEventOptions,
+  type EventCompletionDeps,
+} from "../../app/identity/event-completion.ts";
+import type { Hab, Habery } from "../../app/identity/habbing.ts";
 import { KelPublisher } from "../../app/mailbox/kel-publisher.ts";
 import { createProtocolProcessor } from "../../app/protocol/protocol-processing.ts";
 import { createAgentRuntime } from "../../app/runtime/agent-runtime.ts";
@@ -27,7 +32,6 @@ export function cliEventCompletionDeps(hby: Habery, http: HttpClient): CliEventC
   return {
     hby,
     publisher,
-    rotated: publisher.rotated,
     protocol: createProtocolProcessor(hby),
     http,
     clock: systemClock,
@@ -37,7 +41,7 @@ export function cliEventCompletionDeps(hby: Habery, http: HttpClient): CliEventC
         return yield* withRuntimeWorkers(
           runtime,
           { hab, pollMailbox: true },
-          () => use({ anchorer: runtime.delegating }),
+          () => use({ anchorer: runtime.delegating, results: runtime.results }),
         );
       } finally {
         yield* runtime.close();
@@ -48,18 +52,28 @@ export function cliEventCompletionDeps(hby: Habery, http: HttpClient): CliEventC
 
 /**
  * `completeEvent` for commands: an expired delegation wait fails the command with
- * the text the CLI has always printed, then the caller sees the usual result.
+ * the text the CLI has always printed, and so does a delegation that ended unapproved.
  */
 export function* completeEventOrThrow(
   deps: CliEventCompletionDeps,
-  ...args: Parameters<typeof completeEvent> extends [unknown, ...infer Rest] ? Rest : never
+  hab: Hab,
+  sn: number,
+  options: CompleteEventOptions = {},
 ): Operation<{ delegationPhase: DelegationWorkflowStatus["phase"] | null }> {
-  const completion = yield* completeEvent(deps, ...args);
+  const completion = yield* completeEvent(deps, hab, sn, options);
   if (completion.outcome === "timed-out") {
     throw new Error(`Runtime did not converge within ${completion.timeoutMs}ms.`);
   }
+  if (completion.status.state === "expired") throw new Error("The delegator did not approve the event in time.");
+  const isComplete = completion.status.state === "complete";
   // No fiber runs the publisher in a one-shot command: tell the mailboxes of a completed rotation now. A
   // mailbox that cannot be reached stays owed in the marker and the poller repairs it.
-  if (!deps.publisher.rotated.empty) yield* deps.publisher.processOnce();
+  if (isComplete && isRotation(deps.hby, hab.pre, sn)) yield* deps.publisher.processOnce();
   return completion;
+}
+
+/** Whether the accepted event of `pre` at `sn` changed its keys. */
+function isRotation(hby: Habery, pre: string, sn: number): boolean {
+  const said = hby.db.kels.getLast(pre, sn), ilk = said ? hby.db.getEvtSerder(pre, said)?.ilk : null;
+  return ilk === Ilks.rot || ilk === Ilks.drt;
 }

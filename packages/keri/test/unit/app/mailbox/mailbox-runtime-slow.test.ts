@@ -18,7 +18,6 @@ import {
   runAgentRuntime,
   settleRuntimeIngress,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { processCuesOnce } from "../../../../src/app/runtime/cue-runtime.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { buildCesrRequest, inspectCesrRequest } from "../../../../src/app/transport/cesr-http.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
@@ -1380,8 +1379,7 @@ Deno.test("mailbox host only stores forwarded payloads after mailbox authorizati
         });
         const query = inspectCesrRequest(validWire)!;
         yield* settleRuntimeIngress(runtime, [validWire]);
-        yield* processCuesOnce(runtime, { hab: hab! });
-        assertEquals(runtime.mailboxDirector.hasQueryCue(query.said!), true);
+        assertEquals(runtime.replies.size, 0, "an accepted poll with no open response leaves nothing to take over");
         const forged = buildCesrRequest(senderHby.habByName("sender")!.endorse(query), { destination: providerPre });
         const response = yield* fetchOp(url, {
           method: "POST",
@@ -1398,7 +1396,7 @@ Deno.test("mailbox host only stores forwarded payloads after mailbox authorizati
             }),
           )
           : (yield* textOp(response), []);
-        assertEquals(stolen.length, 0, "old accepted cue cannot authorize different request attachments");
+        assertEquals(stolen.length, 0, "an earlier accepted query cannot authorize different request attachments");
       } finally {
         abort.abort();
         yield* senderHby.close();

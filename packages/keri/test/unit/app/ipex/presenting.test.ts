@@ -10,11 +10,11 @@
  * owner holds that wait as data and signs the member's contribution itself once it reads the update accepted.
  */
 import { parseBytes, type SerderACDC, type SerderKERI, Vrsn_2_0 } from "cesr-ts";
-import { call, type Operation, run } from "effection";
+import { type Operation, run } from "effection";
 import { assert, assertEquals, assertMatch, assertNotEquals, assertThrows } from "jsr:@std/assert";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { type RegistryEventRef, registryEventStatus } from "../../../../src/app/credentials/registry-settling.ts";
-import type { Poster, PosterEvent, PosterOutcome } from "../../../../src/app/delivery/forwarding.ts";
+import type { Poster, PosterEvent } from "../../../../src/app/delivery/forwarding.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { exportApplyThread, listApplyThreads, replaySources } from "../../../../src/app/ipex/disclosure-replaying.ts";
 import {
@@ -36,6 +36,8 @@ import {
   waitForPresentation,
 } from "../../../../src/app/ipex/presenting.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
+import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
+import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import type { KramConfig } from "../../../../src/core/mailbox/kraming.ts";
 import { interact } from "../../../../src/core/protocol-eventing.ts";
@@ -224,7 +226,7 @@ Deno.test("pendingApplies omits an Apply whose KRAM record was pruned", async ()
     assertEquals(listing().map((item) => [item.apply, item.state, item.deadline]), [[apply, "pending", deadline]]);
     s.clock.skew = pastDeadline(s.holder, apply);
     assertEquals(listing(), [], "past its deadline the Apply is not pending");
-    yield* s.holder.runtime.protocol.processEscrowsOnce(); // KRAM prunes the Apply's cache row
+    s.holder.runtime.protocol.kvy.kramer!.prune(); // the KRAM pruning worker's pass drops the Apply's cache row
     const exn = s.holder.hby.db.exns.get([apply])!;
     assertEquals(s.holder.runtime.exc.exchangeDeadline(exn), null, "the KRAM cache row is gone");
     assert(s.holder.runtime.exc.complete(apply), "the accepted Apply itself is kept");
@@ -332,12 +334,15 @@ Deno.test("abandon is local and final; the wait observes and reports a timeout",
     s.fail.on = true;
     const { said } = yield* offer(ops);
     yield* ops.processOnce();
-    const waited = yield* waitForPresentation(ops, said, { timeoutMs: 100 });
+    const waited = yield* waitForPresentation(new ResultWatcher(systemClock), ops, said, { timeoutMs: 100 });
     assertEquals(waited.outcome, "timed-out");
     assertEquals(waited.outcome === "timed-out" && waited.timeoutMs, 100);
     abandonPresentation(ops, said, "changed my mind");
     assertEquals(presentationStatus(ops, said), { state: "abandoned", verb: "offer", reason: "changed my mind" });
-    assertEquals((yield* waitForPresentation(ops, said, { timeoutMs: 100 })).outcome, "settled");
+    assertEquals(
+      (yield* waitForPresentation(new ResultWatcher(systemClock), ops, said, { timeoutMs: 100 })).outcome,
+      "settled",
+    );
     s.fail.on = false;
     s.clock.skew += 1100;
     yield* ops.processOnce();
@@ -490,12 +495,17 @@ interface GroupPresenter {
 
 /** Poster whose sends all succeed at once and are recorded; the group's own steps, not delivery, are under test. */
 function recordingPoster(sent: Uint8Array[]): Poster {
-  const done = (evt: PosterEvent): PosterOutcome => ({ kin: "sent", evt, deliveries: [] });
   return {
-    send: (evt: PosterEvent & { msg: Uint8Array }) => (sent.push(evt.msg), { ...evt, kin: "msg" }),
-    sendStream: (evt: PosterEvent & { msgs: Uint8Array[] }) => (sent.push(...evt.msgs), { ...evt, kin: "stream" }),
-    sendExchange: (evt: PosterEvent & { msgs: Uint8Array[] }) => (sent.push(...evt.msgs), { ...evt, kin: "exchange" }),
-    wait: (evt: PosterEvent): Operation<PosterOutcome> => call(() => Promise.resolve(done(evt))),
+    send: (evt: PosterEvent & { msg: Uint8Array }) => (sent.push(evt.msg), { ...evt, kin: "msg", outcomes: null }),
+    sendStream: (
+      evt: PosterEvent & { msgs: Uint8Array[] },
+    ) => (sent.push(...evt.msgs), { ...evt, kin: "stream", outcomes: null }),
+    sendExchange: (
+      evt: PosterEvent & { msgs: Uint8Array[] },
+    ) => (sent.push(...evt.msgs), { ...evt, kin: "exchange", outcomes: null }),
+    *wait() {
+      return { kin: "sent", deliveries: [] };
+    },
   } as unknown as Poster;
 }
 
@@ -637,7 +647,7 @@ function* proposeWithProof(g: GroupPresenter): Operation<ProposedWithProof> {
   return { said, awaited, anchor };
 }
 
-Deno.test("a group presentation Grant is signed on the tock after its registry update is accepted", async () => {
+Deno.test("a group presentation Grant is signed on the pass after its registry update is accepted", async () => {
   await run(function*() {
     const g = yield* groupPresenter();
     const { said, awaited, anchor } = yield* proposeWithProof(g);

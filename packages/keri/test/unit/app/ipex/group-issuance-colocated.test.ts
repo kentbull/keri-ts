@@ -233,10 +233,12 @@ Deno.test("one Habery holding a member of the issuer group and a member of the h
       return !!bup;
     }, "the registry update proposal to reach the issuer member");
     assertExists(yield* approvePending(y.hby, y.runtime, { said: bup!.said!, registryName: "group-derived" }));
-    const done = (role: "issuer" | "holder") => (status: IssuanceStatus) =>
-      status.state !== "active" || (role === "holder" && status.needs === "admit");
     for (const [site, role] of [[x, "issuer"], [y, "issuer"], [x, "holder"], [z, "holder"]] as const) {
-      const waited = yield* waitForIssuance(issuanceOf(site), grant, { timeoutMs: BUDGET_MS, role, until: done(role) });
+      const waited = yield* waitForIssuance(site.runtime.results, issuanceOf(site), grant, {
+        timeoutMs: BUDGET_MS,
+        role,
+        want: role === "holder" ? "admit" : "ended",
+      });
       assertEquals(
         [site.name, waited.outcome, waited.status.state, (waited.status as { needs?: string }).needs],
         [site.name, "settled", role === "issuer" ? "done" : "active", role === "issuer" ? undefined : "admit"],
@@ -254,10 +256,13 @@ Deno.test("one Habery holding a member of the issuer group and a member of the h
     );
     yield* approveGroupIpex(groupIpex(z), admit);
     for (const site of [x, z]) {
-      assertEquals((yield* waitForGroupIpex(groupIpex(site), admit, { timeoutMs: BUDGET_MS })).status, {
-        state: "done",
-        phase: "accepted",
-      });
+      assertEquals(
+        (yield* waitForGroupIpex(site.runtime.results, groupIpex(site), admit, { timeoutMs: BUDGET_MS })).status,
+        {
+          state: "done",
+          phase: "accepted",
+        },
+      );
     }
     yield* until(() => y.runtime.exc.complete(admit), "the remote issuer member to accept the completed Admit");
     assertExists(y.hby.db.erpy.get([grant]));

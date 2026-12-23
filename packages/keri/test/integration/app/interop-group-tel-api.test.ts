@@ -1,6 +1,6 @@
 /** Mixed-member legacy credential evidence over real HTTP; Python uses public APIs, not KLI join. */
 import { createProtocolHandler } from "@keri-ts/hosting";
-import { call, run, scoped, spawn } from "effection";
+import { call, type Operation, run, scoped, spawn } from "effection";
 import { assertEquals, assertExists, assertRejects } from "jsr:@std/assert";
 import reference from "../../../../../scripts/ci/keripy-reference.json" with { type: "json" };
 import {
@@ -60,14 +60,14 @@ import {
 } from "./interop-test-helpers.ts";
 import { selectedKeripyProfile } from "./keripy-runtime.ts";
 
-/** Observe one TEL coordinate to an epoch-millisecond deadline; true when it completed. */
+/** Whether one TEL event was published before ten seconds passed. */
 function* waitForTelPublication(
+  { results }: AgentRuntime,
   publication: TelPublication,
   pre: string,
   sn: number,
-  deadline: number,
-) {
-  return (yield* waitForTelEvent({ publication }, pre, sn, { deadline })).outcome === "settled";
+): Operation<boolean> {
+  return (yield* waitForTelEvent(results, { publication }, pre, sn, { timeoutMs: 10_000 })).outcome === "settled";
 }
 
 Deno.test("selected Python and TypeScript public APIs complete reciprocal legacy group credential handoffs", async () => {
@@ -150,7 +150,7 @@ Deno.test("selected Python and TypeScript public APIs complete reciprocal legacy
             assertEquals(registry.group!.accepted, false);
             yield* call(() => control("endorse", { said: registry.group!.messages[0].exnSaid }));
             assertEquals(
-              yield* waitForTelPublication(rgy.publication, registry.registry!, 0, Date.now() + 10_000),
+              yield* waitForTelPublication(runtime, rgy.publication, registry.registry!, 0),
               true,
             );
             const issued = yield* createCredential(rgy, runtime.reactor, runtime.postman, {
@@ -162,7 +162,7 @@ Deno.test("selected Python and TypeScript public APIs complete reciprocal legacy
             assertEquals(issued.group!.saved, false);
             yield* call(() => control("endorse", { said: issued.group!.messages[0].exnSaid }));
             const said = issued.creder.said!;
-            assertEquals(yield* waitForTelPublication(rgy.publication, said, 0, Date.now() + 10_000), true);
+            assertEquals(yield* waitForTelPublication(runtime, rgy.publication, said, 0), true);
             yield* runtime.protocol.processEscrowsOnce();
             assertExists(rgy.reger.saved.get(said));
             const pyIssued = yield* call(() => control("snapshot", { registry: registry.registry, credential: said }));
@@ -181,7 +181,7 @@ Deno.test("selected Python and TypeScript public APIs complete reciprocal legacy
               registryName: "registry",
             });
             assertEquals(approved?.accepted, true);
-            assertEquals(yield* waitForTelPublication(rgy.publication, pythonSaid, 0, Date.now() + 10_000), true);
+            assertEquals(yield* waitForTelPublication(runtime, rgy.publication, pythonSaid, 0), true);
             yield* runtime.protocol.processEscrowsOnce();
             assertExists(rgy.reger.saved.get(pythonSaid));
             const pyAuthored = yield* call(() =>
@@ -274,7 +274,7 @@ Deno.test("selected Python and TypeScript public APIs complete reciprocal legacy
             });
             yield* call(() => control("endorse", { said: held.group!.messages[0].exnSaid }));
             const heldSaid = held.creder.said!;
-            assertEquals(yield* waitForTelPublication(rgy.publication, heldSaid, 0, Date.now() + 10_000), true);
+            assertEquals(yield* waitForTelPublication(runtime, rgy.publication, heldSaid, 0), true);
             yield* runtime.protocol.processEscrowsOnce();
             const beforeGrant = yield* call(() =>
               control("wallet-snapshot", { registry: registry.registry, credential: heldSaid })
@@ -305,7 +305,7 @@ Deno.test("selected Python and TypeScript public APIs complete reciprocal legacy
               credentialSaid: heldSaid,
             });
             yield* call(() => control("endorse", { said: heldRevoked.group!.messages[0].exnSaid }));
-            assertEquals(yield* waitForTelPublication(rgy.publication, heldSaid, 1, Date.now() + 10_000), true);
+            assertEquals(yield* waitForTelPublication(runtime, rgy.publication, heldSaid, 1), true);
             yield* deliverCredentialRevocation(rgy, runtime.postman, heldSaid, [holderPre]);
             const heldRevocation = yield* call(() =>
               control("wallet-snapshot", { registry: registry.registry, credential: heldSaid })
@@ -317,7 +317,7 @@ Deno.test("selected Python and TypeScript public APIs complete reciprocal legacy
               credentialSaid: said,
             });
             yield* call(() => control("endorse", { said: revoked.group!.messages[0].exnSaid }));
-            assertEquals(yield* waitForTelPublication(rgy.publication, said, 1, Date.now() + 10_000), true);
+            assertEquals(yield* waitForTelPublication(runtime, rgy.publication, said, 1), true);
             const pyRevoked = yield* call(() => control("snapshot", { registry: registry.registry, credential: said }));
             assertEquals(pyRevoked.state, "rev");
             assertEquals(rgy.tvy.tevers.get(registry.registry!)?.vcState(said)?.et, "rev");

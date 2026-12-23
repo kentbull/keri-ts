@@ -6,7 +6,7 @@ import {
   concatBytes,
   Matter,
 } from "cesr-ts";
-import { call, type Operation, scoped, sleep, spawn } from "effection";
+import { call, type Operation, scoped, spawn } from "effection";
 import {
   ipexAdmitCommand as admit,
   ipexAgreeCommand as agree,
@@ -34,6 +34,7 @@ import {
   type Hab,
   isLocalGroupHab,
   Organizer,
+  type PacketBatch,
   posterDelivery,
   preparePresentation,
   present,
@@ -48,6 +49,8 @@ import {
   ValidationError,
   waitForGroupIpex,
   waitForPresentation,
+  workerDo,
+  WorkPort,
 } from "keri-ts/runtime";
 import { withAgentRuntime, withHabAndAgentRuntime } from "../support/context.ts";
 import { writeJsonLine } from "../support/rendering.ts";
@@ -88,12 +91,8 @@ function* acdcV2GroupDisclosure(
   const { said } = yield* begin(ops, !out);
   yield* withRuntimeWorkers(runtime, { hab, pollMailbox: true }, function*() {
     // The proposal is published whatever the approval wait: a command that exits with nothing sent has proposed nothing.
-    yield* waitForGroupIpex(ops, said, {
-      timeoutMs: PROPOSAL_PUBLISH_BUDGET_MS,
-      until: (status) =>
-        status.state !== "active" || (status.phase !== "publishing" && status.phase !== "awaitingRegistryUpdate"),
-    });
-    return yield* waitForGroupIpex(ops, said, { timeoutMs: timeout * 1000 });
+    yield* waitForGroupIpex(runtime.results, ops, said, { timeoutMs: PROPOSAL_PUBLISH_BUDGET_MS, want: "published" });
+    return yield* waitForGroupIpex(runtime.results, ops, said, { timeoutMs: timeout * 1000 });
   });
   const outcome = ops.outcomes.get(said);
   if (!runtime.exc.complete(said)) {
@@ -395,18 +394,15 @@ function* acdcV2Disclosure(
           Deno.writeFileSync(out, prepared.wire);
           return { said: prepared.exn.said, accepted: true, deliveries: [] as string[] };
         }
-        const ops = new PresentationOperations(deps);
+        // Its own owner: the wallet's views decide what may be disclosed, and the runtime's owner has none.
+        const work = new WorkPort(), ops = new PresentationOperations({ ...deps, work });
         const { said } = yield* present(ops, request);
         // Delivery has no CLI deadline of its own: the transport outcome or the Grant's original deadline ends it.
         const { status } = yield* withRuntimeWorkers(runtime, { hab, pollMailbox: false }, function*() {
-          const driver = yield* spawn(function*() {
-            while (true) {
-              yield* ops.processOnce();
-              yield* sleep(50);
-            }
-          });
+          const pass = (packets: PacketBatch) => ops.processOnce(packets);
+          const driver = yield* spawn(() => workerDo(work, runtime.clock, pass));
           try {
-            return yield* waitForPresentation(ops, said, { timeoutMs: 2 ** 31 - 1 });
+            return yield* waitForPresentation(runtime.results, ops, said, { timeoutMs: null });
           } finally {
             yield* driver.halt();
           }

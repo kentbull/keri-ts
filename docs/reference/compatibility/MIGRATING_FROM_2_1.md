@@ -68,7 +68,8 @@ Changed:
   cache type for message" on the first non-exempt v2 message. Explicit `caches` are unchanged.
 - Library waits return `{ outcome: "timed-out", ... }` values instead of throwing (`waitForOobi`,
   `resolveOobi`, `queryKeyState`, `queryAnchor`, `waitForDelegation`), and take small declared
-  collaborators instead of an `AgentRuntime`.
+  collaborators instead of an `AgentRuntime`. Every `waitFor...` takes `runtime.results` first and
+  `timeoutMs`; there is no `pollMs`, `deadline` or predicate to pass.
 - `IssuanceDelivery.deliver` returns the destinations reached; `posterDelivery` hands the Poster
   the whole wire as a stream, so multi-frame wires reach a mailbox relay.
 - A delivery failure no longer ends a DH issuance at the first error: it retries with a doubling
@@ -77,20 +78,24 @@ Changed:
 - A DH query that reaches an Issuee before its consent is persisted (`Baser.heldq`), so it
   survives a restart, and so does an Unblind request the discloser owes a reply to (`Baser.heldu`).
 - New durable tables, ignored by KERIpy: `rrsn.` (root copies sent, keyed group, registry,
-  recipient), `Baser.heldq` (held DH queries), `Baser.heldu` (owed Unblind requests), `kpub.` (the KEL each mailbox last accepted) and, in the registry database, `dvus.`
+  recipient), `Baser.heldq` (held DH queries), `Baser.heldu` (owed Unblind requests), `Baser.wbeg` (when a delegation or group workflow began here), `kpub.` (the KEL each mailbox last accepted) and, in the registry database, `dvus.`
   (blind-derivation coordinates). The first pass on a store from before `rrsn.` sends one root copy per other member
   per held registry once.
-- `OWNER_LOOP_MS` does not exist in any release; the owners run on one fiber with
-  the fixed `OWNER_TOCK_MS` (`DoerPacing`); `OWNER_BUSY_MS`, `OWNER_IDLE_MS`, `OwnerWake`,
-  `operations.wake` and the publisher's busy and idle cadences never shipped.
+- No background loop has a pace. `DoerPacing`, `OWNER_PACING`, `OWNER_TOCK_MS`, `KEL_PUBLISHER_PACING` and
+  `KEL_PUBLISHER_TOCK_MS` are removed, and so are the runtime options and properties `ownerPacing`, `publisherPacing`,
+  `protocolPacing` and `pollerPacing`. Remove them; nothing replaces them. A worker runs when something it waits for
+  arrives or comes due.
+- `workerDo(input, clock, pass)`, `kelPublisherDo(publisher, clock)`, `Poster.deliverDo()`,
+  `WitnessInquisitor.deliverDo()`, `Respondant.respondDo(hab)`, `MailboxPoller.pollDo(onBatch)`,
+  `Counselor.counselDo(clock)`, `Anchorer.delegateDo()`, `Signaler.signalDo(clock)`, `Oobiery.oobiDo()`,
+  `Authenticator.authDo()` and `ProtocolProcessor.escrowDo(clock)` take no `tockMs`.
 
 ## New runtime options and status fields
 
-- `createAgentRuntime` / `openWebWallet`'s `runtime` option take pacing and retry values, each with a production default:
-  `ownerPacing`, `publisherPacing`, `protocolPacing` and `pollerPacing` (`DoerPacing`: `tockMs`, `sweepTocks`; a host may
-  slow them for a background tab or battery), `operationRetry`, `counselorReceiptRetry` and `kelPublishRetry`
+- `createAgentRuntime` / `openWebWallet`'s `runtime` option take retry values, each with a production default:
+  `operationRetry`, `counselorReceiptRetry` and `kelPublishRetry`
   (`RetryPolicy`: `baseMs`, `maxMs`, `boundMs`), `issuanceQueryResendMs`, and `mailboxPolling` (request-open, poll-window,
-  read-idle and refusal back-off times). See the [wallet guide](../../design-docs/runtime/WALLET_LIBRARY_GUIDE.md#pacing).
+  read-idle and refusal back-off times). See the [wallet guide](../../design-docs/runtime/WALLET_LIBRARY_GUIDE.md#when-background-work-runs).
 - Active issuance, presentation and Unblind statuses carry `failure` (`attempts`, `reason`, `retryAt`) while a delivery
   is being retried. Presentation status has no `attempts` or `blocked` fields, and `present` has no `maxAttempts`.
 - The `IPEX` owner functions derive the party from the Grant (`beginIssuance(ops, grant)`, `approveIssuanceExchange(ops, grant)`, `admitIssuance(deps, grant)`, `requestUnblind(ops, grant, options?)`), and group issuance is
@@ -121,8 +126,7 @@ Changed:
 
 ## Mailboxes and hosting
 
-- A rotation is announced to the identifier's mailboxes by the runtime's `KelPublisher` (a cue from
-  `completeEvent` and the Counselor, its own fiber, a durable `Baser.kpub` record). `completeEvent`
+- A rotation is announced to the identifier's mailboxes by the runtime's `KelPublisher` (its own fiber, a durable `Baser.kpub` record). `completeEvent`
   and the Counselor push a `RotatedCue`; they no longer post inline, and `EventCompletion.mailboxes`
   and `tellMailboxes` do not exist. The wallet exposes `mailboxes.publication` and
   `mailboxes.waitForPublication`, and `health()` reports `mailbox-unreachable`. See the
@@ -163,6 +167,24 @@ caller may already use:
 - `settleProposedRotation` takes a `ProposedRotation`.
 - Schemas are validated by `@cfworker/json-schema`: `$dynamicRef` and an unknown `$schema`
   are refused.
+
+## Cues are gone
+
+keri-ts has no cues. What a processor decides is a typed request with one consumer, a committed change is a fact, and what
+only the host may want to know is a report; see [facts and requests](../../design-docs/runtime/FACTS_AND_REQUESTS.md).
+There are no aliases for the old names.
+
+| Before                                                                | Now                                                                                        |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `runtime.cues`, `cueDo`, `processCuesOnce`, the `queryCues` option    | nothing to run or read; `runAgentRuntime` wires everything                                 |
+| reading `kramRefused` or `delegationRequested` cues                   | the `ChangeSink` you pass as `operationStores.changes`, as before                          |
+| `new Kevery(db, { cues })`, and `Revery`, `Tevery`, `Exchanger` alike | `{ requests }`, a port for `ProtocolOutput`; `DISCARD_REQUESTS` drops it                   |
+| `Verifier` with `cues`                                                | it has none: a saved credential is the `credential` fact                                   |
+| `respondant.owe(cue)`, `querying.enqueueCue(cue, hab)`                | `respondant.work.append(request)`; `querying.configure({ hab })` and `querying.enqueue(…)` |
+| `Hab.processCuesIter`                                                 | `Respondant` signs and sends                                                               |
+| `new KeyStateNoticer(db, inquisitor, pre, cues, options)`             | `new KeyStateNoticer(db, inquisitor, runtime.results, pre, options)`                       |
+| a `QueryRequest` without a time limit                                 | `answerWithinMs` is required; `QUERY_ANSWER_LIMIT_MS` is the usual value                   |
+| `queryKeyState({ hby, querying, cues, results }, …)`                  | the same without `cues`                                                                    |
 
 ## Known limits
 

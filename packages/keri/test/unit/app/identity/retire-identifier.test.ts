@@ -9,15 +9,16 @@ import { MtrDex, type SerderKERI, type Siger, Signer, Vrsn_2_0 } from "../../../
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { retireIdentifier, retireIdentifierRefusal } from "../../../../src/app/identity/retire-identifier.ts";
-import { MAILBOX_POLLER_PACING } from "../../../../src/app/mailbox/mailbox-poller.ts";
 import { replaceGroupMember } from "../../../../src/app/multisig/replace-member.ts";
 import { type AgentRuntime, createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts";
 import { runtimeTurn } from "../../../../src/app/runtime/runtime-turn.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { incept } from "../../../../src/core/protocol-eventing.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { waitForTaskHalt } from "../../../effection-http.ts";
+import { settle } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 interface Opened {
@@ -84,15 +85,6 @@ Deno.test("retireIdentifier drops the retired identifier's held signers", async 
   });
 });
 
-/** Advance the poller's tock clock until `until` holds. */
-function* tockUntil(clock: ManualRuntimeClock, until: () => boolean, message: string): Operation<void> {
-  for (let tock = 0; tock < 20 && !until(); tock++) {
-    clock.advance(MAILBOX_POLLER_PACING.tockMs);
-    for (let turn = 0; turn < 20; turn++) yield* runtimeTurn();
-  }
-  assert(until(), message);
-}
-
 Deno.test("retireIdentifier stops its mailbox workers and clears cursors", async () => {
   await run(function*() {
     const o = yield* opened();
@@ -115,9 +107,10 @@ Deno.test("retireIdentifier stops its mailbox workers and clears cursors", async
       hby.db.kpub.pin([other.pre, eid], published);
 
       runtime.mailboxPoller.registerTopic("/reply");
-      const worker = yield* spawn(() => runtime.mailboxPoller.pollDo(() => {}, MAILBOX_POLLER_PACING));
+      const worker = yield* spawn(() => runtime.mailboxPoller.pollDo(() => {}));
       try {
-        yield* tockUntil(clock, () => polls() > 0, "the identifier is polled");
+        yield* settle();
+        assert(polls() > 0, "the identifier is polled");
         const retired = retireIdentifier(runtime, hab.pre);
         assertEquals(retired.mailboxes, [eid]);
         assertEquals(hby.db.tops.get([hab.pre, eid]), null, "its cursor is deleted");
@@ -125,12 +118,8 @@ Deno.test("retireIdentifier stops its mailbox workers and clears cursors", async
         assert(hby.db.tops.get([other.pre, eid]), "another identifier's cursor stays");
         assert(hby.db.kpub.get([other.pre, eid]), "and its publisher row");
         assert(hby.db.ends.get([hab.pre, Roles.mailbox, eid]), "the accepted end role stays");
-        // The worker halts on the next tock.
         const stale = polls();
-        for (let tock = 0; tock < 5; tock++) {
-          clock.advance(MAILBOX_POLLER_PACING.tockMs);
-          for (let turn = 0; turn < 20; turn++) yield* runtimeTurn();
-        }
+        yield* settle();
         assertEquals(polls(), stale, "the retired identifier is not polled again");
         assertEquals(hby.db.tops.get([hab.pre, eid]), null, "and no cursor comes back");
         assertEquals(runtime.kelPublisher.statusOf(hab.pre), [], "the publisher owes it nothing");
@@ -183,7 +172,13 @@ Deno.test("retireIdentifier refuses queued sends", async () => {
       const sender = single(hby, "sender"), querier = single(hby, "querier"), configured = single(hby, "default");
       runtime.postman.send({ src: sender.pre, dest: "Eremote", topic: "/challenge", msg: new Uint8Array([1]) });
       assertRefused(runtime, sender.pre, "has queued outgoing messages");
-      runtime.querying.enqueue({ pre: "Esubject", signer: querier.pre, route: "logs", q: {} });
+      runtime.querying.enqueue({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: "Esubject",
+        signer: querier.pre,
+        route: "logs",
+        q: {},
+      });
       assertRefused(runtime, querier.pre, "signs queued queries");
       runtime.querying.configure({ hab: configured });
       assertRefused(runtime, configured.pre, "is the runtime's configured query signer");
@@ -281,7 +276,13 @@ Deno.test("replaceGroupMember retires the replaced member", async () => {
 
 Deno.test("replaceGroupMember keeps a replaced member that is still needed and says why", async () => {
   await withReplacement((o, a, fresh, gid, next) => {
-    o.runtime.querying.enqueue({ pre: "Esubject", signer: a.pre, route: "logs", q: {} });
+    o.runtime.querying.enqueue({
+      answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+      pre: "Esubject",
+      signer: a.pre,
+      route: "logs",
+      q: {},
+    });
     const replaced = replaceGroupMember(o.runtime, { group: gid, member: fresh, smids: next });
     assertEquals(o.hby.db.getHab(gid)!.mid, fresh.pre, "the replacement succeeds");
     assertEquals(replaced.previousMember, { kind: "kept", reason: `${a.pre} signs queued queries.` });

@@ -27,7 +27,7 @@ that commitment. Supplemental signatures still require current establishment key
 
 Strict missing extras query/reject without creating escrow. Missing sender source
 state escrows only for opted-in routes; MissingSignatureError counterparts preserve
-existing escrow. Signature/dependency cues follow actual new escrow insertion.
+existing escrow. Queries for a sender's key state follow actual new escrow insertion.
 Ordinary Decks carry records without reservation, inspection or retained-byte credit.
 Authentication queries deduplicate coordinates in input order; already published
 queries remain available after later verification or rejection. Nested evidence publishes in the owning writer; hydrated frames are ordinary values.
@@ -35,7 +35,7 @@ ESSR/nested helpers have no policy, tree/copy budget or token/byte quota. There 
 no asynchronous admission guard, archive or file lifecycle. Retry reads current
 LMDB proofs, fragments and deadlines; terminal removal commits in that writer
 and joins the actual database flush. Determine whether to
-publish a pending cue from the escrow write result, not a pre-I/O membership plan.
+ask from the escrow write result, not a pre-I/O membership plan.
 An incomplete duplicate remains pending without replacing accepted rows or rerunning
 handling; `complete(said)` reports durable acceptance, not the current attempt.
 `verifyAccepted(said, route)` separately reauthenticates stored outer factors,
@@ -180,7 +180,7 @@ select witness mailboxes. After distributed group rotation, commit the selected
 member order only after the exact rotation and ordered keys have been accepted.
 ESSR syntax failures reject; unexpected evidence read/hash failures propagate
 before retry can remove pending proofs or fragments.
-Schema query cues do not imply a host fetcher or completed IPEX schema gates.
+A missing schema asks nobody and does not complete IPEX schema gates.
 
 ## Route ownership
 
@@ -237,8 +237,8 @@ A member takes a group message it did not sign when the copies it received alrea
 carry the group's threshold: ixn/rot/rpy and v2 registry proposals on receipt
 (`alreadyComplete`), and v2 `/multisig/exn` IPEX children by `groupIpexFollowable`
 (local group, `groupThresholdSigned` over every received copy, prior accepted, not
-a group issuer's DH Grant), on receipt or on the group IPEX owner's
-`GROUP_IPEX_FOLLOW_MS` sweep. That adds no signature, so it is not consent. KERIpy
+a group issuer's DH Grant), on receipt or when a packet the group IPEX owner
+follows on (an exchange, key state, a habitat) arrives. That adds no signature, so it is not consent. KERIpy
 replays a child only after local approval; keri-ts diverges so every member (weight 0
 included) holds what the group completed and its KRAM knows the thread before the
 counterparty answers (otherwise `unknownThread`).
@@ -518,7 +518,7 @@ KRAM pruning closes read cursors before atomic cleanup. Finite orphan scans rest
 can postpone cleanup. Remove the shared opener only after the final participant.
 
 Optional runtime KRAM returns explicit intake decisions to parser dispatch;
-never authorize HTTP from an older cue after refusal. ESSR and nested evidence are ordinary parsed values.
+never authorize HTTP from an earlier copy after refusal. ESSR and nested evidence are ordinary parsed values.
 Completed nonexempt intake passes receiverTime explicitly through dispatch.
 There is no receipt token or envelope WeakMap. Freeze the first exchange
 receiverTime through route proof escrow, retry and reopen; recheck publication

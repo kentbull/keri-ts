@@ -25,6 +25,7 @@ import {
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { buildCesrRequest } from "../../../../src/app/transport/cesr-http.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
+import { counted } from "../../../support/packet-runtime.ts";
 
 import { socketBytes } from "../../../../src/app/transport/socket-source.ts";
 import { Receiptor } from "../../../../src/app/witness/receipting.ts";
@@ -33,6 +34,7 @@ import { Schemes } from "../../../../src/core/schemes.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { UnsupportedTelReplayError } from "../../../../src/db/replay/tel-replay.ts";
 import { fetchOp, sleepOp, textOp, waitForServer, waitForTaskHalt } from "../../../effection-http.ts";
+import { replayOf, undelivered } from "../../../support/requests.ts";
 
 function randomPort(): number {
   return 20000 + Math.floor(Math.random() * 20000);
@@ -625,20 +627,19 @@ Deno.test("Receiptor catchup falls back to TCP witness transport when only tcp i
         });
         yield* call(() => once(active, "connect"));
         const latest = controller.kever!.serder;
-        runtime.cues.push({ kin: "receipt", serder: latest });
+        runtime.respondant.work.append({ kind: "acknowledge", serder: latest, receipt: true, witness: null });
+        const dispatches = counted(runtime.protocol, "dispatch");
         active.write(witness.endorse(latest)); // Correct body/SAID, but no controller authorization.
-        for (let attempt = 0; attempt < 200 && runtime.cues.length; attempt++) yield* sleepOp(10);
+        for (let attempt = 0; attempt < 200 && dispatches() === 0; attempt++) yield* sleepOp(10);
         assertEquals(providerHby.db.getKever(controller.pre)?.sn, 0);
         assertEquals(
           sourceHby.db.wigs.get(dgKey(controller.pre, latest.said!)).length,
           0,
           "a stale matching receipt cannot override the current escrow/reject decision",
         );
-        runtime.cues.push({
-          kin: "replay",
-          querySaid: "another-query",
-          msgs: [acceptedEventReplayMessage(providerHby, witness.pre, 0).message],
-        });
+        undelivered(runtime).append(
+          replayOf([acceptedEventReplayMessage(providerHby, witness.pre, 0).message], { query: "another-query" }),
+        );
         active.write(message);
         for (let attempt = 0; attempt < 200 && providerHby.db.getKever(controller.pre)?.sn !== 1; attempt++) {
           yield* sleepOp(10);
@@ -678,7 +679,7 @@ Deno.test("Receiptor catchup falls back to TCP witness transport when only tcp i
         active.write(controller.query(controller.pre, witness.pre, { route: "logs", q: { s: "0" } }));
         for (let attempt = 0; attempt < 200 && replayed !== 3; attempt++) yield* sleepOp(10);
         assertEquals(replayed, 3, "correlated query replay drains on its existing socket before EOF");
-        assertEquals(foreignReplay, false, "shared cues from another request cannot leak to this socket");
+        assertEquals(foreignReplay, false, "the answer to another query cannot leak to this socket");
         const extra = createConnection({ port: tcpPort, host: "127.0.0.1" });
         sockets.push(extra);
         extra.on("error", () => {});
@@ -704,7 +705,7 @@ Deno.test("Receiptor catchup falls back to TCP witness transport when only tcp i
         assertEquals(
           replayed,
           7,
-          "the escrow driver answers the deferred query and the TCP host sends it on its next tock while RX is idle",
+          "the escrow driver answers the deferred query and the TCP host sends it while RX is idle",
         );
         assertEquals(providerHby.db.qnfs.cnt(), 0);
         assertEquals(drains.length, priorDrains, "activity cannot start or refresh the receive-EOF deadline");
@@ -823,7 +824,7 @@ Deno.test("Receiptor catchup falls back to TCP witness transport when only tcp i
   });
 });
 
-Deno.test("TCP TEL replay refuses an incompatible cue without bytes and continues serving compatible requests", async () => {
+Deno.test("TCP TEL replay refuses an incompatible answer without bytes and continues serving compatible requests", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const service = hby.makeHab("service", undefined, { transferable: false });
@@ -832,7 +833,6 @@ Deno.test("TCP TEL replay refuses an incompatible cue without bytes and continue
     const registry = runtime.vdr!.makeRegistry("replay", issuer);
     const regk = registry.regk;
     assertExists(regk);
-    runtime.cues.clear();
     const port = randomPort(), refusals: string[] = [];
     const listener = yield* spawn(() =>
       startWitnessTcpServer(port, "127.0.0.1", runtime, service, {

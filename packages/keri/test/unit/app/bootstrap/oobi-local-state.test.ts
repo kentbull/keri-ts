@@ -21,14 +21,13 @@ import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { locAddCommand } from "../../../../src/cli/endpoints/loc.ts";
 
 import { loadStoredReply } from "../../../../src/app/delivery/stored-replies.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
-import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { DatabaseOperationError, ValidationError } from "../../../../src/core/errors.ts";
 import { reply } from "../../../../src/core/protocol-eventing.ts";
 import { EndpointRoles } from "../../../../src/core/roles.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { kindsOf, outputDeck } from "../../../support/requests.ts";
 import { FakeRuntimeHttpClient } from "../../../support/runtime-fakes.ts";
 import { assertOperationThrows, testCLICommand } from "../../../utils.ts";
 
@@ -393,12 +392,16 @@ Deno.test("OOBI local state - `/introduce` replies enqueue discovered OOBIs thro
         makify: true,
       });
 
-      for (const shared of [true, false]) {
-        const proofCues = new Deck<AgentCue>();
-        const cues = shared ? proofCues : new Deck<AgentCue>();
-        const reactor = new Reactor(protocolFixture(hby, { cues: proofCues }));
-        const owner = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, new FetchHttpClient(), cues);
-        const url = `${introducedUrl}?deck=${shared}`;
+      {
+        const reactor = new Reactor(protocolFixture(hby));
+        const owner = new Oobiery(
+          hby,
+          reactor.protocol,
+          reactor.protocol.rvy,
+          new FetchHttpClient(),
+          systemClock,
+        );
+        const url = `${introducedUrl}?introduced=1`;
         const notice = new SerderKERI({
           sad: { t: "rpy", dt: makeNowIso8601(), r: "/introduce", a: { cid: hab.pre, oobi: url } },
           makify: true,
@@ -415,21 +418,17 @@ Deno.test("OOBI local state - `/introduce` replies enqueue discovered OOBIs thro
           assertEquals(hby.db.sdts.get([notice.said!]), null);
           assertEquals([...hby.db.ssgs.getTopItemIter([notice.said!], { topive: true })], []);
           assertEquals(hby.db.rpes.cnt(), 0);
-          assertEquals(cues.length, 0);
-          assertEquals(proofCues.length, 0);
         };
         unchanged();
         assertEquals(owner.processReply(args).kind, "accept");
         assertEquals(hby.db.oobis.get(url)?.cid, hab.pre);
         assertExists(hby.db.rpys.get([notice.said!]));
-        assertEquals(cues.pull(), { kin: "oobiQueued", url });
-        assertEquals(proofCues.length, 0);
       }
       const cold = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
       try {
-        const queries = new Deck<AgentCue>(), queues = new Deck<AgentCue>();
-        const reactor = new Reactor(protocolFixture(cold, { cues: queries })),
-          owner = new Oobiery(cold, reactor.protocol, reactor.protocol.rvy, new FetchHttpClient(), queues);
+        const output = outputDeck();
+        const reactor = new Reactor(protocolFixture(cold, { output })),
+          owner = new Oobiery(cold, reactor.protocol, reactor.protocol.rvy, new FetchHttpClient(), systemClock);
         const args = {
           serder,
           diger: new Diger({ qb64: serder.said! }),
@@ -440,9 +439,7 @@ Deno.test("OOBI local state - `/introduce` replies enqueue discovered OOBIs thro
         assertEquals(cold.db.oobis.get(introducedUrl), null);
         assertEquals(cold.db.rpes.cnt(), 1, "Unverified introduction retains existing reply escrow ownership");
         assertExists(cold.db.rpys.get([serder.said!]));
-        assertEquals(queries.empty, true, "direct Revery work has not passed Reactor publication");
-        assertEquals(reactor.protocol.rvy.cues.pull()?.kin, "query");
-        assertEquals(queues.length, 0);
+        assertEquals(kindsOf(output), ["ask"]);
       } finally {
         yield* cold.close(true);
       }
@@ -463,12 +460,12 @@ Deno.test("OOBI local state - `/introduce` replies enqueue discovered OOBIs thro
   });
 });
 
-Deno.test("OOBI multi-parent publication validates all URLs and publishes ordinary child and terminal cues", async () => {
+Deno.test("OOBI multi-parent publication validates all URLs and stores the state of children and parent", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
-    const cues = new Deck<AgentCue>(), reactor = new Reactor(protocolFixture(hby));
+    const reactor = new Reactor(protocolFixture(hby));
     const http = new FakeRuntimeHttpClient();
-    const oobi = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, cues);
+    const oobi = new Oobiery(hby, reactor.protocol, reactor.protocol.rvy, http, systemClock);
     try {
       const cid = hby.makeHab("source").pre;
       const parent = `http://oobi.test/oobi/${cid}/controller?multi=1`;
@@ -477,7 +474,6 @@ Deno.test("OOBI multi-parent publication validates all URLs and publishes ordina
         `http://oobi.test/.well-known/keri/oobi/${cid}?child=2`,
       ];
       oobi.resolve(parent, "source");
-      assertEquals(cues.pull()?.kin, "oobiQueued");
       assertExists(hby.db.oobis.get(parent));
       let urls = [...children];
       http.registerOrigin("http://oobi.test", () => {
@@ -505,7 +501,6 @@ Deno.test("OOBI multi-parent publication validates all URLs and publishes ordina
           assertEquals(hby.db.oobis.get(child), null);
           assertEquals(hby.db.woobi.get(child), null);
         }
-        assertEquals(cues.length, 0);
       };
       untouched();
       urls = [children[0], "invalid later URL"];
@@ -513,10 +508,8 @@ Deno.test("OOBI multi-parent publication validates all URLs and publishes ordina
       yield* oobi.processOnce();
       assertEquals(hby.db.oobis.get(parent), null);
       assertEquals(hby.db.eoobi.get(parent)?.state, "invalid-multi-oobi");
-      assertEquals(cues.pull(), { kin: "oobiFailed", url: parent, reason: "invalid-multi-oobi" });
       hby.db.eoobi.rem(parent);
       oobi.resolve(parent, "source");
-      assertEquals(cues.pull()?.kin, "oobiQueued");
       untouched();
       urls = [...children, children[0]];
       yield* oobi.processOnce();
@@ -524,8 +517,6 @@ Deno.test("OOBI multi-parent publication validates all URLs and publishes ordina
       assertEquals(hby.db.moobi.get(parent)?.urls, children);
       assertEquals(hby.db.oobis.get(children[0])?.oobialias, "source");
       assertEquals(hby.db.woobi.get(children[1])?.oobialias, "source");
-      assertEquals(cues.toArray(), children.map((url) => ({ kin: "oobiQueued", url, alias: "source" })));
-      cues.clear();
       hby.db.oobis.rem(children[0]);
       hby.db.roobi.pin(children[0], { state: "resolved" });
       // The well-known child completes through Authenticator's terminal table.
@@ -536,16 +527,13 @@ Deno.test("OOBI multi-parent publication validates all URLs and publishes ordina
       assertEquals(hby.db.moobi.get(parent), null);
       assertEquals(hby.db.roobi.get(parent)?.state, "resolved");
       assertExists(hby.db.cons.get([cid]));
-      assertEquals(cues.pull()?.kin, "oobiResolved");
       const failedParent = `${parent}&failed=1`;
       hby.db.moobi.pin(failedParent, pending);
       hby.db.eoobi.pin(children[0], { state: "http-404" });
       yield* oobi.processOnce();
       assertEquals(hby.db.moobi.get(failedParent), null);
       assertEquals(hby.db.eoobi.get(failedParent)?.state, "child-failed");
-      assertEquals(cues.pull(), { kin: "oobiFailed", url: failedParent, reason: "child failed" });
     } finally {
-      cues.clear();
       yield* hby.close(true);
     }
   });

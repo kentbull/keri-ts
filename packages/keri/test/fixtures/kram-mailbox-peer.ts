@@ -24,6 +24,11 @@ await run(function*() {
     kram: { enabled: true, denials: [], caches: { "~": [1000, 60000, 120000, 300000, 60000, 120000, 300000] } },
   });
   yield* ensure(() => runtime.close());
+  const streams: string[] = [], { requests } = runtime.protocol.kvy, append = requests.append.bind(requests);
+  requests.append = (output) => {
+    if (output.kind === "stream") streams.push(output.query);
+    return append(output);
+  };
   const hab = hby.habByName("relay") ?? hby.makeHab("relay", undefined, { transferable: false });
   const handler = createProtocolHandler(runtime, { serviceHab: hab });
   yield* ensure(() => call(() => handler.close?.()));
@@ -59,7 +64,7 @@ await run(function*() {
               proofs: hby.db.pmks.get([command.pre, said]).map((signature) => signature.index),
             };
           }),
-          streams: [...runtime.mailboxDirector.queryCues].map((cue) => "serder" in cue ? cue.serder?.said! : ""),
+          streams,
         });
       }
       throw new Error("Unknown fixture command");

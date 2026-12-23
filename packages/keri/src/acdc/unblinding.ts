@@ -43,14 +43,18 @@ import {
 import { abortable } from "../app/runtime/abortable.ts";
 import { Deck } from "../core/deck.ts";
 import { type KeriDispatchEnvelope, TransIdxSigGroup } from "../core/dispatch.ts";
+import { dueMs, earliest } from "../core/due.ts";
 import { PresentationClosedError, ValidationError } from "../core/errors.ts";
 import { verifyExchangeProofs, verifyQueryAttachments } from "../core/exchange/exchange-proofing.ts";
 import { Kever } from "../core/kel/kever.ts";
+import type { PacketPort } from "../core/packets.ts";
 import { query, reply } from "../core/protocol-eventing.ts";
 import { messagize } from "../core/protocol-serialization.ts";
+import { type AskRequest, QUERY_ANSWER_LIMIT_MS } from "../core/requests.ts";
 import { fetchStoredTsgs, type ReplyProcessDecision, type Revery, unverifiedReplyDecision } from "../core/routing.ts";
 import type { Baser } from "../db/basing.ts";
 import { prepareNests, publishNests } from "../db/exchange/exchange-nests.ts";
+import { timestampMicros } from "../time/mod.ts";
 import type { RegistryObserver } from "./observing.ts";
 import { QUERY_RESEND_MS } from "./query-resend.ts";
 import {
@@ -89,6 +93,8 @@ interface UnblindOperation {
   requestedByPeer: boolean;
   received: boolean;
   abandoned: boolean;
+  /** The Grant's deadline (epoch ms), after which nothing about it is answered. */
+  expiresAt: number;
   proposal: Uint8Array | null;
   contribution: Uint8Array | null;
 }
@@ -143,6 +149,23 @@ class SourceNotYetKnown extends ValidationError {
 /** Milliseconds between requests for the issuer's KEL while a query waits for its anchoring event. */
 const KEL_ASK_MS = 5000;
 
+/** How long a peer request is kept when its Grant states no deadline. */
+const UNDATED_REQUEST_MS = 3_600_000;
+
+/** A peer query that waits for the issuer's anchoring event. */
+interface WaitingQuery {
+  issuer: string;
+  sn: number;
+  /** When the issuer's KEL is asked for again (epoch ms). */
+  nextAskAt: number;
+}
+
+/** A peer request this identifier has not answered yet. */
+export interface OwedReply {
+  xid: string;
+  grant: string;
+}
+
 /**
  * Auxiliary query processor for `/ipex/unblind`: the discloser answers an authenticated query for a live Grant it
  * sent, and the disclosee, once it approved a Grant, sends the query and receives the openings. It keeps its
@@ -158,25 +181,33 @@ export class Unblind implements AuxiliaryQueryProcessor {
   private restored = false;
   /**
    * Queries held until the issuer's anchoring event is known here, by transaction. The wire is already in `heldu`; this
-   * only says which are still waiting and when the issuer's KEL was last asked for. Memory only: a reopened owner
+   * only says which are still waiting and when to ask for the issuer's KEL again. Memory only: a reopened owner
    * processes `heldu` again and the query waits again.
    */
-  private readonly waiting = new Map<string, { issuer: string; sn: number; askedAt: number }>();
+  private readonly waiting = new Map<string, WaitingQuery>();
+  /** Transactions with a peer request that is neither answered nor abandoned, so finding them walks nothing else. */
+  private readonly owed = new Set<string>();
   readonly hab: Hab;
   readonly exc: Exchanger;
   readonly rvy: Revery;
+  private readonly asks: PacketPort<AskRequest>;
   readonly registry: RegistryObserver;
   readonly group: boolean;
   private readonly kram: boolean;
   private readonly now: () => number;
 
   /** Bind the exact Grant verifier's store; the state vocabulary is chosen per approved operation. */
-  constructor({ hab, exc, registry, rvy = hab.rvy, now = Date.now, kram = true }: {
+  constructor({ hab, exc, registry, rvy = hab.rvy, asks = rvy.requests, now = Date.now, kram = true }: {
     hab: Hab;
     exc: Exchanger;
     registry: RegistryObserver;
     rvy?: Revery;
-    /** Epoch-millisecond clock that paces reply re-emission for duplicate queries. */
+    /**
+     * Where this owner puts its questions for an issuer's KEL. One is due by time, with no message being processed, so
+     * a runtime passes the query sender's own input and not the protocol's output, which only processing empties.
+     */
+    asks?: PacketPort<AskRequest>;
+    /** Epoch-millisecond clock of every deadline and repeat of this owner. */
     now?: () => number;
     /** False when the runtime has KRAM off: its `tmsc`/`msgc` rows never exist, so `approve` refuses. */
     kram?: boolean;
@@ -194,6 +225,7 @@ export class Unblind implements AuxiliaryQueryProcessor {
     this.hab = hab;
     this.exc = exc;
     this.rvy = rvy;
+    this.asks = asks;
     this.registry = registry;
   }
 
@@ -241,6 +273,7 @@ export class Unblind implements AuxiliaryQueryProcessor {
       );
     }
     if (!context) throw new ValidationError("Presentation is unavailable, terminated or expired");
+    const deadline = timestampMicros(this.exc.exchangeDeadline(message) ?? undefined);
     this.operations.set(xid, {
       xid,
       grant,
@@ -260,6 +293,7 @@ export class Unblind implements AuxiliaryQueryProcessor {
       requestedByPeer: false,
       received: false,
       abandoned: false,
+      expiresAt: deadline === null ? this.now() + UNDATED_REQUEST_MS : dueMs(deadline),
       proposal: null,
       contribution: null,
     });
@@ -457,8 +491,7 @@ export class Unblind implements AuxiliaryQueryProcessor {
         if (!(error instanceof SourceNotYetKnown)) throw error;
         // Not invalid, only early: keep the query durably, ask for the issuer's KEL, and take it up when it arrives.
         this.hab.db.heldu.pin([this.hab.pre!, op.xid], auxiliaryQueryWire(envelope, this.publicEvents(envelope.nests)));
-        this.waiting.set(op.xid, { issuer: error.issuer, sn: error.sn, askedAt: 0 });
-        this.askForKel(op.xid);
+        this.waitFor(op.xid, error);
         return { kind: "accept" };
       }
       this.waiting.delete(op.xid);
@@ -469,8 +502,9 @@ export class Unblind implements AuxiliaryQueryProcessor {
       // owed reply must outlive this owner. The accepted request is the durable record; the operation is a cache.
       const wire = this.queryWire(envelope);
       this.hab.db.heldu.pin([this.hab.pre!, op.xid], wire);
-      if (!this.group) this.respond(op.xid);
+      this.owed.add(op.xid);
       op.accepted = wire;
+      this.answerNow(op.xid);
       return { kind: "accept" };
     } catch (error) {
       if (error instanceof ValidationError) return { kind: "drop", reason: "invalidQuery" };
@@ -479,21 +513,47 @@ export class Unblind implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * Take up the requests this identifier owes a reply to after its owner was lost: each persisted request is
-   * processed again as when first accepted, and one that no longer holds (the Grant ended, its evidence changed)
-   * is dropped. Done once per owner, before the first look at what is owed.
+   * Answer an accepted request at once where one signature does it.
+   *
+   * What cannot be answered yet stays owed: the request was accepted either way, so the operation that takes it up
+   * tries again and reports why it fails.
    */
-  /** Ask, through the ordinary missing-state query cue, for the issuer's events up to the anchoring one; at most every few seconds. */
+  private answerNow(xid: string): void {
+    if (this.group || !this.hab.canSign()) return;
+    try {
+      this.respond(xid);
+    } catch (error) {
+      if (!(error instanceof ValidationError)) throw error;
+    }
+  }
+
+  /** Hold the query of `xid` until `missing` is known. A re-dated copy of the same query keeps the time of the next ask. */
+  private waitFor(xid: string, missing: SourceNotYetKnown): void {
+    const { issuer, sn } = missing, held = this.waiting.get(xid);
+    const isSameSource = held?.issuer === issuer && held.sn === sn;
+    if (!isSameSource) this.waiting.set(xid, { issuer, sn, nextAskAt: this.now() });
+    this.owed.add(xid);
+    this.askForKel(xid);
+  }
+
+  /** Ask for the issuer's events up to the anchoring one; at most every few seconds. */
   private askForKel(xid: string): void {
-    const held = this.waiting.get(xid), now = Date.now();
-    if (!held || now - held.askedAt < KEL_ASK_MS) return;
-    held.askedAt = now;
-    this.rvy.cues.push({ kin: "query", pre: held.issuer, route: "logs", q: { s: held.sn.toString(16) } });
+    const held = this.waiting.get(xid), now = this.now();
+    if (!held || now < held.nextAskAt) return;
+    held.nextAskAt = now + KEL_ASK_MS;
+    const q = { s: held.sn.toString(16) };
+    this.asks.append({
+      kind: "ask",
+      request: { pre: held.issuer, route: "logs", q, answerWithinMs: QUERY_ANSWER_LIMIT_MS },
+    });
   }
 
   /** Take up the held queries whose anchoring event has since arrived; the rest ask for it again in due time. */
   private retryWaiting(): void {
+    const now = this.now();
     for (const [xid, held] of [...this.waiting]) {
+      // Past its deadline only the end of the operation is left, whatever arrives.
+      if (this.operation(xid).expiresAt <= now) continue;
       if (this.hab.db.kels.getLast(held.issuer, held.sn) === null) {
         this.askForKel(xid);
         continue;
@@ -507,8 +567,14 @@ export class Unblind implements AuxiliaryQueryProcessor {
       } catch (error) {
         if (!(error instanceof ValidationError)) throw error;
       }
-      if (decision?.kind !== "accept") this.hab.db.heldu.rem([this.hab.pre!, xid]);
+      if (decision?.kind !== "accept") this.dropOwed(xid);
     }
+  }
+
+  /** Forget a request that no longer holds. */
+  private dropOwed(xid: string): void {
+    this.owed.delete(xid);
+    this.hab.db.heldu.rem([this.hab.pre!, xid]);
   }
 
   /** Why the query of `xid` has not been answered, when it is waiting for the issuer's anchoring event. */
@@ -517,6 +583,11 @@ export class Unblind implements AuxiliaryQueryProcessor {
     return held ? `the anchoring event ${held.sn} of the issuer ${held.issuer} was never received` : null;
   }
 
+  /**
+   * Take up the requests this identifier owes a reply to after its owner was lost: each persisted request is
+   * processed again as when first accepted, and one that no longer holds (the Grant ended, its evidence changed)
+   * is dropped. Done once per owner, before the first look at what is owed.
+   */
   private restoreHeld(): void {
     if (this.restored) return;
     this.restored = true;
@@ -528,7 +599,7 @@ export class Unblind implements AuxiliaryQueryProcessor {
       } catch (error) {
         if (!(error instanceof ValidationError)) throw error;
       }
-      if (decision?.kind !== "accept") this.hab.db.heldu.rem([this.hab.pre!, xid]);
+      if (decision?.kind !== "accept") this.dropOwed(xid);
     }
   }
 
@@ -774,6 +845,8 @@ export class Unblind implements AuxiliaryQueryProcessor {
     op.contribution = null;
     op.openings.clear();
     op.abandoned = true;
+    this.waiting.delete(xid);
+    this.owed.delete(xid);
   }
 
   /** Select the exact missing public suffix without signing or changing registry state. */
@@ -838,6 +911,8 @@ export class Unblind implements AuxiliaryQueryProcessor {
   close(): void {
     for (const xid of this.operations.keys()) this.forget(xid);
     this.operations.clear();
+    this.waiting.clear();
+    this.owed.clear();
     this.outgoing.clear();
   }
 
@@ -854,16 +929,48 @@ export class Unblind implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * Individual discloser operations whose authenticated peer query is waiting for a delivered reply.
-   * Hosts adopt these to deliver the reply; a group discloser's replies need member contributions instead.
+   * The peer requests a host has to act on.
+   *
+   * - an individual discloser's: the host adopts each and delivers its reply, or ends it at its deadline
+   * - a group discloser's only once past its deadline: until then its members answer by their own consent
+   *
+   * It first takes up stored requests and those whose anchoring event arrived, and forgets abandoned operations
+   * whose Grant has ended.
    */
-  awaitingReply(): { xid: string; grant: string }[] {
+  awaitingReply(): OwedReply[] {
     this.restoreHeld();
     this.retryWaiting();
-    if (this.group) return [];
-    return [...this.operations.values()]
-      .filter((op) => op.sender === this.hab.pre && (op.requestedByPeer || this.waiting.has(op.xid)) && !op.abandoned)
-      .map(({ xid, grant }) => ({ xid, grant }));
+    this.pruneAbandoned();
+    const now = this.now();
+    const replies: OwedReply[] = [];
+    for (const xid of this.owed) {
+      const { grant, expiresAt } = this.operation(xid);
+      const isDue = !this.group || expiresAt <= now;
+      if (isDue) replies.push({ xid, grant });
+    }
+    return replies;
+  }
+
+  /**
+   * When this owner has to be looked at again although nothing arrives, or null: to repeat a question for an issuer's
+   * KEL, or to end a group's unanswered request at its Grant's deadline.
+   */
+  dueAt(): number | null {
+    let due: number | null = null;
+    for (const xid of this.owed) {
+      const held = this.waiting.get(xid);
+      if (held) due = earliest(due, held.nextAskAt);
+      if (this.group) due = earliest(due, this.operation(xid).expiresAt);
+    }
+    return due;
+  }
+
+  /** An abandoned operation refuses its transaction until its Grant ends; after that the Grant itself is refused. */
+  private pruneAbandoned(): void {
+    const now = this.now();
+    for (const [xid, op] of this.operations) {
+      if (op.abandoned && op.expiresAt <= now) this.operations.delete(xid);
+    }
   }
 
   private operation(xid: string): UnblindOperation {

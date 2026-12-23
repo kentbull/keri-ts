@@ -5,7 +5,7 @@
  * `PresentationOperations` and one `UnblindingOperations`, each an in-memory live table
  * with status derived from the protocol stores, and,
  * when it has a registry root owner, one `RootReplicator`. `runAgentRuntime` runs each
- * owner's `processOnce` on one fiber with an adaptive cadence ({@link operationOwnersDo}). The owners
+ * owner's `processOnce` on one fiber, woken by packets ({@link operationOwnersDo}). The owners
  * act only for operations a user began or copies already owed.
  *
  * The root replicator is a runtime reaction. It derives what is owed from state and records
@@ -16,7 +16,8 @@ import type { Operation } from "npm:effection@^3.6.0";
 import { BaserDerivedUpdateStore, type DerivedUpdateStore } from "../../acdc/custody.ts";
 import type { Regery } from "../../acdc/registraring.ts";
 import type { RegistryRoot } from "../../acdc/salting.ts";
-import type { Deck } from "../../core/deck.ts";
+import { earliest } from "../../core/due.ts";
+import type { PacketBatch, WorkPort } from "../../core/packets.ts";
 import { RootReplicator } from "../credentials/root-replicator.ts";
 import type { Poster } from "../delivery/forwarding.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
@@ -31,21 +32,11 @@ import type { Multiplexor } from "../multisig/grouping.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
 import type { Receiptor } from "../witness/receipting.ts";
-import { type DoerPacing, doEvery } from "./doing.ts";
+import { type PassResult, workerDo } from "./doing.ts";
 import type { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
 import type { RetryPolicy } from "./retry-backoff.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
 import type { ChangeSink } from "./workflow-contract.ts";
-
-/** Milliseconds between owner passes; the cadence of the CLI drivers the loop replaced. */
-export const OWNER_TOCK_MS = 50;
-/** Tocks between the replicator's full rotation checks: 1200 tocks of 50 ms is a minute. */
-export const OWNER_SWEEP_TOCKS = 1200;
-/** The production pacing of the owner loop. */
-export const OWNER_PACING: Readonly<DoerPacing> = Object.freeze({
-  tockMs: OWNER_TOCK_MS,
-  sweepTocks: OWNER_SWEEP_TOCKS,
-});
 
 /**
  * What an embedder may supply; every field is optional. The operation tables are in memory and their status is
@@ -60,7 +51,10 @@ export interface OperationStores {
   derived?: DerivedUpdateStore;
   /** The embedder's credential inventory, from which presentation selects issued and held credentials. Without it only replies and `apply` can be presented. */
   views?: CredentialViews;
-  /** Receives workflow identities after commit (and, from the cue worker, KRAM refusals with their facts); defaults to the runtime's Signaler when it has one. */
+  /**
+   * The one sink told of every change in this runtime: workflow identities after commit, and KRAM refusals with their
+   * facts. What it throws is logged and ends no worker. Defaults to the runtime's Signaler when it has one.
+   */
   changes?: ChangeSink;
 }
 
@@ -95,19 +89,23 @@ export interface OwnerParts {
   mux: Multiplexor;
   /** Counsels the group anchor of a custodian's registry update. */
   counselor: Counselor;
-  /** The deck the Counselor puts changed groups on; the root replicator drains it. */
-  groupChanges?: Deck<string>;
+  /** Input of the owners' loop; the owners tell it what they begin. */
+  work: WorkPort;
   /** Delivery retry delays of the owners; the production policy when absent. */
   retry?: Readonly<RetryPolicy>;
   /** Milliseconds between issuer query resends; one second when absent. */
   queryResendMs?: number;
-  changes?: ChangeSink;
 }
 
-/** Construct the owners over their in-memory tables; the derivation store defaults to the registry database. */
+/**
+ * Construct the owners over their in-memory tables; the derivation store defaults to the registry database.
+ *
+ * @param stores What the embedder supplied, with `changes` replaced by the runtime's own sink, which does not throw.
+ */
 export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): ComposedOwners {
-  const { hby, acdc, exc, protocol, reactor, postman, receiptor, ipex, clock, registryRoot, mux, counselor } = parts;
-  const changes = stores.changes ?? parts.changes, delivery = posterDelivery(postman);
+  const { hby, acdc, exc, protocol, reactor, postman, receiptor, ipex, clock, registryRoot, mux, counselor, work } =
+    parts;
+  const { changes } = stores, delivery = posterDelivery(postman);
   const issuance: IssuanceDeps = {
     hby,
     rgy: acdc,
@@ -122,6 +120,7 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
     changes,
     retry: parts.retry,
     queryResendMs: parts.queryResendMs,
+    work,
     group: { mux, registry: { hby, protocol, postman, counselor, registryStore: acdc.store } },
   };
   const operations: RuntimeOperations = {
@@ -135,6 +134,7 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
       clock,
       registry: { hby, protocol, postman, counselor, registryStore: acdc.store },
       changes,
+      work,
     }),
     presentation: new PresentationOperations({
       hby,
@@ -149,6 +149,7 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
       views: stores.views,
       retry: parts.retry,
       changes,
+      work,
     }),
     unblinding: new UnblindingOperations({
       hby,
@@ -160,31 +161,29 @@ export function composeOwners(parts: OwnerParts, stores: OperationStores = {}): 
       clock,
       retry: parts.retry,
       changes,
+      work,
     }),
   };
   const rootReplicator = registryRoot
-    ? new RootReplicator({ root: registryRoot, postman, clock, changes, changed: parts.groupChanges })
+    ? new RootReplicator({ root: registryRoot, postman, clock, changes, work })
     : null;
   return { operations, rootReplicator };
 }
 
-/** What the owner loop runs: the owners, the replicator, the DH owners whose completion cues prompt it, the clock. */
+/** What the owner loop runs: the owners, the replicator, the Deck they are fed from, the clock. */
 export interface OwnerLoopParts extends ComposedOwners {
-  ipex: IpexAuxiliaries;
+  work: WorkPort;
   clock: RuntimeClock;
 }
 
 /**
- * Run every owner on one fiber until halted, as a fixed-tock doer (`./doing.ts`): each tock runs an owner that
- * has live work, then the replicator (after prompting it with the live DH owners' `replicated` cues), and then
- * the loop waits one tock. Work begun between tocks is seen on the next one; nothing wakes the loop early.
+ * Run every owner on one fiber until halted.
  *
- * Idle cost, per tock: four constant-time table checks, one in-memory walk of the Unblind owners for an owed
- * reply, one drain of each DH owner's cue deck, and the replicator's emptiness checks. The replicator's
- * rotation check (the establishment SAID of each local group, one keyed read per local identifier) runs on
- * tock 0 and every `pacing.sweepTocks`. No owner reads a protocol store on an ordinary tock. The issuance owner
- * scans the pending exchange escrow on its first pass and then every `ISSUANCE_SWEEP_MS`, for resumable Grants and
- * for group Grants whose custodian's final proof a member follows without signing; nothing else walks it per tock.
+ * - a pass runs the five owners in order, and each steps every operation it holds: a step with nothing to do only
+ *   reads, and an index from packet to operation would be a second place to forget an input
+ * - stored rows are scanned only for what a packet names, and all of them on the first pass
+ * - between passes the loop sleeps until a packet arrives or the earliest retry, resend or expiry time any owner
+ *   holds; with no live operation it arms no timer
  *
  * Nothing is caught here. Every remote, network or validation outcome an owner meets is already a typed result
  * below this loop: a failed delivery is retried by its operation, and an operation that cannot go on ends `failed`
@@ -195,22 +194,21 @@ export interface OwnerLoopParts extends ComposedOwners {
  * return holds the others up until it fails or its Grant deadline passes; operations already bound each delivery by
  * that deadline.
  */
-export function* operationOwnersDo(
-  owners: OwnerLoopParts,
-  pacing: Readonly<DoerPacing> = OWNER_PACING,
-): Operation<never> {
-  const { operations, rootReplicator, ipex, clock } = owners;
-  return yield* doEvery(clock, pacing.tockMs, function*(tock) {
-    if (operations.issuance.active()) yield* operations.issuance.processOnce();
-    if (operations.groupIpex.active()) yield* operations.groupIpex.processOnce();
-    if (operations.presentation.active()) yield* operations.presentation.processOnce();
-    if (operations.unblinding.active()) yield* operations.unblinding.processOnce();
-    if (rootReplicator) {
-      for (const dh of ipex.dhkeOwners()) {
-        while (dh.replicated.length) rootReplicator.replicate(dh.replicated.pull()!);
-      }
-      if (tock % pacing.sweepTocks === 0) rootReplicator.sweep();
-      yield* rootReplicator.processDue();
-    }
-  });
+export function* operationOwnersDo(owners: OwnerLoopParts): Operation<never> {
+  return yield* workerDo(owners.work, owners.clock, (packets) => ownersPass(owners, packets));
+}
+
+/** One pass of the five owners. */
+function* ownersPass({ operations, rootReplicator }: ComposedOwners, packets: PacketBatch): Operation<PassResult> {
+  const results: PassResult[] = [
+    yield* operations.issuance.processOnce(packets),
+    yield* operations.groupIpex.processOnce(packets),
+    yield* operations.presentation.processOnce(packets),
+    yield* operations.unblinding.processOnce(packets),
+  ];
+  if (rootReplicator) results.push(yield* rootReplicator.processOnce({ packets }));
+  return {
+    dueAt: earliest(...results.map(({ dueAt }) => dueAt)),
+    progressed: results.some(({ progressed }) => progressed),
+  };
 }

@@ -397,7 +397,6 @@ Deno.test("selected Python profile accepts actual TCP TEL replay through issued 
         assertEquals(credentialer.issue(registry, creder).telDecision.kind, "accept");
         const revoked = registry.revoke(creder.said!);
         assertEquals(revoked.decision.kind, "accept");
-        runtime.cues.clear();
         const port = reserveTcpPort();
         const listener = yield* spawn(() => startWitnessTcpServer(port, "127.0.0.1", runtime, service));
         try {

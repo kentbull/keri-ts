@@ -1,6 +1,6 @@
 # ADR-0004: Cue ownership across local and hosted processing
 
-- Status: Accepted; cue production and queued delivery simplified
+- Status: Superseded by [ADR-0013](adr-0013-simple-component-flows.md) and [facts and requests](../design-docs/runtime/FACTS_AND_REQUESTS.md). There are no cues in keri-ts. Kept as the record of the earlier design
 - Date: 2026-03-29
 - Scope: Protocol cues, interpretation and host routing
 
@@ -72,13 +72,15 @@ transmission gates their workflow. Ordinary event and target loops replace reply
 cursors and cross-batch scheduling. Refusals attempt remaining destinations and
 publish failed outcomes or report unobserved failures without retaining recovery
 history. Poster has no retry/discard API or automatic retry.
-HTTP completion requires successful body EOF. Transmit-only TCP completion is
-local drain followed by joined cleanup; duplex preserves receive processing.
+HTTP completion requires successful body EOF. A TCP connection is always two-way: the
+sender reads the peer's answers, ends its output with the last byte, or when the response
+its caller expects has come within the time the caller gave, and completes when the connection ended in order. A reset, or a
+peer that does not end, fails the send. An earlier rule completed at local drain without reading; it lost bytes.
 Concrete network failures preserve causes without disguising construction or cleanup
 faults; unexpected faults publish/report then propagate. Deferred reliability features
 have a separate [roadmap](../plans/runtime/cue-reliability-roadmap.md).
 
-The [cue design](../design-docs/runtime/CUES.md) explains the current graph and
+The [cue design](../design-docs/runtime/FACTS_AND_REQUESTS.md) explains the current graph and
 KERIpy correspondence. The [runtime contract](../design-docs/runtime/INGRESS_AND_EGRESS.md)
 owns operational invariants; the [roadmap](../plans/PARITY_ROADMAP.md) owns future
 regression standards. The [release report](../reports/parity/CLEANUP_RELEASE_2026-10-16.md)

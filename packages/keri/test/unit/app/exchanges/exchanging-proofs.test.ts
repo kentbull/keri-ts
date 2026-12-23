@@ -18,12 +18,13 @@ import { Exchanger, type ExchangeRouteHandler } from "../../../../src/app/exchan
 import { type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
-import type { AgentCue } from "../../../../src/core/cues.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { TransIdxSigGroup, TransLastIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import { consoleLogger } from "../../../../src/core/logger.ts";
 import { serializeMessage } from "../../../../src/core/protocol-serialization.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
+import { ask, kindsOf, outputDeck, takeAll } from "../../../support/requests.ts";
 
 /** Scope real stores and independently controlled transferable/nontransferable signers. */
 async function parties(check: (hby: Habery, alice: Hab, bob: Hab, carol: Hab) => Promise<void>): Promise<void> {
@@ -220,7 +221,9 @@ Deno.test("EXN route dependency escrow preserves proofs while optional extras re
     hby.db.evts.rem([bob.pre, missing.said]);
     let ready = false;
     let handled = 0;
+    const output = outputDeck();
     const exchanger = new Exchanger(hby, {
+      requests: output,
       handlers: [{
         resource: "/proof",
         acceptsMissingEvidence: true,
@@ -243,10 +246,9 @@ Deno.test("EXN route dependency escrow preserves proofs while optional extras re
     assertEquals(exchanger.complete(serder.said!), false);
     assertExists(hby.db.epse.get([serder.said!]));
     assertEquals(hby.db.eidx.get([bob.pre]), []);
-    assertEquals(exchanger.cues.toArray().some((cue) => cue.kin === "proof"), true);
-    exchanger.cues.clear();
+    assertEquals(kindsOf(takeAll(output)), ["ask"], "for the event the supplemental signature names");
     await run(() => exchanger.processEscrows());
-    assertEquals(exchanger.cues.toArray(), []); // An existing dependency escrow emits no new proof cue.
+    assertEquals(output.toArray(), [], "only the route knows what its dependency is, so nobody is asked");
     ready = true;
     await run(() => hby.db.reopen());
     await run(() => exchanger.processEscrows());
@@ -404,7 +406,8 @@ Deno.test("EXN supplemental selection and delivery are independent route capabil
           return args.factors;
         };
       }
-      const exchanger = new Exchanger(hby, { handlers: [handler] });
+      const output = outputDeck();
+      const exchanger = new Exchanger(hby, { requests: output, handlers: [handler] });
       const decision = await run(() =>
         exchanger.processEvent({
           serder,
@@ -415,7 +418,7 @@ Deno.test("EXN supplemental selection and delivery are independent route capabil
       assertEquals([selections, verifications, handled], [Number(select), 1, 1]);
       assertEquals(hby.db.epse.get([serder.said!]), null);
       assertEquals([...hby.db.esigs.getTopItemIter([serder.said!, ""])].length, select ? 2 : 1);
-      assertEquals(exchanger.cues.toArray(), []);
+      assertEquals(output.toArray(), []);
     }
   });
 });
@@ -429,7 +432,9 @@ Deno.test("EXN missing sender seals escrow only for opted routes and deliver val
       const input = { serder, sourceSeals: [seal, seal] };
       let verified = 0;
       let handled = 0;
+      const output = outputDeck();
       const exchanger = new Exchanger(hby, {
+        requests: output,
         handlers: [{
           resource: "/proof",
           acceptsSscs,
@@ -450,12 +455,14 @@ Deno.test("EXN missing sender seals escrow only for opted routes and deliver val
       hby.db.evts.rem([alice.pre, seal.d.qb64]);
       assertEquals((await run(() => exchanger.processEvent(input))).kind, acceptsSscs ? "escrow" : "reject");
       assertEquals([verified, handled], [0, 0]);
-      assertEquals(exchanger.cues.toArray(), [{
-        kin: "query",
-        pre: alice.pre,
-        route: "logs",
-        q: { s: seal.s.num.toString(16) },
-      }]);
+      assertEquals(takeAll(output), [
+        ask({
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+          pre: alice.pre,
+          route: "logs",
+          q: { s: seal.s.num.toString(16) },
+        }),
+      ]);
       if (acceptsSscs) {
         assertExists(hby.db.epse.get([serder.said!]));
         assertEquals(hby.db.ests.get([serder.said!, alice.pre]).length, 1);
@@ -501,7 +508,8 @@ Deno.test("EXN strict supplemental state failures query without persistence or r
         hby.db.kevers.delete(bob.pre);
         hby.db.states.rem([bob.pre]);
       } else hby.db.evts.rem([bob.pre, event.said!]);
-      const exchanger = new Exchanger(hby, { handlers: [strict] });
+      const output = outputDeck();
+      const exchanger = new Exchanger(hby, { requests: output, handlers: [strict] });
       const decision = await run(() =>
         exchanger.processEvent({
           serder,
@@ -513,20 +521,19 @@ Deno.test("EXN strict supplemental state failures query without persistence or r
       assertEquals(decision.kind, "reject");
       assertUnstored(hby, serder.said!);
       assertEquals(hby.db.eidx.get([bob.pre]), []);
-      assertEquals(exchanger.cues.toArray(), [{
-        kin: "query",
+      assertEquals(takeAll(output), [ask({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
         pre: bob.pre,
         route: "logs",
         q: {
           ...(factor === "last" ? {} : { s: (factor === "seal" ? seal.s.num : group.sn).toString(16) }),
         },
-      }]);
+      })]);
       hby.db.evts.pin([bob.pre, event.said!], event);
       hby.db.states.pin([bob.pre], state);
       if (factor === "last") {
         // KEL recovery cannot reinterpret an unresolved reference from an earlier receipt.
         assertExists(hby.db.getKever(bob.pre));
-        exchanger.cues.clear();
         assertEquals(
           (await run(() =>
             exchanger.processEvent({
@@ -538,7 +545,9 @@ Deno.test("EXN strict supplemental state failures query without persistence or r
           "reject",
         );
         assertUnstored(hby, serder.said!);
-        assertEquals(exchanger.cues.toArray(), [{ kin: "query", pre: bob.pre, route: "logs", q: {} }]);
+        assertEquals(takeAll(output), [
+          ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: bob.pre, route: "logs", q: {} }),
+        ]);
       }
     }
   });
@@ -552,7 +561,9 @@ Deno.test("EXN optional unresolved extras query once and expose missing state on
     hby.db.states.rem([bob.pre]);
     let selected = 0;
     let handled = 0;
+    const output = outputDeck();
     const exchanger = new Exchanger(hby, {
+      requests: output,
       handlers: [{
         resource: "/proof",
         acceptsMissingEvidence: true,
@@ -581,23 +592,22 @@ Deno.test("EXN optional unresolved extras query once and expose missing state on
       "accept",
     );
     assertEquals([selected, handled], [1, 1]);
-    assertEquals(exchanger.cues.toArray(), [{ kin: "query", pre: bob.pre, route: "logs", q: {} }]);
+    assertEquals(takeAll(output), [ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: bob.pre, route: "logs", q: {} })]);
     assertEquals(hby.db.epse.get([serder.said!]), null);
     assertEquals([...hby.db.esigs.getTopItemIter([serder.said!, ""])].length, 1);
     assertEquals(hby.db.eidx.get([bob.pre]), []);
     // Optional unresolved evidence does not require a selection hook either.
     exchanger.routes.get("/proof")!.verifyEvidence = undefined;
-    exchanger.cues.clear();
     assertEquals(
       (await run(() => exchanger.processEvent({ serder, tsgs: [endorse(alice, serder)], lsgs: [last] }))).kind,
       "accept",
     );
     assertEquals([selected, handled], [1, 2]);
-    assertEquals(exchanger.cues.toArray(), [{ kin: "query", pre: bob.pre, route: "logs", q: {} }]);
+    assertEquals(takeAll(output), [ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: bob.pre, route: "logs", q: {} })]);
   });
 });
 
-Deno.test("EXN sender query cues follow new escrow rows and incomplete duplicates preserve accepted proofs", async () => {
+Deno.test("EXN sender queries follow new escrow rows and incomplete duplicates preserve accepted proofs", async () => {
   await parties(async (hby, alice, bob) => {
     const serder = exchange("/proof", {}, { sender: alice.pre, pvrsn: Vrsn_2_0 })[0];
     const sender = endorse(alice, serder);
@@ -605,7 +615,9 @@ Deno.test("EXN sender query cues follow new escrow rows and incomplete duplicate
     const event = hby.db.getEvtSerder(alice.pre, sender.said)!;
     let ready = true;
     let handled = 0;
+    const output = outputDeck();
     const exchanger = new Exchanger(hby, {
+      requests: output,
       handlers: [{
         resource: "/proof",
         /** Preserve independently verified factors and reject invalid ones. */
@@ -625,21 +637,17 @@ Deno.test("EXN sender query cues follow new escrow rows and incomplete duplicate
     const input = { serder, tsgs: [sender, supplemental] };
     hby.db.evts.rem([alice.pre, sender.said]);
     assertEquals((await run(() => exchanger.processEvent(input))).kind, "escrow");
-    assertEquals(exchanger.cues.toArray(), [{
-      kin: "query",
-      pre: alice.pre,
-      route: "logs",
-      q: { s: sender.sn.toString(16) },
-    }]);
+    assertEquals(takeAll(output), [
+      ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: alice.pre, route: "logs", q: { s: sender.sn.toString(16) } }),
+    ]);
     assertExists(hby.db.epse.get([serder.said!]));
     assertEquals([...hby.db.esigs.getTopItemIter([serder.said!, ""])].length, 2);
     assertEquals([...hby.db.esigs.getTopItemIter([serder.said!, ""])].map(([keys]) => keys[2]), [
       "0".repeat(32),
       "0".repeat(32),
     ]);
-    exchanger.cues.clear();
     await run(() => exchanger.processEscrows());
-    assertEquals(exchanger.cues.toArray(), []);
+    assertEquals(output.toArray(), []);
     hby.db.evts.pin([alice.pre, sender.said], event);
     const foreignEvent = hby.db.getEvtSerder(bob.pre, supplemental.said)!;
     hby.db.evts.rem([bob.pre, supplemental.said]);
@@ -647,13 +655,14 @@ Deno.test("EXN sender query cues follow new escrow rows and incomplete duplicate
     assertExists(hby.db.epse.get([serder.said!])); // Strict rejection does not create escrow or erase an earlier one.
     assertEquals([...hby.db.esigs.getTopItemIter([serder.said!, ""])].length, 2);
     assertEquals(handled, 0);
-    assertEquals(exchanger.cues.toArray(), [{
-      kin: "query",
-      pre: bob.pre,
-      route: "logs",
-      q: { s: supplemental.sn.toString(16) },
-    }]);
-    exchanger.cues.clear();
+    assertEquals(takeAll(output), [
+      ask({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: bob.pre,
+        route: "logs",
+        q: { s: supplemental.sn.toString(16) },
+      }),
+    ]);
     hby.db.evts.pin([bob.pre, supplemental.said], foreignEvent);
     await run(() => hby.db.reopen());
     await run(() => exchanger.processEscrows());
@@ -666,12 +675,14 @@ Deno.test("EXN sender query cues follow new escrow rows and incomplete duplicate
     hby.db.evts.rem([bob.pre, supplemental.said]);
     assertEquals((await run(() => exchanger.processEvent(input))).kind, "reject");
     hby.db.evts.pin([bob.pre, supplemental.said], foreignEvent);
-    assertEquals(exchanger.cues.toArray(), [{
-      kin: "query",
-      pre: bob.pre,
-      route: "logs",
-      q: { s: supplemental.sn.toString(16) },
-    }]);
+    assertEquals(takeAll(output), [
+      ask({
+        answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        pre: bob.pre,
+        route: "logs",
+        q: { s: supplemental.sn.toString(16) },
+      }),
+    ]);
     assertEquals(handled, 1);
     assertEquals(exchanger.complete(serder.said!), true);
     assertEquals(hby.db.epse.get([serder.said!]), null);
@@ -692,14 +703,11 @@ Deno.test("EXN authentication queries preserve coordinate order through verifica
         new TransIdxSigGroup(extra.prefixer, NumberPrimitive.fromNum(sn), extra.diger, extra.sigers)
       );
       const prefix = factor === "source" ? alice.pre : bob.pre;
-      const queries: AgentCue[] = factor === "last"
-        ? [other.pre, bob.pre].map((pre) => ({ kin: "query", pre, route: "logs", q: {} }))
-        : [100n, 99n].map((sn) => ({
-          kin: "query",
-          pre: prefix,
-          route: "logs",
-          q: { s: sn.toString(16) },
-        }));
+      const queries = factor === "last"
+        ? [other.pre, bob.pre].map((pre) => ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre, route: "logs", q: {} }))
+        : [100n, 99n].map((sn) =>
+          ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: prefix, route: "logs", q: { s: sn.toString(16) } })
+        );
       const input = {
         serder,
         tsgs: [sender, ...(factor === "supplemental" ? groups : [])],
@@ -710,10 +718,10 @@ Deno.test("EXN authentication queries preserve coordinate order through verifica
           ? [new Prefixer({ qb64: other.pre }), extra.prefixer, new Prefixer({ qb64: other.pre }), extra.prefixer]
           : [],
       };
-      const cues = new Deck<AgentCue>();
+      const output = outputDeck();
       let selected = 0, handled = 0;
       const exchanger = new Exchanger(hby, {
-        cues,
+        requests: output,
         handlers: [{
           resource: "/proof",
           acceptsSscs: true,
@@ -723,7 +731,6 @@ Deno.test("EXN authentication queries preserve coordinate order through verifica
             selected++;
             assertEquals(handled, 0);
             assertEquals(hby.db.exns.get([said]), null);
-            assertEquals(cues.toArray(), queries);
             return factors;
           },
           handle() {
@@ -732,19 +739,20 @@ Deno.test("EXN authentication queries preserve coordinate order through verifica
         }],
       });
       const decision = await run(() => exchanger.processEvent(input));
-      assertEquals([cues.pull(), cues.pull()], queries);
-      assertEquals(cues.length, 0);
+      assertEquals(takeAll(output), queries);
       assertEquals(decision.kind, factor === "last" ? "accept" : factor === "source" ? "escrow" : "reject");
       assertEquals(selected, factor === "last" ? 1 : 0);
       assertEquals(handled, factor === "last" ? 1 : 0);
       if (factor === "last") assertEquals([...hby.db.esigs.getTopItemIter([said, ""])].length, 1);
     }
     const serder = exchange("/proof", {}, { sender: alice.pre, pvrsn: Vrsn_2_0 })[0];
-    const cues = new Deck<AgentCue>();
+    const output = outputDeck();
     assertEquals(
-      (await run(() => new Exchanger(hby, { cues }).processEvent({ serder, tsgs: [endorse(alice, serder)] }))).kind,
+      (await run(() =>
+        new Exchanger(hby, { requests: output }).processEvent({ serder, tsgs: [endorse(alice, serder)] })
+      )).kind,
       "accept",
     );
-    assertEquals(cues.length, 0);
+    assertEquals(output.length, 0);
   });
 });

@@ -412,6 +412,11 @@ function ipexVerbForRoute(route: string): IpexVerb | null {
   return isIpexVerb(verb) ? verb : null;
 }
 
+/** Whether the accepted or retained exchange `said` is `origin` itself or answers it. */
+export function concernsExchange(db: Baser, said: string, origin: string): boolean {
+  return said === origin || db.exns.get([said])?.sad?.p === origin;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

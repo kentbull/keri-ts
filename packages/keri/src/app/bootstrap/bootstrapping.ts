@@ -1,9 +1,13 @@
 /** Finite introduction/authentication composition shared by environment creation and inception. */
-import { type Operation, scoped, spawn } from "effection";
+import { ensure, type Operation, scoped, spawn } from "effection";
+import { Deck } from "../../core/deck.ts";
+import type { Fact } from "../../core/packets.ts";
 import type { Baser } from "../../db/basing.ts";
 import type { Habery } from "../identity/habbing.ts";
 import { createProtocolProcessor } from "../protocol/protocol-processing.ts";
-import { runtimeTurn } from "../runtime/runtime-turn.ts";
+import { packetOrDue } from "../runtime/doing.ts";
+import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "../runtime/fact-router.ts";
+import { systemClock } from "../runtime/runtime-clock.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Authenticator, hasWellKnownAuth } from "./authenticating.ts";
 import { Oobiery, oobiTerminalState } from "./oobiery.ts";
@@ -58,35 +62,53 @@ export function resolveBootstrap(
     if (selected.oobis.size === 0 && selected.woobi.size === 0) return { kind: "complete" };
 
     const protocol = createProtocolProcessor(hby);
-    const oobiery = new Oobiery(hby, protocol, protocol.rvy, http, protocol.cues);
+    const oobiery = new Oobiery(hby, protocol, protocol.rvy, http, systemClock);
     oobiery.registerReplyRoutes();
-    const authenticator = new Authenticator(hby, http);
+    const authenticator = new Authenticator(hby, http, systemClock);
+    const escrows = protocol.work, oobis = oobiery.work, auth = authenticator.work;
+    /** This operation's own input: jobs that were queued or ended. */
+    const progress = new Deck<Fact>();
+    // Both waits, on the controller's key state and on evidence arriving in separate responses, are packets.
+    const wiring: FactWiring = {
+      kel: [escrows, oobis, auth],
+      receipt: [escrows],
+      location: [oobis],
+      endRole: [oobis],
+      escrowed: [escrows],
+      // progress: a URL was queued, which adds to the work, or an authentication ended.
+      oobi: [oobis, auth, progress],
+      habitat: [escrows, oobis],
+      signerHeld: [escrows, oobis],
+      oobiEnded: [progress],
+    };
+    const ports = [hby.db.facts, hby.mgr.facts];
+    const facts = new Deck<Fact>();
+    connectFacts(ports, facts);
+    yield* ensure(() => disconnectFacts(ports));
+    for (const input of [escrows, oobis, auth]) input.append({ kind: "started" });
+    yield* spawn(() => factRouterDo(facts, wiring));
     yield* spawn(() => oobiery.oobiDo());
     yield* spawn(() => authenticator.authDo());
-    yield* spawn(function*() {
-      while (true) {
-        protocol.processKelReplyEscrowsOnce();
-        yield* runtimeTurn();
-      }
-    });
-    const deadline = performance.now() + timeoutMs;
+    yield* spawn(() => protocol.kelReplyEscrowDo());
+    const deadline = systemClock.now() + timeoutMs;
     while (true) {
+      progress.clear();
       collectPendingUrls(hby.db, selected);
       const result = inspectBootstrap(hby.db, selected);
       if (result) return result;
-      if (performance.now() >= deadline) {
-        const pending: string[] = [];
-        for (const kind of ["oobis", "woobi"] as const) {
-          for (const url of selected[kind]) if (!bootstrapUrlComplete(hby.db, url, kind)) pending.push(url);
-        }
-        return {
-          kind: "timeout",
-          pending: [...new Set(pending)],
-        };
-      }
-      yield* runtimeTurn();
+      if (systemClock.now() >= deadline) return { kind: "timeout", pending: pendingUrls(hby.db, selected) };
+      yield* packetOrDue(systemClock, [progress], deadline);
     }
   });
+}
+
+/** The selected URLs that have not succeeded, each once. */
+function pendingUrls(db: Baser, selected: BootstrapWork): string[] {
+  const pending = new Set<string>();
+  for (const kind of ["oobis", "woobi"] as const) {
+    for (const url of selected[kind]) if (!bootstrapUrlComplete(db, url, kind)) pending.add(url);
+  }
+  return [...pending];
 }
 
 /** Select actual queued/in-flight records; Oobiery owns multi-OOBI child completion. */

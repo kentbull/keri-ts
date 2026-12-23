@@ -34,6 +34,7 @@ import {
   requestUnblind,
   unblindingStatus,
   waitForUnblinding,
+  waitForUnblindingBegun,
 } from "../../../src/app/ipex/unblinding-workflow.ts";
 import { isLocalGroupHab, localGroupMember } from "../../../src/app/multisig/group-members.ts";
 import { dispatchEnvelope, envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
@@ -79,16 +80,15 @@ function* libraryUnblind(
     })
   );
   try {
-    const begun = requester ? requestUnblind(ops, grant, options) : group ? answerUnblind(ops, grant, options) : null;
+    if (requester) requestUnblind(ops, grant, options);
+    else if (group) answerUnblind(ops, grant, options);
     const host = yield* spawn(() => runAgentRuntime(runtime, { hab: member, pollMailbox: true }));
     let counted = false;
     try {
       const stop = Date.now() + timeoutMs;
-      while (!begun && !ops.liveOf(grant) && !ops.settledOf(grant)) {
-        if (Date.now() > stop) throw new Error("no Unblind began");
-        yield* sleep(20);
-      }
-      const { status } = yield* waitForUnblinding(ops, grant, { timeoutMs: Math.max(1, stop - Date.now()) });
+      const { results } = runtime, taken = yield* waitForUnblindingBegun(results, ops, grant, { timeoutMs });
+      if (taken.outcome === "timed-out") throw new Error("no Unblind began");
+      const { status } = yield* waitForUnblinding(results, ops, grant, { timeoutMs: Math.max(1, stop - Date.now()) });
       if (status.state !== "done") throw new ValidationError(`Unblind did not complete: ${JSON.stringify(status)}`);
       if (parties) {
         parties.unsettled--;
@@ -685,6 +685,22 @@ Deno.test("v2 KERI/ACDC group Unblind elects a rootless sender after exact proof
     // A group discloser needs member contributions before any reply exists; none has been authored yet.
     assertEquals(replies, []);
 
+    // A group discloser with no local answer yet is not asked to act on the request before the Grant's deadline, is
+    // looked at again then, and ends it: nothing else would.
+    const unanswered = presenters[0], endsAt = Date.parse(deadlines[0]!);
+    const ownerAt = (now: () => number) =>
+      new Unblind({
+        hab: unanswered.hab,
+        exc: unanswered.runtime.exc,
+        registry: unanswered.runtime.protocol.registry!,
+        now,
+      });
+    // The query was seen on its way; this presenter may still be taking it in.
+    while ([...unanswered.runtime.hby.db.heldu.getTopItemIter()].length === 0) yield* sleep(10);
+    const [waiting, late] = [ownerAt(Date.now), ownerAt(() => endsAt)];
+    assertEquals([waiting.awaitingReply(), waiting.dueAt()], [[], endsAt]);
+    assertEquals(late.awaitingReply().map((owed) => owed.grant), [grant.said!]);
+
     // Index 1 authors the proof; rootless index 0 validates and contributes under its one setup approval.
     const peerRelease = yield* spawn(() =>
       libraryUnblind(sender.runtime, sender.hab, grant.said!, {
@@ -860,6 +876,7 @@ for (const keys of [1, 2]) {
 
       // The owner and its memory are lost; the reopened one is owed the reply and answers with no resend.
       presenter.runtime.ipex!.release(sender.pre!);
+      presenter.runtime.ipex!.restoreOwed();
       const reopened = [...presenter.runtime.ipex!.unblindOwners()].find(owner => owner.hab.pre === sender.pre);
       assertExists(reopened, "an owner is made for the identifier that owes a reply");
       assertEquals(reopened.awaitingReply(), [{ xid: grant.said!, grant: grant.said! }]);

@@ -33,7 +33,7 @@ query before it can verify signatures from the newly active key state.
 - `packages/keri/src/app/protocol/reactor.ts`
   - Awaited source/byte ingress, including mailbox and OOBI intake.
 - `packages/keri/src/app/protocol/protocol-processing.ts`
-  - Serialized dispatch, reply capture, escrow advancement and cue publication.
+  - Serialized dispatch, request answers, escrow advancement and handing on requests.
 - `packages/keri/src/app/transport/http-messenger.ts` and `tcp-messenger.ts`
   - Request-owned response intake through an input-specific parser and Kevery.
 - `packages/tufa/src/http/protocol-handler.ts`
@@ -91,7 +91,7 @@ The query path is:
    its input-specific parser and Kevery. Mailbox and OOBI intake use awaited Reactor
    operations over the same protocol state.
 4. `ProtocolProcessor` serializes dispatch through the semantic handlers and
-   captures correlated replies before publishing application cues.
+   gives claimed answers to their requesters before any worker.
 5. recoverable proof dependencies remain with Revery's reply escrows and Kevery's
    KEL escrows; transport completion alone does not establish accepted state.
 6. the shared escrow worker advances those dependencies while query continuations

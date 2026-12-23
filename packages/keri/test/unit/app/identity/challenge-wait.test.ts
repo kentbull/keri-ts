@@ -1,5 +1,5 @@
 import { Diger } from "cesr-ts";
-import { run, sleep, spawn } from "effection";
+import { run, spawn } from "effection";
 import { assertEquals } from "jsr:@std/assert";
 import { createExchangeMessage } from "../../../../src/app/exchanges/exchange-messaging.ts";
 import {
@@ -13,6 +13,7 @@ import {
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 const words = ["bake", "cole", "dino"];
 
@@ -62,7 +63,8 @@ Deno.test("an expired challenge wait is a value; an arriving response settles it
     try {
       const signerHab = hby.makeHab("signer", undefined, {});
       const signer = signerHab.pre;
-      const expired = yield* waitForChallengeResponse(hby, signer, words, { timeoutMs: 30, pollMs: 5 });
+      const results = yield* watching([hby.db.facts]);
+      const expired = yield* waitForChallengeResponse(results, hby, signer, words, { timeoutMs: 30 });
       assertEquals(expired, { outcome: "timed-out", status: { state: "waiting" }, timeoutMs: 30 });
 
       // Only `db` is declared; touching anything else fails the test.
@@ -72,11 +74,11 @@ Deno.test("an expired challenge wait is a value; an arriving response settles it
           return Reflect.get(target, prop, receiver);
         },
       });
-      yield* spawn(function*() {
-        yield* sleep(20);
-        accept(hby, signerHab, words);
-      });
-      const settled = yield* waitForChallengeResponse(strict, signer, words, { timeoutMs: 5_000, pollMs: 5 });
+      const wait = yield* spawn(() => waitForChallengeResponse(results, strict, signer, words, { timeoutMs: 60_000 }));
+      yield* settle();
+      // Exchange intake says so once the handler has stored the response.
+      hby.db.facts.send({ kind: "exn", said: accept(hby, signerHab, words) });
+      const settled = yield* wait;
       assertEquals([settled.outcome, settled.status.state], ["settled", "received"]);
     } finally {
       yield* hby.close(true);

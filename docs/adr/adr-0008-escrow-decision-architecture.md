@@ -219,7 +219,7 @@ without hiding them behind recoverable exception control flow.
 
 `Revery` persists partially verifiable transferable replies in explicit reply
 escrow and replays them through a typed replay path. Missing signer state emits
-an incomplete `query` cue instead of collapsing correspondence and retry logic
+a query request instead of collapsing correspondence and retry logic
 into one opaque exception path.
 
 ## Consequences

@@ -21,6 +21,8 @@ import type { RegistryObserver } from "../../acdc/observing.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { ValidationError } from "../../core/errors.ts";
+import type { PacketPort, WorkPacket } from "../../core/packets.ts";
+import type { AskRequest } from "../../core/requests.ts";
 import type { Revery, Router } from "../../core/routing.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
 import type { Hab } from "../identity/habbing.ts";
@@ -42,6 +44,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
    * @param exc Exchanger shared by every owner.
    * @param registry Public registry observer shared by every owner.
    * @param rvy Reply verifier whose router the owners' routes are registered on.
+   * @param asks The query sender's input, where an Unblind owner asks for an issuer's KEL.
    * @param now Receiver clock shared by every owner.
    * @param kram Whether KRAM is enabled; with it off, `approve` of either owner throws.
    */
@@ -49,35 +52,45 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     private readonly exc: Exchanger,
     private readonly registry: RegistryObserver,
     private readonly rvy: Revery,
+    private readonly asks: PacketPort<AskRequest>,
     private readonly now: () => number,
     /** Whether the runtime's KRAM is on; DH and Unblind approval need the rows only KRAM writes. */
     private readonly kram: boolean,
+    /** Told of every message an owner took, which is what lets the operation on it go on. */
+    private readonly work?: PacketPort<WorkPacket>,
   ) {}
 
-  private restored = false;
-
-  /** Every live DH owner, for hosts draining their completion cues. */
+  /** Every live DH owner. */
   dhkeOwners(): IterableIterator<Dhke> {
     return this.dhkes.values();
   }
 
   /** Every live Unblind owner, for hosts delivering the replies they owe. */
   unblindOwners(): IterableIterator<Unblind> {
-    if (!this.restored) {
-      // A request persisted before a restart is owed its reply by an owner nothing has created yet.
-      this.restored = true;
-      const owed = new Set([...this.exc.hby.db.heldu.getTopItemIter()].map(([[pre]]) => pre));
-      for (const pre of owed) {
-        const hab = this.exc.hby.habs.get(pre);
-        if (!hab) continue;
-        try {
-          this.unblind(hab);
-        } catch (error) {
-          if (!(error instanceof ValidationError)) throw error;
-        }
+    return this.unblinds.values();
+  }
+
+  /**
+   * Create the owner of every local identifier with a stored peer request, so that a request kept by an earlier
+   * process, or for an identifier that became local since, is answered. Call it at start and when habitats change.
+   */
+  restoreOwed(): void {
+    const owed = new Set([...this.exc.hby.db.heldu.getTopItemIter()].map(([[pre]]) => pre));
+    for (const pre of owed) {
+      const hab = this.exc.hby.habs.get(pre);
+      if (!hab) continue;
+      try {
+        this.unblind(hab);
+      } catch (error) {
+        // A group without a local signing member cannot answer yet; joining one sends the habitat packet.
+        if (!(error instanceof ValidationError)) throw error;
       }
     }
-    return this.unblinds.values();
+  }
+
+  /** Remove the stored DH queries whose Grant ended without this side's consent. */
+  dropEndedQueries(): void {
+    Dhke.dropEndedQueries(this.exc, this.now());
   }
 
   /** Register the DH and Unblind reply routes once; owners are looked up on each reply. */
@@ -112,6 +125,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       exc: this.exc,
       registry: this.registry,
       rvy: this.rvy,
+      asks: this.asks,
       now: this.now,
       kram: this.kram,
     });
@@ -122,7 +136,6 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
 
   /** Close and unregister both owners of `pre`; process-local approvals and retries are cleared. */
   release(pre: string): void {
-    this.restored = false;
     for (const owners of [this.dhkes, this.unblinds] as Map<string, Owner>[]) {
       owners.get(pre)?.close();
       owners.delete(pre);
@@ -155,8 +168,10 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
         throw error;
       }
     });
-    return decisions.find((decision) => decision && decision.kind === "accept") ?? decisions[0]
-      ?? { kind: "drop", reason: "missingProcessor" };
+    const accepted = decisions.find((decision) => decision?.kind === "accept");
+    // A copy counts too: the owner may have queued its stored reply again.
+    if (accepted) this.work?.append({ kind: "answered" });
+    return accepted ?? decisions[0] ?? { kind: "drop", reason: "missingProcessor" };
   }
 
   private reply(kind: Kind, args: ReplyArgs) {
@@ -172,6 +187,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       }
     }
     if (accepted === undefined) throw failure;
+    this.work?.append({ kind: "answered" });
     return accepted;
   }
 

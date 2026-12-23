@@ -34,10 +34,11 @@ import {
   settleRuntimeIngress,
 } from "keri-ts/runtime";
 import { introduce } from "../../keri/src/app/delivery/introducing.ts";
+import { QUERY_ANSWER_LIMIT_MS } from "../../keri/src/core/requests.ts";
+import { ask, owedBy, replayOf } from "../../keri/test/support/requests.ts";
 import { runHostKernel } from "../src/host/kernel.ts";
-import { drainRuntimeCues } from "../src/http/protocol/runtime-bridge.ts";
 
-Deno.test("HTTP cue drain publishes guarded wire while Poster owns delivery and joined cancellation", async () => {
+Deno.test("a response pass admits guarded wire while Poster owns delivery and joined cancellation", async () => {
   await run(function*() {
     const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
     const sender = hby.makeHab("sender"), recipient = hby.makeHab("recipient");
@@ -61,20 +62,21 @@ Deno.test("HTTP cue drain publishes guarded wire while Poster owns delivery and 
       hby.db.locs.pin([recipient.pre, "https"], { url: "https://recipient.test/" });
       hby.db.ends.pin([recipient.pre, Roles.controller, recipient.pre], { allowed: true });
       const wire = sender.query(sender.pre, sender.pre, { route: "logs", q: {} });
-      const cue = { kin: "replay" as const, src: sender.pre, dest: recipient.pre, msgs: [wire] };
-      runtime.cues.push(cue);
-      yield* drainRuntimeCues(runtime, sender, runtime.cues);
-      assertEquals(runtime.cues.empty, true);
-      assertEquals(sends, 0, "HTTP cue publication does not start outbound delivery");
+      const answer = replayOf([wire], { src: sender.pre, dest: recipient.pre });
+      runtime.respondant.work.append(answer);
+      runtime.respondant.respondOnce(sender);
+      assertEquals(owedBy(runtime), []);
+      assertEquals(sends, 0, "a response pass does not start outbound delivery");
       assertEquals(runtime.postman.hasPending, true);
 
       const delivering = run(() => runtime.postman.process());
       yield* call(() => started);
 
-      runtime.cues.push({ kin: "query", pre: "unresolved", route: "logs", q: {} });
-      yield* drainRuntimeCues(runtime, sender, runtime.cues);
-      assertEquals(runtime.cues.empty, true, "HTTP cue publication progresses during Poster network wait");
-      assertEquals(runtime.querying.pending.length, 1, "unresolved query transfers to its existing owned queue");
+      runtime.querying.work.append(
+        ask({ answerWithinMs: QUERY_ANSWER_LIMIT_MS, pre: "unresolved", route: "logs", q: {} }),
+      );
+      runtime.respondant.respondOnce(sender);
+      assertEquals(runtime.querying.pending.length, 1, "a query waits with its own sender during Poster network wait");
       failure = new Error("foreign fetch failure");
       finish();
       assertStrictEquals(yield* call(() => assertRejects(() => Promise.resolve(delivering))), failure);
@@ -88,10 +90,10 @@ Deno.test("HTTP cue drain publishes guarded wire while Poster owns delivery and 
 
       started = new Promise<void>((resolve) => start = resolve);
       gate = new Promise<void>((resolve) => finish = resolve);
-      runtime.cues.push(cue);
+      runtime.respondant.work.append(answer);
       const beforeDelivery = sends;
-      yield* drainRuntimeCues(runtime, sender, runtime.cues);
-      assertEquals(sends, beforeDelivery, "publishing a second cue still does not start network work");
+      runtime.respondant.respondOnce(sender);
+      assertEquals(sends, beforeDelivery, "a second answer still does not start network work");
       const cancelling = run(() => runtime.postman.process());
       yield* call(() => started);
       let joined = false;
@@ -106,25 +108,12 @@ Deno.test("HTTP cue drain publishes guarded wire while Poster owns delivery and 
 
       hby.db.ends.rem([recipient.pre, Roles.controller, recipient.pre]);
       const beforeSends = sends;
-      runtime.cues.push(cue);
-      yield* drainRuntimeCues(runtime, sender, runtime.cues);
-      assertEquals(runtime.cues.empty, true, "cue production does not require a route");
+      runtime.respondant.work.append(answer);
+      runtime.respondant.respondOnce(sender);
+      assertEquals(owedBy(runtime), [], "making an answer does not require a route");
       yield* runtime.postman.process();
       assertEquals(sends, beforeSends, "absent endpoints cannot transmit");
       assertEquals(runtime.postman.hasPending, false);
-      assertEquals(
-        runtime.postman.cues.empty,
-        true,
-        "unobserved failures are reported without keeping outcome history",
-      );
-
-      const event = hby.db.getEvtSerder(sender.pre, sender.kever!.serder.said!)!;
-      const stream = { kin: "stream" as const, serder: event, pre: sender.pre, src: sender.pre, topics: { logs: 0 } };
-      runtime.mailboxDirector.retainQueryCue(stream);
-      runtime.cues.push(stream);
-      yield* drainRuntimeCues(runtime, sender, runtime.cues);
-      assertEquals(runtime.cues.empty, true);
-      assertEquals(runtime.mailboxDirector.queryCues.toArray(), [stream, stream]);
     } finally {
       finish();
       yield* runtime.close();

@@ -33,15 +33,17 @@
  */
 import { Diger, type SerderKERI } from "cesr-ts";
 import type { Operation } from "npm:effection@^3.6.0";
-import type { QueryRequest } from "../../core/cues.ts";
 import { ValidationError } from "../../core/errors.ts";
+import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../core/requests.ts";
 import type { Baser } from "../../db/basing.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import type { CounselInputs } from "../multisig/counseling.ts";
 import { type GroupEventResult, type GroupProposeDeps, proposeGroupInteraction } from "../multisig/proposing.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import type { WitnessInquisitor } from "../queries/witness-inquisitor.ts";
-import { type ChangeSink, observeUntil, type WaitResult } from "../runtime/workflow-contract.ts";
+import type { ResultWatcher } from "../runtime/result-watcher.ts";
+import type { WatchRule } from "../runtime/watch-rule.ts";
+import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
 import type { WitnessAuthMap } from "../witness/receipting.ts";
 import { DELEGATE_REQUEST_ROUTE } from "./delegating.ts";
 import { isLocalGroupHab } from "./endpoint-roleing.ts";
@@ -86,17 +88,6 @@ export interface DelegationApprovalReadDeps {
 export interface DelegationApprovalDeps extends ReceiptingDeps {
   /** Query sender; only its enqueueing entry is used. */
   readonly querying: Pick<WitnessInquisitor, "enqueue">;
-}
-
-/** Collaborators for the observe-only wait. */
-export interface DelegationApprovalWaitDeps extends DelegationApprovalReadDeps {
-  /**
-   * Host hook run before each read, normally `() => settleDelegationApproval(deps, request)`.
-   * It is local and idempotent. Omitted: the wait only reads.
-   */
-  readonly settle?: () => void;
-  /** Optional sink told `{kind:"delegation", id:"<delegate>:<sn>"}` when the wait settles. */
-  readonly changes?: ChangeSink;
 }
 
 /** Collaborator for `dismissDelegation`: the controller notice store. */
@@ -223,6 +214,7 @@ export function delegateWitnessLogsQuery(signer: string, serder: SerderKERI, wit
     route: "logs",
     q: { fn: "0", s: serder.snh },
     wits: [witness],
+    answerWithinMs: QUERY_ANSWER_LIMIT_MS,
   };
 }
 
@@ -232,7 +224,7 @@ export function pinApprovalSeal(hby: Habery, hab: Hab, delegated: SerderKERI, ap
     throw new ValidationError("Approving event material is incomplete.");
   }
   hby.db.aess.pin(dgKey(delegated.pre, delegated.said), [approving.sner, new Diger({ qb64: approving.said })]);
-  hab.kvy.processEscrowDelegables();
+  hab.kvy.acceptApprovedDelegables();
 }
 
 /**
@@ -355,7 +347,13 @@ export function requestDelegatedEvent(
     deps.querying.enqueue(
       witness
         ? delegateWitnessLogsQuery(signer, delegated, witness)
-        : { pre: request.delegate, signer, route: "logs", q: { fn: "0", s: delegated.snh! } },
+        : {
+          pre: request.delegate,
+          signer,
+          route: "logs",
+          q: { fn: "0", s: delegated.snh! },
+          answerWithinMs: QUERY_ANSWER_LIMIT_MS,
+        },
     );
   }
   deps.changes?.push({ kind: "delegation", id: `${request.delegate}:${request.sn}` });
@@ -391,6 +389,74 @@ export function* proposeGroupDelegationApproval(
   return yield* proposeGroupInteraction(deps, group, [delegationSeal(delegated)], inputs);
 }
 
+/** Wait until some delegated event awaits a delegator. */
+export interface PendingDelegationWatch extends DelegationApprovalReadDeps {
+  readonly kind: "pendingDelegation";
+  readonly filter: PendingDelegationFilter;
+}
+
+/** Wait until a delegator's anchor is in its KEL with its witness receipts. */
+export interface DelegationAnchorWatch extends DelegationApprovalReadDeps {
+  readonly kind: "delegationAnchor";
+  readonly request: DelegationRequest;
+}
+
+/** Wait until the delegated event is anchored and accepted here. */
+export interface DelegationApprovalWatch extends DelegationApprovalReadDeps {
+  readonly kind: "delegationApproval";
+  readonly request: DelegationRequest;
+}
+
+export const PENDING_DELEGATION_WATCH: WatchRule<PendingDelegationWatch, PendingDelegation[]> = {
+  wakes: {
+    escrowed: (fact) => fact.family === "delegables",
+  },
+  key: ({ filter }) => filter.delegator ?? "any",
+  read(watch) {
+    const status = listPendingDelegations(watch, watch.filter);
+    return { status, isReached: status.length > 0 };
+  },
+};
+
+export const DELEGATION_ANCHOR_WATCH: WatchRule<DelegationAnchorWatch, DelegationApprovalStatus> = {
+  wakes: {
+    // The delegator's anchoring event, or the delegated event itself, was accepted.
+    kel: (fact, watch) => isParty(fact.pre, watch.request),
+    // The anchoring event may have been accepted before its last witness receipt.
+    receipt: (fact, watch) => fact.pre === watch.request.delegator,
+    // The request may arrive after the event that anchors it.
+    escrowed: (fact, watch) => fact.family === "delegables" && fact.id === watch.request.said,
+  },
+  key: ({ request }) => request.said,
+  read(watch) {
+    const status = delegationApprovalStatus(watch, watch.request);
+    return { status, isReached: isAnchorReady(status) };
+  },
+};
+
+export const DELEGATION_APPROVAL_WATCH: WatchRule<DelegationApprovalWatch, DelegationApprovalStatus> = {
+  wakes: {
+    // Both have to be accepted, in either order: the delegator's anchor and the delegated event.
+    kel: (fact, watch) => isParty(fact.pre, watch.request),
+  },
+  key: ({ request }) => request.said,
+  read(watch) {
+    const status = delegationApprovalStatus(watch, watch.request);
+    return { status, isReached: status.state === "approved" };
+  },
+};
+
+/** Whether `pre` is the delegator or the delegate of a request. */
+function isParty(pre: string, { delegate, delegator }: DelegationRequest): boolean {
+  return pre === delegate || pre === delegator;
+}
+
+/** Whether the delegate's event can be asked for: the anchor is receipted, or the event is here already. */
+function isAnchorReady(status: DelegationApprovalStatus): boolean {
+  if (status.state === "approved") return true;
+  return status.state === "anchored" && status.receipted;
+}
+
 /**
  * Observe until at least one delegated event awaits the delegator, or the budget
  * expires. Waits on the delegator's own `delegables.` escrow only: unrelated
@@ -401,15 +467,12 @@ export function* proposeGroupDelegationApproval(
  * what a request that was already approved and committed looks like.
  */
 export function* waitForPendingDelegation(
-  deps: DelegationApprovalWaitDeps,
+  results: ResultWatcher,
+  { db }: DelegationApprovalReadDeps,
   filter: PendingDelegationFilter = {},
   { timeoutMs = DELEGATION_APPROVAL_TIMEOUT_MS }: WaitForDelegationApprovalOptions = {},
 ): Operation<PendingDelegationWaitResult> {
-  const done = yield* observeUntil(() => listPendingDelegations(deps, filter).length > 0, { timeoutMs });
-  const status = listPendingDelegations(deps, filter);
-  if (!done && status.length === 0) return { outcome: "timed-out", status, timeoutMs };
-  for (const request of status) deps.changes?.push({ kind: "delegation", id: `${request.delegate}:${request.sn}` });
-  return { outcome: "settled", status };
+  return yield* results.wait({ kind: "pendingDelegation", db, filter }, timeoutMs);
 }
 
 /**
@@ -418,36 +481,26 @@ export function* waitForPendingDelegation(
  * the point where {@link requestDelegatedEvent} can ask for the delegate's event.
  */
 export function* waitForDelegationAnchor(
-  deps: DelegationApprovalWaitDeps,
+  results: ResultWatcher,
+  { db }: DelegationApprovalReadDeps,
   request: DelegationRequest,
   { timeoutMs = DELEGATION_APPROVAL_TIMEOUT_MS }: WaitForDelegationApprovalOptions = {},
 ): Operation<DelegationApprovalWaitResult> {
-  const ready = (status: DelegationApprovalStatus) =>
-    status.state === "approved" || (status.state === "anchored" && status.receipted);
-  const done = yield* observeUntil(() => ready(delegationApprovalStatus(deps, request)), { timeoutMs });
-  const status = delegationApprovalStatus(deps, request);
-  if (!done && !ready(status)) return { outcome: "timed-out", status, timeoutMs };
-  return { outcome: "settled", status };
+  return yield* results.wait({ kind: "delegationAnchor", db, request }, timeoutMs);
 }
 
 /**
  * Observe the request until it is `approved` or the budget expires. Starts no
- * worker; the host's runtime brings the delegate's event in.
+ * worker; the host's runtime brings the delegate's event in. Once it settles, the caller runs
+ * {@link settleDelegationApproval} to record the approving seal and empty the escrow.
  */
 export function* waitForDelegationApproval(
-  deps: DelegationApprovalWaitDeps,
+  results: ResultWatcher,
+  { db }: DelegationApprovalReadDeps,
   request: DelegationRequest,
   { timeoutMs = DELEGATION_APPROVAL_TIMEOUT_MS }: WaitForDelegationApprovalOptions = {},
 ): Operation<DelegationApprovalWaitResult> {
-  const read = () => {
-    deps.settle?.();
-    return delegationApprovalStatus(deps, request);
-  };
-  const done = yield* observeUntil(() => read().state === "approved", { timeoutMs });
-  const status = read();
-  if (!done || status.state !== "approved") return { outcome: "timed-out", status, timeoutMs };
-  deps.changes?.push({ kind: "delegation", id: `${request.delegate}:${request.sn}` });
-  return { outcome: "settled", status };
+  return yield* results.wait({ kind: "delegationApproval", db, request }, timeoutMs);
 }
 
 /**
@@ -471,4 +524,29 @@ export function dismissDelegation(deps: DelegationDismissDeps, request: Delegati
     if (page.length < 25) break;
   }
   return stale.filter((rid) => deps.notifier.remove(rid)).length;
+}
+
+/** Tell the host that a delegated event began or stopped waiting for its local delegator in the `delegables.` escrow. */
+export function announceDelegationRequest(changes: ChangeSink | null, delegated: SerderKERI): void {
+  if (delegated.pre) changes?.push({ kind: "delegation", id: `${delegated.pre}:${delegated.sn}` });
+}
+
+/** Collaborators of {@link endDelegationRequest}. */
+export interface EndedDelegationDeps {
+  readonly hby: Habery;
+  /** The controller notice store; null when the host keeps no notices. */
+  readonly notifier: DelegationDismissDeps["notifier"] | null;
+  readonly changes: ChangeSink | null;
+}
+
+/**
+ * Follow up a request that left the `delegables.` escrow because nobody approved it in time: remove its notices,
+ * which nothing could answer any more, and tell the host. The delegate can send its event again.
+ */
+export function endDelegationRequest({ hby, notifier, changes }: EndedDelegationDeps, delegated: SerderKERI): void {
+  const pre = delegated.pre;
+  if (!pre) return;
+  const request = requestFromEscrow(hby.db, delegated, pre);
+  if (request && notifier) dismissDelegation({ notifier }, request);
+  announceDelegationRequest(changes, delegated);
 }

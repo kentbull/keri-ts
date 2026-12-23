@@ -309,9 +309,9 @@ function* withMailboxWorkflow(
       const deps: MailboxAdminDeps = {
         hby,
         http: new NodeHttpClient(),
+        clock: runtime.clock,
         reactor: runtime.reactor,
         protocol: runtime.protocol,
-        publisher: runtime.kelPublisher,
       };
 
       if (isLocalGroupHab(hby, hab)) {

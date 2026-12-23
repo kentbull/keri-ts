@@ -1,12 +1,13 @@
 import { type Cigar, Diger, Ilks, ParserError, Prefixer, SerderKERI, WireParseError } from "cesr-ts";
-import { call, type Operation, resource, scoped } from "npm:effection@^3.6.0";
-import type { AgentCue, OobiResolvedCue } from "../../core/cues.ts";
+import { call, type Operation, resource } from "npm:effection@^3.6.0";
 import { Deck } from "../../core/deck.ts";
 import { type TransIdxSigGroup } from "../../core/dispatch.ts";
+import { earliest } from "../../core/due.ts";
 import { ValidationError } from "../../core/errors.ts";
 import { exchange } from "../../core/exchange/protocol-exchanging.ts";
 import type { Kevery } from "../../core/kel/eventing.ts";
 import { OOBI_MAILBOX_TOPIC } from "../../core/mailbox/mailbox-topics.ts";
+import type { WorkPacket } from "../../core/packets.ts";
 import type { OobiRecord, OobiRecordShape } from "../../core/records.ts";
 import { type Role, Roles } from "../../core/roles.ts";
 import type { Revery } from "../../core/routing.ts";
@@ -29,8 +30,10 @@ import { servingHost } from "../mailbox/forward-handler.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { type DoerPacing, doEveryOnWrite, PROTOCOL_PACING } from "../runtime/doing.ts";
-import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
+import { packetOrDue } from "../runtime/doing.ts";
+import type { RuntimeClock } from "../runtime/runtime-clock.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
+import { withinAttempt } from "../transport/attempt.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import { type HttpClient, type HttpStreamResponse, isRequestableHttpUrl } from "../transport/http-client.ts";
 import { processMessages } from "../transport/message-source.ts";
@@ -66,8 +69,6 @@ export interface OobiRelaying {
   readonly relay: Relay;
   /** Borrowed delivery owner that hands the `/oobis` request to the relay. */
   readonly postman: Poster;
-  /** Borrowed clock that dates a job's relay wait and decides {@link RELAY_OOBI_TIMEOUT_MS}. */
-  readonly clock: RuntimeClock;
 }
 
 /**
@@ -152,7 +153,7 @@ type OobiQueueKind = "oobis" | "woobi";
 
 /**
  * Why one OOBI or well-known authentication job failed because of its URL or what its remote party answered. It is
- * the failed row's `state` (`eoobi.` or `rmfa.`) and the `oobiFailed` cue's `reason`.
+ * the failed row's `state` (`eoobi.` or `rmfa.`).
  * - `url-refused`: the URL is one the HTTP client refuses by construction ({@link isRequestableHttpUrl}), so it is
  *   failed before any request;
  * - `egress-refused`: an edge's relay-only guard refused the origin (`RelayOnlyError`);
@@ -189,6 +190,14 @@ export function oobiJobFailure(error: unknown): OobiJobFailure | null {
   return null;
 }
 
+/** How long a relay job that found nothing waits before it is tried again. */
+export const RELAY_OOBI_RETRY_MS = 1_000;
+
+/** Packets that can change what a waiting relay job finds. */
+const RELAY_WAKING_PACKETS: ReadonlySet<WorkPacket["kind"]> = new Set(
+  ["kel", "location", "endRole", "habitat", "signerHeld"] as const,
+);
+
 /**
  * Durable OOBI processing component for one `Habery`.
  *
@@ -203,12 +212,15 @@ export function oobiJobFailure(error: unknown): OobiJobFailure | null {
  *   leak back to the `AgentRuntime` root
  */
 export class Oobiery {
+  /** This worker's input. */
+  readonly work = new Deck<WorkPacket>();
+  /** When each waiting relay job is tried again, by URL, on the runtime clock. */
+  private readonly relayNextAt = new Map<string, number>();
+
   /** Borrowed local identities and durable OOBI job stores. */
   readonly hby: Habery;
   /** Input-specific KEL policy sharing accepted state and the composed reply verifier. */
   readonly kvy: Kevery;
-  /** OOBI completion/query observations consumed by the composed application flow. */
-  readonly cues: Deck<AgentCue>;
   /** Borrowed HTTP client; no network service is discovered through ingress. */
   readonly http: HttpClient;
   /** Relay collaborators of an edge; null resolves every OOBI directly. */
@@ -228,7 +240,7 @@ export class Oobiery {
    * @param protocol Borrowed shared semantic owner; this component owns its fetched byte-input context.
    * @param rvy Actual shared reply verifier used for OOBI reply proof persistence.
    * @param http Borrowed HTTP implementation selected by composition.
-   * @param cues Required application result Deck supplied by composition.
+   * @param clock Borrowed runtime clock that limits each fetch, dates a relay wait and decides {@link RELAY_OOBI_TIMEOUT_MS}.
    * @param relaying Relay collaborators of an edge runtime; null (a forwarder) resolves every OOBI directly.
    */
   constructor(
@@ -237,7 +249,7 @@ export class Oobiery {
     /** Borrowed reply verifier; route installation and proof writes share this owner. */
     private readonly rvy: Revery,
     http: HttpClient,
-    cues: Deck<AgentCue>,
+    private readonly clock: RuntimeClock,
     relaying: OobiRelaying | null = null,
   ) {
     this.hby = hby;
@@ -245,7 +257,6 @@ export class Oobiery {
     if (this.kvy.db !== hby.db || this.kvy.rvy !== rvy) {
       throw new TypeError("Oobiery requires the same accepted-state store and reply verifier");
     }
-    this.cues = cues;
     this.http = http;
     this.relaying = relaying;
   }
@@ -269,10 +280,9 @@ export class Oobiery {
   resolve(url: string, alias?: string): void {
     const meta = parseOobiUrl(url, alias);
     const kind = queueKindFor(url), record = this.queuedRecord(meta);
-    const cues: AgentCue[] = [{ kin: "oobiQueued", url, alias: meta.alias }];
 
     this.pinQueueStore(kind, url, record);
-    this.cues.extend(cues);
+    this.sendQueued(kind, url);
   }
 
   /**
@@ -284,20 +294,30 @@ export class Oobiery {
    * - parses fetched KERI bytes through this owner's Kevery and shared semantic handlers
    * - transitions the durable record into `eoobi.` or `roobi.`
    */
-  *processOnce(): Operation<void> {
-    if (this.active) return;
-    const item = this.nextQueued();
+  *processOnce(): Operation<boolean> {
+    return yield* this.processNext(null);
+  }
+
+  /**
+   * Process one queued job, or else one finished multi-OOBI.
+   *
+   * @param now Runtime clock time that holds back relay jobs not due again yet; null takes every job.
+   * @returns True when more work can be done at once.
+   */
+  private *processNext(now: number | null): Operation<boolean> {
+    if (this.active) return false;
+    const item = this.nextQueued(now);
     if (item) {
       const [kind, url, record] = item;
       yield* this.processQueued(kind, url, record);
-      return;
-    }
-
-    const multi = this.nextReadyMoobi();
-    if (multi) {
+    } else {
+      const multi = this.nextReadyMoobi();
+      if (!multi) return false;
       const [url, record] = multi;
       this.completeMultiOobi(url, record);
     }
+    if (this.nextQueued(now)) return true;
+    return this.nextReadyMoobi() !== null;
   }
 
   /** Hold job ownership before work so cancellation joins every response/parser owner before retry. */
@@ -320,6 +340,7 @@ export class Oobiery {
       if (!started) return;
       // Each finite child joins its body, fetch and parser before the earlier job owner ends.
       yield* call(() => self.processJob(kind, url, record));
+      self.sendEnded(url);
     });
   }
 
@@ -329,21 +350,42 @@ export class Oobiery {
    * This mirrors the KERIpy model where OOBI resolution is its own long-running
    * doer rather than root-owned queue plumbing.
    */
-  *oobiDo(clock: RuntimeClock = systemClock, pacing: Readonly<DoerPacing> = PROTOCOL_PACING): Operation<never> {
-    return yield* doEveryOnWrite(clock, pacing, this.hby.db, () => this.processOnce());
+  *oobiDo(): Operation<never> {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(this.clock, [this.work], dueAt);
+      this.takePackets();
+      const progressed = yield* this.processNext(this.clock.now());
+      yield* runtimeTurn();
+      if (progressed) this.work.append({ kind: "progressed" });
+      dueAt = earliest(...this.relayNextAt.values());
+    }
+  }
+
+  /**
+   * Empty the input. A packet that can change what a waiting relay job finds lets every one be tried now:
+   *
+   * - accepted key state, a location or an end role: what the job asks about, or how to reach the relay
+   * - a habitat or a held signer: who can ask the relay
+   */
+  private takePackets(): void {
+    for (let packet = this.work.pull(); packet !== undefined; packet = this.work.pull()) {
+      if (RELAY_WAKING_PACKETS.has(packet.kind)) this.relayNextAt.clear();
+    }
   }
 
   /**
    * Select queued work, including a surviving in-flight row whose former process is gone. After a relay job, the
    * first queued URL after it is taken, wrapping around, so jobs waiting on the relay take turns.
    */
-  private nextQueued(): [OobiQueueKind, string, OobiRecord] | null {
+  private nextQueued(now: number | null): [OobiQueueKind, string, OobiRecord] | null {
     const after = this.relayCursor;
     let first: [OobiQueueKind, string, OobiRecord] | null = null;
     for (const store of [this.hby.db.oobis, this.hby.db.coobi]) {
       for (const [keys, record] of store.getTopItemIter()) {
         const url = keys[0];
         if (!url) continue;
+        if (now !== null && (this.relayNextAt.get(url) ?? now) > now) continue;
         if (after === null || url > after) return ["oobis", url, record];
         first ??= ["oobis", url, record];
       }
@@ -417,8 +459,8 @@ export class Oobiery {
     });
     const consume = this.processResponse.bind(this);
     try {
-      const refused = yield* scoped(function*() {
-        const response = yield* http.open(url);
+      const refused = yield* withinAttempt(this.clock, http, function*(limited) {
+        const response = yield* limited.open(url);
         if (!response.ok) return response.status;
         yield* consume(kind, url, queuedRecord, meta, response);
         return null;
@@ -429,7 +471,6 @@ export class Oobiery {
         const result = { ...queuedRecord, date: new Date().toISOString(), state: `http-${refused}` };
         this.remQueueStore(kind, url);
         this.hby.db.eoobi.pin(url, result);
-        this.cues.push({ kin: "oobiFailed", url, reason: `HTTP ${refused}` });
       }
     } catch (error) {
       // What the remote party caused ends this job only; the response scope has closed.
@@ -507,17 +548,9 @@ export class Oobiery {
     meta: { cid?: string | null; role?: string | null; eid?: string | null },
     response: HttpStreamResponse,
   ): Operation<void> {
-    const cue: OobiResolvedCue = {
-      kin: "oobiResolved",
-      url,
-      cid: meta.cid ?? undefined,
-      role: meta.role ?? undefined,
-      eid: meta.eid ?? undefined,
-    };
     yield* this.ingestCesrOobiResponse(kind, url, queuedRecord, response);
     this.hby.db.roobi.pin(url, { ...queuedRecord, date: new Date().toISOString(), state: "resolved" });
     persistResolvedContact(this.hby, meta.cid, { alias: queuedRecord.oobialias, oobi: url });
-    this.cues.push(cue);
   }
 
   /**
@@ -537,8 +570,13 @@ export class Oobiery {
   ): Operation<void> {
     this.pinQueueStore(kind, url, queuedRecord);
     this.hby.db.coobi.pin(url, { ...queuedRecord, state: "streaming" });
-    yield* processMessages((signal) => response.body(signal), this.protocol, this.kvy);
+    yield* this.dispatchOobiResponse(response);
     this.hby.db.coobi.rem(url);
+  }
+
+  /** Dispatch a CESR response through this owner's Kevery, writing no queue rows. */
+  private *dispatchOobiResponse(response: HttpStreamResponse): Operation<void> {
+    yield* processMessages((signal) => response.body(signal), this.protocol, this.kvy);
   }
 
   /**
@@ -563,7 +601,7 @@ export class Oobiery {
     url: string,
     record: OobiRecord,
   ): Operation<void> {
-    const { relay, postman, clock } = relaying;
+    const { relay, postman } = relaying, clock = this.clock;
     const meta = { ...parseOobiUrl(url, record.oobialias ?? undefined), ...record, url };
     const path = relayOobiPath(meta);
     if (path === null) {
@@ -612,7 +650,6 @@ export class Oobiery {
       if (typeof refused === "number") {
         this.remQueueStore(kind, url);
         this.hby.db.eoobi.pin(url, { ...waiting, date: new Date().toISOString(), state: `http-${refused}` });
-        this.cues.push({ kin: "oobiFailed", url, reason: `HTTP ${refused}` });
         return;
       }
       if (refused !== "waiting") {
@@ -621,7 +658,10 @@ export class Oobiery {
         return;
       }
     }
-    if (clock.now() - Date.parse(waiting.date ?? "") < RELAY_OOBI_TIMEOUT_MS) return;
+    if (clock.now() - Date.parse(waiting.date ?? "") < RELAY_OOBI_TIMEOUT_MS) {
+      this.relayNextAt.set(url, clock.now() + RELAY_OOBI_RETRY_MS);
+      return;
+    }
     const state = waiting.state === RelayOobiStates.requested ? "relay-unresolved" : "relay-unserved";
     this.remQueueStore(kind, url);
     this.failFetchedOobi(url, waiting, state);
@@ -649,8 +689,8 @@ export class Oobiery {
     // deno-lint-ignore no-this-alias -- The scoped body borrows this OOBI worker's durable queue.
     const self = this;
     try {
-      return yield* scoped(function*(): Operation<RelayFetchResult> {
-        const response = yield* http.open(relayUrl);
+      return yield* withinAttempt(this.clock, http, function*(limited): Operation<RelayFetchResult> {
+        const response = yield* limited.open(relayUrl);
         if (response.status === 404) return "waiting";
         if (!response.ok) return response.status;
         const type = mediaType(response.headers.get("content-type") ?? "");
@@ -660,19 +700,13 @@ export class Oobiery {
           self.remQueueStore(kind, url);
           return "resolved";
         }
-        yield* self.ingestCesrOobiResponse(kind, url, record, response);
+        // A relay job stays in its queue while the relay is asked, so it needs no in-flight row.
+        yield* self.dispatchOobiResponse(response);
         // An answer without the controller's KEL is not the result yet; the relay may still be resolving it.
         if (meta.cid && !self.hby.db.getKever(meta.cid)) return "waiting";
         self.remQueueStore(kind, url);
         self.hby.db.roobi.pin(url, { ...record, date: new Date().toISOString(), state: "resolved" });
         persistResolvedContact(self.hby, meta.cid, { alias: record.oobialias, oobi: url });
-        self.cues.push({
-          kin: "oobiResolved",
-          url,
-          cid: meta.cid ?? undefined,
-          role: meta.role ?? undefined,
-          eid: meta.eid ?? undefined,
-        });
         return "resolved";
       });
     } catch (error) {
@@ -699,7 +733,9 @@ export class Oobiery {
     if (relayRefusal(this.hby, relay, null)) return null;
     for (const hab of this.hby.habs.values()) {
       const pre = hab.pre;
-      if (pre && pre !== relay.aid && !this.hby.db.groups.has(pre) && relayAuthorized(this.hby, pre, relay)) {
+      if (pre === undefined || pre === relay.aid || this.hby.db.groups.has(pre)) continue;
+      // A habitat whose signer is not held cannot endorse the request; `signerHeld` retries the job.
+      if (hab.canSign() && relayAuthorized(this.hby, pre, relay)) {
         return hab;
       }
     }
@@ -727,12 +763,10 @@ export class Oobiery {
     }
 
     const result = { ...record, date: new Date().toISOString(), state: "resolved" };
-    const cues: AgentCue[] = [{ kin: "oobiResolved", url }];
 
-    this.hby.db.schema.pin(schemer.said, schemer);
+    this.hby.db.pinSchema(schemer);
     this.hby.db.coobi.rem(url);
     this.hby.db.roobi.pin(url, result);
-    this.cues.extend(cues);
 
     return true;
   }
@@ -794,13 +828,14 @@ export class Oobiery {
       const meta = parseOobiUrl(childUrl, record.oobialias ?? undefined);
       return { url: childUrl, kind: queueKindFor(childUrl), meta, record: this.queuedRecord(meta) };
     });
-    const cues: AgentCue[] = children.map(({ url, meta }) => ({ kin: "oobiQueued", url, alias: meta.alias }));
     const parent = { ...record, cid, date: new Date().toISOString(), state: "pending-multi-oobi", urls };
 
-    for (const child of children) this.pinQueueStore(child.kind, child.url, child.record);
+    for (const child of children) {
+      this.pinQueueStore(child.kind, child.url, child.record);
+      this.sendQueued(child.kind, child.url);
+    }
     this.hby.db.coobi.rem(url);
     this.hby.db.moobi.pin(url, parent);
-    this.cues.extend(cues);
   }
 
   /** Finalize one parent multi-OOBI after its child URLs all reach terminal state. */
@@ -812,27 +847,13 @@ export class Oobiery {
 
     const state = failed ? (urls.length === 0 ? "invalid-multi-oobi" : "child-failed") : "resolved";
     const result = { ...record, date, state };
-    const cues: AgentCue[] = failed
-      ? [{
-        kin: "oobiFailed",
-        url,
-        reason: urls.length === 0 ? "invalid multi-oobi" : "child failed",
-      }]
-      : [{
-        kin: "oobiResolved",
-        url,
-        cid: record.cid ?? undefined,
-        role: record.role ?? undefined,
-        eid: record.eid ?? undefined,
-      }];
-
     this.hby.db.moobi.rem(url);
     if (failed) this.hby.db.eoobi.pin(url, result);
     else {
       this.hby.db.roobi.pin(url, result);
       persistResolvedContact(this.hby, record.cid ?? null, { alias: record.oobialias, oobi: url });
     }
-    this.cues.extend(cues);
+    this.sendEnded(url);
   }
 
   /** Mark one fetched OOBI as terminal failure and clear its in-flight state. */
@@ -842,11 +863,9 @@ export class Oobiery {
     state: string,
   ): void {
     const result = { ...record, date: new Date().toISOString(), state };
-    const cues: AgentCue[] = [{ kin: "oobiFailed", url, reason: state }];
 
     this.hby.db.coobi.rem(url);
     this.hby.db.eoobi.pin(url, result);
-    this.cues.extend(cues);
   }
 
   /** Persist one queued record into the selected durable queue. */
@@ -859,8 +878,20 @@ export class Oobiery {
     store.pin(url, record);
   }
 
+  /** Say that a new OOBI job was queued. A worker's own re-pin of a job it holds says nothing. */
+  private sendQueued(kind: OobiQueueKind, url: string): void {
+    this.hby.db.facts.send({ kind: "oobi", url, table: kind === "woobi" ? "woobi" : "oobis" });
+  }
+
+  /** Say that a job ended, unless it goes on: a relay job that still waits, or a multi-OOBI with children to fetch. */
+  private sendEnded(url: string): void {
+    if (oobiTerminalState(this.hby.db, url, "oobis").status === "pending") return;
+    this.hby.db.facts.send({ kind: "oobiEnded", url });
+  }
+
   /** Remove one queued record from the selected durable queue. */
   private remQueueStore(kind: OobiQueueKind, url: string): void {
+    this.relayNextAt.delete(url);
     const store = kind === "woobi" ? this.hby.db.woobi : this.hby.db.oobis;
     store.rem(url);
   }
@@ -918,11 +949,9 @@ export class Oobiery {
       cigars: args.cigars,
       tsgs: args.tsgs,
     });
-    const queryCues = this.rvy.cues;
-
     if (proof.kind === "unverified") {
       this.rvy.writeReply(proof);
-      if (proof.cues.length) queryCues.extend(proof.cues);
+      this.rvy.ask(args.diger.qb64, proof.queries);
       return unverifiedReplyDecision(`Unverified introduction reply ${args.serder.said ?? "<unknown>"}.`);
     }
     const meta = parseOobiUrl(oobi), kind = queueKindFor(oobi);
@@ -935,12 +964,11 @@ export class Oobiery {
       oobialias: meta.alias ?? null,
       said: meta.said ?? null,
     };
-    const cues: AgentCue[] = [{ kin: "oobiQueued", url: oobi }];
 
     this.rvy.writeReply(proof);
     this.pinQueueStore(kind, oobi, record);
-    if (proof.cues.length) queryCues.extend(proof.cues);
-    this.cues.extend(cues);
+    this.sendQueued(kind, oobi);
+    this.rvy.ask(args.diger.qb64, proof.queries);
     return acceptReplyDecision();
   }
 }
@@ -1047,6 +1075,7 @@ export class OobiRequestHandler implements ExchangeRouteHandler {
       state: "queued",
       oobialias: alias,
     });
+    this.hby.db.facts.send({ kind: "oobi", url: oobi, table: "oobis" });
 
     if (!this.notifier) {
       return;

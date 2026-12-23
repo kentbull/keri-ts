@@ -30,6 +30,7 @@ import { Kevery } from "../../../../src/core/kel/eventing.ts";
 import { incept } from "../../../../src/core/protocol-vdr-eventing.ts";
 import { Revery } from "../../../../src/core/routing.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
+import { undelivered } from "../../../support/requests.ts";
 
 const ISSUER = "DNG2arBDtHK_JyHRAq-emRdC6UM-yIpCAeJIWDiXp4Hx";
 const REGISTRY = "EFXIx7URwmw7AVQTBcMxPXfOOJ2YYA1SJAam69DXV8D2";
@@ -185,8 +186,7 @@ Deno.test("Reactor runs injected TEL and verifier escrow turns", async () => {
       const reactor = new Reactor(protocolFixture(hby, {
         tevery: tvy,
         verifier: vry,
-        cues: runtime.cues,
-        protocolCues: runtime.vdr!.cues,
+        output: undelivered(runtime),
       }));
 
       yield* reactor.protocol.processEscrowsOnce();

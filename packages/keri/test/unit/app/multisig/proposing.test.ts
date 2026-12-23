@@ -30,7 +30,7 @@ function proposeDeps(s: Scenario) {
   s.runtime.postman.send = (evt) => {
     const text = new TextDecoder().decode(evt.msg);
     sent.push({ dest: evt.dest, route: text.match(/"r":"([^"]+)"/)?.[1] ?? "" });
-    return { ...evt, kin: "msg" };
+    return { ...evt, kin: "msg", outcomes: null };
   };
   const deps = {
     hby: s.left,

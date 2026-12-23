@@ -262,17 +262,6 @@ export interface DhkeOutgoing {
 }
 
 /**
- * The group custodian just retained these registries' roots for `gid`; every other
- * current member should receive a sealed copy (KERIpy's `replicate` cue). It carries
- * coordinates only, never a root. It is a separate deck from `outgoing` because it is
- * not wire: a drainer that sends every `outgoing` item would send it.
- */
-export interface DhkeReplicate {
-  gid: string;
-  registries: string[];
-}
-
-/**
  * Issuer/issuee DH for an explicitly approved pending Grant. Wire
  * intake cannot approve work. Inject as ProtocolProcessor.qvy and register on
  * Revery's existing Router at Route. Full proofs remain owned by KRAM/Revery.
@@ -284,8 +273,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
   static readonly Route = "/ipex/dhke";
   readonly resource = Dhke.Route;
   readonly outgoing = new Deck<DhkeOutgoing>();
-  /** Completion cues for roots just retained by this group's custodian; feed `RootReplicator.replicate`. */
-  readonly replicated = new Deck<DhkeReplicate>();
   private readonly pendingQueries = new Map<
     string,
     { envelope: KeriDispatchEnvelope; expires: bigint; grant: string }
@@ -451,15 +438,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
     return op;
   }
 
-  /**
-   * Whether this owner already holds a live operation for `grant`. Two operation tables over one runtime
-   * (the host's and a command's own) use it so only the first to reach a Grant drives it.
-   */
-  holds(grant: string): boolean {
-    for (const op of this.operations.values()) if (op.grant === grant && !op.abandoned) return true;
-    return false;
-  }
-
   /** Return the stable issuer proposal until own threshold intake supplies the complete query. */
   start(grant: string): Uint8Array {
     const op = this.operation(this.approve(grant));
@@ -599,6 +577,11 @@ export class Dhke implements AuxiliaryQueryProcessor {
       if (this.group && !this.custody(op)) {
         op.peer = { ...peer };
         op.accepted = wire;
+        return { kind: "accept" };
+      }
+      const needsSignature = !op.reply && !op.proposal;
+      if (needsSignature && !this.hab.canSign()) {
+        this.retainQuery(envelope);
         return { kind: "accept" };
       }
       if (!op.reply) {
@@ -777,13 +760,30 @@ export class Dhke implements AuxiliaryQueryProcessor {
     return recipients;
   }
 
+  /**
+   * Remove the stored queries nobody consented to whose Grant has ended, also those an earlier process kept.
+   *
+   * Nothing of such a Grant may be left but the query: KRAM and the exchange escrow remove their rows by themselves.
+   */
+  static dropEndedQueries(exc: Exchanger, now: number): void {
+    const { db } = exc.hby;
+    const isPending = (grant: SerderKERI | null) => {
+      const deadline = grant && timestampMicros(exc.exchangeDeadline(grant) ?? undefined);
+      return typeof deadline === "bigint" && BigInt(now) * 1000n < deadline;
+    };
+    for (const [[xid], wire] of [...db.heldq.getTopItemIter()]) {
+      const sender = restoreAuxiliaryQuery(wire).serder.pre!;
+      const grants = [...db.tmsc.getTopItemIter([sender, xid])].map(([key]) => db.epse.get([key[2]]));
+      if (!grants.some(isPending)) db.heldq.rem([xid]);
+    }
+  }
+
   /** Release all process-local approvals and retry bytes; zero owned ephemeral scalar arrays. */
   close(): void {
     for (const op of this.operations.values()) this.clearPrivate(op);
     this.operations.clear();
     this.pendingQueries.clear();
     this.outgoing.clear();
-    this.replicated.clear();
   }
 
   /** Retain public query evidence against one exact pending Grant, without creating keys or consent. */
@@ -825,8 +825,17 @@ export class Dhke implements AuxiliaryQueryProcessor {
   /** Expired evidence cannot survive another owner interaction. */
   private pruneQueries(): bigint {
     const now = BigInt(this.now()) * 1000n;
-    for (const [xid, query] of this.pendingQueries) if (now >= query.expires) this.pendingQueries.delete(xid);
+    for (const [xid, query] of this.pendingQueries) {
+      if (now < query.expires) continue;
+      this.pendingQueries.delete(xid);
+      this.dropHeld(xid);
+    }
     return now;
+  }
+
+  /** Answer a query that was kept because this identifier could not sign when it arrived. */
+  answerHeld(xid: string): void {
+    if (this.pendingQueries.has(xid) && this.hab.canSign()) this.replayQuery(xid);
   }
 
   /** Consume the first authenticated request only after explicit approval; never renew either clock. */
@@ -1005,8 +1014,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
     op.peer = { ...peer };
     op.completed = true;
     this.clearPrivate(op);
-    // Every current member must hold every root; the custodian replicates.
-    if (this.group) this.replicated.push({ gid: this.hab.pre!, registries: [...roots.keys()] });
   }
 
   private clearPrivate(op: DhkeOperation): void {

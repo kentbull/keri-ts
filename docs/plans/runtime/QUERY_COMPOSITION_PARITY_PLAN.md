@@ -1,5 +1,7 @@
 # Query composition parity with KERIpy
 
+> Written when keri-ts had cues. It has none now: see [facts and requests](../../design-docs/runtime/FACTS_AND_REQUESTS.md).
+
 Status: approved release-goal supplement. Cuts 13e–13g are implemented; their
 scoped evidence does not replace final qualification. The approved
 [command-owned query cue redirect](QUERY_CUE_OWNERSHIP_PLAN.md) supersedes
@@ -112,9 +114,9 @@ Retain existing typed query instructions; do not invent a generic request bus.
   automatic resend of a failed attempt.
 - Use ordinary messenger construction: HTTP POST, never stream PUT for queries.
   HTTP transport completion does not parse evidence or mean query completion.
-- Keep a real TCP receive owner for same-socket replies. The existing
-  transmit-only `messengerFrom` path alone is insufficient for TCP queries.
-  Compose the existing duplex TCPMessenger with its receive dependencies;
+- Keep a real TCP receive owner for same-socket replies. The `messengerFrom`
+  path discards TCP answers, so it is insufficient for TCP queries.
+  Compose TCPMessenger with its receive dependencies;
   do not force protocol/Kevery dependencies into HTTP sending.
 - Reuse actual HTTP and TCP resource scopes, cancellation, native failures, and
   joined cleanup. No replacement cancellation framework or synthetic lifecycle.

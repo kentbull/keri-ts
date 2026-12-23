@@ -96,7 +96,7 @@ export function messengerUrl(urls: MessengerUrls): string | null {
  * @param http Borrowed HTTP implementation, used only for an HTTP(S) selection.
  * @param clock Borrowed deadline clock, used only for a TCP selection.
  * @param headers Additional HTTP headers, such as Authorization; ignored by TCP.
- * @returns A transmit-only messenger; caller runs send and owns its lifetime.
+ * @returns A messenger that reads and discards TCP answers; caller runs send and owns its lifetime.
  */
 export function messengerFrom(
   destination: string,
@@ -122,7 +122,7 @@ export function messengerFrom(
  * @param http Borrowed HTTP service for a possible PUT.
  * @param clock Borrowed clock for possible TCP connection/drain deadlines.
  * @param headers Additional HTTP headers; ignored by TCP.
- * @returns An unstarted messenger with no receive loop or scheduling ownership.
+ * @returns An unstarted messenger that discards TCP answers and owns no scheduling.
  */
 export function streamMessengerFrom(
   destination: string,

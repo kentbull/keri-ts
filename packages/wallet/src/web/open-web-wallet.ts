@@ -175,7 +175,7 @@ export type OpenWebWalletOptions = WebWalletSecret & {
  *   of that mailbox or reopening the wallet tries again.
  * - `signer-unavailable`: a local identifier cannot sign because the host has not held its signer (the wallet was
  *   opened without it); `identifiers` names each with the public keys it lacks (`Habery.unsignable`, read now).
- *   Background loops skip such an identifier and act for it on the next tock after `Manager.hold`.
+ *   Background loops skip such an identifier and act for it as soon as `Manager.hold` gives it its signer.
  * Precedence: `closed`, `stopped`, `latched`, `relay-unresolved`, `relay-unauthorized`, `mailbox-unreachable`,
  * `signer-unavailable`, `ok`. The relay states follow the wallet's own failures, which matter whatever it delivers
  * through, and precede the mailbox and signer states, because until the relay is resolved and authorized no mailbox

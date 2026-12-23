@@ -51,6 +51,11 @@ export class ManualRuntimeClock implements RuntimeClock {
     }
   }
 
+  /** Number of timers that are armed and not yet fired. */
+  get pendingTimers(): number {
+    return this.timers.size;
+  }
+
   advance(ms: number): void {
     this.currentMs += Math.max(0, Math.floor(ms));
     this.flushDue();
@@ -90,6 +95,35 @@ export interface CapturedRuntimeRequest {
 }
 
 type RuntimeHttpHandler = (request: Request) => Response | Promise<Response>;
+
+/** A peer that takes a request and never answers; it goes away when the request is aborted. */
+export function silentPeer(request: Request): Promise<Response> {
+  return new Promise((_, reject) => {
+    request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+  });
+}
+
+/** A body that sends `bytes` in pieces of `chunkSize`, one per `everyMs`, and stops for good after `stopAfter` pieces. */
+export function slowBody(
+  clock: RuntimeClock,
+  bytes: Uint8Array,
+  { chunkSize, everyMs, stopAfter = Infinity }: { chunkSize: number; everyMs: number; stopAfter?: number },
+): ReadableStream<Uint8Array> {
+  let sent = 0;
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent >= stopAfter) return new Promise(() => {});
+      return new Promise((resolve) => {
+        clock.setTimeout(() => {
+          controller.enqueue(bytes.slice(sent * chunkSize, (sent + 1) * chunkSize));
+          sent++;
+          if (sent * chunkSize >= bytes.length) controller.close();
+          resolve();
+        }, everyMs);
+      });
+    },
+  }, { highWaterMark: 0 });
+}
 
 /** Explicit fake HTTP client keyed by origin. */
 export class FakeRuntimeHttpClient implements HttpClient {

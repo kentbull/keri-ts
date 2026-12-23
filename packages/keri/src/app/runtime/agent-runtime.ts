@@ -1,10 +1,9 @@
-import { WireParseError } from "cesr-ts";
-import { call, type Operation, resource, spawn, suspend } from "npm:effection@^3.6.0";
+import { type Versionage, WireParseError } from "cesr-ts";
+import { call, ensure, type Operation, resource, spawn, suspend, type Task } from "npm:effection@^3.6.0";
 import type { AcdcWalkPolicy } from "../../acdc/chaining.ts";
 import { RegistryObserver } from "../../acdc/observing.ts";
 import { createRegery as createAcdcRegery, type Regery as AcdcRegery } from "../../acdc/registraring.ts";
 import { RegistryRoot } from "../../acdc/salting.ts";
-import type { AgentCue } from "../../core/cues.ts";
 import { Deck } from "../../core/deck.ts";
 import type { KeriDispatchEnvelope, TransIdxSigGroup } from "../../core/dispatch.ts";
 import { DatabaseNotOpenError, ValidationError } from "../../core/errors.ts";
@@ -17,7 +16,9 @@ import {
   REPLAY_MAILBOX_TOPIC,
   REPLY_MAILBOX_TOPIC,
 } from "../../core/mailbox/mailbox-topics.ts";
-import { Revery } from "../../core/routing.ts";
+import { type Fact, type FactPort, type WorkPacket, WorkPort } from "../../core/packets.ts";
+import type { ProtocolOutput } from "../../core/requests.ts";
+import { Revery, type Router } from "../../core/routing.ts";
 import { openOwner } from "../../db/core/store-owner.ts";
 import { Mailboxer } from "../../db/mailbox/mailboxing.ts";
 import { Noter } from "../../db/noting.ts";
@@ -27,21 +28,21 @@ import { Tevery } from "../../vdr/eventing.ts";
 import { Authenticator } from "../bootstrap/authenticating.ts";
 import { loadOobiHandlers, Oobiery, type OobiJob, oobiTerminalState } from "../bootstrap/oobiery.ts";
 import type { RootReplicator } from "../credentials/root-replicator.ts";
-import { publishPendingTel } from "../credentials/tel-publishing.ts";
+import { telPublicationDo } from "../credentials/tel-publishing.ts";
 import { Poster } from "../delivery/forwarding.ts";
 import { type Relay, relayEndpoint, relayOnlyHttpClient } from "../delivery/relaying.ts";
 import { ReplyStreams } from "../delivery/reply-streams.ts";
-import { Respondant } from "../delivery/respondant.ts";
+import { Respondant, type ResponderPacket } from "../delivery/respondant.ts";
 import { Exchanger, RouteRefuser } from "../exchanges/exchanging.ts";
 import { loadChallengeHandlers } from "../identity/challenging.ts";
 import { Anchorer, loadDelegationHandlers } from "../identity/delegating.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { loadIpexHandlers } from "../ipex/ipexing.ts";
 import { ForwardHandler } from "../mailbox/forward-handler.ts";
-import { KEL_PUBLISHER_PACING, KelPublisher, kelPublisherDo } from "../mailbox/kel-publisher.ts";
+import { MailboxIntakeTally } from "../mailbox/ipex-arrival.ts";
+import { KelPublisher, kelPublisherDo } from "../mailbox/kel-publisher.ts";
 import { MailboxDirector } from "../mailbox/mailbox-director.ts";
 import {
-  MAILBOX_POLLER_PACING,
   type MailboxPollBatch,
   MailboxPoller,
   type MailboxPollingTimeoutPolicy,
@@ -56,23 +57,23 @@ import { Signaler } from "../notifications/signaling.ts";
 import { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { Reactor } from "../protocol/reactor.ts";
 import { QueryReplies } from "../queries/query-replies.ts";
-import { WitnessInquisitor } from "../queries/witness-inquisitor.ts";
+import { type QuerySenderPacket, WitnessInquisitor } from "../queries/witness-inquisitor.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor } from "../witness/receipting.ts";
-import { cueDo } from "./cue-runtime.ts";
-import { type DoerPacing, doEvery, doEveryOnWrite, PROTOCOL_PACING } from "./doing.ts";
+import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "./fact-router.ts";
+import { HostReporter } from "./host-reporter.ts";
 import { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
+import { kramPruneDo } from "./kram-pruner.ts";
 import {
   composeOwners,
   operationOwnersDo,
   type OperationStores,
-  OWNER_PACING,
   type RuntimeOperations,
 } from "./operation-owners.ts";
+import { ResultWatcher } from "./result-watcher.ts";
 import type { RetryPolicy } from "./retry-backoff.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
-import { type ChangeSink, signalerChangeSink } from "./workflow-contract.ts";
-import { observeUntil } from "./workflow-contract.ts";
+import { type ChangeSink, GuardedSink, signalerChangeSink } from "./workflow-contract.ts";
 
 export type { KeriDispatchEnvelope, OobiJob, TransIdxSigGroup };
 
@@ -80,8 +81,7 @@ export type { KeriDispatchEnvelope, OobiJob, TransIdxSigGroup };
  * Shared runtime composition root owned by one `Habery`.
  *
  * Ownership model:
- * - the root keeps only truly shared state: `hby` and the shared
- *   cue deck
+ * - the root keeps only truly shared state: `hby`
  * - topic-local state belongs to the component that owns that flow
  * - `Reactor` owns byte ingress; `ProtocolProcessor` owns shared protocol work
  * - `Oobiery` owns durable OOBI queue processing
@@ -107,16 +107,23 @@ export interface AgentRuntime {
   notifier: Notifier | null;
   /** Transient notice hints; only a runtime-created instance is closed here. */
   signaler: Signaler | null;
-  /** Ordinary protocol facts, consumed by the composed cue workers. */
-  cues: Deck<AgentCue>;
-  /** Where the cue worker publishes `kramRefused` cues: the injected operation sink, else the Signaler's; null with neither. */
+  /** Input of the KRAM pruning worker. */
+  readonly kramWork: Deck<WorkPacket>;
+  /**
+   * Where every component of this runtime tells the host of refused messages, delegation requests and changes: the
+   * injected operation sink, guarded so that what it throws is logged, else the Signaler's; null with neither.
+   */
   readonly changes: ChangeSink | null;
   /** Demand-driven input lifetime; protocol decisions stay with ProtocolProcessor. */
   reactor: Reactor;
   /** Shared protocol mutations, publication and background escrow processing. */
   protocol: ProtocolProcessor;
-  /** Request-owned correlation slots shared with protocol cue publication. */
+  /** The requests in flight that take their own answer on a reply Deck. */
   replies: QueryReplies;
+  /** Waits until something is true in the stores; every wait on stored state goes through it. */
+  readonly results: ResultWatcher;
+  /** The mail this runtime's poller has taken in, and whether a batch is being processed. */
+  readonly intake: MailboxIntakeTally;
   /** Configured application exchange processor; workflows observe its durable completion. */
   exc: Exchanger;
   /** Group proposal coordinator behind the registered `/multisig/*` routes; owners share routes by child route. */
@@ -129,18 +136,25 @@ export interface AgentRuntime {
   readonly ipex: IpexAuxiliaries | null;
   /**
    * Issuance, presentation and Unblind operations owners, composed whenever `ipex` is.
-   * `runAgentRuntime` runs them on one fiber with an adaptive cadence.
+   * `runAgentRuntime` runs them on one fiber.
    */
   readonly operations: RuntimeOperations | null;
+  /** Input of the owners loop. */
+  readonly ownerWork: WorkPort;
+  /**
+   * Input of the one component a host runs beside the workers and that acts on accepted evidence, such as the
+   * verifier agent. The host connects that component's Deck; with none connected the packets are discarded.
+   */
+  readonly applicationWork: WorkPort;
   /** Root copy replicator driven by the owners loop; null without `ipex` or under `registryRoots: "refuse"`. */
   readonly rootReplicator: RootReplicator | null;
   /** Durable OOBI job owner, independent of outgoing delivery. */
   oobiery: Oobiery;
   /** Well-known authentication jobs over the shared HTTP service. */
   authenticator: Authenticator;
-  /** Provider stream and mailbox correlation owner. */
+  /** Provider mailbox publication and stream owner. */
   mailboxDirector: MailboxDirector;
-  /** Cue-to-signed-message producer; it publishes to postman. */
+  /** Signs what this host owes others and publishes it to postman; `runAgentRuntime` runs its worker. */
   respondant: Respondant;
   /** Outbound mailbox SSE polling with independently owned response lifetimes. */
   mailboxPoller: MailboxPoller;
@@ -155,14 +169,8 @@ export interface AgentRuntime {
   counselor: Counselor;
   /** Tells an identifier's mailboxes its KEL after a rotation; `runAgentRuntime` runs its fiber. */
   kelPublisher: KelPublisher;
-  /** Pacing of the owners loop `runAgentRuntime` runs. */
-  readonly ownerPacing: Readonly<DoerPacing>;
-  /** Pacing of the KEL publisher loop `runAgentRuntime` runs. */
-  readonly publisherPacing: Readonly<DoerPacing>;
-  /** Pacing of the protocol-facing background loops `runAgentRuntime` runs. */
-  readonly protocolPacing: Readonly<DoerPacing>;
-  /** Pacing of the mailbox poller `runAgentRuntime` runs. */
-  readonly pollerPacing: Readonly<DoerPacing>;
+  /** Genus of the attachments sent to witnesses with an event to receipt; v1 when absent. */
+  readonly witnessGvrsn?: Versionage;
   /**
    * Background unsigned-request sender, run independently of reply intake.
    * Pending sender work excludes semantic query waits; their invoking operations
@@ -218,8 +226,8 @@ export interface AgentRuntimeOptions {
    * `mailbox` or `agent`, through this runtime's own ingress to a local habitat and through its Poster to anyone
    * else. Requires a mailbox store, which hosts `/fwd` intake. The `/oobis` handler then resolves an OOBI only
    * for such a sender. A `logs` or `ksn` query from such a sender about a subject that is not local also makes
-   * this runtime query the subject's own endpoints for it (`relayRefreshCue`), and the cue router queues no
-   * query identical to one already queued. Omitted or false keeps store-only intake, accepts `/oobis` from any
+   * this runtime query the subject's own endpoints for it (`relayRefreshQuery`), and the query sender queues no
+   * query identical to one it has not sent yet. Omitted or false keeps store-only intake, accepts `/oobis` from any
    * sender and never refreshes.
    */
   relaying?: boolean;
@@ -234,16 +242,10 @@ export interface AgentRuntimeOptions {
   issuanceQueryResendMs?: number;
   /** Receipt retry delays of the Counselor; only `baseMs` and `maxMs` apply. Production policy when absent. */
   counselorReceiptRetry?: Readonly<RetryPolicy>;
+  /** Genus of the attachments sent to witnesses with an event to receipt; v1 when absent. */
+  witnessGvrsn?: Versionage;
   /** Retry delays and budget of KEL posts to mailboxes; the production policy when absent. */
   kelPublishRetry?: Readonly<RetryPolicy>;
-  /** Tock and sweep interval of the operation owners loop; {@link OWNER_PACING} when absent. A host that must be gentler (a background tab, a battery) slows it. */
-  ownerPacing?: Readonly<DoerPacing>;
-  /** Tock and sweep interval of the KEL publisher loop; {@link KEL_PUBLISHER_PACING} when absent. */
-  publisherPacing?: Readonly<DoerPacing>;
-  /** Tock of the protocol-facing background loops (cues, OOBI, authentication, signals, TEL publication, delegation, group counseling); {@link PROTOCOL_PACING} when absent. */
-  protocolPacing?: Readonly<DoerPacing>;
-  /** Tock and sweep interval of the mailbox poller; {@link MAILBOX_POLLER_PACING} when absent: a sweep every five seconds. */
-  pollerPacing?: Readonly<DoerPacing>;
   /** Borrowed legacy registry store; the runtime creates its processors and never closes this store. */
   reger?: Reger;
   /** An injected v2 manager and its backing store remain caller-owned. */
@@ -289,9 +291,9 @@ export interface AgentRuntimeOptions {
 /** Summary of pending runtime-backed durable work for bounded command hosts. */
 export interface RuntimePendingState {
   /**
-   * Whether ordinary application cues await routing.
+   * Whether a receipt, replay or reply waits to be signed and given to Poster.
    */
-  cues: boolean;
+  responsesPending: boolean;
   /**
    * Whether reply-signature escrow rows remain.
    */
@@ -324,7 +326,7 @@ export interface RuntimePendingState {
   groupPending: boolean;
   /** True while unsigned query requests or their current transport attempt remain. */
   queriesPending: boolean;
-  /** True while independently retained query/cue delivery owners remain. */
+  /** True while independently retained query and message delivery owners remain. */
   deliveriesPending: boolean;
 }
 
@@ -352,7 +354,6 @@ export function* createAgentRuntime(
 ): Operation<AgentRuntime> {
   // An edge reaches only its relay: every component below, and `runtime.http`, gets the guarded client.
   if (options.relay) http = relayOnlyHttpClient(http, hby, options.relay);
-  const injectedSignaler = options.signaler ?? options.notifier?.signaler;
   if (
     (options.notifier && options.notifier.signator !== hby.signator)
     || (options.noter && options.notifier && options.noter !== options.notifier.noter)
@@ -363,46 +364,52 @@ export function* createAgentRuntime(
   if (options.relaying && !options.mailboxer && !options.enableMailboxStore) {
     throw new RangeError("Relaying requires a mailbox store for /fwd intake");
   }
-  const mailboxer = options.mailboxer
-    ?? (options.enableMailboxStore ? (yield* openRuntimeMailboxer(hby)) : null);
-  const ownsMailboxer = options.mailboxer === undefined && mailboxer !== null;
-  const ownsSignaler = injectedSignaler === undefined && hby.signator !== null;
-  const signaler = injectedSignaler ?? (ownsSignaler
-    ? (yield* resource<Signaler>(function*(provide) {
-      const owned = new Signaler();
-      try {
-        yield* provide(owned);
-      } finally {
-        owned.close();
-      }
-    }))
-    : null);
-  const noter = options.noter
-    ?? options.notifier?.noter
-    ?? (!hby.readonly && hby.signator ? (yield* openRuntimeNoter(hby)) : null);
-  const ownsNoter = options.noter === undefined
-    && options.notifier === undefined
-    && noter !== null;
-  const notifier = options.notifier
-    ?? (hby.signator && noter && signaler ? new Notifier(hby.signator, { noter, signaler }) : null);
-  const reger = options.reger ?? (!hby.readonly ? (yield* openRegerForHabery(hby)) : null);
-  const ownsReger = options.reger === undefined && reger !== null;
-  const acdc = options.acdc ?? (!hby.readonly ? (yield* openAcdcRegeryForHabery(hby)) : null);
-  const ownsAcdcRegery = options.acdc === undefined && acdc !== null;
-  const acdcRegery = acdc;
-  // Acquire after stores, before processors/consumers: reverse teardown joins consumers, clears cues, closes stores.
-  const cues = yield* resource<Deck<AgentCue>>(function*(provide) {
-    const owned = new Deck<AgentCue>();
-    try {
-      yield* provide(owned);
-    } finally {
-      owned.clear();
-    }
-  });
-  const protocolCues = new Deck<AgentCue>();
-  const revery = new Revery(hby.db, { cues: protocolCues });
-  const tvy = reger ? new Tevery({ db: hby.db, reger, cues: protocolCues, rvy: revery }) : undefined;
-  const vdr = reger ? new VdrRegery(hby, { reger, cues: protocolCues, tvy }) : null;
+  // The runtime closes only what it opens here, so each flag is set where its store is opened.
+  let mailboxer = options.mailboxer ?? null;
+  let ownsMailboxer = false;
+  if (mailboxer === null && options.enableMailboxStore) {
+    mailboxer = yield* openRuntimeMailboxer(hby);
+    ownsMailboxer = true;
+  }
+  let signaler = options.signaler ?? options.notifier?.signaler ?? null;
+  let ownsSignaler = false;
+  if (signaler === null && hby.signator !== null) {
+    signaler = yield* openRuntimeSignaler(clock);
+    ownsSignaler = true;
+  }
+  let noter = options.noter ?? options.notifier?.noter ?? null;
+  let ownsNoter = false;
+  const canKeepNotices = !hby.readonly && hby.signator !== null;
+  if (noter === null && canKeepNotices) {
+    noter = yield* openRuntimeNoter(hby);
+    ownsNoter = true;
+  }
+  let notifier = options.notifier ?? null;
+  if (notifier === null && hby.signator && noter && signaler) {
+    notifier = new Notifier(hby.signator, { noter, signaler });
+  }
+  let reger = options.reger ?? null;
+  let ownsReger = false;
+  if (reger === null && !hby.readonly) {
+    reger = yield* openRegerForHabery(hby);
+    ownsReger = true;
+  }
+  let acdc = options.acdc ?? null;
+  let ownsAcdc = false;
+  if (acdc === null && !hby.readonly) {
+    acdc = yield* openAcdcRegeryForHabery(hby);
+    ownsAcdc = true;
+  }
+  // The output of every protocol processor, and the inputs of the workers its requests go to. Made before those who
+  // write to them, so a request is held from the moment it is made, whichever worker starts first.
+  const output = new Deck<ProtocolOutput>();
+  const responses = new Deck<ResponderPacket>(), queries = new Deck<QuerySenderPacket>();
+  const revery = new Revery(hby.db, { requests: output });
+  let vdr: VdrRegery | null = null;
+  if (reger) {
+    const tvy = new Tevery({ db: hby.db, reger, requests: output, rvy: revery });
+    vdr = new VdrRegery(hby, { reger, requests: output, tvy, now: () => clock.now() });
+  }
   // Reverse scope teardown joins borrowed output evidence before its backing stores close.
   const replyStreams = yield* resource<ReplyStreams>(function*(provide) {
     const streams = new ReplyStreams();
@@ -415,23 +422,27 @@ export function* createAgentRuntime(
   // Compose the shared semantic handlers before input owners or network delivery.
   /** Preserve the composed clock receiver when passing a plain epoch-time callback. */
   const now = () => clock.now();
-  const kramer = options.kram ? new Kramer(hby.db, { config: options.kram, cues: protocolCues, now }) : undefined;
-  const kvy = new Kevery(hby.db, { cues: protocolCues, rvy: revery, messagePolicy: options.messagePolicy, kramer });
-  const exc = new Exchanger(hby, { cues: protocolCues, now });
-  const registry = acdc ? new RegistryObserver(hby.db, acdc.store, protocolCues) : null;
+  const kramer = options.kram ? new Kramer(hby.db, { config: options.kram, requests: output, now }) : undefined;
+  const kvy = new Kevery(hby.db, {
+    requests: output,
+    rvy: revery,
+    messagePolicy: options.messagePolicy,
+    kramer,
+    now,
+  });
+  const exc = new Exchanger(hby, { requests: output, now });
+  const registry = acdc ? new RegistryObserver(hby.db, acdc.store, output) : null;
+  const ownerWork = new WorkPort(), pollerWork = new WorkPort();
   // Every runtime with a v2 registry store owns the per-identifier DH and Unblind owners: one dispatch path.
-  const ipex = registry
-    ? yield* resource<IpexAuxiliaries>(function*(provide) {
-      const owners = new IpexAuxiliaries(exc, registry, revery, now, options.kram?.enabled === true);
-      try {
-        owners.registerReplyRoutes(revery.rtr);
-        yield* provide(owners);
-      } finally {
-        owners.close();
-      }
-    })
-    : null;
-  const replies = new QueryReplies(cues);
+  let ipex: IpexAuxiliaries | null = null;
+  if (registry) {
+    const isKramEnabled = options.kram?.enabled === true;
+    const owners = new IpexAuxiliaries(exc, registry, revery, queries, now, isKramEnabled, ownerWork);
+    ipex = yield* openIpexAuxiliaries(owners, revery.rtr);
+  }
+  const changes = changeSinkFor(options.operationStores, signaler);
+  const reports = new HostReporter({ hby, notifier, changes: changes ?? null });
+  const replies = new QueryReplies(), results = new ResultWatcher(clock);
   const protocol = new ProtocolProcessor(
     kvy,
     revery,
@@ -439,11 +450,12 @@ export function* createAgentRuntime(
     vdr?.tvy ?? null,
     vdr?.vry ?? null,
     registry,
-    protocolCues,
-    cues,
+    output,
+    { responses, queries, reports },
     replies,
     ipex ?? undefined,
     options.relaying === true,
+    now,
   );
   const reactor = new Reactor(protocol);
   loadChallengeHandlers(hby.db, exc);
@@ -456,19 +468,23 @@ export function* createAgentRuntime(
     grantWalk: options.grantWalk,
   });
   // Construction adopts stored copies an earlier handler-less Exchanger left unescrowed.
-  const changes = options.operationStores?.changes ?? (signaler ? signalerChangeSink(signaler) : undefined);
-  const registryRoot = options.registryRoots !== "refuse" && acdc
-    ? new RegistryRoot(hby, acdc, notifier, changes)
-    : null;
-  if (registryRoot) exc.addHandler(registryRoot);
+  const acceptsRootCopies = options.registryRoots !== "refuse";
+  let registryRoot: RegistryRoot | null = null;
+  if (acceptsRootCopies && acdc) {
+    registryRoot = new RegistryRoot(hby, acdc, notifier, changes);
+    exc.addHandler(registryRoot);
+  }
   const mailboxDirector = yield* resource<MailboxDirector>(function*(provide) {
     const director = new MailboxDirector(hby, {
-      ...(mailboxer ? { mailboxer } : {}),
+      mailboxer: mailboxer ?? undefined,
+      poller: pollerWork,
+      clock,
     });
+    yield* spawn(() => director.mailDo());
     try {
       yield* provide(director);
     } finally {
-      yield* call(() => director.close());
+      yield* director.close();
     }
   });
   const postman = yield* resource<Poster>(function*(provide) {
@@ -479,7 +495,7 @@ export function* createAgentRuntime(
       yield* postman.close();
     }
   });
-  const respondant = new Respondant(hby, postman);
+  const respondant = new Respondant(hby, postman, clock, responses);
   if (mailboxer) {
     exc.addHandler(new ForwardHandler(mailboxDirector, reactor, options.relaying ? postman : null));
   }
@@ -493,12 +509,12 @@ export function* createAgentRuntime(
     }
   }
   // Copies ride the credential topic; the refuser adds no mailbox topic of its own.
-  if (options.registryRoots === "refuse") exc.addHandler(new RouteRefuser(RegistryRoot.Route));
+  if (!acceptsRootCopies) exc.addHandler(new RouteRefuser(RegistryRoot.Route));
   const kelPublisher = new KelPublisher({
     hby,
     http,
     clock,
-    changes: signaler ? signalerChangeSink(signaler) : undefined,
+    changes,
     retry: options.kelPublishRetry,
   });
   const mailboxPoller = new MailboxPoller(
@@ -507,7 +523,7 @@ export function* createAgentRuntime(
     http,
     clock,
     options.relay ?? null,
-    { polls: kelPublisher.polls, timeouts: options.mailboxPolling },
+    { polls: kelPublisher.work, work: pollerWork, timeouts: options.mailboxPolling },
   );
   for (
     const topic of [
@@ -521,58 +537,57 @@ export function* createAgentRuntime(
     mailboxDirector.registerTopic(topic);
   }
   const querying = yield* resource<WitnessInquisitor>(function*(provide) {
-    const inquisitor = new WitnessInquisitor(hby, protocol, http, clock, options.relay ?? null);
+    const inquisitor = new WitnessInquisitor(hby, protocol, http, clock, options.relay ?? null, null, queries);
     try {
       yield* provide(inquisitor);
     } finally {
       yield* inquisitor.close();
     }
   });
-  const delegating = new Anchorer(hby, postman, querying, protocol, http, clock);
-  // Only a runtime with operations owners and a registry root has a root replicator to drain this deck.
-  const groupChanges = registryRoot && ipex ? new Deck<string>() : undefined;
+  const delegating = new Anchorer(hby, postman, querying, protocol, http, clock, changes);
   const counselor = new Counselor(
     hby,
-    new Receiptor(hby, protocol, http, clock),
+    new Receiptor(hby, protocol, http, clock, { gvrsn: options.witnessGvrsn }),
     clock,
-    signaler ? signalerChangeSink(signaler) : undefined,
+    changes,
     { anchorer: delegating, querying },
-    kelPublisher.rotated,
-    groupChanges,
     options.counselorReceiptRetry,
     groupEventForwarding(hby, postman),
   );
-  const owned = acdc && ipex
-    ? composeOwners({
+  let operations: RuntimeOperations | null = null;
+  let rootReplicator: RootReplicator | null = null;
+  if (acdc && ipex) {
+    const owners = composeOwners({
       hby,
       acdc,
       exc,
       protocol,
       reactor,
       postman,
-      receiptor: new Receiptor(hby, protocol, http, clock),
+      receiptor: new Receiptor(hby, protocol, http, clock, { gvrsn: options.witnessGvrsn }),
       ipex,
       clock,
       registryRoot,
       mux,
       counselor,
-      groupChanges,
+      work: ownerWork,
       retry: options.operationRetry,
       queryResendMs: options.issuanceQueryResendMs,
-      changes: signaler ? signalerChangeSink(signaler) : undefined,
-    }, options.operationStores)
-    : null;
+    }, { ...options.operationStores, changes });
+    operations = owners.operations;
+    rootReplicator = owners.rootReplicator;
+  }
   const oobiery = new Oobiery(
     hby,
     protocol,
     revery,
     http,
-    cues,
-    options.relay ? { relay: options.relay, postman, clock } : null,
+    clock,
+    options.relay ? { relay: options.relay, postman } : null,
   );
   oobiery.registerReplyRoutes(revery.rtr);
   if (options.relay && !relayEndpoint(hby, options.relay)) oobiery.resolve(options.relay.oobi);
-  const authenticator = new Authenticator(hby, http);
+  const authenticator = new Authenticator(hby, http, clock);
   return {
     hby,
     mailboxer,
@@ -580,16 +595,20 @@ export function* createAgentRuntime(
     noter,
     notifier,
     signaler,
-    cues,
+    kramWork: new Deck<WorkPacket>(),
     changes: changes ?? null,
     reactor,
     protocol,
     replies,
+    results,
+    intake: new MailboxIntakeTally(),
     exc,
     mux,
     ipex,
-    operations: owned?.operations ?? null,
-    rootReplicator: owned?.rootReplicator ?? null,
+    ownerWork,
+    applicationWork: new WorkPort(),
+    operations,
+    rootReplicator,
     oobiery,
     authenticator,
     mailboxDirector,
@@ -599,10 +618,7 @@ export function* createAgentRuntime(
     delegating,
     counselor,
     kelPublisher,
-    ownerPacing: options.ownerPacing ?? OWNER_PACING,
-    publisherPacing: options.publisherPacing ?? KEL_PUBLISHER_PACING,
-    protocolPacing: options.protocolPacing ?? PROTOCOL_PACING,
-    pollerPacing: options.pollerPacing ?? MAILBOX_POLLER_PACING,
+    witnessGvrsn: options.witnessGvrsn,
     querying,
     replyStreams,
     vdr,
@@ -635,10 +651,7 @@ export function* createAgentRuntime(
           yield* call(() => Promise.resolve(replyStreams.close()));
         },
         function*() {
-          yield* call(() => mailboxDirector.close());
-        },
-        function*() {
-          cues.clear();
+          yield* mailboxDirector.close();
         },
         function*() {
           if (ownsNoter && noter?.opened) yield* noter.close(hby.temp);
@@ -647,7 +660,7 @@ export function* createAgentRuntime(
           if (ownsMailboxer && mailboxer?.opened) yield* mailboxer.close(hby.temp);
         },
         function*() {
-          if (ownsAcdcRegery && acdcRegery?.store.opened) yield* acdcRegery.close();
+          if (ownsAcdc && acdc?.store.opened) yield* acdc.close();
         },
         function*() {
           if (ownsReger && reger?.opened) yield* reger.close(hby.temp);
@@ -664,6 +677,53 @@ export function* createAgentRuntime(
       if (failures.length) throw new AggregateError(failures, "Runtime cleanup failed");
     },
   };
+}
+
+/**
+ * The one sink that every component of a runtime reports to.
+ *
+ * @param stores What the embedder supplied; its sink replaces the Signaler, and is guarded because it may throw.
+ * @param signaler The runtime's Signaler, whose sink already drops its own failures.
+ * @returns The sink, or undefined when the host supplied neither.
+ */
+function changeSinkFor(stores: OperationStores | undefined, signaler: Signaler | null): ChangeSink | undefined {
+  if (stores?.changes) return new GuardedSink(stores.changes);
+  if (signaler) return signalerChangeSink(signaler);
+  return undefined;
+}
+
+/**
+ * Open the runtime's own source of transient hints, closed when the current scope ends.
+ *
+ * @param clock Stamps each hint.
+ */
+function* openRuntimeSignaler(clock: RuntimeClock): Operation<Signaler> {
+  return yield* resource<Signaler>(function*(provide) {
+    const signaler = new Signaler({ now: () => clock.now() });
+    try {
+      yield* provide(signaler);
+    } finally {
+      signaler.close();
+    }
+  });
+}
+
+/**
+ * Own the DH and Unblind owners for the current scope: register their reply routes, and close them when it ends or
+ * when registration fails.
+ *
+ * @param owners Newly made owners, which only this scope closes.
+ * @param router Verifies the replies that the owners take.
+ */
+function* openIpexAuxiliaries(owners: IpexAuxiliaries, router: Router): Operation<IpexAuxiliaries> {
+  return yield* resource<IpexAuxiliaries>(function*(provide) {
+    try {
+      owners.registerReplyRoutes(router);
+      yield* provide(owners);
+    } finally {
+      owners.close();
+    }
+  });
 }
 
 /**
@@ -770,7 +830,7 @@ export function enqueueOobi(runtime: AgentRuntime, job: OobiJob): void {
  * - it is a parser/runtime semantic switch used when the host is acting as the
  *   local controller or local witness for the received message
  * - witness hosting relies on that distinction so accepted witness-targeted
- *   events emit witness cues rather than ordinary remote receipt cues
+ *   events ask for a witness receipt and not only for an ordinary one
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
  * @param messages Complete resident wire records, processed in iterable order.
@@ -826,6 +886,12 @@ export function* settleMailboxPollBatch(
   yield* runtime.protocol.processEscrowsOnce();
 }
 
+/** Take one polled batch in: process it, count it, and announce that its escrow pass ran. */
+function* takeMail(runtime: AgentRuntime, batch: MailboxPollBatch): Operation<void> {
+  yield* runtime.intake.track(batch, () => settleMailboxPollBatch(runtime, batch));
+  runtime.hby.db.facts.send({ kind: "mailTaken", pre: batch.pre });
+}
+
 /**
  * Return the current pending-work summary for bounded command-local hosts.
  *
@@ -833,13 +899,13 @@ export function* settleMailboxPollBatch(
  * remains active in its invoking operation until its accepted-state predicate holds.
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
- * @returns Current selected work summary; retained Poster failures/completion cues do not imply pending delivery.
+ * @returns Current selected work summary; retained Poster failures do not imply pending delivery.
  */
 export function runtimePendingState(
   runtime: AgentRuntime,
 ): RuntimePendingState {
   return {
-    cues: !runtime.cues.empty,
+    responsesPending: runtime.respondant.hasPending,
     replyEscrow: runtime.hby.db.rpes.cnt() > 0,
     oobiQueued: runtime.hby.db.oobis.cnt() > 0,
     oobiInFlight: runtime.hby.db.coobi.cnt() > 0,
@@ -863,7 +929,7 @@ export function runtimePendingState(
  */
 export function runtimeHasPendingWork(runtime: AgentRuntime): boolean {
   const state = runtimePendingState(runtime);
-  return state.cues || state.replyEscrow
+  return state.responsesPending || state.replyEscrow
     || state.oobiQueued || state.oobiInFlight || state.multiPending
     || state.authQueued || state.authInFlight
     || state.delegationPending
@@ -873,7 +939,7 @@ export function runtimeHasPendingWork(runtime: AgentRuntime): boolean {
 
 /**
  * Return true once OOBI acceptance and its ingress/query dependencies settle.
- * This is a whole-runtime drain predicate: any unrelated pending cue, query,
+ * This is a whole-runtime drain predicate: any unrelated pending response, query,
  * delegation or OOBI keeps it false. A command or request that asked for one
  * OOBI must wait with `waitForOobi` (`app/bootstrap/oobi-resolving.ts`) instead.
  * Background receipt delivery is not remote acknowledgement of OOBI acceptance;
@@ -889,141 +955,196 @@ export function runtimeOobiConverged(
 ): boolean {
   const pending = runtimePendingState(runtime);
   return oobiTerminalState(runtime.hby.db, url).status !== "pending"
-    && !pending.cues && !pending.replyEscrow
+    && !pending.responsesPending && !pending.replyEscrow
     && !pending.oobiQueued && !pending.oobiInFlight && !pending.multiPending
     && !pending.authQueued && !pending.authInFlight && !pending.delegationPending
     && !pending.queriesPending;
 }
 
 /**
- * Run host workers until the caller's predicate succeeds or its deadline expires.
- * The deadline uses Date.now wall time in the current implementation. The worker
- * is halted and joined on success, timeout, failure or cancellation before the
- * caller can release stores. A true predicate at entry starts no worker.
+ * Who depends on what: the one list of the facts each sleeping worker of `runtime` receives.
  *
- * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
- * @param done Synchronous accepted-state/completion predicate, checked before worker startup and each turn.
- * @param options Required timeoutMs plus optional signer and mailbox polling selection.
- * @throws Timeout or worker/cleanup failure propagates.
+ * A worker also gets what a local component asks of it directly on its own Deck.
  */
-export function* runAgentRuntimeUntil(
-  runtime: AgentRuntime,
-  done: () => boolean,
-  options: {
-    hab?: Hab;
-    timeoutMs: number;
-    pollMailbox?: boolean;
-  },
-): Operation<void> {
-  if (done()) return;
-  const { timeoutMs, ...workerOptions } = options;
-  const worker = yield* spawn(() => runAgentRuntime(runtime, workerOptions));
-  try {
-    if (!(yield* observeUntil(done, { timeoutMs }))) throw new Error(`Runtime did not converge within ${timeoutMs}ms.`);
-  } finally {
-    yield* worker.halt();
-  }
+export function factWiring(runtime: AgentRuntime): FactWiring {
+  const escrows = runtime.protocol.work, oobis = runtime.oobiery.work, auth = runtime.authenticator.work;
+  const delegation = runtime.delegating.work, multisig = runtime.counselor.work, query = runtime.querying.work;
+  const tel = runtime.vdr ? [runtime.vdr.publication.work] : [];
+  const responder = runtime.respondant.work;
+  const poller = runtime.mailboxPoller.work, publisher = runtime.kelPublisher.work, owners = runtime.ownerWork;
+  const results = runtime.results.work, application = runtime.applicationWork;
+  return {
+    // escrows: events, replies, queries, receipts and anchors waiting on key state. oobis: a relay job answers once
+    // the key state is known, and its asker may become able to sign. auth: a well-known job waits for the key state.
+    // delegation: the delegator's approving event and late witness receipts. multisig: group and member key state.
+    // tel: a publication waits for its anchor. responder: a parked response's habitat may be able to sign. query: the
+    // attester and its witnesses come from key state. poller: witnesses are polled, and a key may have become the held one.
+    // publisher: the mailboxes must hold it. owners: peers are authenticated and members elected from key state, and
+    // the root copies follow both. results: waits for a key state, an anchor, a group event or a group's members.
+    kel: [escrows, oobis, auth, delegation, multisig, ...tel, responder, query, poller, publisher, owners, results],
+    // escrows: full witnessing releases anchors, query replies and exchanges. delegation, multisig, tel: each waits
+    // for its event to be fully witnessed. publisher: only a fully witnessed event is posted. owners: a pending Grant
+    // is authentic once its sender's event is fully witnessed. results: an anchor counts once its event is fully
+    // witnessed.
+    receipt: [escrows, delegation, multisig, ...tel, publisher, owners, results],
+    // oobis: the relay endpoint's address. delegation: the anchor query needs a witness URL. query: the destination.
+    // poller, publisher: a mailbox or witness is reached at its URL.
+    location: [oobis, delegation, query, poller, publisher],
+    // oobis: whether the relay is authorized. query: the attesters and the relay. poller, publisher:
+    // the mailboxes of an identifier. results: waits for a role, and for the KEL to reach every mailbox.
+    endRole: [oobis, query, poller, publisher, results],
+    // results: a key-state query ends with the notice itself. Nobody else needs it: a notice is one attester's word, and
+    // what it may let go on waits for the KEL to grow, which sends `kel`.
+    keyState: [results],
+    // publisher: a delegated event is posted once its authorizing seal is stored.
+    anchored: [publisher],
+    // escrows: a pending exchange reads its prior and responses.
+    // owners: a member's contribution, a final proof, the answer to a Grant.
+    // results: waits for an answer, a challenge response, a group proposal or a member's copy.
+    // application: a Grant to act on.
+    exn: [escrows, owners, results, application],
+    // escrows: TEL events, credentials and Grants waiting on registry state. tel: it publishes what the registry holds.
+    // owners: an issuance waits for its registry update, an Unblind for the head to stay.
+    // results: waits for a registry event and for an imported stream.
+    // application: a credential was issued, updated or revoked.
+    registry: [escrows, ...tel, owners, results, application],
+    // owners: a Grant whose exchange retained its root can be finished, and members are owed copies of the root.
+    // results: a wait for the root of one registry.
+    root: [owners, results],
+    // escrows: a credential waiting on a chained one. results: waits for a credential to be saved.
+    // application: so does a Grant whose credential came late.
+    credential: [escrows, results, application],
+    // escrows: credentials and exchanges waiting on their schema.
+    schema: [escrows],
+    // escrows: a newly stored row may already be releasable, and it has an expiry to learn.
+    // owners: a pending Grant is stored in the exchange escrow. results: waits for a delegate's event to approve.
+    escrowed: [escrows, owners, results],
+    // oobis: rows to resolve, and the end of a child job. auth: well-known rows to authenticate.
+    // results: an OOBI with an unfinished authentication is not resolved yet.
+    oobi: [oobis, auth, results],
+    // escrows: misfits and Grants wait on a local habitat. oobis, query: a habitat to sign with. delegation: the
+    // delegate's habitat. multisig: the group's members. tel: the issuer's habitat.
+    // poller, publisher: whose mail to fetch and whose KEL to post. owners: a Grant's local party, a group's members.
+    // results: nothing is owed to the mailboxes of an identifier that was retired.
+    habitat: [escrows, oobis, delegation, multisig, ...tel, query, poller, publisher, owners, results],
+    // Each has work parked until it can sign.
+    signerHeld: [escrows, oobis, delegation, multisig, responder, query, poller, owners],
+    // multisig: a group event waits for its delegation to finish. results: so does a wait for the delegation.
+    delegated: [multisig, results],
+    // multisig: a group event whose delegation ended unapproved ends with it. results: so does a wait for the delegation.
+    delegationEnded: [multisig, results],
+    // The pruner: a staged message sets its next expiry.
+    staged: [runtime.kramWork],
+    // The streams serving the topic send it on.
+    mailStored: [runtime.mailboxDirector.mail],
+    // Each kind below is the end or progress of one operation, which only waits depend on.
+    oobiEnded: [results],
+    telPublished: [results],
+    mailTaken: [results],
+    issuance: [results],
+    groupIpex: [results],
+    presentation: [results],
+    unblinding: [results],
+    groupEvent: [results],
+    kelPublication: [results],
+  };
+}
+
+/** The store objects whose committed facts this runtime routes. */
+function factPorts(runtime: AgentRuntime): FactPort[] {
+  const ports = [runtime.hby.db.facts, runtime.hby.mgr.facts];
+  if (runtime.vdr) ports.push(runtime.vdr.reger.facts);
+  const registry = runtime.protocol.registry;
+  if (registry) ports.push(registry.store.baser.facts);
+  if (runtime.mailboxer) ports.push(runtime.mailboxer.facts);
+  return ports;
+}
+
+/** The inputs of the workers that act on stored rows, which need one look when the runtime starts. */
+function startedInputs(runtime: AgentRuntime): Deck<WorkPacket>[] {
+  const inputs = [
+    runtime.protocol.work,
+    runtime.oobiery.work,
+    runtime.authenticator.work,
+    runtime.delegating.work,
+    runtime.counselor.work,
+    runtime.kramWork,
+  ];
+  if (runtime.vdr) inputs.push(runtime.vdr.publication.work);
+  return inputs;
+}
+
+/** How the workers of one runtime run. */
+export interface RuntimeWorkerOptions {
+  /** Signs queries and responses that name no local habitat; without one the sole local habitat does. */
+  hab?: Hab;
+  /** Whether to fetch this runtime's mail; true when absent. A provider mailbox store never enables it. */
+  pollMailbox?: boolean;
 }
 
 /**
- * Yield cooperatively back to the host scheduler between runtime turns.
- *
- * Re-exported here because earlier Gate E helpers imported the scheduler
- * boundary from `agent-runtime.ts`, and the boundary still conceptually belongs
- * to the shared runtime surface even though components use it internally too.
- */
-export { runtimeTurn } from "./runtime-turn.ts";
-
-/**
  * Start the independently progressing runtime workers and suspend until halted.
- * Compose query delivery, Poster delivery, cue routing,
+ * Compose query delivery, Poster delivery, the responder,
  * ProtocolProcessor escrows, OOBI/authentication, optional notice/mailbox workers,
- * delegation and ordinary query sending. The finalizer halts children in reverse
+ * delegation, ordinary query sending and the result watcher. The finalizer halts children in reverse
  * order; store ownership remains with the composition scope.
  *
- * Each loop is a plain spawned fixed-tock doer. A loop that signs for a local habitat reads `Hab.canSign()` on its
- * tock and skips a habitat that cannot sign yet (a store opened without its signer); a later `Manager.hold` lets
- * that habitat act on the next tock. A `SignerNotHeldError` that still escapes a loop is a fault: the loop ends
- * and the failure ends this operation.
+ * Each store worker sleeps on its own input Deck. Committed changes reach it as packets through the fact router, and
+ * `started`, sent here, gives it one look at rows already stored; see `doing.ts`. A habitat whose signer is not held
+ * is skipped by what it would sign, and `Manager.hold` sends the packet that lets it act.
+ *
+ * One `runAgentRuntime` at a time per store: the fact ports take one reader.
  *
  * @param runtime Borrowed composed runtime; caller owns its worker and store lifetime.
- * @param options Optional default query/cue signer, remote pollMailbox switch
- * (default true) and command-owned queryCues Deck. Wire queryCues before starting
- * workers; the application cue owner transfers saved notices to its sole noticer.
- * Provider storage never enables local consumption.
+ * @param options Which habitat signs, and whether to poll mailboxes.
  */
 export function* runAgentRuntime(
   runtime: AgentRuntime,
-  options: {
-    hab?: Hab;
-    pollMailbox?: boolean;
-    queryCues?: Deck<AgentCue>;
-  } = {},
+  options: RuntimeWorkerOptions = {},
 ): Operation<void> {
   runtime.querying.configure({ hab: options.hab });
-  const pacing = runtime.protocolPacing;
-  const telReceiptor = runtime.vdr ? new Receiptor(runtime.hby, runtime.protocol, runtime.http, runtime.clock) : null;
-  const tasks = [
-    yield* spawn(() => runtime.querying.deliverDo(pacing.tockMs)),
-    yield* spawn(() => runtime.postman.deliverDo(pacing.tockMs)),
-    ...(runtime.vdr && telReceiptor
-      ? [
-        yield* spawn(() =>
-          doEveryOnWrite(
-            runtime.clock,
-            pacing,
-            {
-              get writeActivity() {
-                return runtime.hby.db.writeActivity + runtime.vdr!.publication.reger.writeActivity;
-              },
-            },
-            () => publishPendingTel(runtime.hby, runtime.vdr!.publication, telReceiptor, runtime.http, runtime.clock),
-          )
-        ),
-      ]
-      : []),
-    yield* spawn(() => cueDo(runtime, options, pacing)),
-    yield* spawn(() => runtime.protocol.escrowDo(runtime.clock, pacing)),
-    yield* spawn(() => runtime.oobiery.oobiDo(runtime.clock, pacing)),
-    yield* spawn(() => runtime.authenticator.authDo(runtime.clock, pacing)),
-    ...(runtime.signaler
-      ? [
-        yield* spawn(() => runtime.signaler!.signalDo(runtime.clock, pacing)),
-      ]
-      : []),
-    ...(options.pollMailbox ?? true
-      ? [
-        yield* spawn(function*() {
-          yield* runtime.mailboxPoller.pollDo((batch) => settleMailboxPollBatch(runtime, batch), runtime.pollerPacing);
-        }),
-      ]
-      : []),
-    yield* spawn(() =>
-      doEveryOnWrite(runtime.clock, pacing, runtime.hby.db, () => runtime.delegating.processAllOnce())
-    ),
-    yield* spawn(() =>
-      doEveryOnWrite(
-        runtime.clock,
-        pacing,
-        runtime.hby.db,
-        () => runtime.counselor.processOnce(),
-        () => runtime.counselor.holdsForwards,
-      )
-    ),
-    yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock, runtime.publisherPacing)),
-    ...(runtime.operations && runtime.ipex
-      ? [
-        yield* spawn(() =>
-          operationOwnersDo({
-            operations: runtime.operations!,
-            rootReplicator: runtime.rootReplicator,
-            ipex: runtime.ipex!,
-            clock: runtime.clock,
-          }, runtime.ownerPacing)
-        ),
-      ]
-      : []),
-  ];
+  const kramer = runtime.protocol.kvy.kramer;
+  const ports = factPorts(runtime);
+  const facts = new Deck<Fact>();
+  // Connected before any worker starts; what was committed before now is covered by `started`.
+  connectFacts(ports, facts);
+  // Registered before any worker is spawned, so a worker that fails at startup releases the ports too. It runs after
+  // the workers have halted.
+  yield* ensure(() => disconnectFacts(ports));
+  for (const input of startedInputs(runtime)) input.append({ kind: "started" });
+  const { vdr, signaler, operations } = runtime;
+  const pollMailbox = options.pollMailbox ?? true;
+  // Each worker is started where it stands in this list, and they are halted in the reverse order.
+  const tasks: Task<unknown>[] = [];
+  tasks.push(yield* spawn(() => factRouterDo(facts, factWiring(runtime))));
+  tasks.push(yield* spawn(() => runtime.results.watchDo()));
+  tasks.push(yield* spawn(() => runtime.querying.deliverDo()));
+  tasks.push(yield* spawn(() => runtime.postman.deliverDo()));
+  if (vdr) {
+    const { hby, protocol, http, clock, witnessGvrsn } = runtime;
+    tasks.push(
+      yield* spawn(() => {
+        const receiptor = new Receiptor(hby, protocol, http, clock, { gvrsn: witnessGvrsn });
+        return telPublicationDo(hby, vdr.publication, receiptor, http, clock);
+      }),
+    );
+  }
+  tasks.push(yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null)));
+  tasks.push(yield* spawn(() => runtime.protocol.escrowDo(runtime.clock)));
+  tasks.push(yield* spawn(() => runtime.oobiery.oobiDo()));
+  tasks.push(yield* spawn(() => runtime.authenticator.authDo()));
+  if (kramer) tasks.push(yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock)));
+  if (signaler) tasks.push(yield* spawn(() => signaler.signalDo(runtime.clock)));
+  if (pollMailbox) {
+    tasks.push(yield* spawn(() => runtime.mailboxPoller.pollDo((batch) => takeMail(runtime, batch))));
+  }
+  tasks.push(yield* spawn(() => runtime.delegating.delegateDo()));
+  tasks.push(yield* spawn(() => runtime.counselor.counselDo(runtime.clock)));
+  tasks.push(yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock)));
+  if (operations) {
+    const { rootReplicator, ownerWork: work, clock } = runtime;
+    tasks.push(yield* spawn(() => operationOwnersDo({ operations, rootReplicator, work, clock })));
+  }
   try {
     return yield* suspend();
   } finally {

@@ -17,9 +17,8 @@ export function verifier(runtime: AgentRuntime, cdb: VerifierCueBaser, hook: str
     runtime.vdr.reger,
     cdb,
     runtime.protocol,
-    runtime.cues,
     runtime.http,
-    () => runtime.clock.now(),
+    runtime.clock,
     {},
     { hook },
   );

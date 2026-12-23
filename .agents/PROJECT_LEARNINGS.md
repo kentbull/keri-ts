@@ -10,7 +10,7 @@ Post-release Tevery ownership (#523) has separate scoped evidence and is not in
 published 1.0.0. Historical inventories must never become fresh implementation
 queues; the roadmap owns remaining parity work and accepted deployment boundaries.
 The [runtime contract](../docs/design-docs/runtime/INGRESS_AND_EGRESS.md) owns current
-cue, protocol, transport and resource-lifetime behavior. Poster owns queued output;
+request, protocol, transport and resource-lifetime behavior. Poster owns queued output;
 producers prepare messages, and concrete messengers own attempts and input-specific
 parsers over shared protocol processing. Every counterparty exn ships its sender's key
 state first (`Poster.sendExchange`): KRAM assumes KEL availability and drops an exn
@@ -57,6 +57,11 @@ Application boundaries select optional owners before effects; subordinate helper
 concrete dependencies, not root lookup guards. Finite commands run the host workers under elapsed deadlines and join them before
 store teardown; phase-specific tests invoke actual component operations.
 
+Background workers sleep on an input Deck of packets and their own due times, not on polls, write counters or sweeps
+([flow scheduling](../docs/plans/runtime/FLOW_SCHEDULING_PLAN.md)). State that a worker depends on is announced by a
+fact sent where it is committed; a missing packet is a bug for a test to catch. Every wait has a due time and an end
+in the [waiting-work policy](../docs/design-docs/runtime/WAITING_WORK_POLICY.md).
+
 No application accounting, quotas, estimates, synthetic leases or no-op policy
 hooks. Only a minimal private socket constraint with observed production evidence
 could be justified. Outboxes and unsupported mailbox-consumer/KRAM business
@@ -78,7 +83,8 @@ Exact retained disclosure and consent history remain separate from fresh use.
 
 Parsed evidence, construction, verification and durable publication are separate
 boundaries. Parent signatures never authenticate children. Decisions return data;
-owners persist within their transactions and publish live state/cues after commit.
+owners persist within their transactions and publish live state after commit: a change of stored state is a fact, work for one owner is a request
+([facts and requests](../docs/design-docs/runtime/FACTS_AND_REQUESTS.md)); there are no cues.
 Kever decides; Kevery owns routing/publication; Baser owns accepted event/FEL rows.
 Validation lookup must not persist delegation repairs. Independent DB environments
 are not one atomic transaction. Raw partial registry evidence remains distinct from

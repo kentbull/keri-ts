@@ -39,96 +39,12 @@ import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
 import type { KramConfig } from "../../../../src/core/mailbox/kraming.ts";
 import { query } from "../../../../src/core/protocol-eventing.ts";
 import { makeNowIso8601, timestampMicros } from "../../../../src/time/mod.ts";
-import { KRAM, type Party, party, route, scenario, TestClock } from "./issuance-fixtures.ts";
-
-const STATES = ["issued", "revoked", ""];
-
-function* fixture(kram?: KramConfig) {
-  const s = yield* scenario(1, undefined, true, kram);
-  const presenter = s.issuer, observer = s.holder, sender = presenter.habs[0], verifier = observer.habs[0];
-  const stamp = makeNowIso8601(new Date());
-  const both = function*(raw: Uint8Array) {
-    for (const party of [presenter, observer]) yield* party.runtime.reactor.processBytes(raw);
-  };
-  const rip = regcept(sender.pre!, { stamp });
-  yield* observer.runtime.reactor.processBytes(sender.interact({ data: [{ i: rip.said!, s: "0", d: rip.said! }] }));
-  yield* both(rip.raw);
-  const root = new Salter({ raw: new TextEncoder().encode("public-test-root"), code: MtrDex.Salt_128 });
-  sender.mgr.putRegistryRoot(sender.pre!, rip.said!, root);
-  const credential = acdcmap(sender.pre!, { regid: rip.said!, attribute: { d: "", i: verifier.pre!, name: "Ada" } });
-  const first = makeBlindState({ salt: root.qb64, sn: 1, acdc: credential.said!, state: "issued" });
-  const event1 = blindate(rip.said!, rip.said!, first.d.nonce, { stamp });
-  yield* observer.runtime.reactor.processBytes(
-    sender.interact({ data: [{ i: rip.said!, s: "1", d: event1.said! }] }),
-  );
-  yield* both(event1.raw);
-  // Only the verifier learns the later public suffix; the presenter's chain stops at the first event.
-  let prior = event1;
-  const events = [];
-  for (const sn of [2, 3, 4]) {
-    const proof = makeBlindState({
-      salt: root.qb64,
-      sn,
-      acdc: sn === 3 ? credential.said! : "",
-      state: sn === 3 ? "issued" : "",
-    });
-    const event = blindate(rip.said!, prior.said!, proof.d.nonce, { sn, stamp });
-    yield* observer.runtime.reactor.processBytes(
-      sender.interact({ data: [{ i: rip.said!, s: sn.toString(16), d: event.said! }] }),
-    );
-    yield* observer.runtime.reactor.processBytes(event.raw);
-    events.push(event);
-    prior = event;
-  }
-  const child: CesrFrame = {
-    body: credential,
-    gvrsn: Vrsn_2_0,
-    attachments: [parseAttachmentGroup(publicOpeningAttachment(first), Vrsn_2_0, "txt").group],
-  };
-  const grant = ipexExnBody(sender.pre!, "/ipex/grant", [credential], {
-    kind: Kinds.json,
-    recipient: verifier.pre!,
-    message: "Pending stale presentation",
-    date: stamp,
-  });
-  const wire = yield* call(() =>
-    collectPayload(framePayload({
-      body: grant,
-      gvrsn: Vrsn_2_0,
-      attachments: parseBytes(sender.endorse(grant, { gvrsn: Vrsn_2_0 }))[0].attachments,
-      nests: [child],
-    }))
-  );
-  yield* both(wire);
-  assertEquals(presenter.rgy.store.head(rip.said!)!.qb64, event1.said!);
-  assertEquals(observer.rgy.store.head(rip.said!)!.qb64, events[2].said!);
-  assert(presenter.runtime.exc.complete(grant.said!));
-  assert(!observer.runtime.exc.complete(grant.said!), "the verifier holds the Grant pending");
-  const delivery = route([presenter, observer], s.log);
-  const mk = (p: Party) =>
-    new UnblindingOperations({
-      hby: p.hby,
-      exc: p.runtime.exc,
-      unblinds: p.runtime.ipex!,
-      delivery: { deliver: delivery },
-      clock: s.clock,
-    });
-  const head = presenter.rgy.store.head(rip.said!)!.qb64;
-  return { head, s, presenter, observer, sender, verifier, grant, root, rip, mk, delivery, sent: s.log };
-}
-
-/** Drive both owners until neither is active or `passes` run out. */
-function* drive(a: UnblindingOperations, b: UnblindingOperations, grant: string, passes = 20) {
-  for (let i = 0; i < passes; i++) {
-    yield* a.processOnce();
-    yield* b.processOnce();
-    if ([a, b].every((o) => unblindingStatus(o, grant).state !== "active")) return;
-  }
-}
+import { KRAM, party, TestClock } from "./issuance-fixtures.ts";
+import { drive, presentation, STATES } from "./unblinding-fixtures.ts";
 
 Deno.test("the disclosee consents; the discloser answers on its own and the owners exchange the query and reply and finish the pending Grant", async () => {
   await run(function*() {
-    const f = yield* fixture();
+    const f = yield* presentation();
     const requester = f.mk(f.observer), responder = f.mk(f.presenter);
     const g = f.grant.said!, deadline = f.observer.runtime.exc.exchangeDeadline(f.grant);
     assertThrows(
@@ -176,7 +92,7 @@ Deno.test("the disclosee consents; the discloser answers on its own and the owne
 
 Deno.test("an authenticated query for a live Grant the discloser sent is answered with no approval call", async () => {
   await run(function*() {
-    const f = yield* fixture();
+    const f = yield* presentation();
     const requester = f.mk(f.observer), g = f.grant.said!;
     requestUnblind(requester, g, { states: STATES });
     yield* requester.processOnce();
@@ -198,7 +114,7 @@ Deno.test("an authenticated query for a live Grant the discloser sent is answere
 
 Deno.test("a reloaded discloser answers the request it accepted before the restart, with no resend and no approve call", async () => {
   await run(function*() {
-    const f = yield* fixture();
+    const f = yield* presentation();
     const requester = f.mk(f.observer), g = f.grant.said!;
     requestUnblind(requester, g, { states: STATES });
     yield* requester.processOnce();
@@ -217,7 +133,7 @@ Deno.test("a reloaded discloser answers the request it accepted before the resta
 
 Deno.test("no reply after the Grant's deadline, and none for a Grant this identifier did not send", async () => {
   await run(function*() {
-    const f = yield* fixture();
+    const f = yield* presentation();
     const requester = f.mk(f.observer), g = f.grant.said!;
     requestUnblind(requester, g, { states: STATES });
     yield* requester.processOnce();
@@ -246,7 +162,7 @@ Deno.test("no reply after the Grant's deadline, and none for a Grant this identi
 
 Deno.test("a reloaded owner reads interrupted; an expired Grant reads expired; neither sends", async () => {
   await run(function*() {
-    const f = yield* fixture(), g = f.grant.said!;
+    const f = yield* presentation(), g = f.grant.said!;
     const requester = f.mk(f.observer);
     requestUnblind(requester, g, { states: STATES });
     const reloaded = f.mk(f.observer);
@@ -255,7 +171,7 @@ Deno.test("a reloaded owner reads interrupted; an expired Grant reads expired; n
     assertEquals(unblindingStatus(reloaded, g).state, "interrupted");
     assertEquals(f.sent.length, 0);
 
-    const other = yield* fixture(), og = other.grant.said!, ops = other.mk(other.observer);
+    const other = yield* presentation(), og = other.grant.said!, ops = other.mk(other.observer);
     requestUnblind(ops, og, { states: STATES });
     other.s.clock.skew = Number(timestampMicros(other.observer.runtime.exc.exchangeDeadline(other.grant))! / 1000n)
       - Date.now() + 1;
@@ -268,11 +184,14 @@ Deno.test("a reloaded owner reads interrupted; an expired Grant reads expired; n
 
 Deno.test("abandon is local and final", async () => {
   await run(function*() {
-    const f = yield* fixture(), g = f.grant.said!, requester = f.mk(f.observer);
+    const f = yield* presentation(), g = f.grant.said!, requester = f.mk(f.observer);
     requestUnblind(requester, g, { states: STATES });
     abandonUnblinding(requester, g, "changed my mind");
     assertEquals(unblindingStatus(requester, g), { state: "abandoned", role: "requester", reason: "changed my mind" });
-    assertEquals((yield* waitForUnblinding(requester, g, { timeoutMs: 100 })).outcome, "settled");
+    assertEquals(
+      (yield* waitForUnblinding(f.observer.runtime.results, requester, g, { timeoutMs: 100 })).outcome,
+      "settled",
+    );
     yield* requester.processOnce();
     assertEquals(f.sent.length, 0);
     assertThrows(() => unblindingStatus(requester, "Eunknown"), ValidationError, "No Unblind was begun");
@@ -287,7 +206,7 @@ Deno.test("abandon is local and final", async () => {
 Deno.test("an aged Unblind query is re-dated and accepted instead of resent as a stale replay", async () => {
   await run(function*() {
     // A 2 s single-key window lets the query age in real time while the fixture still builds in time.
-    const f = yield* fixture({ enabled: true, caches: { "~": [100, 2000, 60000, 300000, 2000, 60000, 300000] } });
+    const f = yield* presentation({ enabled: true, caches: { "~": [100, 2000, 60000, 300000, 2000, 60000, 300000] } });
     let lose = true;
     const queries: Uint8Array[] = [];
     const requester = new UnblindingOperations({
@@ -398,7 +317,7 @@ Deno.test("one Habery holding both the discloser and the disclosee of a presenta
 
 Deno.test("a discloser whose presentation closed before it was asked ends unneeded, not failed", async () => {
   await run(function*() {
-    const f = yield* fixture();
+    const f = yield* presentation();
     const requester = f.mk(f.observer), responder = f.mk(f.presenter), g = f.grant.said!;
     requestUnblind(requester, g, { states: STATES });
     yield* requester.processOnce();
@@ -414,7 +333,7 @@ Deno.test("a discloser whose presentation closed before it was asked ends unneed
 
 Deno.test("a discloser that lacks the KEL event anchoring a registry update holds the query and answers once it arrives", async () => {
   await run(function*() {
-    const f = yield* fixture();
+    const f = yield* presentation();
     const requester = f.mk(f.observer), responder = f.mk(f.presenter), g = f.grant.said!;
     // The anchoring events of the later registry updates have not reached the discloser's KEL yet.
     const db = f.presenter.hby.db, pre = f.sender.pre!, lacking: [number, string][] = [];
@@ -430,8 +349,7 @@ Deno.test("a discloser that lacks the KEL event anchoring a registry update hold
     assert(owner.missingSource(requester.liveOf(g)!.xid)?.includes("never received"), "it names the missing anchor");
     assertEquals(unblindingStatus(requester, g, { role: "requester" }).state, "active");
     assertEquals(unblindingStatus(responder, g, { role: "responder" }).state, "active");
-    const missing = f.presenter.runtime.cues.toArray().filter((cue) => cue.kin === "query");
-    assert(missing.length > 0, "the issuer's KEL is requested through the ordinary query cue");
+    assert(f.presenter.runtime.querying.pending.length > 0, "the issuer's KEL is asked for");
     // The events arrive; the held query is answered with no resend needed.
     for (const [sn, said] of lacking) db.kels.addOn(pre, sn, said);
     yield* drive(requester, responder, g);
@@ -442,7 +360,7 @@ Deno.test("a discloser that lacks the KEL event anchoring a registry update hold
 
 Deno.test("agreeFor reads the Agree that answers an Offer, and nothing else", async () => {
   await run(function*() {
-    const f = yield* fixture();
+    const f = yield* presentation();
     const deps = { hby: f.presenter.hby, exc: f.presenter.runtime.exc };
     const offer = exchange("/ipex/offer", { m: "" }, { sender: f.sender.pre!, recipient: f.verifier.pre! })[0];
     const agree = exchange("/ipex/agree", { m: "" }, {

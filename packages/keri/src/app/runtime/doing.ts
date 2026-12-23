@@ -1,75 +1,97 @@
 /**
- * Fixed-tock doers: a background loop is a pass that runs, then waits one tock on the runtime clock, as a HIO
- * `Doer` is re-run every `tock` (`hio/base/doing.py`) and KERIpy's Doist cycles at 0.03125 s. A loop never
- * sleeps for a variable time and is never woken early; work that arrives between tocks is seen on the next one.
- * The wait follows the pass, not a fixed rate, because a pass awaits network I/O.
+ * How a background loop waits.
+ *
+ * A store worker is a component with one input Deck of packets, wired at composition. A packet says what happened;
+ * the store stays the source of truth and the pass reads it again. The worker sleeps in {@link packetOrDue} until a
+ * packet arrives or the earliest deadline it holds comes due, and runs one pass. Nothing runs on a fixed interval.
+ *
+ * - a packet that arrives during a pass stays on the Deck, so another pass follows at once
+ * - after every pass the worker gives the host one turn ({@link runtimeTurn}): a packet resumes it on a microtask, so
+ *   one that feeds itself would otherwise keep timers, sockets and requests from running
+ * - with nothing waiting it arms no timer: nothing is looked for on a clock
+ * - composition sends `started`, so rows already stored get one pass
+ * - facts are sent where state is committed, on a change only, and the fact router carries them to the workers
+ * - a missing packet is a bug for a test to catch, not something a periodic sweep hides
+ *
+ * A worker that one-shot hosts leave unstarted takes its packets through a `WorkPort`, and {@link workerDo} is its loop.
  */
-import type { Operation } from "npm:effection@^3.6.0";
+import { type Operation, race } from "npm:effection@^3.6.0";
+import { Deck } from "../../core/deck.ts";
+import { PacketBatch, type WorkPacket, type WorkPort } from "../../core/packets.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
+import { runtimeTurn } from "./runtime-turn.ts";
 import { waitOnClock } from "./workflow-contract.ts";
 
-/** One pass of a doer; `tock` counts passes from 0, so a doer can do heavier work on tock 0 and every Nth. */
-export type DoerPass = (tock: number) => Operation<unknown>;
+/** The part of a worker's input Deck its sleep needs. */
+export type PacketSource = Pick<Deck<unknown>, "nonEmpty" | "empty">;
+
+/** The longest delay one timer holds; `setTimeout` fires a longer one at once. */
+export const MAX_TIMER_MS = 2_147_483_647;
 
 /**
- * How often a doer runs, in milliseconds, and how many tocks apart its full sweeps are. A host that must be
- * gentler (a browser wallet in a background tab, a mobile wallet on battery) supplies longer values.
+ * Sleep until one of `sources` holds a packet, or until the clock reaches `dueAt`; with no `dueAt` no timer is armed.
+ *
+ * This is the sleep of a worker whose every input is a packet or a time it holds. A time further off than
+ * {@link MAX_TIMER_MS} is slept through in pieces.
  */
-export interface DoerPacing {
-  tockMs: number;
-  sweepTocks: number;
-  /**
-   * For a doer that runs on store writes ({@link doEveryOnWrite}): tocks between passes when nothing was written.
-   * {@link PROTOCOL_IDLE_TOCKS} when absent.
-   */
-  idleTocks?: number;
-}
-
-/** Milliseconds between passes of the protocol-facing background loops: KERIpy's Doist cycle, as the escrow loop uses. */
-export const PROTOCOL_TOCK_MS = 31.25;
-/** Tocks between full sweeps of a loop that has one: 1920 tocks of 31.25 ms is a minute. */
-export const PROTOCOL_SWEEP_TOCKS = 1920;
-/** Tocks between passes of a write-driven loop when the store did not change: 32 tocks of 31.25 ms is one second. */
-export const PROTOCOL_IDLE_TOCKS = 32;
-/** The production pacing of the protocol-facing background loops. */
-export const PROTOCOL_PACING: Readonly<DoerPacing> = Object.freeze({
-  tockMs: PROTOCOL_TOCK_MS,
-  sweepTocks: PROTOCOL_SWEEP_TOCKS,
-  idleTocks: PROTOCOL_IDLE_TOCKS,
-});
-
-/** Run `pass` forever: pass 0, wait `tockMs` on `clock`, pass 1, and so on. A thrown error ends the doer. */
-export function* doEvery(clock: RuntimeClock, tockMs: number, pass: DoerPass): Operation<never> {
-  for (let tock = 0;; tock++) {
-    yield* pass(tock);
-    yield* waitOnClock(clock, tockMs);
+export function* packetOrDue(
+  clock: RuntimeClock,
+  sources: readonly PacketSource[],
+  dueAt: number | null,
+): Operation<void> {
+  if (dueAt === null) {
+    yield* race(sources.map((source) => source.nonEmpty()));
+    return;
+  }
+  while (true) {
+    const remainingMs = Math.max(0, dueAt - clock.now());
+    const packets = sources.map((source) => source.nonEmpty());
+    yield* race([...packets, waitOnClock(clock, Math.min(remainingMs, MAX_TIMER_MS))]);
+    const reachesDue = remainingMs <= MAX_TIMER_MS;
+    const hasPacket = sources.some((source) => !source.empty);
+    if (reachesDue || hasPacket) return;
   }
 }
 
+/** Sleep until the clock reaches `dueAt` (epoch milliseconds), however far off it is. */
+export function* waitUntil(clock: RuntimeClock, dueAt: number): Operation<void> {
+  yield* packetOrDue(clock, [], dueAt);
+}
+
+/** What a pass leaves its loop to do. */
+export interface PassResult {
+  /** The earliest time at which there is something to do that no packet announces; null when there is none. */
+  dueAt: number | null;
+  /** The pass changed something it may be able to continue from, so another pass follows at once. */
+  progressed: boolean;
+}
+
+/** One pass of a worker, given the packets that arrived since the last one; none when a deadline came due. */
+export type WorkerPass = (packets: PacketBatch) => Operation<PassResult>;
+
 /**
- * A fixed-tock doer for a loop whose work lives in store rows: pass 0, then a pass only on a tock after the
- * store's write counter moved (a pass's own writes included, so it repeats until the store is quiet),
- * after `busy()` says work is held in memory, or every `idleTocks`-th tock for what only time releases
- * (timeouts, retry delays). A tock with nothing new costs a counter read, which touches no store, and no table scan. Rows written by
- * another loop are seen on the next tock; time-driven work waits at most `idleTocks` tocks.
+ * Run a worker until halted: connect its Deck to `input`, look at everything once, then sleep until a packet or the
+ * earliest deadline of the last pass. A thrown error ends the worker.
  */
-export function* doEveryOnWrite(
+export function* workerDo(
+  input: WorkPort,
   clock: RuntimeClock,
-  pacing: Readonly<DoerPacing>,
-  db: { readonly writeActivity: number },
-  pass: DoerPass,
-  busy: () => boolean = () => false,
+  pass: WorkerPass,
 ): Operation<never> {
-  const idle = pacing.idleTocks ?? PROTOCOL_IDLE_TOCKS;
-  let seen = -1;
-  for (let tock = 0;; tock++) {
-    if (tock % idle === 0 || db.writeActivity !== seen || busy()) {
-      try {
-        yield* pass(tock);
-      } finally {
-        seen = db.writeActivity;
-      }
+  const work = new Deck<WorkPacket>([{ kind: "started" }]);
+  input.connect(work);
+  try {
+    let dueAt: number | null = null;
+    while (true) {
+      yield* packetOrDue(clock, [work], dueAt);
+      const packets = new PacketBatch(work.toArray());
+      work.clear();
+      const result = yield* pass(packets);
+      if (result.progressed) work.append({ kind: "progressed" });
+      dueAt = result.dueAt;
+      yield* runtimeTurn();
     }
-    yield* waitOnClock(clock, pacing.tockMs);
+  } finally {
+    input.disconnect();
   }
 }

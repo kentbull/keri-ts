@@ -10,16 +10,16 @@ AgentRuntime constructs concrete components, connects their data flows and owns
 its acquisitions and worker lifetime. It is not a container passed down so a
 child can discover siblings. One runtime serves a Habery or command invocation.
 
-| Owner                           | Responsibility                                                                    |
-| ------------------------------- | --------------------------------------------------------------------------------- |
-| Reactor                         | Buffered byte intake and parser lifetime over an input-owned Kevery               |
-| ProtocolProcessor               | Shared dispatch/escrow ordering, semantic handlers and correlated cue publication |
-| Oobiery                         | Durable introduction jobs and joined retrieval/intake                             |
-| Authenticator                   | Well-known authorization retrieval                                                |
-| QueryCoordinator                | Query correspondence, selected signer/attester, signed packets and response I/O   |
-| Respondant / Poster             | Signed message production, FIFO delivery and concrete completion outcomes         |
-| MailboxDirector / MailboxPoller | Provider response correlation and continuous client polling                       |
-| Regery owners                   | Distinct legacy VDR and v2 registry processing/storage                            |
+| Owner                           | Responsibility                                                                                  |
+| ------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Reactor                         | Buffered byte intake and parser lifetime over an input-owned Kevery                             |
+| ProtocolProcessor               | Shared dispatch/escrow ordering, semantic handlers and handing each request to its one consumer |
+| Oobiery                         | Durable introduction jobs and joined retrieval/intake                                           |
+| Authenticator                   | Well-known authorization retrieval                                                              |
+| QueryCoordinator                | Query correspondence, selected signer/attester, signed packets and response I/O                 |
+| Respondant / Poster             | Signed message production, FIFO delivery and concrete completion outcomes                       |
+| MailboxDirector / MailboxPoller | Provider response correlation and continuous client polling                                     |
+| Regery owners                   | Distinct legacy VDR and v2 registry processing/storage                                          |
 
 The root retains references needed for composition and application orchestration.
 Mutable subsystem state stays with its owner: durable OOBI jobs stay in their DB
@@ -29,8 +29,8 @@ Mailboxer. A class name matching KERIpy does not justify a forwarding-only facad
 ## Host and command execution
 
 runAgentRuntime starts the existing workers and suspends under their supervision.
-runAgentRuntimeUntil uses those same workers until accepted state satisfies the
-caller's predicate or its elapsed deadline expires. Both join children before
+A finite command runs those same workers around a `waitFor...` call, which ends when
+accepted state satisfies it or its deadline passes. Both join children before
 caller/store teardown. Commands select their required mailbox polling and signer;
 there is no serial whole-runtime or finite mailbox turn API.
 
