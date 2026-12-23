@@ -27,7 +27,7 @@ import { NETWORK_ATTEMPT_LIMIT_MS } from "../../../../src/app/transport/attempt.
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
-import { elapse, flush } from "../../../support/packet-runtime.ts";
+import { elapse, settle } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer } from "../../../support/runtime-fakes.ts";
 
 const RELAY_ORIGIN = "http://agent.test:5642";
@@ -156,7 +156,7 @@ Deno.test("a relay that never answers ends the job at the attempt limit", async 
       const url = `http://third.test:5643/oobi/${scene.third.pre}/controller`;
       runtime.oobiery.resolve(url);
       const pass = yield* spawn(() => runtime.oobiery.processOnce());
-      yield* flush();
+      yield* settle();
       yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
       assertEquals(scene.edgeHby.db.eoobi.get(url), null);
       yield* elapse(clock, 1);

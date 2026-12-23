@@ -212,7 +212,7 @@ Deno.test("a failed mailbox post does not end the publisher loop", async () => {
       clock: systemClock,
       retry: { baseMs: 10, maxMs: 20, boundMs: 60_000 },
     });
-    yield* spawn(() => kelPublisherDo(publisher, systemClock, 10));
+    yield* spawn(() => kelPublisherDo(publisher, systemClock));
     yield* until(() => posts.length >= 3);
     assert(posts.length >= 3, "the loop keeps retrying a mailbox that answers 500");
     assertEquals(publisher.status().entries[0].state, "pending");

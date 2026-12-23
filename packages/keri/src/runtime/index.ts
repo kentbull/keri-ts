@@ -359,8 +359,6 @@ export {
 } from "../app/ipex/ipexing.ts";
 export { keepRawArrival, type RawArrival } from "../app/mailbox/agent-inbox.ts";
 export {
-  KEL_PUBLISHER_PACING,
-  KEL_PUBLISHER_TOCK_MS,
   type KelPassOptions,
   type KelPassResult,
   type KelPublicationStatus,
@@ -1124,7 +1122,6 @@ export {
 
 // Packets and the loop of a worker that sleeps on them.
 export {
-  type DoerPacing,
   packetOrDue,
   type PacketSource,
   type PassResult,
@@ -1149,8 +1146,6 @@ export {
 export {
   type ComposedOwners,
   type OperationStores,
-  OWNER_PACING,
-  OWNER_TOCK_MS,
   type OwnerLoopParts,
   type RuntimeOperations,
 } from "../app/runtime/operation-owners.ts";

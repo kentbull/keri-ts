@@ -35,7 +35,7 @@ import {
 import { Receiptor, WitnessReceiptor } from "../../../../src/app/witness/receipting.ts";
 import { receipt as receiptEvent } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
-import { elapse, flush } from "../../../support/packet-runtime.ts";
+import { elapse, settle } from "../../../support/packet-runtime.ts";
 import { takeOwed } from "../../../support/requests.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
@@ -58,7 +58,7 @@ Deno.test("a receipt a witness still escrows is asked for until the limit, ever 
       const poll = yield* spawn(() =>
         pollWitnessReceipt(controller, witness.pre, controller.pre, 0, said, http, clock)
       );
-      yield* flush();
+      yield* settle();
       for (const [delayMs, asked] of [[100, 2], [200, 3], [400, 4], [800, 5], [1000, 6], [1000, 7]]) {
         yield* elapse(clock, delayMs);
         assertEquals(http.requests.length, asked);

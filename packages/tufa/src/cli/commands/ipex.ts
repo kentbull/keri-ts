@@ -400,7 +400,7 @@ function* acdcV2Disclosure(
         // Delivery has no CLI deadline of its own: the transport outcome or the Grant's original deadline ends it.
         const { status } = yield* withRuntimeWorkers(runtime, { hab, pollMailbox: false }, function*() {
           const pass = (packets: PacketBatch) => ops.processOnce(packets);
-          const driver = yield* spawn(() => workerDo(work, runtime.clock, runtime.ownerPacing.tockMs, pass));
+          const driver = yield* spawn(() => workerDo(work, runtime.clock, pass));
           try {
             return yield* waitForPresentation(runtime.results, ops, said, { timeoutMs: null });
           } finally {

@@ -10,14 +10,7 @@ import { type AgentRuntime, runAgentRuntime } from "../../../../src/app/runtime/
 import { Deck } from "../../../../src/core/deck.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { incept as inceptRegistry, issue } from "../../../../src/core/protocol-vdr-eventing.ts";
-import {
-  composeRuntime,
-  elapse,
-  reachable,
-  sentBy,
-  temporaryHabery,
-  tocks,
-} from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, reachable, sentBy, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
 import { kindsOf, owedBy } from "../../../support/requests.ts";
 
 type OperationValue<T> = T extends Generator<unknown, infer R> ? R : never;
@@ -180,7 +173,7 @@ Deno.test("a query waiting for state is answered on its connection when another 
       asker.socket.write(subject.query(subject.pre, witness.pre, { route: "logs", q: { s: "1" } }));
       yield* until("the query waits", () => runtime.replies.size === 1 && asker.received().length === 1);
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       // The exchange escrow pass that follows the answer is suspended: the answer is already with its asker.
       let entered = false;
       runtime.exc.processEscrows = function*() {
@@ -331,13 +324,13 @@ Deno.test("an event completed by its second signed copy is receipted, although n
       reachable(runtime, pair);
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       const peer = yield* host.connect();
       peer.socket.write(inceptionSignedBy(pair, pair, 0));
       yield* until("the first copy waits", () => hby.db.pses.cnt() === 1);
       peer.socket.write(inceptionSignedBy(pair, pair, 1));
       yield* until("the event is accepted", () => hby.db.getKever(pair.pre) !== null);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.wigs.get([pair.pre, pair.kever!.said]).length, 1, "the witness signed");
       assertEquals(sent.map(({ dest, topic }) => [dest, topic]), [[pair.pre, "/receipt"], [pair.pre, "/receipt"]]);
       assertEquals([peer.closed(), runtime.replies.size], [false, 0]);
@@ -364,7 +357,7 @@ Deno.test("a badly signed copy of an event cannot take the receipts of the real 
       pass.release();
       yield* until("the forged copy is settled", () => runtime.replies.size === 0);
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(forger.received(), []);
       assertEquals(hby.db.wigs.get([controller.pre, controller.kever!.said]).length, 1);
       assertEquals(sent.map(({ dest }) => dest), [controller.pre, controller.pre]);
@@ -547,10 +540,10 @@ for (const { name, ask, isFirst } of OTHER_ASKERS) {
         if (!isFirst) yield* ask(host, query);
         const sent = sentBy(runtime);
         yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-        yield* tocks(clock);
+        yield* settle();
         yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 1), { local: true, escrows: true });
         yield* until("the answer on the connection", () => waiting.received().length === 2);
-        yield* tocks(clock);
+        yield* settle();
         assertEquals(sent.filter(({ topic }) => topic === "/replay"), [], "its signer has the answer");
         assertEquals([runtime.replies.size, runtime.respondant.hasPending], [0, false]);
       } finally {
@@ -575,10 +568,10 @@ Deno.test("someone who signs another asker's query as its own gets its own answe
       yield* until("the stranger's query waits", () => runtime.replies.size === 1);
       const sent = sentBy(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* runtime.reactor.processBytes(eventWire(source, subject.pre, 1), { local: true, escrows: true });
       yield* until("the stranger's answer", () => other.received().length >= 2);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(other.received().length, 2);
       const replays = sent.filter(({ topic }) => topic === "/replay");
       assertEquals(replays.map(({ dest }) => dest), [subject.pre, subject.pre]);
@@ -605,7 +598,7 @@ Deno.test("a query answered at once is sent to its asker although the same query
       yield* askByHttp(host, query);
       yield* until("the answer on the connection", () => waiting.received().length === 2);
       yield* spawn(() => runAgentRuntime(runtime, { hab: witness, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       const replays = sent.filter(({ topic }) => topic === "/replay");
       assertEquals(replays.map(({ dest }) => dest), [subject.pre, subject.pre]);
     } finally {

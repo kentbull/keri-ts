@@ -484,7 +484,7 @@ export class Hab {
    * has no contribution). A group answers through its local member's contribution.
    *
    * Background loops read it before they sign and skip a habitat that cannot sign yet; a later `Manager.hold` lets
-   * the habitat act on the next tock.
+   * the habitat act at once.
    */
   canSign(): boolean {
     const keys = this.signingKeys();

@@ -20,7 +20,7 @@ import { Roles } from "../../../../src/core/roles.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
 import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 import { httpClient } from "../../../support/http-client.ts";
-import { flush, watching, watchingRuntime } from "../../../support/packet-runtime.ts";
+import { settle, watching, watchingRuntime } from "../../../support/packet-runtime.ts";
 import { ask } from "../../../support/requests.ts";
 
 // @ts-expect-error Routed work must identify its target.
@@ -275,7 +275,7 @@ Deno.test("KeyStateNoticer upgrades to logs on ahead state and completes only af
       const interaction = subject.interact();
       const aheadNotice = replyEvent(`/ksn/${subject.pre}`, subject.kever!.state().asDict());
       yield* runtime.reactor.processBytes(subject.endorse(aheadNotice, { pipelined: false }));
-      yield* flush();
+      yield* settle();
 
       yield* runtime.querying.deliverOnce();
       assertEquals(messages.map((wire) => queryBody(wire).route), ["ksn", "ksn", "logs"]);
@@ -311,14 +311,14 @@ Deno.test("a noticer requires a validated remote KSN even when its KEL is alread
     });
     try {
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, subject.pre, 0).message);
-      yield* flush();
+      yield* settle();
       assertEquals(hby.db.getKever(subject.pre)?.said, subject.kever!.said);
       assertEquals(completed, false, "accepted KEL evidence does not establish a received remote notice");
 
       const notice = replyEvent(`/ksn/${subject.pre}`, subject.kever!.state().asDict());
       // The body claims the subject as its attester, but this endorsement is by another AID.
       yield* runtime.reactor.processBytes(signer.endorse(notice, { pipelined: false }));
-      yield* flush();
+      yield* settle();
       assertEquals(completed, false, "an invalid attester endorsement cannot complete the query");
       assertEquals(hby.db.ksns.get([subject.kever!.said]), null);
 
@@ -347,7 +347,7 @@ Deno.test("a noticer passes over notices about others and compares its own once 
       new KeyStateNoticer(hby.db, runtime.querying, runtime.results, subject.pre, { signer: sender.pre }).queryDo();
     yield* watchingRuntime(runtime);
     noticed(subject);
-    yield* flush();
+    yield* settle();
     let completed = 0;
     const tasks = [
       yield* spawn(function*() {
@@ -360,12 +360,12 @@ Deno.test("a noticer passes over notices about others and compares its own once 
       }),
     ];
     try {
-      yield* flush();
+      yield* settle();
       noticed(sender);
-      yield* flush();
+      yield* settle();
       assertEquals(runtime.results.pending, 2, "neither an earlier notice nor one about another identifier will do");
       noticed(subject);
-      yield* flush();
+      yield* settle();
       assertEquals(completed, 0, "there is no key state here yet to compare the notice with");
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, subject.pre, 0).message);
       for (const task of tasks) yield* task;

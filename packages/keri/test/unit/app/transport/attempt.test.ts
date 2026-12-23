@@ -4,7 +4,7 @@ import { postKelToMailbox } from "../../../../src/app/mailbox/kel-publishing.ts"
 import { NETWORK_ATTEMPT_LIMIT_MS, uploadAllowanceMs, withinAttempt } from "../../../../src/app/transport/attempt.ts";
 import { TransportError } from "../../../../src/app/transport/transport-error.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
-import { elapse, failureOf, flush, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { elapse, failureOf, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer, slowBody } from "../../../support/runtime-fakes.ts";
 
 const URL = "http://peer.test/";
@@ -24,7 +24,7 @@ function* observed<T>(operation: () => Operation<T>): Operation<{ task: Task<T>;
     state.ended = true;
     return value;
   });
-  yield* flush();
+  yield* settle();
   return state;
 }
 

@@ -17,7 +17,7 @@ import { requestUnblind, unblindingStatus } from "../../../../src/app/ipex/unbli
 import { type AgentRuntime, factWiring } from "../../../../src/app/runtime/agent-runtime.ts";
 import { operationOwnersDo, type RuntimeOperations } from "../../../../src/app/runtime/operation-owners.ts";
 import type { Fact } from "../../../../src/core/packets.ts";
-import { routeFacts, tocks } from "../../../support/packet-runtime.ts";
+import { routeFacts, settle } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import { carry, openGroup } from "./group-ipex-fixtures.ts";
 import { scenarioOn } from "./issuance-fixtures.ts";
@@ -48,10 +48,10 @@ function* moved(
     assertEquals(receivers.length, 1, `factWiring sends ${kind} to the owners`);
     yield* routeFacts(runtime, routed ? { [kind]: receivers } : {});
     yield* spawn(() => operationOwnersDo({ operations, rootReplicator: null, work: runtime.ownerWork, clock }));
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(done(), false, "the work waits before the action");
     yield* act();
-    yield* tocks(clock);
+    yield* settle();
     return done();
   });
 }

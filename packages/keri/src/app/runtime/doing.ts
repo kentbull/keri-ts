@@ -3,9 +3,11 @@
  *
  * A store worker is a component with one input Deck of packets, wired at composition. A packet says what happened;
  * the store stays the source of truth and the pass reads it again. The worker sleeps in {@link packetOrDue} until a
- * packet arrives or the earliest deadline it holds comes due, runs one pass, then waits one tock on a real timer.
+ * packet arrives or the earliest deadline it holds comes due, and runs one pass. Nothing runs on a fixed interval.
  *
- * - a packet that arrives during a pass stays on the Deck, so another pass follows after one tock
+ * - a packet that arrives during a pass stays on the Deck, so another pass follows at once
+ * - after every pass the worker gives the host one turn ({@link runtimeTurn}): a packet resumes it on a microtask, so
+ *   one that feeds itself would otherwise keep timers, sockets and requests from running
  * - with nothing waiting it arms no timer: nothing is looked for on a clock
  * - composition sends `started`, so rows already stored get one pass
  * - facts are sent where state is committed, on a change only, and the fact router carries them to the workers
@@ -17,6 +19,7 @@ import { type Operation, race } from "npm:effection@^3.6.0";
 import { Deck } from "../../core/deck.ts";
 import { PacketBatch, type WorkPacket, type WorkPort } from "../../core/packets.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
+import { runtimeTurn } from "./runtime-turn.ts";
 import { waitOnClock } from "./workflow-contract.ts";
 
 /** The part of a worker's input Deck its sleep needs. */
@@ -59,7 +62,7 @@ export function* waitUntil(clock: RuntimeClock, dueAt: number): Operation<void> 
 export interface PassResult {
   /** The earliest time at which there is something to do that no packet announces; null when there is none. */
   dueAt: number | null;
-  /** The pass changed something it may be able to continue from, so another pass follows after one tock. */
+  /** The pass changed something it may be able to continue from, so another pass follows at once. */
   progressed: boolean;
 }
 
@@ -68,12 +71,11 @@ export type WorkerPass = (packets: PacketBatch) => Operation<PassResult>;
 
 /**
  * Run a worker until halted: connect its Deck to `input`, look at everything once, then sleep until a packet or the
- * earliest deadline of the last pass. At most one pass runs per `tockMs`. A thrown error ends the worker.
+ * earliest deadline of the last pass. A thrown error ends the worker.
  */
 export function* workerDo(
   input: WorkPort,
   clock: RuntimeClock,
-  tockMs: number,
   pass: WorkerPass,
 ): Operation<never> {
   const work = new Deck<WorkPacket>([{ kind: "started" }]);
@@ -87,22 +89,9 @@ export function* workerDo(
       const result = yield* pass(packets);
       if (result.progressed) work.append({ kind: "progressed" });
       dueAt = result.dueAt;
-      yield* waitOnClock(clock, tockMs);
+      yield* runtimeTurn();
     }
   } finally {
     input.disconnect();
   }
 }
-
-/**
- * How often a background loop may run, in milliseconds. A host that must be gentler (a browser wallet in a
- * background tab, a mobile wallet on battery) supplies a longer value.
- */
-export interface DoerPacing {
-  tockMs: number;
-}
-
-/** Milliseconds between passes of the protocol-facing background loops: KERIpy's Doist cycle, as the escrow loop uses. */
-export const PROTOCOL_TOCK_MS = 31.25;
-/** The production pacing of the protocol-facing background loops. */
-export const PROTOCOL_PACING: Readonly<DoerPacing> = Object.freeze({ tockMs: PROTOCOL_TOCK_MS });

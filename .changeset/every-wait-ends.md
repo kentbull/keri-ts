@@ -22,5 +22,5 @@ Waiting work has a deadline and an end, listed in `docs/design-docs/runtime/WAIT
 - Polling a witness after a 202 answer lasts 30 seconds instead of 2.
 - These take the runtime clock: `Oobiery` (before `cues`), `Authenticator`, `registerWithWitness`, `resolveDidWebs`,
   `postMailboxAdminCesr`, `postMailboxAdminMultipart`, `MailboxAdminDeps`, `postWebhook`, the receipt client functions,
-  `deliverRegistryRoots` (a time limit) and `VerifierAgent` (`clock` instead of `now`). `oobiDo` and `authDo` take only
-  their tock. `OobiRelaying` has no clock.
+  `deliverRegistryRoots` (a time limit) and `VerifierAgent` (`clock` instead of `now`). `oobiDo` and `authDo` take
+  nothing. `OobiRelaying` has no clock.

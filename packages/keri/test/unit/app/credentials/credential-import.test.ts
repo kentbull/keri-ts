@@ -28,7 +28,7 @@ import { type Reger } from "../../../../src/db/reger.ts";
 import { Credentialer, CredentialWallet, Regery, type Registry } from "../../../../src/vdr/credentialing.ts";
 import { Tevery } from "../../../../src/vdr/eventing.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
-import { flush, watching } from "../../../support/packet-runtime.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 import { outputDeck } from "../../../support/requests.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
@@ -472,10 +472,10 @@ Deno.test("finite import normalizes its deadline and waits for it when a host's 
           finished = true;
           return result;
         });
-        yield* flush();
+        yield* settle();
         assertEquals(clock.pendingTimers, 1, "it sleeps on its deadline alone");
         clock.advance(expected - 1);
-        yield* flush();
+        yield* settle();
         assertEquals(finished, false);
         clock.advance(1);
         return yield* task;

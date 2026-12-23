@@ -5,7 +5,7 @@ import { MailboxDirector, type MailboxDirectorOptions } from "../../../../src/ap
 import { MAILBOX_STREAM_IDLE_MS } from "../../../../src/app/mailbox/mailbox-stream.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import type { Mailboxer } from "../../../../src/db/mailbox/mailboxing.ts";
-import { flush } from "../../../support/packet-runtime.ts";
+import { settle } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 
 /** A director at work in the scope of the test, as the runtime has one. */
@@ -40,7 +40,7 @@ Deno.test(
     yield* call(() => reader.read()); // The retry header.
 
     const header = nextText(reader);
-    yield* flush();
+    yield* settle();
     clock.advance(MAILBOX_STREAM_IDLE_MS - 1);
     stored.push("first");
     director.mail.append({ kind: "mailStored", topic: "aid/reply" });
@@ -53,9 +53,9 @@ Deno.test(
       hasEnded = true;
       return text;
     });
-    yield* flush();
+    yield* settle();
     clock.advance(MAILBOX_STREAM_IDLE_MS - 1);
-    yield* flush();
+    yield* settle();
     assertEquals(hasEnded, false, "mail starts the minute again");
     clock.advance(1);
     assertEquals(yield* call(() => end), null);
@@ -81,13 +81,13 @@ Deno.test(
     yield* call(() => reader.read()); // The retry header.
     const finished = reader.read();
 
-    yield* flush();
+    yield* settle();
     assertEquals(reads, 1, "an empty topic is read once and then waited for");
     director.mail.append({ kind: "mailStored", topic: "aid/challenge" });
-    yield* flush();
+    yield* settle();
     assertEquals(reads, 2, "stored mail of its topic wakes it");
     director.mail.append({ kind: "mailStored", topic: "other/challenge" });
-    yield* flush();
+    yield* settle();
     assertEquals(reads, 2, "mail of another topic does not");
 
     yield* director.close();
@@ -186,7 +186,7 @@ Deno.test(
     const [first, second] = [0, 1].map(() => director.streamMailbox("aid", { "/reply": 0 }).getReader());
     for (const reader of [first, second]) yield* call(() => reader.read()); // The retry headers.
     const events = [first, second].map(nextText);
-    yield* flush();
+    yield* settle();
     stored.push("mail");
     director.mail.append({ kind: "mailStored", topic: "aid/reply" });
     for (const event of events) assertStringIncludes((yield* call(() => event))!, "id: 0");
@@ -204,7 +204,7 @@ Deno.test("the end of the scope a director works in ends its streams, served or 
     readers.push(director.streamMailbox("aid", { "/reply": 0 }).getReader());
     yield* call(() => readers[0].read()); // The retry header.
     void readers[0].read().catch(() => {});
-    yield* flush();
+    yield* settle();
     readers.push(director.streamMailbox("aid", { "/reply": 0 }).getReader());
   });
   for (const reader of readers) assertEquals((await reader.read()).done, true);

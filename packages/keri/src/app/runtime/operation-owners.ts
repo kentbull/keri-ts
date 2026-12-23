@@ -32,16 +32,11 @@ import type { Multiplexor } from "../multisig/grouping.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import type { Reactor } from "../protocol/reactor.ts";
 import type { Receiptor } from "../witness/receipting.ts";
-import { type DoerPacing, type PassResult, workerDo } from "./doing.ts";
+import { type PassResult, workerDo } from "./doing.ts";
 import type { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
 import type { RetryPolicy } from "./retry-backoff.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
 import type { ChangeSink } from "./workflow-contract.ts";
-
-/** Milliseconds between the owners' passes while packets keep arriving; the cadence of the CLI drivers the loop replaced. */
-export const OWNER_TOCK_MS = 50;
-/** The production pacing of the owner loop. */
-export const OWNER_PACING: Readonly<DoerPacing> = Object.freeze({ tockMs: OWNER_TOCK_MS });
 
 /**
  * What an embedder may supply; every field is optional. The operation tables are in memory and their status is
@@ -193,8 +188,8 @@ export interface OwnerLoopParts extends ComposedOwners {
  * return holds the others up until it fails or its Grant deadline passes; operations already bound each delivery by
  * that deadline.
  */
-export function* operationOwnersDo(owners: OwnerLoopParts, tockMs: number = OWNER_TOCK_MS): Operation<never> {
-  return yield* workerDo(owners.work, owners.clock, tockMs, (packets) => ownersPass(owners, packets));
+export function* operationOwnersDo(owners: OwnerLoopParts): Operation<never> {
+  return yield* workerDo(owners.work, owners.clock, (packets) => ownersPass(owners, packets));
 }
 
 /** One pass of the five owners. */

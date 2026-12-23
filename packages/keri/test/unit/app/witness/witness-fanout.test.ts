@@ -13,7 +13,7 @@ import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { httpClient } from "../../../support/http-client.ts";
-import { composeRuntime, flush } from "../../../support/packet-runtime.ts";
+import { composeRuntime, settle } from "../../../support/packet-runtime.ts";
 import { listen, observed, openReceipt, until } from "../../../support/tcp-peer.ts";
 
 const NAMES = ["first", "second", "third"];
@@ -154,7 +154,7 @@ Deno.test("one witness that fails in the fan-out cancels no other, and is named"
     for (const index of [0, 1, 2]) giveReceipt(index);
     yield* until(() => endpoints.isAskedOfAll("/"));
     endpoints.fail("/", 0, fault);
-    yield* flush();
+    yield* settle();
     assertEquals([result.outcome, endpoints.abandoned], ["pending", []], "the others are still being sent");
     for (const index of [1, 2]) endpoints.answer("/", index, new Response(null, { status: 204 }));
     yield* until(() => result.outcome !== "pending");
@@ -201,7 +201,7 @@ Deno.test("over TCP the fan-out reaches every witness before any has ended, and 
     yield* until(() => received.every((bytes) => bytes > 0));
     assertEquals(result.outcome, "pending");
     fanout[0].resetAndDestroy();
-    yield* flush();
+    yield* settle();
     assertEquals(result.outcome, "pending", "the others are still being sent");
     for (const socket of fanout.slice(1)) socket.end();
     yield* until(() => result.outcome !== "pending");

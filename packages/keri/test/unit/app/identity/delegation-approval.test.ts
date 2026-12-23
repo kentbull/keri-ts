@@ -22,7 +22,7 @@ import { delcept } from "../../../../src/core/protocol-eventing.ts";
 import type { QueryRequest } from "../../../../src/core/requests.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
-import { composeRuntime, elapse, flush, temporaryHabery, watching } from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, settle, temporaryHabery, watching } from "../../../support/packet-runtime.ts";
 
 /** A delegator store plus a template store that authors delegated inceptions. */
 function* delegationFixture() {
@@ -209,7 +209,7 @@ Deno.test(
       },
     });
     const wait = yield* spawn(() => waitForDelegationApproval(results, strict, req, { timeoutMs: 60_000 }));
-    yield* flush();
+    yield* settle();
     yield* approveDelegation(deps, req, { event: "ixn" });
     const settled = yield* wait;
     assertEquals(settled.outcome, "settled");
@@ -255,7 +255,7 @@ Deno.test("a request waits seven days for its approver; the host is told when it
     yield* runtime.reactor.processBytes(acceptedEventReplayMessage(remote, delegate.pre, 0).message);
     runtime.notifier!.add({ r: DELEGATE_REQUEST_ROUTE, src: delegate.pre, delpre: delegator.pre, ked: event.ked });
     runtime.notifier!.add({ r: "/other" });
-    yield* flush();
+    yield* settle();
     const change = { kind: "delegation", id: `${delegate.pre}:0` };
     const told = () => changes.changes.filter(({ kind }) => kind === "delegation");
     assertEquals(told(), [change], "the host is told of the new request, with nobody waiting for one");
@@ -263,12 +263,12 @@ Deno.test("a request waits seven days for its approver; the host is told when it
     // The rows are read again long after the 1200 s of KERIpy, which no KERIpy node applies.
     yield* elapse(clock, HUMAN_WAIT_MS - 60_000);
     runtime.protocol.work.append({ kind: "started" });
-    yield* elapse(clock);
+    yield* settle();
     assertEquals(listPendingDelegations(hby).length, 1);
     assertEquals(runtime.notifier!.list(0, 25).length, 2);
 
     yield* elapse(clock, 60_000);
-    yield* elapse(clock);
+    yield* settle();
     assertEquals(listPendingDelegations(hby).length, 0);
     assertEquals(runtime.notifier!.list(0, 25).map((note) => note.pad.a["r"]), ["/other"]);
     assertEquals(told(), [change, change], "and the host is told that the request ended");

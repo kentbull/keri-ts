@@ -2,7 +2,7 @@ import { MtrDex, Salter } from "cesr-ts";
 import { type Operation } from "npm:effection@^3.6.0";
 import { earliest } from "../../core/due.ts";
 import { WorkPort } from "../../core/packets.ts";
-import { type PassResult, PROTOCOL_TOCK_MS, workerDo } from "../runtime/doing.ts";
+import { type PassResult, workerDo } from "../runtime/doing.ts";
 import { type RuntimeClock, systemClock } from "../runtime/runtime-clock.ts";
 
 const textEncoder = new TextEncoder();
@@ -199,10 +199,10 @@ export class Signaler {
   }
 
   /** Expire signals until halted: sleep until one is pushed or the earliest expiry held. */
-  *signalDo(clock: RuntimeClock = systemClock, tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
+  *signalDo(clock: RuntimeClock = systemClock): Operation<never> {
     // deno-lint-ignore no-this-alias -- Generator callbacks have no lexical this.
     const self = this;
-    return yield* workerDo(this.work, clock, tockMs, function*() {
+    return yield* workerDo(this.work, clock, function*() {
       return self.processOnce(clock.now());
     });
   }

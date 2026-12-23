@@ -40,10 +40,9 @@ import type { Hab, Habery } from "../identity/habbing.ts";
 import { loadIpexHandlers } from "../ipex/ipexing.ts";
 import { ForwardHandler } from "../mailbox/forward-handler.ts";
 import { MailboxIntakeTally } from "../mailbox/ipex-arrival.ts";
-import { KEL_PUBLISHER_PACING, KelPublisher, kelPublisherDo } from "../mailbox/kel-publisher.ts";
+import { KelPublisher, kelPublisherDo } from "../mailbox/kel-publisher.ts";
 import { MailboxDirector } from "../mailbox/mailbox-director.ts";
 import {
-  MAILBOX_POLLER_PACING,
   type MailboxPollBatch,
   MailboxPoller,
   type MailboxPollingTimeoutPolicy,
@@ -61,7 +60,6 @@ import { QueryReplies } from "../queries/query-replies.ts";
 import { type QuerySenderPacket, WitnessInquisitor } from "../queries/witness-inquisitor.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { Receiptor } from "../witness/receipting.ts";
-import { type DoerPacing, PROTOCOL_PACING } from "./doing.ts";
 import { connectFacts, disconnectFacts, factRouterDo, type FactWiring } from "./fact-router.ts";
 import { HostReporter } from "./host-reporter.ts";
 import { IpexAuxiliaries } from "./ipex-auxiliaries.ts";
@@ -70,7 +68,6 @@ import {
   composeOwners,
   operationOwnersDo,
   type OperationStores,
-  OWNER_PACING,
   type RuntimeOperations,
 } from "./operation-owners.ts";
 import { ResultWatcher } from "./result-watcher.ts";
@@ -171,14 +168,6 @@ export interface AgentRuntime {
   kelPublisher: KelPublisher;
   /** Genus of the attachments sent to witnesses with an event to receipt; v1 when absent. */
   readonly witnessGvrsn?: Versionage;
-  /** Pacing of the owners loop `runAgentRuntime` runs. */
-  readonly ownerPacing: Readonly<DoerPacing>;
-  /** Pacing of the KEL publisher loop `runAgentRuntime` runs. */
-  readonly publisherPacing: Readonly<DoerPacing>;
-  /** Pacing of the protocol-facing background loops `runAgentRuntime` runs. */
-  readonly protocolPacing: Readonly<DoerPacing>;
-  /** Pacing of the mailbox poller `runAgentRuntime` runs. */
-  readonly pollerPacing: Readonly<DoerPacing>;
   /**
    * Background unsigned-request sender, run independently of reply intake.
    * Pending sender work excludes semantic query waits; their invoking operations
@@ -254,14 +243,6 @@ export interface AgentRuntimeOptions {
   witnessGvrsn?: Versionage;
   /** Retry delays and budget of KEL posts to mailboxes; the production policy when absent. */
   kelPublishRetry?: Readonly<RetryPolicy>;
-  /** Least time between passes of the operation owners loop; {@link OWNER_PACING} when absent. A host that must be gentler (a background tab, a battery) slows it. */
-  ownerPacing?: Readonly<DoerPacing>;
-  /** Least time between passes of the KEL publisher loop; {@link KEL_PUBLISHER_PACING} when absent. */
-  publisherPacing?: Readonly<DoerPacing>;
-  /** Tock of the protocol-facing background loops (responses, queries, OOBI, authentication, signals, TEL publication, delegation, group counseling); {@link PROTOCOL_PACING} when absent. */
-  protocolPacing?: Readonly<DoerPacing>;
-  /** Least time between two selections of the mailbox endpoints to poll; {@link MAILBOX_POLLER_PACING} when absent. */
-  pollerPacing?: Readonly<DoerPacing>;
   /** Borrowed legacy registry store; the runtime creates its processors and never closes this store. */
   reger?: Reger;
   /** An injected v2 manager and its backing store remain caller-owned. */
@@ -631,11 +612,7 @@ export function* createAgentRuntime(
     delegating,
     counselor,
     kelPublisher,
-    ownerPacing: options.ownerPacing ?? OWNER_PACING,
     witnessGvrsn: options.witnessGvrsn,
-    publisherPacing: options.publisherPacing ?? KEL_PUBLISHER_PACING,
-    protocolPacing: options.protocolPacing ?? PROTOCOL_PACING,
-    pollerPacing: options.pollerPacing ?? MAILBOX_POLLER_PACING,
     querying,
     replyStreams,
     vdr,
@@ -1073,7 +1050,6 @@ export function* runAgentRuntime(
   options: RuntimeWorkerOptions = {},
 ): Operation<void> {
   runtime.querying.configure({ hab: options.hab });
-  const tockMs = runtime.protocolPacing.tockMs;
   const kramer = runtime.protocol.kvy.kramer;
   const ports = factPorts(runtime);
   const facts = new Deck<Fact>();
@@ -1086,8 +1062,8 @@ export function* runAgentRuntime(
   const tasks = [
     yield* spawn(() => factRouterDo(facts, factWiring(runtime))),
     yield* spawn(() => runtime.results.watchDo()),
-    yield* spawn(() => runtime.querying.deliverDo(tockMs)),
-    yield* spawn(() => runtime.postman.deliverDo(tockMs)),
+    yield* spawn(() => runtime.querying.deliverDo()),
+    yield* spawn(() => runtime.postman.deliverDo()),
     ...(runtime.vdr
       ? [
         yield* spawn(() =>
@@ -1099,19 +1075,18 @@ export function* runAgentRuntime(
             }),
             runtime.http,
             runtime.clock,
-            tockMs,
           )
         ),
       ]
       : []),
-    yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null, tockMs)),
-    yield* spawn(() => runtime.protocol.escrowDo(runtime.clock, tockMs)),
-    yield* spawn(() => runtime.oobiery.oobiDo(tockMs)),
-    yield* spawn(() => runtime.authenticator.authDo(tockMs)),
-    ...(kramer ? [yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock, tockMs))] : []),
+    yield* spawn(() => runtime.respondant.respondDo(options.hab ?? null)),
+    yield* spawn(() => runtime.protocol.escrowDo(runtime.clock)),
+    yield* spawn(() => runtime.oobiery.oobiDo()),
+    yield* spawn(() => runtime.authenticator.authDo()),
+    ...(kramer ? [yield* spawn(() => kramPruneDo(kramer, runtime.kramWork, runtime.clock))] : []),
     ...(runtime.signaler
       ? [
-        yield* spawn(() => runtime.signaler!.signalDo(runtime.clock, tockMs)),
+        yield* spawn(() => runtime.signaler!.signalDo(runtime.clock)),
       ]
       : []),
     ...(options.pollMailbox ?? true
@@ -1119,14 +1094,13 @@ export function* runAgentRuntime(
         yield* spawn(function*() {
           yield* runtime.mailboxPoller.pollDo(
             (batch) => takeMail(runtime, batch),
-            runtime.pollerPacing.tockMs,
           );
         }),
       ]
       : []),
-    yield* spawn(() => runtime.delegating.delegateDo(tockMs)),
-    yield* spawn(() => runtime.counselor.counselDo(runtime.clock, tockMs)),
-    yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock, runtime.publisherPacing.tockMs)),
+    yield* spawn(() => runtime.delegating.delegateDo()),
+    yield* spawn(() => runtime.counselor.counselDo(runtime.clock)),
+    yield* spawn(() => kelPublisherDo(runtime.kelPublisher, runtime.clock)),
     ...(runtime.operations
       ? [
         yield* spawn(() =>
@@ -1135,7 +1109,7 @@ export function* runAgentRuntime(
             rootReplicator: runtime.rootReplicator,
             work: runtime.ownerWork,
             clock: runtime.clock,
-          }, runtime.ownerPacing.tockMs)
+          })
         ),
       ]
       : []),

@@ -40,7 +40,7 @@ import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { Credentialer } from "../../../../src/vdr/credentialing.ts";
-import { composeRuntime, elapse, flush, routeFacts, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, routeFacts, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
 import type { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import {
   accept,
@@ -92,9 +92,9 @@ interface FactScene {
 /** Passcode that encrypts the world's keeper, which registry roots require. */
 const BRAN = "0123456789abcdefghijk";
 
-/** Scenarios with KRAM need a receiver's clock that runs a little ahead of the messages' own. */
+/** Scenarios with KRAM need a receiver's clock that runs a little ahead of the messages' own, which is real time. */
 function aheadOf(clock: ManualRuntimeClock): ManualRuntimeClock {
-  clock.advance(1_000);
+  clock.advance(Date.now() + 1_000 - clock.now());
   return clock;
 }
 
@@ -630,7 +630,10 @@ const scenes: Readonly<Record<WatchKind, readonly FactScene[]>> = {
       return {
         // The operation is over; the stored Admit is what completes the Grant.
         watch: { kind: "issuance", ops: s.holderOwner(), grant, want: "ended" },
-        act: () => progressed(admitIssuance(ops.deps, grant)),
+        *act() {
+          aheadOf(world.clock); // a slow machine has used up the lead by now
+          yield* admitIssuance(ops.deps, grant);
+        },
         runtime: s.holder.runtime,
       };
     },
@@ -789,7 +792,7 @@ function* waitedOn({ results }: AgentRuntime, watch: ResultWatch): Operation<() 
     yield* results.wait(watch, null);
     isOver = true;
   });
-  yield* flush();
+  yield* settle();
   return () => isOver;
 }
 
@@ -803,7 +806,7 @@ function* settles({ fact, arrange }: FactScene, routed: boolean): Operation<bool
     assertEquals(isOver(), false, "the condition is false before the commit");
     const acting = act();
     if (acting) yield* acting;
-    yield* flush();
+    yield* settle();
     if (!routed) {
       const { isReached } = WATCH_RULES[watch.kind].read(watch as never);
       assertEquals(isReached, !isTransient, "the commit makes the condition true");
@@ -879,7 +882,7 @@ Deno.test("kelPublication: a wait goes on until every mailbox was told", async (
     yield* spawn(() => runtime.results.watchDo());
     const isOver = yield* waitedOn(runtime, watch), acting = act();
     if (acting) yield* acting;
-    yield* flush();
+    yield* settle();
     assertEquals(isOver(), false);
   });
 });
