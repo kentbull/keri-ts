@@ -687,7 +687,14 @@ export {
   type KramRefusalReason,
   type KramTimeRefusal,
 } from "../core/mailbox/kram-time.ts";
-export { DEFAULT_KRAM_CACHES, type KramConfig, Kramer, type KramRefusal } from "../core/mailbox/kraming.ts";
+export {
+  DEFAULT_KRAM_CACHES,
+  type KramConfig,
+  Kramer,
+  type KramRefusal,
+  type KramWindows,
+  withIpexExchangeWindows,
+} from "../core/mailbox/kraming.ts";
 export {
   CREDENTIAL_MAILBOX_TOPIC,
   DELEGATE_MAILBOX_TOPIC,

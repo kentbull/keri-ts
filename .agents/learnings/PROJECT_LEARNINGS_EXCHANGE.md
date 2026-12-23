@@ -484,6 +484,8 @@ authenticate signatures. Raw query sigers use the claimed sender only when no
 last-establishment group is present. Optional KRAM remains
 [3f](../../docs/plans/exchange/EXCHANGE_ADMISSION_PLAN.md).
 Internal cache policy owns exact route/ilk/catchall selection and compact exemptions.
+IPEX messages have default rows with seven-day `xl`/`pxl` (`withIpexExchangeWindows`): a person
+answers them. DH and Unblind queries join no KRAM exchange and keep the catchall.
 Persist staged windows with cache rows; reconfigure from active windows, preserve
 drift and keep pruning at least as long as active acceptance. Restart safety and
 stale-owner refresh strengthen the frozen reference; runtime composition owns intake.
