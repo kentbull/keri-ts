@@ -24,7 +24,7 @@ import { MemoryChangeSink, signalerChangeSink } from "../../../../src/app/runtim
 import type { HttpClient } from "../../../../src/app/transport/http-client.ts";
 import { NodeHttpClient } from "../../../../src/app/transport/node-http-client.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
-import { flush } from "../../../support/packet-runtime.ts";
+import { settle } from "../../../support/packet-runtime.ts";
 
 /** Stand-in delegating workflow: durable state is a phase map the fake runtime advances. */
 function fakeDelegation() {
@@ -55,7 +55,7 @@ function fakeDelegation() {
   // The host's own runtime: advances the workflow while a library wait only observes.
   function* hostAdvances(pre: string) {
     const watcher = yield* spawn(() => results.watchDo());
-    yield* flush();
+    yield* settle();
     completed.add(key(pre, 0));
     phases.delete(key(pre, 0));
     results.work.append({ kind: "delegated", pre, said: pre });

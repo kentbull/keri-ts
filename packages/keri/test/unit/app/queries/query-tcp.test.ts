@@ -9,7 +9,7 @@ import { TransportError } from "../../../../src/app/transport/transport-error.ts
 import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
-import { composeRuntime, elapse, flush, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
 import { listen, observed, until } from "../../../support/tcp-peer.ts";
 
 /** An asker, and an attester that holds the log of `subject` and answers what the test lets it. */
@@ -61,7 +61,7 @@ Deno.test("a query keeps output open until its answer comes, and processes the w
     querying.enqueue(request);
     const result = yield* observed(querying.deliverOnce());
     yield* call(() => peer.reached.promise);
-    yield* flush();
+    yield* settle();
     yield* elapse(clock, QUERY_ANSWER_LIMIT_MS - 1);
     assertEquals([peer.sawEnd, result.outcome], [false, "pending"]);
     peer.socket!.write(replay[0]);
@@ -85,7 +85,7 @@ Deno.test("a query without an answer fails at its limit, and the next one is sen
     querying.enqueue(request);
     const first = yield* observed(querying.deliverOnce());
     yield* call(() => peer.reached.promise);
-    yield* flush();
+    yield* settle();
     yield* elapse(clock, QUERY_ANSWER_LIMIT_MS - 1);
     assertEquals([first.outcome, peer.connections], ["pending", 1], "one worker sends one query at a time");
     yield* elapse(clock, 1);
@@ -111,7 +111,7 @@ Deno.test("each query fails at the limit its own caller stated", async () => {
       querying.enqueue({ ...request, answerWithinMs });
       const sent = yield* observed(querying.deliverOnce());
       yield* until(() => peer.connections > asked);
-      yield* flush();
+      yield* settle();
       yield* elapse(clock, answerWithinMs - 1);
       assertEquals(sent.outcome, "pending", `still waiting just before ${answerWithinMs} ms`);
       yield* elapse(clock, 1);

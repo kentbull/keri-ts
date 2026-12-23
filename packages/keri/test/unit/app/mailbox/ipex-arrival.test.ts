@@ -13,7 +13,7 @@ import {
 import type { MailboxPollBatch } from "../../../../src/app/mailbox/mailbox-poller.ts";
 import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
-import { flush, watching } from "../../../support/packet-runtime.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 /** Durable-state fake: only the two stores the status read touches. */
 function fakeStores() {
@@ -91,7 +91,7 @@ Deno.test("waitForIpexArrival only observes: the host's own work makes state arr
   const settled = await run(function*() {
     const results = yield* watching([]);
     const wait = yield* spawn(() => waitForIpexArrival(results, deps, baseline, { timeoutMs: 60_000 }));
-    yield* flush();
+    yield* settle();
     exns.push(exn("Egrant", "/ipex/grant"));
     results.work.append({ kind: "exn", said: "Egrant" });
     return yield* wait;

@@ -17,6 +17,7 @@ export function groupEventForwarding(hby: Habery, postman: Poster): GroupForward
   const sends = new OpenSends(postman);
   return {
     waitingOn: () => sends.overdue(),
+    takeAnswers: () => sends.takeAnswers(),
     *forward(event: GroupEventRef, members: readonly string[]): Operation<GroupForwardResult> {
       const { serder } = acceptedEventReplayMessage(hby, event.pre, event.sn);
       const { message } = acceptedEventReplayMessage(hby, event.pre, event.sn, serder.pvrsn);

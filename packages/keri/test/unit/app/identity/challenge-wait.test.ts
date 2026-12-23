@@ -13,7 +13,7 @@ import {
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
-import { flush, watching } from "../../../support/packet-runtime.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 const words = ["bake", "cole", "dino"];
 
@@ -75,7 +75,7 @@ Deno.test("an expired challenge wait is a value; an arriving response settles it
         },
       });
       const wait = yield* spawn(() => waitForChallengeResponse(results, strict, signer, words, { timeoutMs: 60_000 }));
-      yield* flush();
+      yield* settle();
       // Exchange intake says so once the handler has stored the response.
       hby.db.facts.send({ kind: "exn", said: accept(hby, signerHab, words) });
       const settled = yield* wait;

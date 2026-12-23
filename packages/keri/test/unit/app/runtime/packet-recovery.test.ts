@@ -21,11 +21,10 @@ import {
   counted,
   elapse,
   failureOf,
-  flush,
   keylessReply,
   type PacketRuntime,
+  settle,
   temporaryHabery,
-  tocks,
 } from "../../../support/packet-runtime.ts";
 import { countAsks } from "../../../support/requests.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
@@ -44,13 +43,13 @@ function partiallySignedLocation(source: Habery) {
 }
 
 /**
- * Count the escrow passes that run while the clock moves past the re-ask time and then stands for two more seconds,
+ * Count the escrow passes that run while the clock moves past the re-ask time and then two seconds further,
  * with nothing arriving. A worker at rest runs at most the one pass its old alarm owes it.
  */
 function* passesPastTheAskTime(runtime: AgentRuntime, clock: ManualRuntimeClock): Operation<number> {
   const passes = counted(runtime.protocol, "processEscrowsOnce");
   yield* elapse(clock, 8_000);
-  for (let tock = 0; tock < 64; tock++) yield* elapse(clock);
+  yield* elapse(clock, 2_000);
   return passes();
 }
 
@@ -61,11 +60,11 @@ Deno.test("a reply whose signer is known but still short of its threshold leaves
     try {
       const { hab, body, tsg } = partiallySignedLocation(source);
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       runtime.protocol.rvy.processReply({ serder: body, tsgs: [tsg] });
-      yield* tocks(clock);
+      yield* settle();
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, hab.pre, 0).message);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.rpes.cnt(), 1, "one signature of two still waits");
       assert((yield* passesPastTheAskTime(runtime, clock)) <= 1, "nothing is asked, so nothing is due");
     } finally {
@@ -88,7 +87,7 @@ Deno.test("a transaction-state notice that moved on to wait for its event leaves
       const vcp = inceptRegistry(issuer.pre, { cnfg: [TraitDex.NoBackers] });
       yield* runtime.reactor.processBytes(inception);
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       const state = {
         vn: [1, 0],
         i: vcp.pre!,
@@ -103,11 +102,11 @@ Deno.test("a transaction-state notice that moved on to wait for its event leaves
       };
       const notice = reply(`/tsn/registry/${issuer.pre}`, state, { pre: issuer.pre });
       yield* runtime.reactor.processBytes(issuer.endorse(notice));
-      yield* tocks(clock);
+      yield* settle();
       const reger = runtime.vdr!.reger;
       assertEquals(reger.txnsb.escrowdb.cnt(), 1, "the notice waits for its signer's key state");
       yield* runtime.reactor.processBytes(rotation);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(reger.txnsb.escrowdb.cnt(), 1, "and then for the registry event");
       assert((yield* passesPastTheAskTime(runtime, clock)) <= 1, "nothing is asked, so nothing is due");
     } finally {
@@ -160,7 +159,7 @@ Deno.test("a runtime whose worker failed at startup can be started again on the 
       assertEquals(failure.message, "store fault");
       runtime.oobiery.oobiDo = oobiDo;
       const task = yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* flush();
+      yield* settle();
       yield* task.halt();
     } finally {
       yield* runtime.close();
@@ -179,16 +178,16 @@ Deno.test("a second runtime on a running store is refused and takes nothing from
       sender.interact();
       const later = acceptedEventReplayMessage(source, sender.pre, 1).message;
       const first = yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       const failure = yield* failureOf(() => runAgentRuntime(runtime, { pollMailbox: false }));
       assert(failure.message.includes("reader"), failure.message);
       yield* runtime.reactor.processBytes(later);
       yield* runtime.reactor.processBytes(inception);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.getKever(sender.pre)?.sn, 1, "the first runtime still hears of commits");
       yield* first.halt();
       const next = yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* next.halt();
     } finally {
       yield* runtime.close();
@@ -207,16 +206,16 @@ Deno.test("work stored while the runtime is stopped is done when it starts again
       const inception = acceptedEventReplayMessage(source, sender.pre, 0).message;
       sender.interact();
       const first = yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, sender.pre, 1).message);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(hby.db.ooes.cnt(), 1, "the later event waits on its inception");
       yield* first.halt();
       yield* runtime.reactor.processBytes(inception);
       const url = `http://auth.test/.well-known/keri/oobi/${sender.pre}`;
       runtime.oobiery.resolve(url);
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       assertEquals([hby.db.getKever(sender.pre)?.sn, hby.db.ooes.cnt()], [1, 0]);
       assertEquals([hby.db.woobi.cnt(), hby.db.mfa.cnt()], [0, 0], "the well-known job ran");
     } finally {
@@ -233,15 +232,15 @@ Deno.test("a reply parked before a restart is sent when its signer was held whil
     try {
       const { keyless, signer, answer } = keylessReply(hby);
       const first = yield* spawn(() => runAgentRuntime(runtime, { hab: keyless, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       runtime.respondant.work.append(answer);
-      yield* tocks(clock);
+      yield* settle();
       yield* first.halt();
       assertEquals([runtime.respondant.hasPending, runtime.postman.evts.length], [true, 0], "the reply is parked");
       hby.mgr.hold([signer]);
       const sent = counted(runtime.postman, "sendAll");
       yield* spawn(() => runAgentRuntime(runtime, { hab: keyless, pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       assertEquals([sent(), runtime.respondant.hasPending], [1, false], "the parked reply was sent");
     } finally {
       yield* runtime.close();
@@ -281,12 +280,12 @@ Deno.test("a pending exchange asks again for what it lacks, on a widening schedu
     try {
       const asked = countAsks(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       const exchange = yield* partiallySignedExchange(scene);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(asked(), 1, "asked on arrival, and not again by the passes that follow");
       yield* elapse(clock, AskSchedule.FirstAskMs);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(asked(), 2, "asked again when the wait is over, by the worker's own timer");
       yield* runtime.exc.processEvent({ serder: exchange.serder, tsgs: [exchange.complete] });
       assertEquals(hby.db.exns.get([exchange.said])?.said, exchange.said);
@@ -344,12 +343,12 @@ Deno.test("a waiting introduction asks for its signer once, however many passes 
       );
       const asked = countAsks(runtime);
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       runtime.protocol.rvy.processReply({ serder: body, tsgs: [tsg] });
-      yield* tocks(clock);
+      yield* settle();
       for (let round = 0; round < 5; round++) {
         hby.db.facts.send({ kind: "schema", said: "E".repeat(44) });
-        yield* tocks(clock, 2);
+        yield* settle();
       }
       assertEquals(asked(), 1);
     } finally {
@@ -377,12 +376,12 @@ Deno.test("a reply accepted by a later escrow pass keeps no ask time", async () 
         hab.sign(body.raw, true) as Siger[],
       );
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       runtime.protocol.rvy.processReply({ serder: body, tsgs: [tsg] });
-      yield* tocks(clock);
+      yield* settle();
       assertEquals(askTimes(runtime.protocol.rvy), 1);
       yield* runtime.reactor.processBytes(acceptedEventReplayMessage(source, hab.pre, 0).message);
-      yield* tocks(clock);
+      yield* settle();
       assertEquals([hby.db.rpes.cnt(), askTimes(runtime.protocol.rvy)], [0, 0]);
     } finally {
       yield* runtime.close();
@@ -433,18 +432,18 @@ Deno.test("a witness signs what it accepts when the host names no habitat and an
       controller.interact();
       // The exchange pass suspends, as one with stored work does.
       runtime.exc.processEscrows = function*() {
-        yield* flush();
+        yield* settle();
         return null;
       };
       yield* spawn(() => runAgentRuntime(runtime, { pollMailbox: false }));
-      yield* tocks(clock);
+      yield* settle();
       for (const sn of [1, 0]) {
         const { message } = acceptedEventReplayMessage(source, controller.pre, sn);
         for (const frame of parseBytes(message)) {
           yield* runtime.protocol.dispatch(frame, { local: true, escrows: true });
         }
       }
-      yield* tocks(clock);
+      yield* settle();
       const receipts = (sn: number) =>
         hby.db.wigs.get([controller.pre, hby.db.kels.getLast(controller.pre, sn)!]).length;
       assertEquals([receipts(0), receipts(1)], [1, 1], "the event the escrow pass released is receipted too");

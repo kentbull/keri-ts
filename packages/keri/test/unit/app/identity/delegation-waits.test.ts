@@ -18,7 +18,7 @@ import { HUMAN_WAIT_MS } from "../../../../src/core/due.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
-import { elapse, flush, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { counted, elapse, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
 import { waitsAreSent } from "../../../support/poster-substitution.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer } from "../../../support/runtime-fakes.ts";
 
@@ -84,7 +84,7 @@ Deno.test("a delegation nobody approves ends after seven days and its last quest
   await run(function*() {
     const w = yield* world(), { hby, clock, delegate } = w;
     const anchorer = yield* asked(w);
-    yield* spawn(() => anchorer.delegateDo(1_000));
+    yield* spawn(() => anchorer.delegateDo());
     anchorer.work.append({ kind: "started" });
     yield* elapse(clock, 1_000);
     const status = () => eventStatus({ db: hby.db, anchorer }, delegate.pre, 1);
@@ -219,12 +219,37 @@ Deno.test("a request behind a long queue is sent once, and its late outcome move
     }
     const anchorer = w.start();
     yield* spawn(() => postman.deliverDo());
-    yield* spawn(() => anchorer.delegateDo(1_000));
+    yield* spawn(() => anchorer.delegateDo());
     anchorer.beginLatest(delegate.pre);
-    yield* flush();
+    yield* settle();
     for (let waited = 0; waited < 4 * DELIVERY_WAIT_MS; waited += 10_000) yield* elapse(clock, 10_000);
     assertEquals(requests.length, 1);
     assertEquals(anchorer.workflowStatus(delegate.pre, "1").phase, "waitingDelegatorAnchor");
+    yield* hby.close(true);
+  });
+});
+
+Deno.test("the outcome of a late request wakes the Anchorer once, and is read when the delegate can sign again", async () => {
+  await run(function*() {
+    // No delivery worker runs, so the request stays queued until the test answers it.
+    const { hby, delegate, clock, postman, start } = yield* world();
+    const anchorer = start();
+    yield* spawn(() => anchorer.delegateDo());
+    anchorer.beginLatest(delegate.pre);
+    anchorer.work.append({ kind: "started" });
+    yield* settle();
+    yield* elapse(clock, DELIVERY_WAIT_MS);
+    const canSign = delegate.canSign.bind(delegate);
+    delegate.canSign = () => false;
+    const passes = counted(anchorer, "processAllOnce");
+    const [request] = postman.evts.toArray();
+    request.outcomes!.append({ kin: "sent", evt: request, deliveries: ["http://delegator.test/"] });
+    yield* settle();
+    assertEquals(passes(), 1, "an outcome nobody can use yet starts no second pass");
+    delegate.canSign = canSign;
+    anchorer.work.append({ kind: "signerHeld", pubs: [] });
+    yield* settle();
+    assertEquals(postman.evts.length, 2, "the request counts as delivered, so the event follows it");
     yield* hby.close(true);
   });
 });

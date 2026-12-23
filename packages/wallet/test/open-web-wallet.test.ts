@@ -567,7 +567,7 @@ Deno.test("held signers: a store opens without its signer, health lists it until
   };
   const p = page();
   const reopen = (extra: Partial<OpenWebWalletOptions> = {}) => p.open({ host: { ...p.host, http: served }, ...extra });
-  /** Wait until `condition` holds; the runtime's loops run on their own tocks. */
+  /** Wait until `condition` holds; the runtime's workers run by themselves. */
   const until = async (condition: () => boolean) => {
     for (let waited = 0; !condition() && waited < 5_000; waited += 20) await sleep(20);
     assert(condition());
@@ -997,7 +997,7 @@ async function relayAgent() {
   return { agentHby, relay, third, serving, requests, http };
 }
 
-/** Wait until `condition` holds; the runtime's loops run on their own tocks. */
+/** Wait until `condition` holds; the runtime's workers run by themselves. */
 async function until(condition: () => boolean) {
   for (let waited = 0; !condition() && waited < 5_000; waited += 20) await sleep(20);
   assert(condition());

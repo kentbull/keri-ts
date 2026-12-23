@@ -25,7 +25,7 @@ import {
 } from "../../../../src/app/ipex/issuance.ts";
 import { KramRefusedError, ValidationError } from "../../../../src/core/errors.ts";
 import { PacketBatch } from "../../../../src/core/packets.ts";
-import { flush, watchingRuntime } from "../../../support/packet-runtime.ts";
+import { settle, watchingRuntime } from "../../../support/packet-runtime.ts";
 import { deadlineOf, pastDeadline, refuses, route, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 /** One exchange up to the point where the holder has consented and the issuer has begun. */
@@ -620,7 +620,7 @@ Deno.test("a wait does not settle while the operation still owes a delivery for 
     let isOwed = true;
     holderOps.owes = () => isOwed;
     const wait = yield* spawn(() => waitForIssuance(results, holderOps, grant, { timeoutMs: 60_000, want: "admit" }));
-    yield* flush();
+    yield* settle();
     assertEquals(results.pending, 1, "the phase is reached, yet the queued message keeps the wait open");
     isOwed = false;
     s.holder.hby.db.facts.send({ kind: "issuance", grant });

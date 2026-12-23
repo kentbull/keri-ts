@@ -36,7 +36,7 @@ import { nextAfter } from "../../core/due.ts";
 import { PacketBatch, type PolledPacket, WorkPort } from "../../core/packets.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import { localGroupsOf } from "../multisig/group-members.ts";
-import { type DoerPacing, type PassResult, workerDo } from "../runtime/doing.ts";
+import { type PassResult, workerDo } from "../runtime/doing.ts";
 import { OperationTurn } from "../runtime/operation-turn.ts";
 import type { ResultWatcher } from "../runtime/result-watcher.ts";
 import type { RetryPolicy } from "../runtime/retry-backoff.ts";
@@ -67,10 +67,6 @@ export const DEFAULT_KEL_PUBLISH_RETRY: Readonly<RetryPolicy> = Object.freeze({
   maxMs: KEL_PUBLISH_MAX_DELAY_MS,
   boundMs: KEL_PUBLISH_BUDGET_MS,
 });
-/** Milliseconds between publisher passes; retries start at one second, so a finer tock buys nothing. */
-export const KEL_PUBLISHER_TOCK_MS = 250;
-/** The production pacing of the publisher fiber. */
-export const KEL_PUBLISHER_PACING: Readonly<DoerPacing> = Object.freeze({ tockMs: KEL_PUBLISHER_TOCK_MS });
 
 /** Collaborators of the publisher. */
 export interface KelPublisherDeps extends KelPublishingDeps {
@@ -525,9 +521,8 @@ function isPostable({ hold, url }: Derived): boolean {
 export function* kelPublisherDo(
   publisher: KelPublisher,
   clock: RuntimeClock,
-  tockMs: number = KEL_PUBLISHER_TOCK_MS,
 ): Operation<never> {
-  return yield* workerDo(publisher.work, clock, tockMs, (packets) => publisher.processOnce({ packets }));
+  return yield* workerDo(publisher.work, clock, (packets) => publisher.processOnce({ packets }));
 }
 
 /** Wait choices of {@link KelPublisher.waitForPublication}. */

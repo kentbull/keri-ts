@@ -17,7 +17,7 @@ import { TransportError } from "../../../../src/app/transport/transport-error.ts
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
-import { composeRuntime, elapse, failureOf, flush } from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, failureOf, settle } from "../../../support/packet-runtime.ts";
 import { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import { endsAfterSender, listen, observed, openReceipt, type Peer, until } from "../../../support/tcp-peer.ts";
 
@@ -90,7 +90,7 @@ Deno.test("every byte reaches a peer that answers each chunk and reads slower th
     for (let turn = 0; turn < 400 && peer.receivedBytes < bytes.length; turn++) {
       if (peer.isClosed) break;
       peer.socket?.resume();
-      yield* flush();
+      yield* settle();
     }
     assert(atSourceEnd < bytes.length, "bytes were still on their way when the last one was written");
     assertEquals(peer.receivedBytes, bytes.length);
@@ -139,15 +139,15 @@ Deno.test("an expected receipt keeps output open until it is whole, and not a mo
     const peer = yield* listen(endsAfterSender);
     const result = yield* observed(new TCPMessenger(peer.url, clock, runtime.protocol).send(MESSAGE, { expects }));
     yield* call(() => peer.reached.promise);
-    yield* flush();
+    yield* settle();
     yield* elapse(clock, LIMIT_MS);
     peer.socket!.write(openReceipt(witness, earlier));
-    yield* flush();
+    yield* settle();
     yield* elapse(clock, LIMIT_MS - 1);
     assertEquals([peer.sawEnd, result.outcome], [false, "pending"], "the receipt of another event ends nothing");
     const receipt = openReceipt(witness, event);
     peer.socket!.write(receipt.slice(0, -1));
-    yield* flush();
+    yield* settle();
     assertEquals(peer.sawEnd, false, "one byte is missing");
     peer.socket!.write(receipt.slice(-1));
     // The clock stands still from here: nothing is waited out.
@@ -202,10 +202,10 @@ Deno.test("an expected receipt that does not come in the caller's time fails the
       const messenger = new TCPMessenger(peer.url, clock, runtime.protocol);
       const result = yield* observed(messenger.send(MESSAGE, { expects }));
       yield* call(() => peer.reached.promise);
-      yield* flush();
+      yield* settle();
       yield* elapse(clock, CALLER_LIMIT_MS - 1);
       if (isTalking) peer.socket!.write(witness.receipt(earlier));
-      yield* flush();
+      yield* settle();
       assertEquals([peer.sawEnd, result.outcome], [false, "pending"]);
       yield* elapse(clock, 1);
       yield* until(() => result.outcome !== "pending");
@@ -242,7 +242,7 @@ Deno.test("a peer that does not end its output within thirty seconds of ours fai
       yield* until(() => peer.sawEnd);
       yield* elapse(clock, LIMIT_MS - 1);
       if (isTalking) peer.socket!.write("more");
-      yield* flush();
+      yield* settle();
       assertEquals(result.outcome, "pending", "the peer has its whole time");
       yield* elapse(clock, 1);
       yield* until(() => result.outcome !== "pending");
@@ -344,7 +344,7 @@ Deno.test("a send completes only when the peer's last answer was processed, and 
       );
       yield* call(() => peer.reached.promise);
       yield* until(() => dispatch.entered() && peer.isClosed);
-      yield* flush();
+      yield* settle();
       assertEquals(result.outcome, "pending");
       dispatch.release(fault);
       yield* until(() => result.outcome !== "pending");
@@ -367,7 +367,7 @@ Deno.test("an answer cut short fails the send although the peer ended its output
     );
     yield* call(() => peer.reached.promise);
     yield* until(() => dispatch.entered() && peer.isClosed);
-    yield* flush();
+    yield* settle();
     dispatch.release();
     yield* until(() => result.outcome !== "pending");
     assertInstanceOf(result.error, TransportError);

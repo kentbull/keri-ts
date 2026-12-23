@@ -24,7 +24,7 @@ import { Deck } from "../../../../src/core/deck.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { httpClient } from "../../../support/http-client.ts";
-import { elapse, failureOf, flush } from "../../../support/packet-runtime.ts";
+import { elapse, failureOf, settle } from "../../../support/packet-runtime.ts";
 import { outcomeOf } from "../../../support/poster-outcomes.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock, silentPeer } from "../../../support/runtime-fakes.ts";
 
@@ -309,7 +309,7 @@ Deno.test("a recipient that never answers fails at the attempt limit and the nex
       postman.send(toSilent, outcomes);
       postman.send(toAnswering, outcomes);
       const worker = yield* spawn(() => postman.process());
-      yield* flush();
+      yield* settle();
       yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
       assertEquals(outcomes.empty, true);
       yield* elapse(clock, 1_000); // and the short time the message may take to upload
@@ -328,7 +328,7 @@ Deno.test("a wait ends at its own time while the message stays queued and is sti
       const outcomes: PosterOutcomes = new Deck();
       postman.send(toAnswering, outcomes);
       const waiting = yield* spawn(() => postman.wait(outcomes, 1_000));
-      yield* flush();
+      yield* settle();
       yield* elapse(clock, 1_000);
       const result = yield* waiting;
       assert(result.kin === "timed-out");
@@ -347,7 +347,7 @@ Deno.test("closing the Poster answers the message being sent and the messages st
       postman.send(toSilent, active);
       postman.send(toAnswering, queued);
       const worker = yield* spawn(() => failureOf(() => postman.process()));
-      yield* flush();
+      yield* settle();
       yield* postman.close();
       yield* worker;
       assertEquals([active, queued].map(deck => deck.toArray().map(outcome => outcome.kin)), [["failed"], ["failed"]]);

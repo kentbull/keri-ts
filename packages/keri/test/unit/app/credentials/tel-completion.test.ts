@@ -9,7 +9,7 @@ import {
 } from "../../../../src/app/credentials/tel-completion.ts";
 import { ResultWatcher } from "../../../../src/app/runtime/result-watcher.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
-import { flush, watching } from "../../../support/packet-runtime.ts";
+import { settle, watching } from "../../../support/packet-runtime.ts";
 
 type Progress = ReturnType<TelCompletionDeps["publication"]["progress"]>;
 
@@ -66,10 +66,10 @@ Deno.test("TEL waits only observe: the host advances progress and nothing else i
   const settled = await run(function*() {
     const results = yield* watching([]);
     const wait = yield* spawn(() => waitForIssuedCredential(results, strict, "ESaid", { timeoutMs: 60_000 }));
-    yield* flush();
+    yield* settle();
     state.progress = "complete";
     results.work.append({ kind: "telPublished", pre: "ESaid", sn: 0 });
-    yield* flush();
+    yield* settle();
     assertEquals(results.pending, 1, "published, and the credential is not saved yet");
     state.saved = true;
     results.work.append({ kind: "credential", said: "ESaid" });

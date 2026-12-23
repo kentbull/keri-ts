@@ -30,9 +30,9 @@ import { servingHost } from "../mailbox/forward-handler.ts";
 import type { Notifier } from "../notifications/notifying.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { packetOrDue, PROTOCOL_PACING } from "../runtime/doing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import { withinAttempt } from "../transport/attempt.ts";
 import { collectBytes } from "../transport/byte-source.ts";
 import { type HttpClient, type HttpStreamResponse, isRequestableHttpUrl } from "../transport/http-client.ts";
@@ -350,13 +350,13 @@ export class Oobiery {
    * This mirrors the KERIpy model where OOBI resolution is its own long-running
    * doer rather than root-owned queue plumbing.
    */
-  *oobiDo(tockMs: number = PROTOCOL_PACING.tockMs): Operation<never> {
+  *oobiDo(): Operation<never> {
     let dueAt: number | null = null;
     while (true) {
       yield* packetOrDue(this.clock, [this.work], dueAt);
       this.takePackets();
       const progressed = yield* this.processNext(this.clock.now());
-      yield* waitOnClock(this.clock, tockMs);
+      yield* runtimeTurn();
       if (progressed) this.work.append({ kind: "progressed" });
       dueAt = earliest(...this.relayNextAt.values());
     }

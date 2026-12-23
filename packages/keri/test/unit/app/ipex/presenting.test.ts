@@ -647,7 +647,7 @@ function* proposeWithProof(g: GroupPresenter): Operation<ProposedWithProof> {
   return { said, awaited, anchor };
 }
 
-Deno.test("a group presentation Grant is signed on the tock after its registry update is accepted", async () => {
+Deno.test("a group presentation Grant is signed on the pass after its registry update is accepted", async () => {
   await run(function*() {
     const g = yield* groupPresenter();
     const { said, awaited, anchor } = yield* proposeWithProof(g);

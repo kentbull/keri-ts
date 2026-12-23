@@ -116,7 +116,6 @@ function* open(
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
     acdc: new Regery(hby, baser),
     kram: KRAM,
-    ownerPacing: { tockMs: 5 },
   });
   return { hby, baser, runtime };
 }

@@ -6,7 +6,7 @@ import { type AddressInfo, createServer, type Socket } from "node:net";
 import type { Hab } from "../../src/app/identity/habbing.ts";
 import { receipt as receiptEvent } from "../../src/core/protocol-eventing.ts";
 import { messagize } from "../../src/core/protocol-serialization.ts";
-import { flush } from "./packet-runtime.ts";
+import { settle } from "./packet-runtime.ts";
 
 /** One listening peer and what it saw of its latest connection. */
 export class Peer {
@@ -79,7 +79,7 @@ export function* observed(send: Operation<unknown>): Operation<SendResult> {
 
 /** Let real socket events arrive until `ready`, without moving the runtime clock. */
 export function* until(ready: () => boolean): Operation<void> {
-  for (let turn = 0; turn < 400 && !ready(); turn++) yield* flush();
+  for (let turn = 0; turn < 400 && !ready(); turn++) yield* settle();
   assertEquals(ready(), true, "the socket event never arrived");
 }
 

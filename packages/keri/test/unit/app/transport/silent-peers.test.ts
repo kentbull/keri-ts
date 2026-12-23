@@ -16,7 +16,7 @@ import {
 import { registerWithWitness } from "../../../../src/app/witness/registration.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { resolveDidWebs } from "../../../../src/did/webs/resolving.ts";
-import { composeRuntime, elapse, failureOf, flush, type PacketRuntime } from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, failureOf, type PacketRuntime, settle } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, silentPeer } from "../../../support/runtime-fakes.ts";
 
 const PEER = "http://peer.test/";
@@ -40,7 +40,7 @@ function* outcomeAtLimit<T>({ clock }: PacketRuntime, call: () => Operation<T>):
     ended = true;
     return outcome;
   });
-  yield* flush();
+  yield* settle();
   yield* elapse(clock, NETWORK_ATTEMPT_LIMIT_MS - 1);
   assertEquals(ended, false, "the peer has its whole time");
   yield* elapse(clock, 1 + UPLOAD_MS);
@@ -186,7 +186,7 @@ Deno.test("a witness that falls silent while it is asked for a receipt is asked 
         };
       outcomes.push({ kind, status });
     });
-    yield* flush();
+    yield* settle();
     let waitedMs = 0;
     for (; waitedMs < WITNESS_RECEIPT_LIMIT_MS - 50; waitedMs += 50) yield* elapse(clock, 50);
     assertEquals([asks, outcomes], [3, []]);

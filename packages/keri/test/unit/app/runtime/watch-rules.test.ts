@@ -40,7 +40,7 @@ import { messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { Credentialer } from "../../../../src/vdr/credentialing.ts";
-import { composeRuntime, elapse, flush, routeFacts, temporaryHabery } from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, routeFacts, settle, temporaryHabery } from "../../../support/packet-runtime.ts";
 import type { ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import {
   accept,
@@ -789,7 +789,7 @@ function* waitedOn({ results }: AgentRuntime, watch: ResultWatch): Operation<() 
     yield* results.wait(watch, null);
     isOver = true;
   });
-  yield* flush();
+  yield* settle();
   return () => isOver;
 }
 
@@ -803,7 +803,7 @@ function* settles({ fact, arrange }: FactScene, routed: boolean): Operation<bool
     assertEquals(isOver(), false, "the condition is false before the commit");
     const acting = act();
     if (acting) yield* acting;
-    yield* flush();
+    yield* settle();
     if (!routed) {
       const { isReached } = WATCH_RULES[watch.kind].read(watch as never);
       assertEquals(isReached, !isTransient, "the commit makes the condition true");
@@ -879,7 +879,7 @@ Deno.test("kelPublication: a wait goes on until every mailbox was told", async (
     yield* spawn(() => runtime.results.watchDo());
     const isOver = yield* waitedOn(runtime, watch), acting = act();
     if (acting) yield* acting;
-    yield* flush();
+    yield* settle();
     assertEquals(isOver(), false);
   });
 });

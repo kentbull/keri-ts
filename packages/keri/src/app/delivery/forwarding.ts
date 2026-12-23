@@ -26,9 +26,9 @@ import { transportMailboxTopic } from "../mailbox/topic-routing.ts";
 import { localGroupMember } from "../multisig/group-members.ts";
 import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { packetOrDue, PROTOCOL_TOCK_MS } from "../runtime/doing.ts";
+import { packetOrDue } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import { NETWORK_ATTEMPT_LIMIT_MS, withinAttempt } from "../transport/attempt.ts";
 import { CesrHttpRefusal } from "../transport/cesr-egress.ts";
 import { NO_RESPONSE } from "../transport/expected-response.ts";
@@ -439,14 +439,13 @@ export class Poster {
    * Deliver queued messages until halted.
    *
    * - sleeps while nothing is queued, and starts as soon as a message is
-   * - waits at least `tockMs` between passes
    * - does not return after `close()`; the host halts it
    */
-  *deliverDo(tockMs: number = PROTOCOL_TOCK_MS): Operation<never> {
+  *deliverDo(): Operation<never> {
     while (true) {
       yield* this.evts.nonEmpty();
       yield* this.process();
-      yield* waitOnClock(this.clock, tockMs);
+      yield* runtimeTurn();
     }
   }
 
@@ -942,7 +941,7 @@ export class OpenSends {
   /** The Deck to send what `key` names with. */
   begin(key: string): PosterOutcomes {
     const outcomes: PosterOutcomes = new Deck();
-    this.waiting.set(key, { outcomes, timedOut: null });
+    this.waiting.set(key, { outcomes, timedOut: null, answer: null });
     return outcomes;
   }
 
@@ -954,7 +953,7 @@ export class OpenSends {
     const send = this.waiting.get(key);
     if (!send) throw new ValidationError(`Nothing was sent for ${key}.`);
     const result = send.timedOut
-      ? send.outcomes.pull() ?? send.timedOut
+      ? send.answer ?? send.outcomes.pull() ?? send.timedOut
       : yield* this.postman.wait(send.outcomes, timeoutMs);
     if (result.kin === "timed-out") send.timedOut = result;
     else this.waiting.delete(key);
@@ -963,7 +962,9 @@ export class OpenSends {
 
   /** Forget the answered sends nobody asked about again, for an owner whose keys do not always come back. */
   forgetAnswered(): void {
-    for (const [key, { outcomes }] of [...this.waiting]) if (!outcomes.empty) this.waiting.delete(key);
+    for (const [key, { outcomes, answer }] of [...this.waiting]) {
+      if (answer || !outcomes.empty) this.waiting.delete(key);
+    }
   }
 
   /** Stop waiting for what `key` names; the message itself is not withdrawn. */
@@ -971,9 +972,18 @@ export class OpenSends {
     this.waiting.delete(key);
   }
 
-  /** The Decks of the sends that outlasted a wait, for the owner's worker to sleep on. */
+  /** The Decks of the sends that outlasted a wait and are not answered yet, for the owner's worker to sleep on. */
   overdue(): PosterOutcomes[] {
-    return [...this.waiting.values()].filter((send) => send.timedOut).map((send) => send.outcomes);
+    return [...this.waiting.values()].filter((send) => send.timedOut && !send.answer).map((send) => send.outcomes);
+  }
+
+  /**
+   * Take the answers of overdue sends off their Decks and keep them for {@link OpenSends.outcome}. A worker that sleeps
+   * on {@link OpenSends.overdue} calls this before each pass: a pass may be unable to use an answer yet, and one left on
+   * its Deck would start pass after pass.
+   */
+  takeAnswers(): void {
+    for (const send of this.waiting.values()) if (send.timedOut) send.answer ??= send.outcomes.pull() ?? null;
   }
 }
 
@@ -982,6 +992,8 @@ interface OpenSend {
   readonly outcomes: PosterOutcomes;
   /** The result of the wait that ran out; null while the first wait runs. */
   timedOut: PosterTimedOut | null;
+  /** The outcome that came after that and that its owner has not asked for yet. */
+  answer: PosterWaitResult | null;
 }
 
 /** What one forwarded delivery wraps: its final recipient, mailbox topic and one decoded source message. */

@@ -11,10 +11,10 @@ import type { Kramer } from "../../core/mailbox/kraming.ts";
 import type { WorkPacket } from "../../core/packets.ts";
 import { packetOrDue } from "./doing.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
-import { waitOnClock } from "./workflow-contract.ts";
+import { runtimeTurn } from "./runtime-turn.ts";
 
 /**
- * Prune in bounded batches, at most one per `tockMs`, until halted.
+ * Prune in bounded batches until halted, with a turn for the host after each.
  *
  * A `staged` packet only moves the alarm. A batch runs on a start, on its own `progressed`, or when a row is due.
  *
@@ -25,7 +25,6 @@ export function* kramPruneDo(
   kramer: Kramer,
   work: Deck<WorkPacket>,
   clock: RuntimeClock,
-  tockMs: number,
 ): Operation<never> {
   let dueAt: number | null = null;
   // The earliest expiry of rows staged since the current pass began; the pass may already be behind them.
@@ -42,7 +41,7 @@ export function* kramPruneDo(
     const due = dueAt !== null && clock.now() >= dueAt;
     if (!asked && !due) continue;
     const result = kramer.prune();
-    yield* waitOnClock(clock, tockMs);
+    yield* runtimeTurn();
     if (!result.passComplete) {
       work.append({ kind: "progressed" });
       continue;

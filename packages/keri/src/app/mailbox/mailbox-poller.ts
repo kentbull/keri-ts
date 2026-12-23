@@ -6,7 +6,7 @@ import type { Relay } from "../delivery/relaying.ts";
 import type { Hab, Habery } from "../identity/habbing.ts";
 import { localGroupsOf } from "../multisig/group-members.ts";
 import { abortable } from "../runtime/abortable.ts";
-import { type DoerPacing, PROTOCOL_TOCK_MS, waitUntil, workerDo } from "../runtime/doing.ts";
+import { waitUntil, workerDo } from "../runtime/doing.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import { waitOnClock } from "../runtime/workflow-contract.ts";
@@ -37,9 +37,6 @@ interface MailboxPollerOptions {
   /** Input of the poller's loop, when a component made before the poller already sends to it. */
   work?: WorkPort;
 }
-
-/** The production pacing of the mailbox poller's selection of endpoints; polling itself is paced by the mailboxes. */
-export const MAILBOX_POLLER_PACING: Readonly<DoerPacing> = Object.freeze({ tockMs: PROTOCOL_TOCK_MS });
 
 /** Told to an endpoint worker whose signer could not sign: look again. */
 interface LookPacket {
@@ -158,15 +155,14 @@ export class MailboxPoller {
    * sleeps until a packet names an identifier whose endpoints may have changed.
    *
    * @param onBatch Awaited endpoint-batch consumer; the durable event cursor advances only after it succeeds. Failure or cancellation leaves that event available for later retrieval.
-   * @param tockMs Least time between two selections.
    * @throws Consumer/transport failures propagate; endpoint workers are joined on scope exit.
    */
-  *pollDo(onBatch: BatchConsumer, tockMs: number = MAILBOX_POLLER_PACING.tockMs): Operation<never> {
+  *pollDo(onBatch: BatchConsumer): Operation<never> {
     const workers = new Map<string, EndpointWorker>();
     // deno-lint-ignore no-this-alias -- Generator callbacks have no lexical this.
     const self = this;
     try {
-      return yield* workerDo(this.work, this.clock, tockMs, function*(packets) {
+      return yield* workerDo(this.work, this.clock, function*(packets) {
         const named = self.namedSubjects(packets, workers);
         if (named === null || named.size > 0) yield* self.syncWorkers(workers, onBatch, named);
         self.tellSigners(packets, workers);

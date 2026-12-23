@@ -33,7 +33,8 @@ import { packetOrDue } from "../runtime/doing.ts";
 import { humanWaitEnded, HumanWaits } from "../runtime/human-wait.ts";
 import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { type ChangeSink, waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
+import { type ChangeSink } from "../runtime/workflow-contract.ts";
 import { NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { deliverWitnessMessage, type WitnessDelivery, type WitnessDeliveryOptions } from "../witness/receipt-client.ts";
@@ -41,7 +42,7 @@ import { eventPayloadMessage, eventReplayMessage, type Hab, type Habery } from "
 
 export const DELEGATE_REQUEST_ROUTE = "/delegate/request";
 
-/** Time between repeated delegator-witness anchor queries: the pacing eight one-second passes used to give. */
+/** Time between repeated delegator-witness anchor queries. */
 export const DELEGATION_ANCHOR_QUERY_RETRY_MS = 8_000;
 
 /** Keep the delegation request row after the delegator could not take it; the next pass sends it again. */
@@ -699,18 +700,17 @@ export class Anchorer {
    * Advance delegation workflows whenever something they wait on is committed, until halted. Its only timers are a
    * failed send, an anchor query and the end of a workflow coming due. The outcome of a message that is still queued
    * wakes it too.
-   *
-   * @param tockMs At most one pass per this many milliseconds.
    */
-  *delegateDo(tockMs: number): Operation<never> {
+  *delegateDo(): Operation<never> {
     let dueAt: number | null = null;
     while (true) {
       yield* packetOrDue(this.clock, [this.work, ...this.sends.overdue()], dueAt);
       this.takePackets();
+      this.sends.takeAnswers();
       const startedAt = this.clock.now();
       yield* this.processAllOnce();
       dueAt = nextAfter(startedAt, this.dueTimes());
-      yield* waitOnClock(this.clock, tockMs);
+      yield* runtimeTurn();
     }
   }
 

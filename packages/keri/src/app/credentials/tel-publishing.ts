@@ -6,7 +6,7 @@ import type { Habery } from "../identity/habbing.ts";
 import { packetOrDue } from "../runtime/doing.ts";
 import { PERSISTENT_RETRY_POLICY, RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
-import { waitOnClock } from "../runtime/workflow-contract.ts";
+import { runtimeTurn } from "../runtime/runtime-turn.ts";
 import { NO_RESPONSE } from "../transport/expected-response.ts";
 import type { HttpClient } from "../transport/http-client.ts";
 import { deliverWitnessMessage } from "../witness/receipt-client.ts";
@@ -84,7 +84,6 @@ export function* publishPendingTel(
  * until halted.
  *
  * @param publication Its `work` Deck is this worker's input; composition sends `started` to it.
- * @param tockMs At most one pass per this many milliseconds.
  */
 export function* telPublicationDo(
   hby: Habery,
@@ -92,7 +91,6 @@ export function* telPublicationDo(
   receiptor: Receiptor,
   http: HttpClient,
   clock: RuntimeClock,
-  tockMs: number,
 ): Operation<never> {
   const retries = new Map<string, RetryBackoff>();
   let dueAt: number | null = null;
@@ -101,7 +99,7 @@ export function* telPublicationDo(
     publication.work.clear();
     yield* publishPendingTel(hby, publication, receiptor, http, clock, retries);
     dueAt = earliest(...[...retries.values()].map((retry) => retry.next));
-    yield* waitOnClock(clock, tockMs);
+    yield* runtimeTurn();
   }
 }
 

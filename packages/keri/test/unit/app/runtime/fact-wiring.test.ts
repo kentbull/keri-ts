@@ -33,7 +33,6 @@ import {
   createAgentRuntime,
   factWiring,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import { PROTOCOL_TOCK_MS } from "../../../../src/app/runtime/doing.ts";
 import { connectFacts, factRouterDo, type FactWiring } from "../../../../src/app/runtime/fact-router.ts";
 import { kramPruneDo } from "../../../../src/app/runtime/kram-pruner.ts";
 import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
@@ -59,8 +58,8 @@ import {
   counted,
   factPortsOf,
   keylessReply,
+  settle,
   temporaryHabery,
-  tocks,
 } from "../../../support/packet-runtime.ts";
 import { FakeRuntimeHttpClient, ManualRuntimeClock } from "../../../support/runtime-fakes.ts";
 import {
@@ -934,13 +933,12 @@ function wiredInput(runtime: AgentRuntime, kind: FactKind, worker: WorkerName): 
 /** Run one worker alone, as `runAgentRuntime` spawns it. */
 function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Operation<unknown> {
   const { hby, runtime, clock } = world;
-  const tock = PROTOCOL_TOCK_MS;
   const workers: Record<WorkerName, () => Operation<unknown>> = {
-    escrows: () => runtime.protocol.escrowDo(clock, tock),
-    oobis: () => runtime.oobiery.oobiDo(tock),
-    auth: () => runtime.authenticator.authDo(tock),
-    delegation: () => runtime.delegating.delegateDo(tock),
-    multisig: () => runtime.counselor.counselDo(clock, tock),
+    escrows: () => runtime.protocol.escrowDo(clock),
+    oobis: () => runtime.oobiery.oobiDo(),
+    auth: () => runtime.authenticator.authDo(),
+    delegation: () => runtime.delegating.delegateDo(),
+    multisig: () => runtime.counselor.counselDo(clock),
     tel: () =>
       telPublicationDo(
         hby,
@@ -948,20 +946,19 @@ function workerOf(world: World, worker: WorkerName, waiting: Waiting): () => Ope
         new Receiptor(hby, runtime.protocol, runtime.http, clock),
         runtime.http,
         clock,
-        tock,
       ),
-    responder: () => runtime.respondant.respondDo(waiting.signer ?? null, tock),
-    query: () => runtime.querying.deliverDo(tock),
-    kram: () => kramPruneDo(runtime.protocol.kvy.kramer!, runtime.kramWork, clock, tock),
-    poller: () => runtime.mailboxPoller.pollDo(() => {}, tock),
-    publisher: () => kelPublisherDo(runtime.kelPublisher, clock, tock),
+    responder: () => runtime.respondant.respondDo(waiting.signer ?? null),
+    query: () => runtime.querying.deliverDo(),
+    kram: () => kramPruneDo(runtime.protocol.kvy.kramer!, runtime.kramWork, clock),
+    poller: () => runtime.mailboxPoller.pollDo(() => {}),
+    publisher: () => kelPublisherDo(runtime.kelPublisher, clock),
     owners: () =>
       operationOwnersDo({
         operations: runtime.operations!,
         rootReplicator: runtime.rootReplicator,
         work: runtime.ownerWork,
         clock,
-      }, tock),
+      }),
     // Neither is a loop of the runtime: a stream belongs to its response, and the host runs its own component.
     mail: () => suspend(),
     application: () => suspend(),
@@ -987,11 +984,11 @@ function* moved(cell: Cell, routed: boolean): Operation<boolean> {
     yield* spawn(() => factRouterDo(facts, wiring));
     const worker = yield* spawn(workerOf(world, cell.worker, waiting));
     if (!startsItself(cell.worker)) wiredStart(runtime, cell.worker);
-    yield* tocks(clock);
+    yield* settle();
     assertEquals(waiting.done(), false, "the work waits before the action");
     const acting = waiting.act();
     if (acting) yield* acting;
-    yield* tocks(clock);
+    yield* settle();
     const result = waiting.done();
     yield* worker.halt();
     return result;
@@ -1044,9 +1041,9 @@ Deno.test("a staged fact alone arms the pruner for the staged message's expiry",
         const input = wiredInput(runtime, "staged", "kram");
         connectFacts([hby.db.facts], facts);
         yield* spawn(() => factRouterDo(facts, routed ? { staged: [input] } : {}));
-        yield* spawn(() => kramPruneDo(runtime.protocol.kvy.kramer!, runtime.kramWork, clock, PROTOCOL_TOCK_MS));
+        yield* spawn(() => kramPruneDo(runtime.protocol.kvy.kramer!, runtime.kramWork, clock));
         runtime.kramWork.append({ kind: "started" });
-        yield* tocks(clock);
+        yield* settle();
         const armed = clock.pendingTimers;
         const proofs: Record<string, string> = signatureFixture.proofs;
         const prior = new KeriDispatchEnvelope({
@@ -1064,7 +1061,7 @@ Deno.test("a staged fact alone arms the pruner for the staged message's expiry",
           receipt,
         );
         assertEquals(staged.kind, "pending");
-        yield* tocks(clock);
+        yield* settle();
         assertEquals(clock.pendingTimers > armed, routed);
       } finally {
         yield* runtime.close();

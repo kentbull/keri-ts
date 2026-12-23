@@ -11,7 +11,7 @@ import { deliverWitnessMessage } from "../../../../src/app/witness/receipt-clien
 import { Receiptor } from "../../../../src/app/witness/receipting.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
-import { composeRuntime, elapse, flush } from "../../../support/packet-runtime.ts";
+import { composeRuntime, elapse, settle } from "../../../support/packet-runtime.ts";
 import { listen, observed, openReceipt, type Peer } from "../../../support/tcp-peer.ts";
 
 /** Virtual time of one step of a submission. */
@@ -87,11 +87,11 @@ function* scene() {
       const startedAt = clock.now();
       const result = yield* observed(receiptor.receipt(controller.pre, { sn, allowTcp: true }));
       for (let step = 0; step < 400 && result.outcome === "pending"; step++) {
-        yield* flush();
+        yield* settle();
         for (const witness of [first, added]) {
           if (clock.now() - startedAt >= witness.delayMs) witness.sendNext();
         }
-        yield* flush();
+        yield* settle();
         yield* elapse(clock, STEP_MS);
       }
       assertEquals([sn, result], [sn, { outcome: "sent" }]);
