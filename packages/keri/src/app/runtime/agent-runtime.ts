@@ -1029,6 +1029,8 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     // owners: a Grant whose exchange retained its root can be finished, and members are owed copies of the root.
     // results: a wait for the root of one registry.
     registryRoot: [owners, results],
+    // owners: whoever ended the round, its keys and candidate salts are deleted.
+    roundEnded: [owners],
     // escrows: a credential waiting on a chained one. results: waits for a credential to be saved.
     // application: so does a Grant whose credential came late.
     credential: [escrows, results, application],

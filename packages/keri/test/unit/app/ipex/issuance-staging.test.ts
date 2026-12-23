@@ -6,9 +6,17 @@ import { type Operation, run } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { IndividualDhke } from "../../../../src/acdc/dhke-individual.ts";
-import { abandonIssuance, approveIssuanceExchange, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
+import {
+  abandonIssuance,
+  approveIssuanceExchange,
+  issuanceStatus,
+  prepareIssuanceGrant,
+  spurnIssuance,
+} from "../../../../src/app/ipex/issuance.ts";
+import { Deck } from "../../../../src/core/deck.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
-import { opened } from "./dhke-fixtures.ts";
+import { type Fact, PacketBatch } from "../../../../src/core/packets.ts";
+import { complete, opened } from "./dhke-fixtures.ts";
 import { pastDeadline, type Scenario, scenario } from "./issuance-fixtures.ts";
 
 type Seam = "stage" | "anchor";
@@ -77,6 +85,7 @@ Deno.test("an issuer that ended before it staged an update stages none after the
     s.clock.skew = pastDeadline(s.issuer, round.grant) + 86_400_000;
     yield* s.issuer.runtime.protocol.processEscrowsOnce();
     assertEquals(yield* laterProcess(s, round), { state: "expired", head: "rip", signed: 0 });
+    assertEquals(leftovers(s), [0, 0, 0], "the root nothing was staged from is gone");
   });
 });
 
@@ -125,3 +134,53 @@ for (const isLive of [true, false]) {
     });
   });
 }
+
+Deno.test("a Spurn that ends a stopped issuer's round leaves no root, and the registry can be used again", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { holderOps, holder, reg, grant } = yield* diedAt(s, "stage");
+    const { wire } = yield* spurnIssuance(holderOps, grant, "no");
+    yield* s.issuer.runtime.reactor.processBytes(wire);
+    yield* s.issuer.runtime.protocol.processEscrowsOnce();
+    assertEquals(outcomeOf(s, grant), "spurned");
+    const later = s.owner();
+    yield* later.processOnce();
+    assertEquals(leftovers(s), [0, 0, 0]);
+    yield* prepareIssuanceGrant(later, {
+      credential: reg.credential(),
+      options: { recipient: holder.pre!, message: "Issue again" },
+    });
+  });
+});
+
+Deno.test("a round that the escrow pass ended loses its key at once, without a live operation or a new process", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { issuer, grant } = yield* opened(s), { hby, runtime } = s.issuer;
+    const facts = new Deck<Fact>();
+    hby.db.facts.connect(facts);
+    runtime.ipex!.release(issuer.pre!);
+    const later = s.owner(), { mgr } = hby, open = mgr.requireRegistryRootAccess;
+    mgr.requireRegistryRootAccess = () => {
+      throw new ValidationError("The Keeper is locked");
+    };
+    yield* later.processOnce();
+    assertEquals(leftovers(s)[0], 1, "the open round keeps its key");
+    s.clock.skew = pastDeadline(s.issuer, grant) + 1_000;
+    yield* runtime.protocol.processEscrowsOnce();
+    mgr.requireRegistryRootAccess = open;
+    assertEquals(outcomeOf(s, grant), "expired");
+    yield* later.processOnce(new PacketBatch([...facts]));
+    assertEquals(leftovers(s)[0], 0);
+  });
+});
+
+Deno.test("each side of an issuance announces its root once", async () => {
+  await run(function*() {
+    const s = yield* scenario(), facts = new Deck<Fact>();
+    for (const { hby } of [s.issuer, s.holder]) hby.mgr.facts.connect(facts);
+    const { issuerOps, holderOps, grant, issuer, holder } = yield* opened(s);
+    approveIssuanceExchange(holderOps, grant);
+    yield* complete(s, issuerOps, holderOps, grant);
+    const announced = [...facts].filter((fact) => fact.kind === "registryRoot").map(({ aid }) => aid);
+    assertEquals(announced, [issuer.pre!, holder.pre!]);
+  });
+});

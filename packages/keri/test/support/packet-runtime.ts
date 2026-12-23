@@ -117,6 +117,7 @@ const NOTHING_WIRED: FactWiring = {
   receipt: [],
   registry: [],
   registryRoot: [],
+  roundEnded: [],
   schema: [],
   signerHeld: [],
   telPublished: [],

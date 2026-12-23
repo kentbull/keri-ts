@@ -207,7 +207,9 @@ Operations on IPEX exchanges end as follows. The Grant's own deadline is the pro
   and never makes a second one. A group's round is in memory, except that `dhrd.` marks a reply that went out.
 - A root is kept (`sroot.`, listed in `scope.` and `rscope.`) only once it is proven: by a holder when an anchored update of
   the issuer opens under it, by an issuer when it stages its own update. The other candidates and the private key are then
-  removed. They are also removed when the round ends in any other way.
+  removed. They are also removed when the round ends in any other way, whoever ends it: `DhkeRounds.end` sends the fact
+  `roundEnded`, and the operation owners then delete them, with a root from which no update was staged. The first look of a
+  new process does the same for what an earlier one left.
 - A round somebody consented to keeps its outcome in `dhrd.` after its Grant left the store: `confirmed`, `shared`, `spurned`,
   `expired`, `headUnopenable`, `suiteUnsupported`, `abandoned` or `failed`. A round without consent leaves with its Grant.
 

@@ -147,7 +147,8 @@ export class ScopeLedger {
       );
       this.db.rscope.pin([scope.registry, ordinalKey(from)], sid);
     });
-    this.owner.facts.send({ kind: "registryRoot", aid: scope.aid });
+    const isKeptAlready = held !== null && !isOther && (record?.holders?.includes(scope.aid) ?? false);
+    if (!isKeptAlready) this.owner.facts.send({ kind: "registryRoot", aid: scope.aid });
   }
 
   /** The update made from a staged root was accepted, so the root stays for good. */
@@ -168,6 +169,11 @@ export class ScopeLedger {
     if (!isEmpty) this.ks.scand.trim([aid, xid, ""]);
   }
 
+  /** Whether the root of a scope is kept and no update made from it was accepted yet. */
+  isStaged({ xid, registry }: RoundScope): boolean {
+    return this.db.scope.get([scopeId(xid, registry)])?.state === "staged";
+  }
+
   /** Forget the root of a round that ended before any update was made from it. An accepted one always stays. */
   dropStagedRoot(scope: RoundScope): void {
     const sid = scopeId(scope.xid, scope.registry), record = this.db.scope.get([sid]);
@@ -183,7 +189,7 @@ export class ScopeLedger {
 
   /**
    * Remove what a crash or an ended Grant left behind: secrets of rounds that are over or gone, and roots no scope names.
-   * One look when the process starts; while it runs, every owner removes its own.
+   * One look when the process starts; while it runs, the secrets of a round leave when it ends.
    *
    * @param openRounds The `(AID, transaction)` pairs of the rounds that go on, joined with a dot.
    */

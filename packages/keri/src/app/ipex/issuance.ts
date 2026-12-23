@@ -305,7 +305,10 @@ export interface IssuanceDeps extends AdmitDeps {
   /** Registry environment; `rgy.store` is the public registry store. */
   readonly rgy: Regery;
   /** Per-identifier DH owners (`runtime.ipex`), so several identifiers can issue on one runtime. */
-  readonly dhkes: Pick<IpexAuxiliaries, "dhke" | "groupDhke" | "individualDhke" | "dropUnusedSecrets">;
+  readonly dhkes: Pick<
+    IpexAuxiliaries,
+    "dhke" | "groupDhke" | "individualDhke" | "dropEndedSecrets" | "dropUnusedSecrets"
+  >;
   /** Non-secret derivation coordinates of blinded registry updates. */
   readonly derived: DerivedUpdateStore;
   /** Delivery retry delays; {@link DEFAULT_RETRY_POLICY} when absent. */
@@ -537,6 +540,7 @@ export class IssuanceOperations {
    */
   *processOnce(packets: PacketBatch = PacketBatch.full): Operation<PassResult> {
     const startedAt = this.deps.clock.now();
+    this.dropSecrets(packets);
     if (!this.isStarted) yield* this.start();
     yield* this.takeOnCandidates(packets);
     const provable = this.provable(packets);
@@ -559,12 +563,11 @@ export class IssuanceOperations {
   }
 
   /**
-   * What an earlier process left: the secrets of rounds that are over are deleted, and an issuer that waits for an Admit
-   * sends its proof support again, because the process may have ended before that message went out.
+   * What an earlier process left: an issuer that waits for an Admit sends its proof support again, because the process may
+   * have ended before that message went out.
    */
   private *start(): Operation<void> {
     this.isStarted = true;
-    this.deps.dhkes.dropUnusedSecrets();
     const { exc, hby, clock } = this.deps;
     for (const { aid, xid, row } of [...this.rounds.entries()]) {
       const hab = hby.habs.get(aid), endsAt = timestampDueMs(row.due);
@@ -574,6 +577,13 @@ export class IssuanceOperations {
       const { raw } = yield* grantWires(exc.retainedInput(row.grant!)!);
       this.part({ src: aid, dest: row.recipient!, msg: this.discloser.proofSupport(raw, hab) }, endsAt);
     }
+  }
+
+  /** Delete the secrets of the rounds that ended, whoever ended them; a full look also finds what an earlier process left. */
+  private dropSecrets(packets: PacketBatch): void {
+    const { dhkes } = this.deps;
+    if (packets.isFull) return dhkes.dropUnusedSecrets();
+    for (const { aid, xid } of packets.of("roundEnded")) dhkes.dropEndedSecrets(aid, xid);
   }
 
   /** An attester named the key state of an identifier, which an issuer may need of its holder. */

@@ -83,6 +83,13 @@ export interface RegistryRootFact {
   aid: string;
 }
 
+/** The DH round of the local individual `aid` in transaction `xid` got its outcome, so its secrets have no use any more. */
+export interface RoundEndedFact {
+  kind: "roundEnded";
+  aid: string;
+  xid: string;
+}
+
 /** A local habitat was created, joined or removed, or a group's member lists changed. */
 export interface HabitatFact {
   kind: "habitat";
@@ -214,6 +221,7 @@ export type Fact =
   | RegistryFact
   | CredentialFact
   | RegistryRootFact
+  | RoundEndedFact
   | HabitatFact
   | SignerHeld
   | AnchoredFact

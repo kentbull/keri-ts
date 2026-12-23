@@ -23,6 +23,7 @@ import {
   Vrsn_2_0,
 } from "../../../../../cesr/mod.ts";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
+import { DhkeRounds } from "../../../../src/acdc/dhke-rounds.ts";
 import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
 import { regcept } from "../../../../src/acdc/messaging.ts";
 import { telPublicationDo } from "../../../../src/app/credentials/tel-publishing.ts";
@@ -887,6 +888,22 @@ const cells: Cell[] = [
   ownersReleasedBy("signerHeld", function*(world) {
     return () => world.hby.mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
   }),
+  {
+    kind: "roundEnded",
+    worker: "owners",
+    bran: "RoundEndedPasscodeSecret",
+    *arrange({ hby, clock }) {
+      const { pre: aid } = hby.makeHab("issuer"), registry = "ERegistry", xid = "ETransaction";
+      const rounds = new DhkeRounds(hby.db), { scopes } = hby.mgr, now = clock.now();
+      const [opened, due] = [now, now + 60_000].map((at) => makeNowIso8601(new Date(at)));
+      rounds.agree(aid, { said: xid, issuer: aid, issuee: "EHolder", xid, registries: [registry], opened, due });
+      scopes.keepPrivateKeys(aid, xid, new Map([[registry, new Uint8Array(32).fill(7)]]));
+      return {
+        act: () => rounds.end(aid, xid, "expired", clock.now()),
+        done: () => scopes.privateKey({ aid, xid, registry }) === null,
+      };
+    },
+  },
   {
     kind: "keyStateNotice",
     worker: "owners",

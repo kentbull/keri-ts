@@ -24,6 +24,7 @@ Fixes:
   its registry can be used again.
 - An issuer whose staged update cannot be anchored yet reads `active` with a `failure` and tries again, in place of `failed`.
   `abandonIssuance` ends such a round for good.
+- The secrets of a key exchange are deleted when it ends, also when the Grant expired or was spurned without a live operation.
 - The caps on waiting Grants also count the ones whose credential schema is unknown.
 - A Grant with a source seal is rebuilt from the store with its credentials inside their own enclosure, so a receiver can
   read it.

@@ -52,7 +52,7 @@ import {
 import type { Operation } from "effection";
 import type { ExchangeDecision, ExchangeInput, Exchanger } from "../app/exchanges/exchanging.ts";
 import type { Hab } from "../app/identity/habbing.ts";
-import type { CandidateSalt, RoundScope } from "../app/identity/scope-ledger.ts";
+import type { CandidateSalt, RoundScope, ScopeLedger } from "../app/identity/scope-ledger.ts";
 import { isLocalGroupHab } from "../app/multisig/group-members.ts";
 import {
   type AuxiliaryQueryProcessor,
@@ -73,7 +73,7 @@ import type { DhkeOutcome, DhkePhase, DhkeRoundRecord, SaltSuiteName, SpurnCode 
 import { type AskRequest, DISCARD_OUTPUT, type QueryRequest } from "../core/requests.ts";
 import { type ReplyProcessDecision, type Revery, unverifiedReplyDecision } from "../core/routing.ts";
 import { makeNowIso8601 } from "../time/mod.ts";
-import { DhkeRounds, isRoundOpen, type OwnMessage } from "./dhke-rounds.ts";
+import { DhkeRounds, isRoundOpen, type OwnMessage, type PartyRow } from "./dhke-rounds.ts";
 import {
   deriveSalt,
   DHKE_ROUTE,
@@ -174,6 +174,20 @@ interface PeerKeys {
 interface IssuedOpening {
   nest: CesrFrame;
   opening: NonNullable<ReturnType<typeof unblindBlindState>>;
+}
+
+/**
+ * Delete what a round that is over leaves in the Keeper: the private keys, the candidate salts, and an issuer's root from
+ * which no update was staged. Repeating it changes nothing.
+ */
+export function dropEndedRound(scopes: ScopeLedger, registryStore: RegistryStore, { aid, xid, row }: PartyRow): void {
+  scopes.dropSecrets(aid, xid);
+  if (row.role !== "issuer") return;
+  for (const registry of row.registries ?? []) {
+    const scope: RoundScope = { aid, xid, registry };
+    const isUnused = scopes.isStaged(scope) && registryUncommitted(registryStore, registry);
+    if (isUnused) scopes.dropStagedRoot(scope);
+  }
 }
 
 /** Owner of every DH round of one individual identifier. */
@@ -726,11 +740,7 @@ export class IndividualDhke implements AuxiliaryQueryProcessor {
     this.blinds.clear();
     if (!row) return;
     this.rounds.end(this.aid, xid, outcome, this.now(), code);
-    this.hab.mgr.scopes.dropSecrets(this.aid, xid);
-    if (row.role === "issuer") {
-      const unused = (row.registries ?? []).filter((registry) => registryUncommitted(this.registryStore, registry));
-      for (const registry of unused) this.hab.mgr.scopes.dropStagedRoot(this.scope(xid, registry));
-    }
+    dropEndedRound(this.hab.mgr.scopes, this.registryStore, { aid: this.aid, xid, row });
     this.exc.retireLapsed(row.grant!);
   }
 

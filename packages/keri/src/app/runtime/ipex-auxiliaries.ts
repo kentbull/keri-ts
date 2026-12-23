@@ -16,7 +16,7 @@
  * missing-route error. Creating an owner grants no consent.
  */
 import type { SerderKERI } from "cesr-ts";
-import { IndividualDhke } from "../../acdc/dhke-individual.ts";
+import { dropEndedRound, IndividualDhke } from "../../acdc/dhke-individual.ts";
 import { DhkeRounds } from "../../acdc/dhke-rounds.ts";
 import { DHKE_ROUTE, transactionOf } from "../../acdc/dhke-wire.ts";
 import { Dhke } from "../../acdc/dhking.ts";
@@ -107,10 +107,22 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     }
   }
 
-  /** Delete the secrets of DH rounds that ended with an earlier process, or were never recorded. Call it once, at start. */
+  /** Delete the secrets of one DH round, and the root nothing was staged from, if the round is over. */
+  dropEndedSecrets(aid: string, xid: string): void {
+    const { hby } = this.exc, row = this.rounds.get(aid, xid);
+    const isOver = row?.outcome !== undefined;
+    if (isOver) dropEndedRound(hby.mgr.scopes, this.registry.store, { aid, xid, row });
+  }
+
+  /**
+   * Delete the secrets of every DH round that is over or was never recorded, and the roots of ended rounds from which
+   * nothing was staged. Call it at start, for what an earlier process left.
+   */
   dropUnusedSecrets(): void {
     const { hby } = this.exc;
-    if (!hby.readonly) hby.mgr.scopes.dropUnused(this.rounds.liveKeys(this.now()));
+    if (hby.readonly) return;
+    for (const { aid, xid } of [...this.rounds.entries()]) this.dropEndedSecrets(aid, xid);
+    hby.mgr.scopes.dropUnused(this.rounds.liveKeys(this.now()));
   }
 
   /** Register the DH and Unblind reply routes once; owners are looked up on each reply. */

@@ -330,7 +330,11 @@ export class DhkeRounds {
     if (this.held(aid, xid).length > 0) this.db.heldq.trim([aid, xid, ""]);
   }
 
-  /** Mark the round over; the first outcome stays. What the round no longer needs leaves the row with its queries. */
+  /**
+   * Mark the round over; the first outcome stays. What the round no longer needs leaves the row with its queries.
+   *
+   * The secrets are in another database. The fact tells the operation owners to delete them, whoever ended the round.
+   */
   end(aid: string, xid: string, outcome: DhkeOutcome, now: number, code?: SpurnCode): void {
     const row = this.get(aid, xid);
     if (!row || row.outcome !== undefined) return;
@@ -353,6 +357,7 @@ export class DhkeRounds {
       this.write(aid, xid, ended);
       this.dropHeld(aid, xid);
     });
+    if (!this.isGroup(aid)) this.db.facts.send({ kind: "roundEnded", aid, xid });
   }
 
   /**
