@@ -1,6 +1,5 @@
 /**
- * Which salt suite a DH round ends with, and which public keys and signers of the peer it takes. No message names a suite:
- * the holder finds it by opening the issuer's update.
+ * Which public keys and signers of the peer a DH round takes, and the salt it derives.
  */
 import {
   concatBytes,
@@ -16,7 +15,7 @@ import {
 import { ensure, run } from "effection";
 import { assert, assertEquals } from "jsr:@std/assert";
 import type { Operation } from "npm:effection@^3.6.0";
-import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
+import { DHKE_ROUTE } from "../../../../src/acdc/dhke-wire.ts";
 import { NOTICE_CLOCK_TOLERANCE_MS } from "../../../../src/acdc/peer-key-state.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
@@ -29,7 +28,6 @@ import { AskSchedule } from "../../../../src/core/ask-schedule.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { type Fact, PacketBatch } from "../../../../src/core/packets.ts";
 import { query, reply } from "../../../../src/core/protocol-eventing.ts";
-import type { SaltSuiteName } from "../../../../src/core/records.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import vectors from "../../../fixtures/dhke-peer-keys.json" with { type: "json" };
 import { factPortsOf } from "../../../support/packet-runtime.ts";
@@ -40,9 +38,6 @@ import { type Scenario, scenario, type ScenarioChoices } from "./issuance-fixtur
 const on = (choices: ScenarioChoices) => scenario(1, undefined, true, undefined, choices);
 const now = (s: Scenario) => makeNowIso8601(new Date(s.clock.now()));
 const hex = (value: string) => Uint8Array.from(value.match(/../g)!, (pair) => parseInt(pair, 16));
-
-/** The suite and state recorded with the root each identifier of `hab`'s store holds of a registry. */
-const scopeOf = (hab: Hab, xid: string, registry: string) => hab.db.scope.get([`${xid}/${registry}`]);
 
 /** Hand the holder a query of the issuer with the public key `key`. */
 function* queryWith(s: Scenario, xid: string, regid: string, key: string): Operation<void> {
@@ -67,84 +62,24 @@ function* replyWith(s: Scenario, xid: string, regid: string, key: string): Opera
   yield* s.issuer.runtime.reactor.processBytes(holder.endorse(body, { gvrsn: Vrsn_2_0 }));
 }
 
-/** Count the key stretches of every salt until the scope ends. */
-function* countStretches(): Operation<() => number> {
-  const { stretch } = Salter.prototype;
-  let count = 0;
-  Salter.prototype.stretch = function(...args) {
-    count++;
-    return stretch.apply(this, args);
-  };
-  yield* ensure(() => void (Salter.prototype.stretch = stretch));
-  return () => count;
-}
+/** A public key of a kind no salt is derived from. */
+const foreign = new Matter({ code: MtrDex.ECDSA_256r1, raw: new Uint8Array(33).fill(2) });
 
 /** The salts the issuer holds in a round that is not anchored yet. */
 const issuerSalts = ({ issuer: { habs: [issuer] } }: Scenario, xid: string, registry: string) =>
-  issuer.mgr.scopes.candidates({ aid: issuer.pre!, xid, registry }).map(({ suite, salt }) => [suite, salt.qb64]);
+  issuer.mgr.scopes.candidates({ aid: issuer.pre!, xid, registry }).map(({ salt }) => salt.qb64);
 
-for (const [suite, stretches] of [["S0", 1], ["S1", 2]] as [SaltSuiteName, number][]) {
-  Deno.test(`a holder finds that its issuer used ${suite}, with ${stretches} key stretches, and records it`, async () => {
-    await run(function*() {
-      const s = yield* on({ issuerSuite: suite }),
-        { issuerOps, holderOps, reg, grant, issuer, holder } = yield* opened(s);
-      approveIssuanceExchange(holderOps, grant);
-      yield* holderOps.processOnce();
-      // The update and the closing proof reach the holder, which has not looked at them yet.
-      yield* issuerOps.processOnce();
-      const stretched = yield* countStretches();
-      yield* complete(s, issuerOps, holderOps, grant);
-      assertEquals(stretched(), stretches);
-      for (const hab of [issuer, holder]) {
-        const scope = scopeOf(hab, grant, reg.regid)!;
-        assertEquals([scope.suite, scope.state], [suite, "root"]);
-      }
-      const [left, right] = [issuer, holder].map((hab) => hab.mgr.getRegistryRoot(hab.pre!, reg.regid)!.qb64);
-      assertEquals(left, right);
-    });
-  });
-}
-
-Deno.test("an issuer without a choice derives with S1", async () => {
-  await run(function*() {
-    const s = yield* scenario(), { reg, grant } = yield* opened(s);
-    yield* replyWith(s, grant, reg.regid, generateKeyPair().publicKey);
-    assertEquals(issuerSalts(s, grant, reg.regid).map(([suite]) => suite), ["S1"]);
-  });
-});
-
-Deno.test("a reply key under D, B or C gives an S0 issuer the holder's salt", async () => {
+Deno.test("a reply key under D, B or C gives the issuer the holder's salt", async () => {
   await run(function*() {
     const [peer] = vectors.usable, pair = new DhkeKeyPair(hex(peer.x25519_private_hex));
-    const transcript = {
-      xid: "",
-      grant: "",
-      registry: "",
-      issuer: "",
-      issuee: "",
-      issuerPublicKey: "",
-      issueePublicKey: "",
-    };
     for (const { qb64, name } of peer.keys) {
-      const s = yield* on({ issuerSuite: "S0" }), { reg, grant, issuer } = yield* opened(s);
+      const s = yield* scenario(), { reg, grant, issuer } = yield* opened(s);
       yield* replyWith(s, grant, reg.regid, qb64);
       const [{ body }] = parseBytes(s.issuer.runtime.ipex!.dhke(issuer).outstandingQuery(grant));
       const { pk } = (body as SerderKERI).sad!.q as { pk: Record<string, string> };
-      const raw = SALT_SUITE_S0.agree(pair, new Matter({ qb64: pk[reg.regid] }).raw, transcript)!;
+      const raw = SALT_SUITE_S0.agree(pair, new Matter({ qb64: pk[reg.regid] }).raw)!;
       const salt = new Salter({ raw, code: MtrDex.Salt_128 }).qb64;
-      assertEquals(issuerSalts(s, grant, reg.regid), [["S0", salt]], name);
-    }
-  });
-});
-
-Deno.test("a holder derives S0 alone from an Ed25519 query key, and both suites from an X25519 one", async () => {
-  await run(function*() {
-    for (const [index, suites] of [[0, ["S0"]], [1, ["S0"]], [2, ["S0", "S1"]]] as [number, SaltSuiteName[]][]) {
-      const s = yield* scenario(), { reg, grant, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
-      s.holder.runtime.ipex!.dhke(holder).approve(grant);
-      yield* queryWith(s, grant, reg.regid, vectors.usable[0].keys[index].qb64);
-      const candidates = holder.mgr.scopes.candidates({ aid: holder.pre!, xid: grant, registry: reg.regid });
-      assertEquals(candidates.map(({ suite }) => suite), suites);
+      assertEquals(issuerSalts(s, grant, reg.regid), [salt], name);
     }
   });
 });
@@ -167,11 +102,10 @@ Deno.test("an unusable key is refused on both sides before anything is derived, 
   });
 });
 
-Deno.test("a query key no suite takes shows with the parked Grant; consent ends the round and tells the issuer", async () => {
+Deno.test("a query key no salt is derived from shows with the parked Grant; consent ends the round and tells the issuer", async () => {
   await run(function*() {
     const s = yield* scenario();
     const { issuerOps, holderOps, reg, grant, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
-    const foreign = new Matter({ code: MtrDex.ECDSA_256r1, raw: new Uint8Array(33).fill(2) });
     yield* queryWith(s, grant, reg.regid, foreign.qb64);
     const parked = issuanceStatus(holderOps, grant);
     assert(parked.state === "suiteUnsupported");
@@ -192,15 +126,15 @@ Deno.test("a query key no suite takes shows with the parked Grant; consent ends 
   });
 });
 
-Deno.test("an S1 issuer ends a round whose reply has an Ed25519 key, keeps nothing and sends nothing", async () => {
+Deno.test("an issuer ends a round whose reply has a key no salt is derived from, keeps nothing and sends nothing", async () => {
   await run(function*() {
     const s = yield* scenario(), { issuerOps, reg, grant, issuer } = yield* opened(s, (sent) => isDh(sent, "qry"));
-    yield* replyWith(s, grant, reg.regid, vectors.usable[0].keys[0].qb64);
+    yield* replyWith(s, grant, reg.regid, foreign.qb64);
     const sent = s.log.length;
     yield* issuerOps.processOnce();
     for (const ops of [issuerOps, s.owner()]) {
       const ended = issuanceStatus(ops, grant);
-      assertEquals(ended.state === "suiteUnsupported" && ended.keyCode, "D");
+      assertEquals(ended.state === "suiteUnsupported" && ended.keyCode, foreign.code);
     }
     assertEquals([...issuer.mgr.ks.scand.getTopItemIter(), ...issuer.mgr.ks.sroot.getTopItemIter()], []);
     assertEquals(s.log.length, sent);

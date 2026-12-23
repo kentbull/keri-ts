@@ -183,8 +183,6 @@ export function* weightZeroGroup(nonTransferableEdge: boolean): Operation<Weight
     const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
       acdc: new Regery(hby, baser),
       kram: KRAM,
-      // The one salt suite a group derives under; the issuer is an individual.
-      issuerSaltSuite: "S0",
     });
     let member: Hab;
     if (name === "edge" && nonTransferableEdge) {

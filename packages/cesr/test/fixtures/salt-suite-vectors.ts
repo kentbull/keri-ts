@@ -1,8 +1,7 @@
 /**
  * Salt-suite vectors that KERIpy or the ACDC specification own.
  *
- * `S1` vectors stay in `packages/keri/test/fixtures/dhke.json`, and the upstream Argon2id blinds and BLIDs in
- * `keripy-primitive-vectors.ts`.
+ * The upstream Argon2id blinds and BLIDs are in `keripy-primitive-vectors.ts`.
  */
 
 /**

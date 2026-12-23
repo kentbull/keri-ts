@@ -16,8 +16,6 @@ root.
 - A member whose key is not Ed25519, or is held where no sealed box can be opened, is refused by name before the group anchors a
   registry (`MemberKeyUnsupportedError`).
 - A group's round survives a restart of any member, with the same message and the same keys.
-- A group derives salts under suite `S0` alone, as issuer and as holder. An individual that issues to a group has to use `S0` too
-  (`issuerSaltSuite`).
 - A member of a holder group that does not hold the root reads `awaitingRoot` and cannot approve the group's Admit yet.
 - `/registry/root` copies are sealed to every current key of the receiver, and kept only when they explain every anchored update
   of the registry.

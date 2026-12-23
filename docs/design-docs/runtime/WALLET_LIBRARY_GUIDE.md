@@ -302,7 +302,7 @@ update of the issuer opened under the agreed root by the end of the exchange, an
 `suiteUnsupported` means that the peer's public key has a CESR code (`keyCode`) this side derives nothing from. A holder reads it
 before consent too, and the entry of `pendingIssuanceGrants` then has `unsupportedKey`: decline the Grant with `spurnIssuance`, or
 consent, which ends the exchange and tells the issuer. An issuer reads `peerKeyStatePending` while the holder's witnesses have
-not confirmed that the keys of its reply are current; `issuerSaltSuite` is the runtime option for the salt suite it derives under.
+not confirmed that the keys of its reply are current.
 
 A Grant asks for no anchor unless the issuer proposes it with `anchor: true`, which writes `ax`. The Grant is then anchored in the
 issuer's KEL and the holder anchors its Admit in its own. A group can do neither, and refuses by name.

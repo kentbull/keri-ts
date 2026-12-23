@@ -48,7 +48,7 @@ import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { withIpexExchangeWindows } from "../../../../src/core/mailbox/kraming.ts";
 import { interact, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
-import type { DhkeRoundRecord, SaltSuiteName } from "../../../../src/core/records.ts";
+import type { DhkeRoundRecord } from "../../../../src/core/records.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { TestClock } from "./issuance-fixtures.ts";
@@ -220,7 +220,7 @@ function watchCommits(agent: Agent): void {
   }
 }
 
-function* openStores(world: World, dir: string, name: string, storeName: string, issuerSaltSuite?: SaltSuiteName) {
+function* openStores(world: World, dir: string, name: string, storeName: string) {
   const hby = yield* createHabery({
     name: storeName,
     bran: `${name}GroupSharePasscodeABCD`,
@@ -232,7 +232,6 @@ function* openStores(world: World, dir: string, name: string, storeName: string,
   const runtime = yield* createAgentRuntime(hby, new LocalHttp(world), world.clock, {
     acdc: new Regery(hby, baser),
     kram: KRAM,
-    issuerSaltSuite,
   });
   return { hby, baser, runtime };
 }
@@ -338,7 +337,7 @@ export function* openWorld(issuer: PartySpec, holder: PartySpec): Operation<Worl
   const dir = Deno.makeTempDirSync(), agents: Agent[] = [];
   yield* ensure(() => Deno.removeSync(dir, { recursive: true }));
   const scope = yield* useScope();
-  const suites = new Map<string, SaltSuiteName | undefined>(), dh: SentDh[] = [];
+  const dh: SentDh[] = [];
   const world = { clock: new TestClock(), agents, dh, loses: { to: () => false } } as unknown as World;
   yield* ensure(function*() {
     for (const agent of agents) yield* world.stop(agent);
@@ -359,7 +358,7 @@ export function* openWorld(issuer: PartySpec, holder: PartySpec): Operation<Worl
   world.restart = function*(agent) {
     yield* world.stop(agent);
     const { member, hab, name, storeName } = agent;
-    Object.assign(agent, yield* openStores(world, dir, name, storeName, suites.get(name)));
+    Object.assign(agent, yield* openStores(world, dir, name, storeName));
     agent.member = agent.hby.habs.get(member.pre!)!;
     agent.hab = agent.hby.habs.get(hab.pre!)!;
     yield* start(agent);
@@ -367,12 +366,9 @@ export function* openWorld(issuer: PartySpec, holder: PartySpec): Operation<Worl
   };
   const party = function*({ members }: PartySpec): Operation<Agent[]> {
     const opened: Agent[] = [];
-    // A group reads no suite option; an individual issuer needs the one suite a group holder derives under.
-    const issuerSuite = members.length === 1 ? "S0" : undefined;
     for (const name of members) {
-      suites.set(name, issuerSuite);
       const storeName = `${name}-${crypto.randomUUID()}`;
-      const stores = yield* openStores(world, dir, name, storeName, issuerSuite), member = stores.hby.makeHab(name);
+      const stores = yield* openStores(world, dir, name, storeName), member = stores.hby.makeHab(name);
       const agent = {
         name,
         storeName,

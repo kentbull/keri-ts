@@ -175,14 +175,9 @@ for a group alike. `start(grant)` is the issuer's approval, and the issuee calls
 constructor is a consent. Composition injects the owner as `ProtocolProcessor.qvy`, registers `/ipex/dhke` on the same
 habitat Revery's Router, and delivers its `outgoing` Deck. [Groups](#groups) says what a group adds.
 
-The derivation ports Python's local profile
-`KERI/ipex/dhke/X25519-HKDF-SHA256-Salt128/v1`, carried in KERI/CESR v2 JSON
-query/reply bodies. It is not a standardized KERI key derivation. cesr-ts names
-it `SALT_SUITE_S1`. Its sibling `SALT_SUITE_S0` is the derivation in upstream
-KERIpy's `/ipex/dhke` example. Each registry
-uses fresh X25519 keys, never converted signing keys. HKDF-SHA256 binds the exact
-XID, Grant SAID, registry, issuer, issuee and both public keys with length-prefixed
-fields and the existing profile domain. Every root is derived, including
+The derivation is the one of upstream KERIpy's `/ipex/dhke` example, which cesr-ts names `SALT_SUITE_S0`: a salt is the
+first 16 bytes of `crypto_box_beforenm` over the two X25519 keys. Nothing of the exchange enters it, so each registry of
+each transaction uses fresh X25519 keys, never converted signing keys. Every root is derived, including
 noncontributory-key checks, before any encrypted Keeper root is retained.
 Approval requires current encrypted/unlocked Keeper access and refuses existing
 roots.
@@ -200,19 +195,16 @@ The round is durable (`Baser.dhrd.`, `DhkeRounds`), and the anchored blinded sta
 4. The issuer reads `shared` when it has accepted the holder's signed Admit, which is anchored in the
    holder's KEL when the Grant asked for that with `ax`.
 
-No message names a salt suite, and the Grant carries no field of ours:
+Both sides derive under `S0`. No message names a salt suite, and the Grant carries no field of ours:
 
-| part                | rule                                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------------------- |
-| a group             | `S0` alone, as issuer and as issuee; it reads no option                                           |
-| issuer's suite      | one host option, `AgentRuntimeOptions.issuerSaltSuite`; `S1` when absent (`DEFAULT_ISSUER_SUITE`) |
-| holder's candidates | `S0` and `S1` from every query it accepted; an update is tried with `S0` first                    |
-| cost for the holder | one Argon2id derivation for each candidate and update: two for each query, one when `S0` opens it |
-| recorded            | the suite whose salt opened the update, in `scope.` beside the root                               |
-| neither opens       | `headUnopenable`, and nothing is kept                                                             |
-| `C` key of the peer | used as is, under both suites                                                                     |
-| `D` or `B` key      | converted to X25519, under `S0` alone                                                             |
-| key of another code | `suiteUnsupported`: no key and no reply is made                                                   |
+| part                | rule                                                          |
+| ------------------- | ------------------------------------------------------------- |
+| holder's candidates | one from every query it accepted                              |
+| cost for the holder | one Argon2id derivation for each candidate and update         |
+| none opens          | `headUnopenable`, and nothing is kept                         |
+| `C` key of the peer | used as is                                                    |
+| `D` or `B` key      | converted to X25519                                           |
+| key of another code | `suiteUnsupported`: a holder makes no key and no reply for it |
 
 A key of small or mixed order, or one that is no canonical point of the curve, is refused before anything is
 derived: the query is dropped as `unusableKey`, the reply is not accepted, and the round goes on. libsodium
@@ -220,7 +212,7 @@ refuses such Ed25519 keys when it converts them. For X25519 keys it refuses only
 it needs its own check. The vectors in `packages/keri/test/fixtures/dhke-peer-keys.json` are for both languages.
 
 A holder shows `suiteUnsupported` with the parked Grant. Consent then ends the round with a Spurn whose code is
-`dhke-unsupported`. An issuer whose suite takes no key like the one in the reply ends `suiteUnsupported` too. It
+`dhke-unsupported`. An issuer that derives nothing from the key in the reply ends `suiteUnsupported` too. It
 has no message for that, and its registry is unused.
 
 `PeerKeyState` (`acdc/peer-key-state.ts`) owns the question whether the reply's signer is current. After the reply
@@ -252,10 +244,8 @@ custodians.
    first. So the members that sign can all read what they sign. A member that refuses says why in the status field
    `notice`: `saltMissing`, `saltUnopenable`, `anchorMismatch` or `updateMismatch`.
 
-The custodian derives under `S0`.
-
 **Holder group.** Any member that consented and saw no reply answers the query over `/multisig/rpy`, with the salts it
-derived in `salts`: one for each registry, under `S0`. An issuer that derived under another suite made an update that no
+derived in `salts`: one for each registry. An issuer that derived in another way made an update that no
 member can open, and the group stays at `awaitingRoot` until its people abandon the Grant. Several replies do no harm: the issuer takes the first, and its update opens under the salts of that
 one alone. Each member keeps the root when the update opens for it. Until then it reads `awaitingRoot` and does not sign
 the group's Admit (`AwaitingRootError`). A credential that came with its opening in public needs no root.

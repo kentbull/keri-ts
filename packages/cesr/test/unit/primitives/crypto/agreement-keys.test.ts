@@ -19,23 +19,14 @@ function judged(qb64: string): AgreementKey {
 
 Deno.test("primitives/agreement-keys - one key under D, B and C is one X25519 key and gives one S0 salt", () => {
   const own = new DhkeKeyPair(hex(vectors.own_private_hex));
-  const transcript = {
-    xid: "",
-    grant: "",
-    registry: "",
-    issuer: "",
-    issuee: "",
-    issuerPublicKey: "",
-    issueePublicKey: "",
-  };
   for (const peer of vectors.usable) {
     for (const { name, qb64 } of peer.keys) {
       const publicKey = hex(peer.x25519_public_hex);
       assertEquals(judged(qb64), { kind: "usable", publicKey }, name);
-      assertEquals(SALT_SUITE_S0.agree(own, publicKey, transcript), hex(peer.s0_salt_hex), name);
+      assertEquals(SALT_SUITE_S0.agree(own, publicKey), hex(peer.s0_salt_hex), name);
     }
     const peerPair = new DhkeKeyPair(hex(peer.x25519_private_hex));
-    assertEquals(SALT_SUITE_S0.agree(peerPair, own.publicKey, transcript), hex(peer.s0_salt_hex));
+    assertEquals(SALT_SUITE_S0.agree(peerPair, own.publicKey), hex(peer.s0_salt_hex));
   }
 });
 

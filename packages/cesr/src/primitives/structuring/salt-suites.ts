@@ -2,17 +2,14 @@
  * The derivations of an IPEX blind share: from one Diffie-Hellman agreement to a registry's salt and blinds.
  *
  * A suite names how both sides turn an X25519 agreement into a Salt128, that salt into a registry's salt, and a
- * registry's salt into the blind of one update. Two parties that use different suites derive different blinds without an
- * error. No message names the suite, so only an update that opens shows which one its author used.
+ * registry's salt into the blind of one update. The one suite is `S0`, which upstream KERIpy derives. No message names it,
+ * and a peer that derives in another way gets different blinds without an error.
  *
  * Boundary rule:
  * - every function here is pure and works on raw bytes; results are fresh arrays the caller owns and may wipe
- * - callers validate wire material, choose the suite, and store and retire the keys and salts
+ * - callers validate wire material, and store and retire the keys and salts
  */
 import { blake3 } from "npm:@noble/hashes@1.8.0/blake3";
-import { hkdf } from "npm:@noble/hashes@1.8.0/hkdf";
-import { sha256 } from "npm:@noble/hashes@1.8.0/sha2";
-import { b, concatBytes } from "../../core/bytes.ts";
 import { Tiers } from "../../core/vocabulary.ts";
 import { boxKeyFromSharedSecret } from "../crypto/sealed-box.ts";
 import { x25519PublicKey, x25519SharedSecret } from "../crypto/x25519.ts";
@@ -56,18 +53,6 @@ export class DhkeKeyPair {
   }
 }
 
-/** The exchange one agreement belongs to, as the qualified text both sides see on the wire. */
-export interface DhkeTranscript {
-  /** SAID of the message that opened the exchange, which can differ from the Grant's. */
-  xid: string;
-  grant: string;
-  registry: string;
-  issuer: string;
-  issuee: string;
-  issuerPublicKey: string;
-  issueePublicKey: string;
-}
-
 /** Where in a registry a salt or blind applies. */
 export interface BlindCoords {
   registry: string;
@@ -79,10 +64,10 @@ export interface BlindCoords {
 
 /** One named set of derivations. A suite may ignore an argument it does not need. */
 export interface SaltSuite {
-  /** The suite's local name. No message carries it; for `S1` it is also an input of the derivation. */
+  /** The suite's local name. No message carries it. */
   readonly label: string;
   /** Derive the 16-byte secret both sides share, or null when the peer's key is noncontributory. */
-  agree(own: DhkeKeyPair, peerPublic: Uint8Array, transcript: DhkeTranscript): Uint8Array | null;
+  agree(own: DhkeKeyPair, peerPublic: Uint8Array): Uint8Array | null;
   /** Derive a registry's 16-byte salt from an agreed secret. */
   registrySalt(secret: Uint8Array, coords: BlindCoords): Uint8Array;
   /** Derive the 32-byte blind of the registry update at `sn`. */
@@ -97,28 +82,16 @@ function secretAsRegistrySalt(secret: Uint8Array): Uint8Array {
 /**
  * KERIpy's default blind: Argon2id over the update's sequence number.
  *
- * The tier is fixed at low, which `Blinder` uses. A blind made at another tier does not open under any suite here.
+ * The tier is fixed at low, which `Blinder` uses. A blind made at another tier does not open here.
  */
 function argon2idBlind(registrySalt: Uint8Array, sn: bigint): Uint8Array {
   return makeBlindUuid({ raw: registrySalt, sn, tier: Tiers.low }).raw;
 }
 
-/** Prefix each field with its 4-byte big-endian length, so that no two transcripts encode alike. */
-function lengthPrefixed(fields: readonly string[]): Uint8Array {
-  const parts: Uint8Array[] = [];
-  for (const field of fields) {
-    const bytes = b(field);
-    const length = new Uint8Array(4);
-    new DataView(length.buffer).setUint32(0, bytes.length, false);
-    parts.push(length, bytes);
-  }
-  return concatBytes(...parts);
-}
-
 /**
  * `S0`: the derivation of WebOfTrust KERIpy's `/ipex/dhke` example, the first half of `crypto_box_beforenm`.
  *
- * The transcript does not enter the salt, so nothing here ties a salt to its exchange. The caller must use a fresh key
+ * Nothing of the exchange enters the salt, so nothing here ties a salt to its exchange. The caller must use a fresh key
  * pair for each transaction, role and registry, and use it for nothing else.
  */
 export const SALT_SUITE_S0: SaltSuite = {
@@ -133,45 +106,6 @@ export const SALT_SUITE_S0: SaltSuite = {
     } finally {
       shared.fill(0);
       boxKey.fill(0);
-    }
-  },
-
-  registrySalt(secret: Uint8Array): Uint8Array {
-    return secretAsRegistrySalt(secret);
-  },
-
-  blind(registrySalt: Uint8Array, _coords: BlindCoords, sn: bigint): Uint8Array {
-    return argon2idBlind(registrySalt, sn);
-  },
-};
-
-const S1_LABEL = "KERI/ipex/dhke/X25519-HKDF-SHA256-Salt128/v1";
-
-/**
- * `S1`: the HKDF-SHA256 profile keri-ts and the `kentbull/keripy` fork share. It is not a KERI standard.
- *
- * The HKDF info is the label and then every transcript field in the order below, so a salt is bound to its exchange.
- */
-export const SALT_SUITE_S1: SaltSuite = {
-  label: S1_LABEL,
-
-  agree(own: DhkeKeyPair, peerPublic: Uint8Array, transcript: DhkeTranscript): Uint8Array | null {
-    const shared = own.sharedSecret(peerPublic);
-    if (shared === null) return null;
-    const info = lengthPrefixed([
-      S1_LABEL,
-      transcript.xid,
-      transcript.grant,
-      transcript.registry,
-      transcript.issuer,
-      transcript.issuee,
-      transcript.issuerPublicKey,
-      transcript.issueePublicKey,
-    ]);
-    try {
-      return hkdf(sha256, shared, sha256(b(S1_LABEL)), info, SALT_BYTES);
-    } finally {
-      shared.fill(0);
     }
   },
 

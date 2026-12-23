@@ -24,7 +24,6 @@ import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { Outlet, WorkPacket } from "../../core/packets.ts";
-import type { SaltSuiteName } from "../../core/records.ts";
 import type { AskRequest } from "../../core/requests.ts";
 import type { Revery, Router } from "../../core/routing.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
@@ -40,8 +39,6 @@ type ReplyArgs = Parameters<Dhke["processReply"]>[0] & Parameters<Unblind["proce
 export interface IpexAuxiliariesOptions {
   /** Told of every message an owner took, which is what lets the operation on it go on. */
   owners?: Outlet<WorkPacket>;
-  /** The salt suite an individual derives under as an issuer. */
-  issuerSuite?: SaltSuiteName;
   /** The identifier of the relay an edge sends every query to. */
   relay?: string;
 }
@@ -140,7 +137,6 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       asks: this.asks,
       now: this.now,
       kram: this.kram,
-      issuerSuite: this.options.issuerSuite,
       relay: this.options.relay,
     });
     current?.close();

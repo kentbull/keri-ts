@@ -107,8 +107,8 @@ Changed:
   the issuer opens under it. New tables: `Keeper.sroot.` (agreed roots), `Keeper.scand.` (keys and candidate roots of open
   rounds), `Baser.scope.` and `Baser.rscope.` (which root covers a registry). Roots already in `rroots.` stay there and are
   read as before.
-- `IssuanceStatus` also has the phase `peerKeyStatePending` and the end state `suiteUnsupported` with `keyCode`. `Baser.scope.`
-  records the salt suite as `S0` or `S1`. The runtime option `issuerSaltSuite` sets the one an issuer uses.
+- `IssuanceStatus` also has the phase `peerKeyStatePending` and the end state `suiteUnsupported` with `keyCode`. Salts
+  are derived as upstream KERIpy does, where 2.1 used an HKDF of its own; both sides of an exchange need this version.
 - `RegistryRoot` takes an optional `ChangeSink` and publishes `{ kind: "root", id: registry }` when it retains a copy.
 
 ## Tufa CLI
