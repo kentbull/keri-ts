@@ -17,7 +17,7 @@
 import { type Cipher, type Decrypter, type Encrypter, Matter, MtrDex, Salter } from "cesr-ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { FactPort } from "../../core/packets.ts";
-import { ScopeRecord, type ScopeState } from "../../core/records.ts";
+import { type SaltSuiteName, ScopeRecord, type ScopeState } from "../../core/records.ts";
 import type { Baser } from "../../db/basing.ts";
 import { DHKE_KEY_NAME, type Keeper, type SealedRow } from "../../db/keeping.ts";
 
@@ -28,11 +28,20 @@ export interface RoundScope {
   registry: string;
 }
 
+/** A salt agreed in an open round that no update has proven yet. */
+export interface CandidateSalt {
+  registry: string;
+  /** SAID of the peer's message it was derived from. */
+  said: string;
+  suite: SaltSuiteName;
+  salt: Salter;
+}
+
 /** What a kept root is recorded with. */
 export interface KeptRoot {
   root: Salter;
-  /** Label of the salt suite that derived it. */
-  suite: string;
+  /** The salt suite that derived it. */
+  suite: SaltSuiteName;
   state: ScopeState;
   /** Ordinal of the first registry update made from the root. */
   from: bigint;
@@ -89,26 +98,33 @@ export class ScopeLedger {
   }
 
   /**
-   * Keep the salts one identifier derived with the peer's message `said`, one for each registry. Of several messages the
-   * salts of each stay: only the issuer's update shows which one it used.
+   * Keep the salts one identifier derived in a round, one for each registry, message of the peer and suite. All of them
+   * stay: only the issuer's update shows which one it used.
    */
-  keepCandidates(aid: string, xid: string, said: string, salts: ReadonlyMap<string, Salter>): void {
+  keepCandidates(aid: string, xid: string, candidates: readonly CandidateSalt[]): void {
     const { aeid, encrypter } = this.owner.rootCrypto();
-    const rows = [...salts].map(([registry, prim]): SealedRow => ({
-      keys: [aid, xid, registry, said],
-      cipher: encrypter.encrypt({ prim }),
+    const rows = candidates.map(({ registry, said, suite, salt }): SealedRow => ({
+      keys: [aid, xid, registry, said, suite],
+      cipher: encrypter.encrypt({ prim: salt }),
     }));
     this.ks.pinSealed(this.ks.scand, aeid, rows);
   }
 
-  /** The candidate salts of one registry in an open round, by the SAID of the peer's message each came from. */
-  candidates({ aid, xid, registry }: RoundScope): Map<string, Salter> {
-    const found = new Map<string, Salter>();
+  /** The candidate salts of one registry in an open round. Those of one message are together, `S0` before `S1`. */
+  candidates({ aid, xid, registry }: RoundScope): CandidateSalt[] {
+    const found: CandidateSalt[] = [];
     for (const [keys, cipher] of this.ks.scand.getTopItemIter([aid, xid, registry, ""])) {
-      const said = keys[3];
-      if (said !== DHKE_KEY_NAME) found.set(said, this.salt(cipher));
+      const [, , , said, suite] = keys;
+      if (said === DHKE_KEY_NAME) continue;
+      found.push({ registry, said, suite: suite as SaltSuiteName, salt: this.salt(cipher) });
     }
     return found;
+  }
+
+  /** Delete the candidate salts one identifier derived from the peer's message `said`; its private keys stay. */
+  dropCandidates(aid: string, xid: string, said: string): void {
+    const rows = [...this.ks.scand.getTopItemIter([aid, xid, ""])].map(([keys]) => keys);
+    for (const keys of rows) if (keys[3] === said) this.ks.scand.rem(keys);
   }
 
   /** Make a proven salt the root of its scope, for the identifier that proved it. Repeating it changes nothing. */
@@ -131,7 +147,14 @@ export class ScopeLedger {
       );
       this.db.rscope.pin([scope.registry, ordinalKey(from)], sid);
     });
-    this.owner.facts.send({ kind: "registryRoot", aid: scope.aid });
+    const isKeptAlready = held !== null && !isOther && (record?.holders?.includes(scope.aid) ?? false);
+    if (!isKeptAlready) this.owner.facts.send({ kind: "registryRoot", aid: scope.aid });
+  }
+
+  /** The update made from a staged root was accepted, so the root stays for good. */
+  acceptRoot({ xid, registry }: RoundScope): void {
+    const sid = scopeId(xid, registry), record = this.db.scope.get([sid]);
+    if (record && record.state !== "root") this.db.scope.pin([sid], new ScopeRecord({ ...record, state: "root" }));
   }
 
   /** Whether the identifier holds the root of exactly this scope. */
@@ -144,6 +167,11 @@ export class ScopeLedger {
     // Read first, so a round without any opens no writer.
     const isEmpty = [...this.ks.scand.getTopItemIter([aid, xid, ""])].length === 0;
     if (!isEmpty) this.ks.scand.trim([aid, xid, ""]);
+  }
+
+  /** Whether the root of a scope is kept and no update made from it was accepted yet. */
+  isStaged({ xid, registry }: RoundScope): boolean {
+    return this.db.scope.get([scopeId(xid, registry)])?.state === "staged";
   }
 
   /** Forget the root of a round that ended before any update was made from it. An accepted one always stays. */
@@ -161,7 +189,7 @@ export class ScopeLedger {
 
   /**
    * Remove what a crash or an ended Grant left behind: secrets of rounds that are over or gone, and roots no scope names.
-   * One look when the process starts; while it runs, every owner removes its own.
+   * One look when the process starts; while it runs, the secrets of a round leave when it ends.
    *
    * @param openRounds The `(AID, transaction)` pairs of the rounds that go on, joined with a dot.
    */

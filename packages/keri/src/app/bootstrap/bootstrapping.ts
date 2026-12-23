@@ -91,6 +91,7 @@ export function resolveBootstrap(
       issuance: [],
       kelPublication: [],
       keyStateNotice: [],
+      roundEnded: [],
       kramStaged: [],
       mailStored: [],
       mailTaken: [],

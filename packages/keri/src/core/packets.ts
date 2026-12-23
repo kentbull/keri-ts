@@ -83,6 +83,13 @@ export interface RegistryRootFact {
   aid: string;
 }
 
+/** The DH round of the local individual `aid` in transaction `xid` got its outcome, so its secrets have no use any more. */
+export interface RoundEndedFact {
+  kind: "roundEnded";
+  aid: string;
+  xid: string;
+}
+
 /** A local habitat was created, joined or removed, or a group's member lists changed. */
 export interface HabitatFact {
   kind: "habitat";
@@ -102,6 +109,8 @@ export interface KeyStateNoticeFact {
   /** Sequence number and SAID of the event the notice names. */
   sn: number;
   said: string;
+  /** When the attester dated the notice (ISO 8601). An old notice can be sent again by anyone who has it. */
+  stamp: string;
 }
 
 /** Keys became usable: signers were held or imported, or the keeper's encryption changed. */
@@ -214,6 +223,7 @@ export type Fact =
   | RegistryFact
   | CredentialFact
   | RegistryRootFact
+  | RoundEndedFact
   | HabitatFact
   | SignerHeld
   | AnchoredFact

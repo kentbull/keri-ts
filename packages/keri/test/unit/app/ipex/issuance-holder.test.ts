@@ -221,7 +221,7 @@ Deno.test("holder refusals: another party's Grant, a repeat, an unaccepted Grant
     assertThrows(
       () => approveIssuanceExchange(issuerOps, grant), // the Grant is not addressed to any identifier of the issuer's store
       ValidationError,
-      "exact unanchored",
+      "exact pending",
     );
     approveIssuanceExchange(holderOps, grant);
     assertThrows(() => approveIssuanceExchange(holderOps, grant), ValidationError, "already begun");
@@ -391,7 +391,7 @@ Deno.test("an issuer that crashed after anchoring completes by itself without a 
   await run(function*() {
     const s = yield* scenario(), { holderOps, grant, issuerHab, reg } = yield* bothReplied(s);
     const credential = s.issuer.runtime.exc.retainedInput(grant)!.nests![0].body as SerderACDC;
-    s.issuer.runtime.ipex!.individualDhke(issuerHab).commit(grant);
+    s.issuer.runtime.ipex!.individualDhke(issuerHab).keepRoots(grant);
     s.issuer.runtime.ipex!.release(issuerHab.pre!);
     // The crash window: the update is staged, anchored and accepted, but the Grant is not finished or proved.
     const custody = new RegistryCustody({
@@ -443,9 +443,10 @@ Deno.test("two live Grants on one registry cannot both take its root", async () 
   });
 });
 
-/** Stage the credential's update from the root the round committed to, as the issuer's step does. */
+/** Stage the credential's update from the round's root, as the issuer's step does. */
 function stage(s: Scenario, issuer: Hab, regid: string, grant: string) {
-  s.issuer.runtime.ipex!.individualDhke(issuer).commit(grant);
+  const dh = s.issuer.runtime.ipex!.individualDhke(issuer);
+  dh.keepRoots(grant);
   const custody = new RegistryCustody({
     hby: s.issuer.hby,
     hab: issuer,
@@ -453,8 +454,10 @@ function stage(s: Scenario, issuer: Hab, regid: string, grant: string) {
     store: s.derived,
   });
   const credential = s.issuer.runtime.exc.retainedInput(grant)!.nests![0].body as SerderACDC;
-  return new RegistryAuthor(s.issuer.rgy, s.issuer.receiptor, custody)
-    .stage(s.issuer.rgy.regs.get(regid)!, credential, "issued").event;
+  const { event } = new RegistryAuthor(s.issuer.rgy, s.issuer.receiptor, custody)
+    .stage(s.issuer.rgy.regs.get(regid)!, credential, "issued");
+  dh.markStaged(grant);
+  return event;
 }
 
 Deno.test("an issuer that ended between staging and anchoring anchors that same update after its restart", async () => {
@@ -522,7 +525,7 @@ Deno.test("once the update is accepted a new exchange on that registry is refuse
 Deno.test("a root that no accepted update commits is never offered for copying to other members", async () => {
   await run(function*() {
     const s = yield* scenario(), { issuerOps, issuerHab, reg, grant } = yield* bothReplied(s);
-    s.issuer.runtime.ipex!.individualDhke(issuerHab).commit(grant);
+    s.issuer.runtime.ipex!.individualDhke(issuerHab).keepRoots(grant);
     const copies = s.issuer.runtime.registryRoot!;
     assertEquals(copies.held(issuerHab.pre!), [reg.regid], "the issuer holds the uncommitted root");
     // Every copy is authorized through `registry()`, which needs the accepted, anchored update.

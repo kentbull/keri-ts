@@ -17,12 +17,14 @@ import { scopeId } from "../app/identity/scope-ledger.ts";
 import { envelopeFromFrame } from "../app/protocol/parsering.ts";
 import { timestampDueMs } from "../core/due.ts";
 import { ValidationError } from "../core/errors.ts";
+import { clockDrift } from "../core/mailbox/kram-policy.ts";
 import {
   type DhkeOutcome,
   type DhkePhase,
   DhkeRoundRecord,
   type DhkeRoundRecordShape,
   type HeldQueryKind,
+  type HeldReplyShape,
   type SpurnCode,
 } from "../core/records.ts";
 import type { Baser } from "../db/basing.ts";
@@ -134,7 +136,9 @@ export class DhkeRounds {
    * sender and `aid`, at `now` (epoch ms). A query comes from the Grant's sender and a reply from its recipient. The row
    * exists only once the Grant's sender was verified.
    *
-   * A reply dated by a clock that runs behind the issuer's can seem older than its Grant; KRAM's own lag still takes it.
+   * The sender's clock may run behind the one that dated the Grant, so a date up to KRAM's drift `d` before the Grant's
+   * own is inside too. Without that, a message of such a sender would be refused for the whole round once KRAM's lag is
+   * over, because it is never dated again.
    */
   covers(aid: string, xid: string, message: SerderKERI, now: number): boolean {
     const row = this.open(aid, xid, now);
@@ -144,7 +148,10 @@ export class DhkeRounds {
     if (!isQueryToHere && !isReplyToHere) return false;
     const date = timestampMicros(message.stamp), opened = timestampMicros(row.opened), due = timestampMicros(row.due);
     if (date === null || opened === null || due === null) return false;
-    return opened <= date && date < due;
+    const drift = BigInt(clockDrift(this.db, message.ilk!, message.route)) * 1000n;
+    const isTooOld = date < opened - drift;
+    const isPastEnd = date >= due;
+    return !isTooOld && !isPastEnd;
   }
 
   /**
@@ -254,6 +261,30 @@ export class DhkeRounds {
     return row?.own && row.signedAt ? { wire: new TextEncoder().encode(row.own), signedAt: row.signedAt } : null;
   }
 
+  /** Keep the issuee's accepted reply until its signer is known to be current. The first one fixes the round. */
+  holdReply(aid: string, xid: string, heldReply: HeldReplyShape): void {
+    this.write(aid, xid, { ...this.get(aid, xid), heldReply, phase: "commit" });
+  }
+
+  /** The salts of the held reply are kept: nothing of it is needed any more. */
+  settleReply(aid: string, xid: string): void {
+    const { heldReply: _, ...row } = this.get(aid, xid)!;
+    this.write(aid, xid, row);
+  }
+
+  /** Take the held reply back, because newer keys of the issuee superseded its signer: the round waits for a reply again. */
+  refuseReply(aid: string, xid: string): void {
+    const { heldReply: _, ...row } = this.get(aid, xid)!;
+    this.write(aid, xid, { ...row, phase: "agree" });
+  }
+
+  /** Record the code of a peer's key that no salt is derived from, or that the peer's newest message has none. */
+  noteUnsupported(aid: string, xid: string, code: string | null): void {
+    const { unsupported, ...row } = this.get(aid, xid)!;
+    const isNoted = (unsupported ?? null) === code;
+    if (!isNoted) this.write(aid, xid, code === null ? row : { ...row, unsupported: code });
+  }
+
   /** Move an open round of an individual on to `phase`. */
   advance(aid: string, xid: string, phase: DhkePhase): void {
     const row = this.get(aid, xid);
@@ -305,16 +336,34 @@ export class DhkeRounds {
     if (this.held(aid, xid).length > 0) this.db.heldq.trim([aid, xid, ""]);
   }
 
-  /** Mark the round over; the first outcome stays. What the round no longer needs leaves the row with its queries. */
+  /**
+   * Mark the round over; the first outcome stays. What the round no longer needs leaves the row with its queries.
+   *
+   * The secrets are in another database. The fact tells the operation owners to delete them, whoever ended the round.
+   */
   end(aid: string, xid: string, outcome: DhkeOutcome, now: number, code?: SpurnCode): void {
     const row = this.get(aid, xid);
     if (!row || row.outcome !== undefined) return;
-    const { grant, sender, recipient, role, phase, registries, due } = row, at = makeNowIso8601(new Date(now));
-    const ended: DhkeRoundRecordShape = { grant, sender, recipient, role, phase, registries, due, outcome, at };
+    const { grant, sender, recipient, role, phase, registries, due, unsupported } = row;
+    const at = makeNowIso8601(new Date(now));
+    const ended: DhkeRoundRecordShape = {
+      grant,
+      sender,
+      recipient,
+      role,
+      phase,
+      registries,
+      due,
+      outcome,
+      at,
+      ...(code && { code }),
+      ...(unsupported && { unsupported }),
+    };
     this.db.transaction(() => {
-      this.write(aid, xid, code === undefined ? ended : { ...ended, code });
+      this.write(aid, xid, ended);
       this.dropHeld(aid, xid);
     });
+    if (!this.isGroup(aid)) this.db.facts.send({ kind: "roundEnded", aid, xid });
   }
 
   /**

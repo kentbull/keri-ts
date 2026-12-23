@@ -299,6 +299,14 @@ A holder declines a pending issuance Grant with `spurnIssuance(operations, grant
 `agree` (no key exchange) or `commit` (the issuer had the reply and did not stage its update). `headUnopenable` means that no
 update of the issuer opened under the agreed root by the end of the exchange, and the holder kept nothing.
 
+`suiteUnsupported` means that the peer's public key has a CESR code (`keyCode`) this side derives nothing from. A holder reads it
+before consent too, and the entry of `pendingIssuanceGrants` then has `unsupportedKey`: decline the Grant with `spurnIssuance`, or
+consent, which ends the exchange and tells the issuer. An issuer reads `peerKeyStatePending` while the holder's witnesses have
+not confirmed that the keys of its reply are current; `issuerSaltSuite` is the runtime option for the salt suite it derives under.
+
+A Grant asks for no anchor unless the issuer proposes it with `anchor: true`, which writes `ax`. The Grant is then anchored in the
+issuer's KEL and the holder anchors its Admit in its own. A group can do neither, and refuses by name.
+
 A `done` issuance has a `phase`. For an issuer: `issued` while the holder's Admit is awaited, `shared` once it is accepted, and
 `unconfirmed` when the exchange ended without it. The credential is issued in all three. For a holder: `admitted`.
 
@@ -395,7 +403,8 @@ owner pass. What does escape (a store fault, missing durable state such as a `Mi
 owner loop and `runAgentRuntime`, and the wallet reads `stopped`. A halted loop is not a fault. Issuance, presentation and Unblind (single and group) deliver
 through one `DeliveryOutbox`: a failed message keeps its signed bytes and is retried with a doubling delay until the
 Grant's deadline, or, for an operation with no deadline, until failures have lasted a bound (10 minutes), when it ends
-`failed`. An active status reports a retrying delivery as `failure` (`attempts`, `reason` with the error's `cause` chain
+`failed`. An individual issuer whose update is staged does not end that way: it stays active, tries the anchor again and reads
+the reason as `failure`, until it succeeds or `abandonIssuance` ends it. An active status reports a retrying delivery as `failure` (`attempts`, `reason` with the error's `cause` chain
 flattened, `retryAt`); presentation status has no `attempts` or `blocked` fields any more.
 
 The waits are injectable through the runtime options, with the production values as defaults: `RetryPolicy`

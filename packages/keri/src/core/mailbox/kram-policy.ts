@@ -91,6 +91,14 @@ export function multiKeyQueryWindow(db: Baser, route: string): number | null {
   return storedCacheType(db, "qry", route)?.ll ?? null;
 }
 
+/**
+ * How far the clock of a message's sender may differ from the receiver's under the windows this store was configured
+ * with, in milliseconds: the drift `d`. Zero when this store has no KRAM cache types (KRAM never ran on it).
+ */
+export function clockDrift(db: Baser, ilk: string, route: string | null): number {
+  return storedCacheType(db, ilk, route)?.d ?? 0;
+}
+
 /** What decides whether a query is timely. */
 export interface QueryDate {
   route: string;
@@ -205,6 +213,19 @@ function policyState(stored: string, db: Baser): PolicyState {
 const OOBI_EXEMPTIONS: readonly KramExemption[] = [[[2, 0], "rpy", "/end/role"], [[2, 0], "rpy", "/loc/scheme"]];
 
 /**
+ * Whether `serder` is a key state notice (`/ksn/{attester}`) that another identifier than its sender signs.
+ *
+ * A witness, or another attester, answers a `ksn` query about a subject with a reply that names the subject in `i`. KRAM
+ * authenticates `i`, so it would refuse every such answer. `Kevery` verifies the attester's signature and refuses a notice
+ * behind the accepted KEL, but not one it had before: a reader for whom an old notice is dangerous checks its date, as
+ * `PeerKeyState` does. A subject's notice about itself is authenticated here like any reply.
+ */
+function isAttestedByOther(serder: SerderKERI): boolean {
+  const [, route, attester] = (serder.route ?? "").split("/");
+  return serder.ilk === "rpy" && route === "ksn" && attester !== serder.pre;
+}
+
+/**
  * Store-and-forward routes whose copy is correct whenever it arrives, so a late
  * mailbox fetch must not fall outside a KRAM window (KERIpy
  * `StoreForwardDenials`). Their own acceptance model replaces replay protection:
@@ -270,8 +291,9 @@ export class KramPolicy {
 
   /** Exemptions bypass only KRAM; sender policy and downstream verification still apply. */
   exempts(serder: SerderKERI): boolean {
+    if (!this.enabled || isAttestedByOther(serder)) return true;
     const vector = `${intToB64(serder.pvrsn.major, 1)}${intToB64(serder.pvrsn.minor, 2)}.${serder.ilk}.${serder.route}`;
-    return !this.enabled || this.exemptions.some((denial) => vector.startsWith(denial));
+    return this.exemptions.some((denial) => vector.startsWith(denial));
   }
 
   /** Select exact route, message type, then catchall; absence is a configuration failure. */

@@ -17,6 +17,7 @@ import {
   REPLY_MAILBOX_TOPIC,
 } from "../../core/mailbox/mailbox-topics.ts";
 import { type Fact, type FactPort, type WorkPacket, WorkPort } from "../../core/packets.ts";
+import type { SaltSuiteName } from "../../core/records.ts";
 import type { ProtocolOutput } from "../../core/requests.ts";
 import { Revery, type Router } from "../../core/routing.ts";
 import { openOwner } from "../../db/core/store-owner.ts";
@@ -244,6 +245,12 @@ export interface AgentRuntimeOptions {
    * Applies and Offers. {@link DEFAULT_PARKED_LIMITS} where absent; a refused one is reported as `parkedLimit`.
    */
   parkedLimits?: Partial<ParkedLimits>;
+  /**
+   * The salt suite an individual identifier of this host derives under when it issues over `/ipex/dhke`; `S1` when absent
+   * (`DEFAULT_ISSUER_SUITE`). Upstream KERIpy holders open only `S0`. A keri-ts holder tries both, so nothing has to be
+   * agreed. A round goes on under the suite it derived with when the host changes this.
+   */
+  issuerSaltSuite?: SaltSuiteName;
   /** Milliseconds before the first repeat of an individual issuer's DH query, which then backs off; one second when absent. */
   issuanceQueryResendMs?: number;
   /** Receipt retry delays of the Counselor; only `baseMs` and `maxMs` apply. Production policy when absent. */
@@ -443,7 +450,11 @@ export function* createAgentRuntime(
   let ipex: IpexAuxiliaries | null = null;
   if (registry) {
     const isKramEnabled = options.kram?.enabled === true;
-    const owners = new IpexAuxiliaries(exc, registry, revery, queries, now, isKramEnabled, ownerWork);
+    const owners = new IpexAuxiliaries(exc, registry, revery, queries, now, isKramEnabled, {
+      owners: ownerWork,
+      issuerSuite: options.issuerSaltSuite,
+      relay: options.relay?.aid,
+    });
     ipex = yield* openIpexAuxiliaries(owners, revery.rtr);
   }
   const changes = changeSinkFor(options.operationStores, signaler);
@@ -999,9 +1010,10 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     // oobis: whether the relay is authorized. query: the attesters and the relay. poller, publisher:
     // the mailboxes of an identifier. results: waits for a role, and for the KEL to reach every mailbox.
     endRole: [oobis, query, poller, publisher, results],
-    // results: a key-state query ends with the notice itself. Nobody else needs it: a notice is one attester's word, and
-    // what it may let go on waits for the KEL to grow, which sends `kel`.
-    keyStateNotice: [results],
+    // results: a key-state query ends with the notice itself. owners: an issuer derives from a holder's reply once a
+    // witness of the holder named its key state. To the others a notice is one attester's word, and what it may let go
+    // on waits for the KEL to grow, which sends `kel`.
+    keyStateNotice: [owners, results],
     // publisher: a delegated event is posted once its authorizing seal is stored.
     anchored: [publisher],
     // escrows: a pending exchange reads its prior and responses.
@@ -1017,6 +1029,8 @@ export function factWiring(runtime: AgentRuntime): FactWiring {
     // owners: a Grant whose exchange retained its root can be finished, and members are owed copies of the root.
     // results: a wait for the root of one registry.
     registryRoot: [owners, results],
+    // owners: whoever ended the round, its keys and candidate salts are deleted.
+    roundEnded: [owners],
     // escrows: a credential waiting on a chained one. results: waits for a credential to be saved.
     // application: so does a Grant whose credential came late.
     credential: [escrows, results, application],

@@ -16,7 +16,7 @@
  * missing-route error. Creating an owner grants no consent.
  */
 import type { SerderKERI } from "cesr-ts";
-import { IndividualDhke } from "../../acdc/dhke-individual.ts";
+import { dropEndedRound, IndividualDhke } from "../../acdc/dhke-individual.ts";
 import { DhkeRounds } from "../../acdc/dhke-rounds.ts";
 import { DHKE_ROUTE, transactionOf } from "../../acdc/dhke-wire.ts";
 import { Dhke } from "../../acdc/dhking.ts";
@@ -25,6 +25,7 @@ import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
 import { ValidationError } from "../../core/errors.ts";
 import type { Outlet, WorkPacket } from "../../core/packets.ts";
+import type { SaltSuiteName } from "../../core/records.ts";
 import type { AskRequest } from "../../core/requests.ts";
 import type { Revery, Router } from "../../core/routing.ts";
 import type { Exchanger } from "../exchanges/exchanging.ts";
@@ -37,6 +38,16 @@ export type DhkeOwner = Dhke | IndividualDhke;
 type Owner = DhkeOwner | Unblind;
 type Kind = "dhke" | "unblind";
 type ReplyArgs = Parameters<DhkeOwner["processReply"]>[0] & Parameters<Unblind["processReply"]>[0];
+
+/** What a host decides about the owners, and what tells the others of their work. */
+export interface IpexAuxiliariesOptions {
+  /** Told of every message an owner took, which is what lets the operation on it go on. */
+  owners?: Outlet<WorkPacket>;
+  /** The salt suite an individual derives under as an issuer. */
+  issuerSuite?: SaltSuiteName;
+  /** The identifier of the relay an edge sends every query to. */
+  relay?: string;
+}
 
 /** Per-identifier DH and Unblind owners behind one query receiver and one reply route each. */
 export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
@@ -53,6 +64,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
    * @param asks The query sender's input, where an owner asks for an issuer's KEL.
    * @param now Receiver clock shared by every owner.
    * @param kram Whether KRAM is enabled; with it off, `approve` of either owner throws.
+   * @param options The host's choices.
    */
   constructor(
     private readonly exc: Exchanger,
@@ -62,8 +74,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     private readonly now: () => number,
     /** Whether the runtime's KRAM is on; DH and Unblind approval need the rows only KRAM writes. */
     private readonly kram: boolean,
-    /** Told of every message an owner took, which is what lets the operation on it go on. */
-    private readonly owners?: Outlet<WorkPacket>,
+    private readonly options: IpexAuxiliariesOptions = {},
   ) {
     this.rounds = new DhkeRounds(exc.hby.db);
   }
@@ -96,10 +107,22 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     }
   }
 
-  /** Delete the secrets of DH rounds that ended with an earlier process, or were never recorded. Call it once, at start. */
+  /** Delete the secrets of one DH round, and the root nothing was staged from, if the round is over. */
+  dropEndedSecrets(aid: string, xid: string): void {
+    const { hby } = this.exc, row = this.rounds.get(aid, xid);
+    const isOver = row?.outcome !== undefined;
+    if (isOver) dropEndedRound(hby.mgr.scopes, this.registry.store, { aid, xid, row });
+  }
+
+  /**
+   * Delete the secrets of every DH round that is over or was never recorded, and the roots of ended rounds from which
+   * nothing was staged. Call it at start, for what an earlier process left.
+   */
   dropUnusedSecrets(): void {
     const { hby } = this.exc;
-    if (!hby.readonly) hby.mgr.scopes.dropUnused(this.rounds.liveKeys(this.now()));
+    if (hby.readonly) return;
+    for (const { aid, xid } of [...this.rounds.entries()]) this.dropEndedSecrets(aid, xid);
+    hby.mgr.scopes.dropUnused(this.rounds.liveKeys(this.now()));
   }
 
   /** Register the DH and Unblind reply routes once; owners are looked up on each reply. */
@@ -112,8 +135,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   dhke(hab: Hab): DhkeOwner {
     const current = this.dhkes.get(hab.pre!);
     if (current?.hab === hab) return current;
-    const OwnerOf = isLocalGroupHab(this.exc.hby, hab) ? Dhke : IndividualDhke;
-    const owner = new OwnerOf({
+    const deps = {
       hab,
       exc: this.exc,
       registryStore: this.registry.store,
@@ -121,7 +143,9 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       asks: this.asks,
       now: this.now,
       kram: this.kram,
-    });
+    };
+    const { issuerSuite, relay } = this.options, isGroup = isLocalGroupHab(this.exc.hby, hab);
+    const owner = isGroup ? new Dhke(deps) : new IndividualDhke({ ...deps, issuerSuite, relay });
     current?.close();
     this.dhkes.set(hab.pre!, owner);
     return owner;
@@ -185,16 +209,23 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     for (const owner of this.select(envelope.serder)) {
       if (owner instanceof IndividualDhke && owner.holdUnread(envelope)) isHeld = true;
     }
-    if (isHeld) this.owners?.append({ kind: "answered" });
+    if (isHeld) this.options.owners?.append({ kind: "answered" });
     return isHeld;
   }
 
   /**
-   * A copy of an accepted DH query says that its issuer may lack the reply. A local group's own query is no such copy:
-   * each member's delivery of it would send it to the peer again.
+   * Which copies of an accepted DH message are read again.
+   *
+   * - a query: its issuer may lack the reply. A local group's own query is no such copy: each member's delivery of it
+   *   would send it to the peer again
+   * - a reply, as long as the round of an individual issuer has not stored it
    */
   takesRepeat(serder: SerderKERI): boolean {
     if (serder.route !== DHKE_ROUTE) return false;
+    if (serder.ilk === "rpy") {
+      const owners = this.claimants("dhke", serder.pre, transactionOf(serder));
+      return owners.some((owner) => owner instanceof IndividualDhke && owner.awaitsReply(serder));
+    }
     const isOwn = serder.pre !== null && this.exc.hby.habs.has(serder.pre);
     return !isOwn && this.claims(serder);
   }
@@ -223,7 +254,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     });
     const accepted = decisions.find((decision) => decision?.kind === "accept");
     // A copy counts too: the owner may have queued its stored reply again.
-    if (accepted) this.owners?.append({ kind: "answered" });
+    if (accepted) this.options.owners?.append({ kind: "answered" });
     return accepted ?? decisions[0] ?? { kind: "drop", reason: "missingProcessor" };
   }
 
@@ -240,7 +271,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       }
     }
     if (accepted === undefined) throw failure;
-    this.owners?.append({ kind: "answered" });
+    this.options.owners?.append({ kind: "answered" });
     return accepted;
   }
 

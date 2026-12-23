@@ -3,7 +3,7 @@
  *
  * A suite names how both sides turn an X25519 agreement into a Salt128, that salt into a registry's salt, and a
  * registry's salt into the blind of one update. Two parties that use different suites derive different blinds without an
- * error, so the suite of a round is settled by its label.
+ * error. No message names the suite, so only an update that opens shows which one its author used.
  *
  * Boundary rule:
  * - every function here is pure and works on raw bytes; results are fresh arrays the caller owns and may wipe
@@ -79,7 +79,7 @@ export interface BlindCoords {
 
 /** One named set of derivations. A suite may ignore an argument it does not need. */
 export interface SaltSuite {
-  /** The exact name peers compare. */
+  /** The suite's local name. No message carries it; for `S1` it is also an input of the derivation. */
   readonly label: string;
   /** Derive the 16-byte secret both sides share, or null when the peer's key is noncontributory. */
   agree(own: DhkeKeyPair, peerPublic: Uint8Array, transcript: DhkeTranscript): Uint8Array | null;

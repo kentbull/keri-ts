@@ -23,8 +23,10 @@ import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import type { Receiptor } from "../../../../src/app/witness/receipting.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import type { KramConfig } from "../../../../src/core/mailbox/kraming.ts";
+import type { SaltSuiteName } from "../../../../src/core/records.ts";
 import { openLmdbRegistry } from "../../../../src/db/lmdb-stores.ts";
 import { timestampMicros } from "../../../../src/time/mod.ts";
+import { witnessReceipt } from "../../../support/wiring-world.ts";
 
 /** Windows in ms `[d, sl, ll, xl, psl, pll, pxl]`; a test that needs a query to age in real time passes tighter ones. */
 export const KRAM = { enabled: true, caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] } } as const;
@@ -83,6 +85,14 @@ export interface Party {
   habs: Hab[];
 }
 
+/** What a test chooses of a scenario beside its defaults. */
+export interface ScenarioChoices {
+  /** The salt suite the issuer's host sets. */
+  issuerSuite?: SaltSuiteName;
+  /** The one witness of the holder's identifiers. */
+  holderWitness?: Hab;
+}
+
 /** An unwitnessed habitat has no receipts to collect; `onReceipt` lets a test look at the moment of anchoring. */
 export function* party(
   clock: RuntimeClock,
@@ -91,6 +101,8 @@ export function* party(
   onReceipt = () => {},
   register = true,
   kram: KramConfig = KRAM,
+  issuerSaltSuite?: SaltSuiteName,
+  witness?: Hab,
 ): Operation<Party> {
   const hby = yield* createHabery({
     name: crypto.randomUUID(),
@@ -105,6 +117,7 @@ export function* party(
   const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), clock, {
     acdc: rgy,
     kram,
+    issuerSaltSuite,
   });
   yield* ensure(() => runtime.close());
   const receiptor = {
@@ -113,7 +126,8 @@ export function* party(
       onReceipt();
     },
   } as unknown as Receiptor;
-  const habs = names.map((name) => hby.makeHab(name));
+  const habs = names.map((name) => hby.makeHab(name, undefined, witness && { wits: [witness.pre], toad: 1 }));
+  if (witness) for (const hab of habs) yield* runtime.reactor.processBytes(witnessReceipt(witness, hab.kever!.serder));
   // A wallet registers its identifiers' DH owners when it opens; a query reaches only an existing owner.
   if (register) for (const hab of habs) runtime.ipex!.dhke(hab);
   return { hby, rgy, runtime, receiptor, habs };
@@ -175,8 +189,9 @@ export function scenario(
   onReceipt = () => {},
   register = true,
   kram: KramConfig = KRAM,
+  choices: ScenarioChoices = {},
 ): Operation<Scenario> {
-  return scenarioOn(new TestClock(), count, onReceipt, register, kram);
+  return scenarioOn(new TestClock(), count, onReceipt, register, kram, choices);
 }
 
 /** {@link scenario} on a given clock, for a test that must not let time pass. */
@@ -186,10 +201,20 @@ export function* scenarioOn<Clock extends RuntimeClock>(
   onReceipt = () => {},
   register = true,
   kram: KramConfig = KRAM,
+  { issuerSuite, holderWitness }: ScenarioChoices = {},
 ): Operation<Scenario<Clock>> {
   const names = Array.from({ length: count }, (_, i) => `n${i}`);
-  const issuer = yield* party(clock, "Issuer", names.map((n) => `i${n}`), onReceipt, true, kram);
-  const holder = yield* party(clock, "Holder", names.map((n) => `h${n}`), undefined, register, kram);
+  const issuer = yield* party(clock, "Issuer", names.map((n) => `i${n}`), onReceipt, true, kram, issuerSuite);
+  const holder = yield* party(
+    clock,
+    "Holder",
+    names.map((n) => `h${n}`),
+    undefined,
+    register,
+    kram,
+    undefined,
+    holderWitness,
+  );
   for (const [from, to] of [[issuer, holder], [holder, issuer]] as const) {
     for (const hab of from.habs) {
       for (const wire of from.hby.db.clonePreIter(hab.pre!, 0)) yield* to.runtime.reactor.processBytes(wire);

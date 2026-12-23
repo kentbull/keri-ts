@@ -83,7 +83,7 @@ function sendChallenge(peer: Context["peer"], store: string[], recipient: string
 }
 
 /** `tufa ipex setup` refuses a Grant the counterparty's store does not hold yet. */
-export const NO_GRANT_YET = "Select the exact unanchored pending issuance Grant";
+export const NO_GRANT_YET = "Select the exact pending issuance Grant";
 
 /**
  * The counterparty comes online and takes the Grant: poll its mailbox until the Grant is stored, then run

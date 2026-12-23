@@ -1463,7 +1463,7 @@ export class Kevery {
     this.updateKeyState(args.aid, ksn, saider, dater);
     askAll(this.rvy.requests, reply.queries);
     // Sent for every accepted notice, even one that repeats what is stored: a key-state query waits for the notice.
-    this.db.facts.send({ kind: "keyStateNotice", pre, aid: args.aid, sn, said });
+    this.db.facts.send({ kind: "keyStateNotice", pre, aid: args.aid, sn, said, stamp: args.serder.stamp! });
     return acceptReplyDecision();
   }
 

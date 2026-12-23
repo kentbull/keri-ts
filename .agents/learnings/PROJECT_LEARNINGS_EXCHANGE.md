@@ -89,7 +89,18 @@ while corrupt accepted storage and infrastructure failures propagate. Pending
 full sender threshold and historical member-index election still apply. Neither
 scope nor election implies disclosure consent, issued-state policy or Admit.
 `IndividualDhke` stores its round, keys and one signed message, so a restart makes
-no second query or reply. `Dhke` is the group owner, with process-local keys and
+no second query or reply. No message names a salt suite: the issuer uses its host's
+(`issuerSaltSuite`), and a holder keeps an `S0` and an `S1` candidate and finds the
+suite by opening the anchored update. Judge a peer's key with `agreementKeyFrom*`
+before deriving, because noble converts and libsodium's X25519 accepts mixed-order
+points. An issuer derives only after a witness confirmed the reply's signer
+(`PeerKeyState`); notices of other AIDs are accepted by Kevery and prove nothing,
+and neither does one dated before the question. A `ksn` answer has the subject in `i`
+and the attester's signature, so KRAM exempts it; give it that shape in tests.
+An issuer's round is `confirm` only once its update is staged; ending earlier drops
+the root and frees the registry. `DhkeRounds.end` sends `roundEnded`, and the
+operation owners delete the round's secrets, so any path may end a round.
+`Dhke` is the group owner, with process-local keys and
 stable retry bytes. Groups explicitly approve
 their own accepted coordinator and custodian, freezing the historical verified
 index/key. Later signatures do not reelect; current member authority is rechecked.

@@ -111,10 +111,12 @@ export {
   type RegistryCustodyOptions,
 } from "../acdc/custody.ts";
 export {
+  DEFAULT_ISSUER_SUITE,
   type DhkeReply,
   IndividualDhke,
   type IndividualDhkeDeps,
   RegistryUsedError,
+  type ReplyProgress,
   type RootProof,
 } from "../acdc/dhke-individual.ts";
 export { grantTransactionId } from "../acdc/dhke-rounds.ts";
@@ -124,6 +126,7 @@ export {
   type DhkeContext,
   type DhkeOutgoing,
   generateKeyPair,
+  UnusableKeyError,
 } from "../acdc/dhke-wire.ts";
 export { Dhke, type DhkeApproval } from "../acdc/dhking.ts";
 export { type RegistryRootWaitOptions, waitForRegistryRoot } from "../acdc/salting.ts";
@@ -747,6 +750,7 @@ export {
   type RegistrySealFields,
   RegStateRecord,
   type RegStateRecordShape,
+  type SaltSuiteName,
   type SourceSealTriple,
   StateEERecord,
   type StateEERecordShape,

@@ -20,12 +20,17 @@ import {
   SerderKERI,
   Siger,
   Signer,
+  Vrsn_2_0,
 } from "../../../../../cesr/mod.ts";
+import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
+import { DhkeRounds } from "../../../../src/acdc/dhke-rounds.ts";
+import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
 import { regcept } from "../../../../src/acdc/messaging.ts";
 import { telPublicationDo } from "../../../../src/app/credentials/tel-publishing.ts";
 import { acceptedEventReplayMessage, type Hab, type Habery } from "../../../../src/app/identity/habbing.ts";
 import { groupIpexStatus, proposeGroupIpexAfter } from "../../../../src/app/ipex/group-ipex.ts";
 import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
+import { proposeIssuance } from "../../../../src/app/ipex/issuance.ts";
 import { kelPublisherDo } from "../../../../src/app/mailbox/kel-publisher.ts";
 import {
   type AgentRuntime,
@@ -33,6 +38,7 @@ import {
   createAgentRuntime,
   factWiring,
 } from "../../../../src/app/runtime/agent-runtime.ts";
+import type { DeliveryMessage } from "../../../../src/app/runtime/delivery-outbox.ts";
 import { connectFacts, factRouterDo } from "../../../../src/app/runtime/fact-router.ts";
 import { kramPruneDo } from "../../../../src/app/runtime/kram-pruner.ts";
 import { operationOwnersDo } from "../../../../src/app/runtime/operation-owners.ts";
@@ -43,7 +49,7 @@ import { exchange as exchangeMessage } from "../../../../src/core/exchange/proto
 import { KramPolicy } from "../../../../src/core/mailbox/kram-policy.ts";
 import { stageKram } from "../../../../src/core/mailbox/kram-staging.ts";
 import type { Fact, FactKind, Outlet, WorkPacket } from "../../../../src/core/packets.ts";
-import { delcept } from "../../../../src/core/protocol-eventing.ts";
+import { delcept, reply } from "../../../../src/core/protocol-eventing.ts";
 import { QUERY_ANSWER_LIMIT_MS } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
 import { Schemes } from "../../../../src/core/schemes.ts";
@@ -882,6 +888,65 @@ const cells: Cell[] = [
   ownersReleasedBy("signerHeld", function*(world) {
     return () => world.hby.mgr.hold([Signer.random({ code: MtrDex.Ed25519_Seed })]);
   }),
+  {
+    kind: "roundEnded",
+    worker: "owners",
+    bran: "RoundEndedPasscodeSecret",
+    *arrange({ hby, clock }) {
+      const { pre: aid } = hby.makeHab("issuer"), registry = "ERegistry", xid = "ETransaction";
+      const rounds = new DhkeRounds(hby.db), { scopes } = hby.mgr, now = clock.now();
+      const [opened, due] = [now, now + 60_000].map((at) => makeNowIso8601(new Date(at)));
+      rounds.agree(aid, { said: xid, issuer: aid, issuee: "EHolder", xid, registries: [registry], opened, due });
+      scopes.keepPrivateKeys(aid, xid, new Map([[registry, new Uint8Array(32).fill(7)]]));
+      return {
+        act: () => rounds.end(aid, xid, "expired", clock.now()),
+        done: () => scopes.privateKey({ aid, xid, registry }) === null,
+      };
+    },
+  },
+  {
+    kind: "keyStateNotice",
+    worker: "owners",
+    bran: "KeyStateNoticePasscode",
+    options: () => ({ kram: { enabled: true } }),
+    *arrange(world) {
+      const { hby, runtime, clock } = world, now = () => makeNowIso8601(new Date(clock.now()));
+      const witness = yield* knownWitness(world);
+      const holder = world.source.makeHab("holder", undefined, { wits: [witness.pre], toad: 1 });
+      yield* accept(world, holder.pre, 0);
+      yield* runtime.reactor.processBytes(witnessReceipt(witness, holder.kever!.serder));
+      yield* runtime.protocol.processEscrowsOnce();
+      const issuer = hby.makeHab("issuer");
+      const author = new RegistryAuthor(runtime.acdc!, new Receiptor(hby, runtime.protocol, runtime.http, clock));
+      yield* author.incept("registry", issuer.pre);
+      const registry = author.registry("registry", issuer.pre);
+      const credential = author.create(registry, { issuee: holder.pre, attribute: { name: "Holder" } });
+      const { issuance } = runtime.operations!;
+      // Only the owners' worker runs here, so nothing else would carry a message out.
+      Object.assign(issuance.deps, {
+        delivery: {
+          *deliver({ dest }: DeliveryMessage) {
+            return [dest];
+          },
+        },
+      });
+      const { grant } = yield* proposeIssuance(issuance, {
+        credential,
+        options: { recipient: holder.pre, message: "Issue", date: now() },
+      });
+      runtime.ipex!.individualDhke(issuer).outstandingQuery(grant);
+      const body = reply(DHKE_ROUTE, { x: grant, pk: { [registry.regk!]: generateKeyPair().publicKey } }, {
+        pre: holder.pre,
+        pvrsn: Vrsn_2_0,
+        stamp: now(),
+      });
+      yield* runtime.reactor.processBytes(holder.endorse(body, { gvrsn: Vrsn_2_0 }));
+      const isUnconfirmed = () => hby.db.dhrd.get([issuer.pre, grant])!.heldReply !== undefined;
+      const state = hby.db.getKever(holder.pre)!.state().asDict();
+      const notice = reply(`/ksn/${witness.pre}`, state, { pre: witness.pre, stamp: now() });
+      return { act: () => runtime.reactor.processBytes(witness.endorse(notice)), done: () => !isUnconfirmed() };
+    },
+  },
   {
     kind: "mailStored",
     worker: "mail",

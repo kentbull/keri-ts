@@ -17,6 +17,7 @@ import { ValidationError } from "../../../../src/core/errors.ts";
 import { incept, reply as replyEvent } from "../../../../src/core/protocol-eventing.ts";
 import { QUERY_ANSWER_LIMIT_MS, type QueryInstruction, type QueryRequest } from "../../../../src/core/requests.ts";
 import { Roles } from "../../../../src/core/roles.ts";
+import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import { protocolFixture } from "../../../protocol-fixture.ts";
 import { runAgentRuntimeUntil } from "../../../support/converging.ts";
 import { httpClient } from "../../../support/http-client.ts";
@@ -369,7 +370,14 @@ Deno.test("a noticer passes over notices about others and compares its own once 
     const sender = hby.makeHab("sender"), subject = remote.makeHab("subject");
     const runtime = yield* createAgentRuntime(hby, queryHttp([]), systemClock);
     const noticed = (hab: Hab) =>
-      hby.db.facts.send({ kind: "keyStateNotice", pre: hab.pre, aid: hab.pre, sn: 0, said: hab.kever!.said });
+      hby.db.facts.send({
+        kind: "keyStateNotice",
+        pre: hab.pre,
+        aid: hab.pre,
+        sn: 0,
+        said: hab.kever!.said,
+        stamp: makeNowIso8601(),
+      });
     const noticing = () =>
       new KeyStateNoticer(hby.db, runtime.querying, runtime.results, subject.pre, { signer: sender.pre }).queryDo();
     yield* watchingRuntime(runtime);

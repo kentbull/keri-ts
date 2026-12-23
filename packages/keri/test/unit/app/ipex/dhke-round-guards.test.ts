@@ -6,6 +6,7 @@ import { concatBytes, type Kind, Kinds, parseBytes, Seqner, type SerderACDC, Vrs
 import { run } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
+import { DEFAULT_PARKED_LIMITS } from "../../../../src/app/exchanges/parked-limits.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
 import { exchangeWire, IpexDiscloser } from "../../../../src/app/ipex/ipex-discloser.ts";
@@ -13,8 +14,9 @@ import { approveIssuanceExchange, issuanceStatus } from "../../../../src/app/ipe
 import { envelopeFromFrame } from "../../../../src/app/protocol/parsering.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
-import { query } from "../../../../src/core/protocol-eventing.ts";
+import { query, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import { Schemer } from "../../../../src/core/scheming.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import {
   complete,
@@ -29,10 +31,16 @@ import {
   signedQuery,
   text,
 } from "./dhke-fixtures.ts";
-import { type Scenario, scenario, type Sent } from "./issuance-fixtures.ts";
+import { type Party, type Scenario, scenario, type Sent } from "./issuance-fixtures.ts";
+
+/** A forged query, and which establishment event it names. */
+interface ForgedShape extends QueryShape {
+  /** The least byte of the sequence number, so that each forgery can name another event. */
+  event?: number;
+}
 
 /** A query "from" `issuer` whose signature group names a far later establishment event and signs other bytes. */
-function forgedQuery(s: Scenario, issuer: Hab, shape: QueryShape): Uint8Array {
+function forgedQuery(s: Scenario, issuer: Hab, shape: ForgedShape): Uint8Array {
   const genuine = signedQuery(s, issuer, shape), kind: Kind = Kinds.json;
   const [group] = envelopeFromFrame(parseBytes(genuine.wire)[0]).tsgs;
   const body = query(DHKE_ROUTE, { x: shape.xid, pk: { [shape.regid]: generateKeyPair().publicKey } }, {
@@ -44,7 +52,7 @@ function forgedQuery(s: Scenario, issuer: Hab, shape: QueryShape): Uint8Array {
   });
   const future = new TransIdxSigGroup(
     group.prefixer,
-    new Seqner({ code: "0A", raw: new Uint8Array(16).fill(1) }),
+    new Seqner({ code: "0A", raw: new Uint8Array(16).fill(shape.event ?? 1) }),
     group.diger,
     group.sigers,
   );
@@ -215,5 +223,133 @@ Deno.test("a blind-share Grant that no local identifier is a party of is not sto
     yield* s.holder.runtime.reactor.processBytes(wire);
     assertEquals([isParked(s, grant), s.holder.runtime.exc.complete(grant)], [false, false]);
     assert(s.holder.hby.db.getKever(issuer.pre!), "its public evidence is taken as from anybody");
+  });
+});
+
+Deno.test("Grants that wait for a schema count against the cap of their sender", async () => {
+  await run(function*() {
+    const s = yield* scenario(), [issuer] = s.issuer.habs, [holder] = s.holder.habs, { db } = s.holder.hby;
+    const { hby, rgy, runtime, receiptor } = s.issuer,
+      discloser = new IpexDiscloser(hby, rgy.store, runtime.exc, receiptor);
+    const schemer = new Schemer({
+      sed: {
+        $id: "",
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        version: "1.0.0",
+      },
+    });
+    hby.db.schema.pin(schemer.said, schemer);
+    for (let i = 0; i < DEFAULT_PARKED_LIMITS.grantsPerSender + 2; i++) {
+      const name = `unknown-${i}`;
+      yield* s.author.incept(name, issuer.pre!);
+      const credential = s.author.create(s.author.registry(name, issuer.pre!), {
+        issuee: holder.pre!,
+        attribute: { name },
+        schema: schemer.said,
+      });
+      const options = { recipient: holder.pre!, message: "Issue" };
+      const { raw, exn, nests } = yield* discloser.prepareIssuanceGrantBody(issuer.pre!, credential, options);
+      const wire = concatBytes(discloser.proofSupport(raw, issuer), exchangeWire(issuer, exn, nests));
+      yield* s.holder.runtime.reactor.processBytes(wire);
+      yield* s.holder.runtime.protocol.processEscrowsOnce();
+    }
+    assertEquals([...db.epse.getTopItemIter()].length, 0);
+    assertEquals([...db.emse!.getTopItemIter()].length, DEFAULT_PARKED_LIMITS.grantsPerSender);
+    assertEquals([...db.dhrd.getTopItemIter()].length, DEFAULT_PARKED_LIMITS.grantsPerSender);
+  });
+});
+
+/** A reply "from" `holder`, forged as {@link forgedQuery} does it. */
+function forgedReply(s: Scenario, holder: Hab, { xid, regid, event }: ForgedShape): Uint8Array {
+  const body = reply(DHKE_ROUTE, { x: xid, pk: { [regid]: generateKeyPair().publicKey } }, {
+    pre: holder.pre!,
+    pvrsn: Vrsn_2_0,
+    stamp: makeNowIso8601(new Date(s.clock.now())),
+  });
+  const [group] = envelopeFromFrame(parseBytes(holder.endorse(body, { gvrsn: Vrsn_2_0 }))[0]).tsgs;
+  const seqner = new Seqner({ code: "0A", raw: new Uint8Array(16).fill(event!) });
+  return messagize(body, {
+    tsgs: [new TransIdxSigGroup(group.prefixer, seqner, group.diger, group.sigers)],
+    gvrsn: Vrsn_2_0,
+  });
+}
+
+/** The key-state requests about `pre` that wait to be sent. */
+const requestsAbout = (party: Party, pre: string) =>
+  party.runtime.querying.pending.filter((request) => request.pre === pre).length;
+
+Deno.test("twenty forged queries after consent leave one key-state request, before and after the reply", async () => {
+  await run(function*() {
+    let isLosing = true;
+    const s = yield* scenario(),
+      { issuerOps, holderOps, reg, grant, issuer } = yield* opened(
+        s,
+        (sent) => isLosing && isDh(sent, "qry"),
+      );
+    approveIssuanceExchange(holderOps, grant);
+    const flood = function*() {
+      for (let event = 1; event <= 20; event++) {
+        yield* s.holder.runtime.reactor.processBytes(forgedQuery(s, issuer, { xid: grant, regid: reg.regid, event }));
+        yield* holderOps.processOnce();
+      }
+    };
+    yield* flood();
+    assertEquals(requestsAbout(s.holder, issuer.pre!), 1, "no query was answered yet");
+    isLosing = false;
+    s.clock.skew += 5_000;
+    yield* issuerOps.processOnce();
+    yield* holderOps.processOnce();
+    yield* flood();
+    assertEquals(requestsAbout(s.holder, issuer.pre!), 1, "after the reply nothing more is asked");
+    yield* complete(s, issuerOps, holderOps, grant);
+  });
+});
+
+Deno.test("twenty forged replies ask for nothing, and the genuine reply still counts", async () => {
+  await run(function*() {
+    let isLosing = true;
+    const s = yield* scenario(),
+      { issuerOps, holderOps, grant, holder, reg } = yield* opened(
+        s,
+        (sent) => isLosing && isDh(sent, "rpy"),
+      );
+    approveIssuanceExchange(holderOps, grant);
+    yield* holderOps.processOnce();
+    for (let event = 1; event <= 20; event++) {
+      yield* s.issuer.runtime.reactor.processBytes(forgedReply(s, holder, { xid: grant, regid: reg.regid, event }));
+      yield* issuerOps.processOnce();
+    }
+    assertEquals(requestsAbout(s.issuer, holder.pre!), 0);
+    isLosing = false;
+    s.clock.skew += 5_000;
+    yield* issuerOps.processOnce();
+    yield* holderOps.processOnce();
+    yield* complete(s, issuerOps, holderOps, grant);
+  });
+});
+
+Deno.test("a holder that rotated after a lost reply finishes, with an issuer that saw the rotation first", async () => {
+  await run(function*() {
+    let isLosing = true;
+    const s = yield* scenario(), replies: Sent[] = [];
+    const { issuerOps, holderOps, grant, holder } = yield* opened(s, (sent) => {
+      if (isDh(sent, "rpy")) replies.push(sent);
+      return isLosing && isDh(sent, "rpy");
+    });
+    approveIssuanceExchange(holderOps, grant);
+    yield* holderOps.processOnce();
+    yield* s.issuer.runtime.reactor.processBytes(holder.rotate());
+    yield* s.issuer.runtime.reactor.processBytes(replies[0].msg);
+    assertEquals(
+      s.issuer.hby.db.dhrd.get([s.issuer.habs[0].pre!, grant])!.phase,
+      "agree",
+      "old keys prove nothing now",
+    );
+    isLosing = false;
+    s.clock.skew += 5_000;
+    yield* issuerOps.processOnce();
+    yield* holderOps.processOnce();
+    yield* complete(s, issuerOps, holderOps, grant);
   });
 });

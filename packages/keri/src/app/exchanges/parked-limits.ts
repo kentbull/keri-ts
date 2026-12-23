@@ -4,8 +4,9 @@
  * AIDs are free, so a sender costs nothing and only a limit bounds what is kept for a person who has not answered yet.
  * These are deployment caps, not protocol maxima: a host may change them, and a peer is told nothing.
  *
- * - a blind-share Grant waits in the exchange escrow until its person consents. The Grants there are counted, and one
- *   that no identifier here is a party of, or whose transaction has the round of another Grant, does not wait at all
+ * - a blind-share Grant waits until its person consents: in the escrow of missing proofs, or in that of missing schemas
+ *   while the schema of its credential is unknown here. The Grants in both are counted, and one that no identifier here is
+ *   a party of, or whose transaction has the round of another Grant, does not wait at all
  * - an Apply or an Offer that opens an exchange waits for an answer as long as KRAM keeps its thread row
  */
 import type { SerderKERI } from "cesr-ts";
@@ -48,11 +49,22 @@ function refused(limit: ParkedLimitKind): ParkingDecision {
   return { kind: "refuse", limit };
 }
 
+/** The Grants that are stored and not accepted, once each: those that miss a proof, and those that miss a schema. */
+function pendingGrants(db: Baser): Iterable<SerderKERI> {
+  const pending = new Map<string, SerderKERI>();
+  for (const escrow of [db.epse, db.emse]) {
+    for (const [, serder] of escrow?.getTopItemIter() ?? []) {
+      if (serder.route === "/ipex/grant") pending.set(serder.said!, serder);
+    }
+  }
+  return pending.values();
+}
+
 /** The rounds of the pending Grants that wait for the consent of a person here. */
 function parkedGrants(db: Baser, rounds: DhkeRounds): DhkeRoundRecord[] {
   const parked: DhkeRoundRecord[] = [];
-  for (const [, grant] of db.epse.getTopItemIter()) {
-    const recipient = grant.route === "/ipex/grant" ? grant.sad?.ri : undefined;
+  for (const grant of pendingGrants(db)) {
+    const recipient = grant.sad?.ri;
     const row = typeof recipient === "string" ? rounds.ofGrant(recipient, grant) : null;
     const isUnanswered = row?.phase === "declare" && row.outcome === undefined;
     if (isUnanswered) parked.push(row);

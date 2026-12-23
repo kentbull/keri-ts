@@ -160,7 +160,7 @@ export function* storedExchangeWire(retained: ExchangeInput, gvrsn: Versionage =
   const seal = retained.sourceSeals?.[0];
   if (seal) {
     const nested = concatBytes(
-      ...yield* call(() => Promise.all(nests.map((nest) => collectPayload(framePayload(nest))))),
+      ...yield* call(() => Promise.all(nests.map((nest) => collectPayload(nestedPayload(nest, gvrsn))))),
     );
     const proof = Counter.enclose({
       code: "SealSourceCouples",
@@ -364,14 +364,8 @@ export class IpexDiscloser {
       }
     }
     const prior = yield* this.prior(options.priorSaid);
-    if (
-      options.anchor || prior && (!["/ipex/apply", "/ipex/agree"].includes(prior.route!)
-          || (prior.sad!.a as { ax?: boolean[] }).ax?.[0])
-    ) {
-      throw new ValidationError(
-        "Fresh issuance requires an unanchored Grant and an accepted Apply or Agree when linked.",
-      );
-    }
+    const isLinkable = !prior || ["/ipex/apply", "/ipex/agree"].includes(prior.route!);
+    if (!isLinkable) throw new ValidationError("Fresh issuance requires an accepted Apply or Agree when linked.");
     const [exn, nests] = yield* prepareIpexExn(sender, "/ipex/grant", raw, { ...options, prior });
     return { exn, raw, nests };
   }

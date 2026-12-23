@@ -2,10 +2,15 @@
  * What a local group's DH owner (`dhking.ts`) and an individual's (`dhke-individual.ts`) share: the messages and their
  * checks, the derivation, and which Grant a round may run under.
  *
- * cesr-ts owns the derivations as salt suites; this module validates the wire material and derives with the HKDF suite
- * `S1`, which is a local profile and not a KERI standard. Nothing here keeps state or writes a store.
+ * cesr-ts owns the derivations as salt suites; this module validates the wire material and derives. A group derives with
+ * the HKDF suite `S1` alone, which is a local profile and not a KERI standard, from X25519 keys. An individual derives
+ * with either suite and also takes Ed25519 keys. Nothing here keeps state or writes a store.
  */
 import {
+  type AgreementKey,
+  agreementKeyFromEd25519,
+  agreementKeyFromX25519,
+  type AgreementKeyRefusal,
   bytesEqual,
   DhkeKeyPair,
   type DhkeTranscript,
@@ -14,8 +19,10 @@ import {
   ParserError,
   Prefixer,
   Saider,
+  SALT_SUITE_S0,
   SALT_SUITE_S1,
   Salter,
+  type SaltSuite,
   type SerderKERI,
   x25519PublicKey,
 } from "cesr-ts";
@@ -24,6 +31,7 @@ import type { Hab } from "../app/identity/habbing.ts";
 import type { KeriDispatchEnvelope } from "../core/dispatch.ts";
 import { ValidationError } from "../core/errors.ts";
 import { verifyKramSignatures } from "../core/mailbox/kram-signatures.ts";
+import type { SaltSuiteName } from "../core/records.ts";
 import { QUERY_ANSWER_LIMIT_MS, type QueryRequest } from "../core/requests.ts";
 import type { Baser } from "../db/basing.ts";
 import { grantTransactionId } from "./dhke-rounds.ts";
@@ -31,6 +39,39 @@ import type { RegistryStore } from "./registering.ts";
 
 /** The route of a DH query and of its reply. */
 export const DHKE_ROUTE = "/ipex/dhke";
+
+/** The derivations behind each suite name. */
+const SALT_SUITES: Readonly<Record<SaltSuiteName, SaltSuite>> = { S0: SALT_SUITE_S0, S1: SALT_SUITE_S1 };
+
+/**
+ * The CESR codes of a peer's public key each suite takes. `S1` is defined for X25519 keys only, because the key's text
+ * is an input of its derivation. An Ed25519 key is converted, which is what upstream KERIpy's `/ipex/dhke` example does.
+ */
+const KEY_CODES: Readonly<Record<SaltSuiteName, readonly string[]>> = {
+  S0: [MtrDex.X25519, MtrDex.Ed25519, MtrDex.Ed25519N],
+  S1: [MtrDex.X25519],
+};
+
+/** The suites an issuee tries, in this order. Its issuer names none, and its update opens under one of them. */
+export const TRIED_SUITES: readonly SaltSuiteName[] = ["S0", "S1"];
+
+/** The peer's public key is no key an agreement may use; `reason` says what is wrong with it. */
+export class UnusableKeyError extends ValidationError {
+  override readonly name: string = "UnusableKeyError";
+  constructor(readonly reason: AgreementKeyRefusal) {
+    super(`The peer's DH public key is refused: ${reason}`);
+  }
+}
+
+/** A public key of the peer that an agreement may use. */
+export interface PeerKey {
+  /** The key as it came on the wire. */
+  qb64: string;
+  /** Its CESR code. */
+  code: string;
+  /** The raw X25519 key, converted when it came as Ed25519. */
+  publicKey: Uint8Array;
+}
 
 /** Exact context bound by the HKDF suite, and which side of it the local key is on. */
 export interface DhkeContext extends DhkeTranscript {
@@ -176,17 +217,88 @@ export function dhkeParameters(serder: SerderKERI, field: DhkeField): DhkeParame
   return data as DhkeParameters;
 }
 
-/** The sender's public key for each registry, when the message names exactly `registries`. */
-export function peerKeys(data: DhkeParameters, registries: readonly string[]): Record<string, string> {
-  const entries = Object.entries(data.pk);
-  const isWholeScope = entries.length === registries.length && entries.every(([regid]) => registries.includes(regid));
+/** Refuse a message that does not name exactly `registries`. */
+function requireScope({ pk }: DhkeParameters, registries: readonly string[]): void {
+  const named = Object.keys(pk);
+  const isWholeScope = named.length === registries.length && named.every((regid) => registries.includes(regid));
   if (!isWholeScope) throw new ValidationError("DH registry scope differs from the selected Grant");
+}
+
+/**
+ * The sender's X25519 key for each registry, when the message names exactly `registries`. The form a group takes; an
+ * individual uses {@link individualKeys}.
+ */
+export function peerKeys(data: DhkeParameters, registries: readonly string[]): Record<string, string> {
+  requireScope(data, registries);
+  const entries = Object.entries(data.pk);
   const keys: Record<string, string> = {};
   for (const [registry, key] of entries) {
     decodePublicKey(key);
     keys[registry] = key as string;
   }
   return keys;
+}
+
+/**
+ * The sender's public key for each registry of an individual's round, when the message names exactly `registries`.
+ *
+ * A key of a code no suite takes is let through, because it is no fault of the message: {@link unsupportedCode} finds it.
+ *
+ * @throws UnusableKeyError for a key of a known code that no agreement may use, before anything is derived.
+ */
+export function individualKeys(data: DhkeParameters, registries: readonly string[]): Record<string, string> {
+  requireScope(data, registries);
+  const keys: Record<string, string> = {};
+  for (const [registry, value] of Object.entries(data.pk)) {
+    const { qb64, code } = canonical(value, Matter);
+    if (KEY_CODES.S0.includes(code)) peerKey(qb64);
+    keys[registry] = qb64;
+  }
+  return keys;
+}
+
+/** The first CESR code among `keys` that `suite` derives nothing from, or null when it takes them all. */
+export function unsupportedCode(suite: SaltSuiteName, keys: Record<string, string>): string | null {
+  const codes = Object.values(keys).map((qb64) => new Matter({ qb64 }).code);
+  return codes.find((code) => !KEY_CODES[suite].includes(code)) ?? null;
+}
+
+/**
+ * Judge one public key of a peer: an Ed25519 key (`D`, `B`) is converted to X25519, an X25519 key (`C`) is used as is.
+ *
+ * @throws UnusableKeyError for a key of small or mixed order, or one that encodes no point of the curve.
+ */
+export function peerKey(qb64: string): PeerKey {
+  const { raw, code } = canonical(qb64, Matter);
+  const judged = judgeKey(raw, code);
+  if (judged.kind === "refused") throw new UnusableKeyError(judged.reason);
+  return { qb64, code, publicKey: judged.publicKey };
+}
+
+function judgeKey(raw: Uint8Array, code: string): AgreementKey {
+  switch (code) {
+    case MtrDex.X25519:
+      return agreementKeyFromX25519(raw);
+    case MtrDex.Ed25519:
+    case MtrDex.Ed25519N:
+      return agreementKeyFromEd25519(raw);
+    default:
+      throw new ValidationError(`No salt is derived from a public key of code ${code}`);
+  }
+}
+
+/** Derive the Salt128 of one registry under `suite` from this side's private key and a judged key of the peer. */
+export function deriveSalt(
+  suite: SaltSuiteName,
+  privateKey: Uint8Array,
+  peer: PeerKey,
+  transcript: DhkeTranscript,
+): Salter {
+  const isTaken = KEY_CODES[suite].includes(peer.code);
+  if (!isTaken) throw new ValidationError(`Salt suite ${suite} takes no public key of code ${peer.code}`);
+  const secret = SALT_SUITES[suite].agree(new DhkeKeyPair(privateKey), peer.publicKey, transcript);
+  if (secret === null) throw new UnusableKeyError("smallOrder");
+  return new Salter({ raw: secret, code: MtrDex.Salt_128 });
 }
 
 /** The query for the key state a sender signed under and this store lacks, or null when it has all it needs. */

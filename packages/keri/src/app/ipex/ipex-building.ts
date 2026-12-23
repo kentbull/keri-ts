@@ -22,6 +22,12 @@ export interface IpexV2BodyOptions extends Omit<IpexBuilderOptions, "version" | 
   /** KERIpy apply/offer/grant permit application-defined payload fields; named protocol inputs stay reserved. */
   attrs?: Record<string, unknown>;
 }
+
+/** Whether an IPEX message asks for anchors with a truthy `ax`: of itself, and of the Admit that answers a Grant. */
+export function isAnchorRequired(message: SerderKERI): boolean {
+  return (message.sad!.a as { ax?: boolean[] }).ax?.[0] === true;
+}
+
 const nodeIlks = new Set([null, "acm", "ace", "act", "acg"]);
 /**
  * Construct an XIP opener or EXN continuation from parsed credential bodies, without reading or owning wire.

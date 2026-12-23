@@ -41,14 +41,24 @@ export interface OutboxDelivery {
   deliver(message: DeliveryMessage): Operation<string[]>;
 }
 
-/** Why the head delivery is being retried; part of an active operation's status. */
+/** Why the head delivery, or a step that must not end its operation, is being retried; part of an active operation's status. */
 export interface DeliveryFailure {
-  /** Consecutive failures of the head message. */
+  /** Consecutive failures of the message or the step. */
   attempts: number;
   /** The error's message followed by its `cause` chain, joined with " <- ". */
   reason: string;
   /** When the next attempt is due (ISO 8601). */
   retryAt: string;
+}
+
+/** The retry state `backoff` counts, or null while nothing is failing. */
+export function failureOf(backoff: RetryBackoff): DeliveryFailure | null {
+  if (backoff.attempts === 0) return null;
+  return {
+    attempts: backoff.attempts,
+    reason: describeFailure(backoff.last),
+    retryAt: new Date(backoff.next).toISOString(),
+  };
 }
 
 /** Flatten an error and its `cause` chain to one line of text, so a reader sees the transport's own reason. */
@@ -89,13 +99,7 @@ export class DeliveryOutbox {
 
   /** The retry state of the head message, or null while nothing is failing. */
   get failure(): DeliveryFailure | null {
-    return this.backoff.attempts === 0
-      ? null
-      : {
-        attempts: this.backoff.attempts,
-        reason: describeFailure(this.backoff.last),
-        retryAt: new Date(this.backoff.next).toISOString(),
-      };
+    return failureOf(this.backoff);
   }
 
   /** When the head message may be tried again (epoch ms), or null when nothing waits for a retry. */

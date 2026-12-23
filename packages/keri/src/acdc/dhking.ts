@@ -588,7 +588,10 @@ export class Dhke implements AuxiliaryQueryProcessor {
     return isIssued ? opening : null;
   }
 
-  /** Drop local ephemeral key references and permanently refuse this operation; the members may consent again. */
+  /**
+   * Drop local ephemeral key references and permanently refuse this operation. The members may consent again only while the
+   * group has not replied: {@link approve} refuses a round whose one reply went out.
+   */
   abandon(xid: string): void {
     const wasHeld = this.rounds.release(this.hab.pre!, xid);
     const op = wasHeld ? this.operations.get(xid) : this.operation(xid);

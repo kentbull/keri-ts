@@ -95,6 +95,8 @@ import { remoteGroupMembers } from "../multisig/multisig-messaging.ts";
 import { proposeRegistryEvent, type RegistryProposeDeps } from "../multisig/proposing.ts";
 import { storedWrappers, type WrapperLook } from "../multisig/stored-wrappers.ts";
 import { envelopeFromFrame } from "../protocol/parsering.ts";
+import { GROUP_ANCHOR_REFUSAL } from "./ipex-admitting.ts";
+import { isAnchorRequired } from "./ipex-building.ts";
 import { exchangeWire, type IssuanceGrantOptions, type ProofSupportMark } from "./ipex-discloser.ts";
 import { acceptedRegistryEvidence, isIssuanceOrigin } from "./ipex-node-authentication.ts";
 import {
@@ -427,6 +429,7 @@ export function* prepareGroupIssuance(
   if (!group) throw new ValidationError("Fresh issuance requires the issuing group's managed local registry");
   const party = GroupParty.resolve(deps, group, coordinator);
   if (!party.lead) throw new ValidationError("Only the elected issuer custodian prepares its managed fresh issuance");
+  if (options.anchor) throw new ValidationError("A group issues only Grants without an anchor");
   const prepared = yield* discloser.prepareIssuanceGrantBody(group.pre!, credential, options);
   const child = parseBytes(exchangeWire(group, prepared.exn, prepared.nests))[0];
   const proposal = yield* party.wrap(child, MULTISIG_EXN_ROUTE);
@@ -548,6 +551,7 @@ export function* approveGroupIssuance(
   const grant = child.body as SerderKERI, nodes = child.nests ?? [];
   const origin = nodes[0]?.body;
   if (!(origin instanceof SerderACDC)) throw new ValidationError("Group Grant lacks its exact origin");
+  if (isAnchorRequired(grant)) throw new ValidationError("A group issues only Grants without an anchor");
   const rebuilt = yield* discloser.prepareIssuanceGrantBody(group.pre!, origin, {
     recipient: grant.sad!.ri as string,
     message: (grant.sad!.a as { m: string }).m,
@@ -623,6 +627,7 @@ export function approveGroupIssuanceExchange(
     throw new ValidationError("Issuance was already begun for this Grant");
   }
   const { grant, nodes } = pendingGrant(deps, said);
+  if (isAnchorRequired(grant)) throw new ValidationError(GROUP_ANCHOR_REFUSAL);
   const party = GroupParty.resolve(deps, localGroup(deps, grant.sad!.ri), coordinator);
   return ops.beginGroup(new GroupIssuance(party, "holder", grant, nodes));
 }
