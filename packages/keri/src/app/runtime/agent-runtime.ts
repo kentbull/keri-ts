@@ -73,7 +73,7 @@ import {
 import { ResultWatcher } from "./result-watcher.ts";
 import type { RetryPolicy } from "./retry-backoff.ts";
 import type { RuntimeClock } from "./runtime-clock.ts";
-import { type ChangeSink, signalerChangeSink } from "./workflow-contract.ts";
+import { type ChangeSink, GuardedSink, signalerChangeSink } from "./workflow-contract.ts";
 
 export type { KeriDispatchEnvelope, OobiJob, TransIdxSigGroup };
 
@@ -109,7 +109,10 @@ export interface AgentRuntime {
   signaler: Signaler | null;
   /** Input of the KRAM pruning worker. */
   readonly kramWork: Deck<WorkPacket>;
-  /** Where the host is told of refused messages, of delegation requests and of changes: the injected operation sink, else the Signaler's; null with neither. */
+  /**
+   * Where every component of this runtime tells the host of refused messages, delegation requests and changes: the
+   * injected operation sink, guarded so that what it throws is logged, else the Signaler's; null with neither.
+   */
   readonly changes: ChangeSink | null;
   /** Demand-driven input lifetime; protocol decisions stay with ProtocolProcessor. */
   reactor: Reactor;
@@ -439,7 +442,7 @@ export function* createAgentRuntime(
       }
     })
     : null;
-  const changes = options.operationStores?.changes ?? (signaler ? signalerChangeSink(signaler) : undefined);
+  const changes = changeSinkFor(options.operationStores, signaler);
   const reports = new HostReporter({ hby, notifier, changes: changes ?? null });
   const replies = new QueryReplies(), results = new ResultWatcher(clock);
   const protocol = new ProtocolProcessor(
@@ -511,7 +514,7 @@ export function* createAgentRuntime(
     hby,
     http,
     clock,
-    changes: signaler ? signalerChangeSink(signaler) : undefined,
+    changes,
     retry: options.kelPublishRetry,
   });
   const mailboxPoller = new MailboxPoller(
@@ -546,7 +549,7 @@ export function* createAgentRuntime(
     hby,
     new Receiptor(hby, protocol, http, clock, { gvrsn: options.witnessGvrsn }),
     clock,
-    signaler ? signalerChangeSink(signaler) : undefined,
+    changes,
     { anchorer: delegating, querying },
     options.counselorReceiptRetry,
     groupEventForwarding(hby, postman),
@@ -568,8 +571,7 @@ export function* createAgentRuntime(
       work: ownerWork,
       retry: options.operationRetry,
       queryResendMs: options.issuanceQueryResendMs,
-      changes: signaler ? signalerChangeSink(signaler) : undefined,
-    }, options.operationStores)
+    }, { ...options.operationStores, changes })
     : null;
   const oobiery = new Oobiery(
     hby,
@@ -671,6 +673,19 @@ export function* createAgentRuntime(
       if (failures.length) throw new AggregateError(failures, "Runtime cleanup failed");
     },
   };
+}
+
+/**
+ * The one sink that every component of a runtime reports to.
+ *
+ * @param stores What the embedder supplied; its sink replaces the Signaler, and is guarded because it may throw.
+ * @param signaler The runtime's Signaler, whose sink already drops its own failures.
+ * @returns The sink, or undefined when the host supplied neither.
+ */
+function changeSinkFor(stores: OperationStores | undefined, signaler: Signaler | null): ChangeSink | undefined {
+  if (stores?.changes) return new GuardedSink(stores.changes);
+  if (signaler) return signalerChangeSink(signaler);
+  return undefined;
 }
 
 /**

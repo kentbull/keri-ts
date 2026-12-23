@@ -104,6 +104,7 @@ export const suites: Record<string, TestSuite> = {
       "test/unit/app/cli/group-commands.test.ts",
       "test/unit/app/mailbox/group-mailbox.test.ts",
       "test/unit/app/identity/configing.test.ts",
+      "test/unit/app/runtime/host-change-sink.test.ts",
       "test/unit/app/runtime/host-reporter.test.ts",
       "test/unit/app/runtime/response-delivery.test.ts",
       "test/unit/app/delivery/poster-queue.test.ts",

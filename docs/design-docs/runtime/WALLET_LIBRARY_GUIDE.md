@@ -273,9 +273,11 @@ Defined in `app/runtime/workflow-contract.ts` and followed by every library work
   and sleeps until a committed fact concerns what it waits for: `waitForOobi(runtime.results, { db }, url, { timeoutMs })`.
   The state it waits for changes only while the runtime's workers run. A component of the host's own can sleep on
   accepted exchanges, registry events and saved credentials: connect its Deck to `runtime.applicationWork`.
-- Owners publish a `WorkflowChange` (`kind`, `id`) to a `ChangeSink` after commit. The sink is a
-  hint: consumers re-read status. A sink must not throw into a workflow. The one exception is
-  `KramRefusedChange`, which carries its facts (see below).
+- Owners publish a `WorkflowChange` (`kind`, `id`) to a `ChangeSink` after commit. Every component of a runtime reports
+  to the one sink you pass as `operationStores.changes`, or to the Signaler without one. The sink is a
+  hint: consumers re-read status. A sink must not throw; what yours throws is logged, that change is lost to it, and no
+  worker ends. The one change that is not an identity to re-read is `KramRefusedChange`, which carries its facts (see
+  below).
 - Nothing in an operation blocks on a remote without a timeout. The [waiting-work policy](WAITING_WORK_POLICY.md) lists them.
 
 ### Refused remote messages
