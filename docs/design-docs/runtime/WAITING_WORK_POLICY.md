@@ -234,7 +234,8 @@ and none of them says anything about whether this side already replied.
 
 AIDs cost nothing, so only a cap bounds what strangers store here. A refused exchange sends nothing, is reported to the host
 as a `parkedLimit` change, and leaves no KRAM row, so the same message is taken once there is room. All are options of the
-runtime (`parkedLimits`), and none is a protocol limit.
+runtime (`parkedLimits`), and none is a protocol limit. A Grant counts from the time it is verified, also while
+the schema of its credential is still missing here.
 
 | What waits                                                                               | Cap                         | When full                                                                                                  |
 | ---------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------- |

@@ -6,6 +6,7 @@ import { concatBytes, type Kind, Kinds, parseBytes, Seqner, type SerderACDC, Vrs
 import { run } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
+import { DEFAULT_PARKED_LIMITS } from "../../../../src/app/exchanges/parked-limits.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import { ipexExnBody } from "../../../../src/app/ipex/ipex-building.ts";
 import { exchangeWire, IpexDiscloser } from "../../../../src/app/ipex/ipex-discloser.ts";
@@ -15,6 +16,7 @@ import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
 import { query } from "../../../../src/core/protocol-eventing.ts";
 import { messagize } from "../../../../src/core/protocol-serialization.ts";
+import { Schemer } from "../../../../src/core/scheming.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
 import {
   complete,
@@ -215,5 +217,39 @@ Deno.test("a blind-share Grant that no local identifier is a party of is not sto
     yield* s.holder.runtime.reactor.processBytes(wire);
     assertEquals([isParked(s, grant), s.holder.runtime.exc.complete(grant)], [false, false]);
     assert(s.holder.hby.db.getKever(issuer.pre!), "its public evidence is taken as from anybody");
+  });
+});
+
+Deno.test("Grants that wait for a schema count against the cap of their sender", async () => {
+  await run(function*() {
+    const s = yield* scenario(), [issuer] = s.issuer.habs, [holder] = s.holder.habs, { db } = s.holder.hby;
+    const { hby, rgy, runtime, receiptor } = s.issuer,
+      discloser = new IpexDiscloser(hby, rgy.store, runtime.exc, receiptor);
+    const schemer = new Schemer({
+      sed: {
+        $id: "",
+        $schema: "https://json-schema.org/draft/2020-12/schema",
+        type: "object",
+        version: "1.0.0",
+      },
+    });
+    hby.db.schema.pin(schemer.said, schemer);
+    for (let i = 0; i < DEFAULT_PARKED_LIMITS.grantsPerSender + 2; i++) {
+      const name = `unknown-${i}`;
+      yield* s.author.incept(name, issuer.pre!);
+      const credential = s.author.create(s.author.registry(name, issuer.pre!), {
+        issuee: holder.pre!,
+        attribute: { name },
+        schema: schemer.said,
+      });
+      const options = { recipient: holder.pre!, message: "Issue" };
+      const { raw, exn, nests } = yield* discloser.prepareIssuanceGrantBody(issuer.pre!, credential, options);
+      const wire = concatBytes(discloser.proofSupport(raw, issuer), exchangeWire(issuer, exn, nests));
+      yield* s.holder.runtime.reactor.processBytes(wire);
+      yield* s.holder.runtime.protocol.processEscrowsOnce();
+    }
+    assertEquals([...db.epse.getTopItemIter()].length, 0);
+    assertEquals([...db.emse!.getTopItemIter()].length, DEFAULT_PARKED_LIMITS.grantsPerSender);
+    assertEquals([...db.dhrd.getTopItemIter()].length, DEFAULT_PARKED_LIMITS.grantsPerSender);
   });
 });
