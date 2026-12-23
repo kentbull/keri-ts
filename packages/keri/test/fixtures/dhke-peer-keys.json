@@ -1,0 +1,464 @@
+{
+  "about": "Peer public keys of an IPEX /ipex/dhke message: which are usable, and what a usable one agrees to. D and B are Ed25519 keys converted to X25519; C is X25519 as is. 'refusal' is the rule both keri-ts and the KERIpy fork apply; 'libsodium' is what libsodium does by itself, as run.",
+  "libsodium_version": "1.0.22",
+  "own_private_hex": "d308c4e8c576afcc092cf2437977cf2eafa81976ebd3e503486ba67197fd420f",
+  "own_public_qb64": "CMo825Kh3doLdbVtfIv8KcBxDA785ebPk4fR1pHhVqx-",
+  "usable": [
+    {
+      "ed25519_seed_hex": "91e086d8ba2178c2443eff9e36c25b67d338d42c96993b0f61953829db27680a",
+      "x25519_private_hex": "08bd83a19827190d33c1b81b125a1510b4a42bce164a56da3150e8c0ccc45d61",
+      "x25519_public_hex": "efee1b639d334cbd1c89063006f28dc1f7fe0995c660d370798156071c8dc232",
+      "s0_salt_hex": "a30e202cdd4b52b50aa01096b6d90a89",
+      "s0_salt_qb64": "0ACjDiAs3UtStQqgEJa22QqJ",
+      "keys": [
+        {
+          "name": "peer 1, code D",
+          "qb64": "DEVWagR1b9Aqa_2xOIImoKNXPZhjM7KZL-VS5zAvU9vY",
+          "refusal": null,
+          "libsodium": {
+            "converts": true,
+            "agrees": true,
+            "validPoint": true
+          }
+        },
+        {
+          "name": "peer 1, code B",
+          "qb64": "BEVWagR1b9Aqa_2xOIImoKNXPZhjM7KZL-VS5zAvU9vY",
+          "refusal": null,
+          "libsodium": {
+            "converts": true,
+            "agrees": true,
+            "validPoint": true
+          }
+        },
+        {
+          "name": "peer 1, code C",
+          "qb64": "CO_uG2OdM0y9HIkGMAbyjcH3_gmVxmDTcHmBVgccjcIy",
+          "refusal": null,
+          "libsodium": {
+            "converts": null,
+            "agrees": true
+          }
+        }
+      ]
+    },
+    {
+      "ed25519_seed_hex": "a6f6f19e977023c40daefe78cd9ba5cf52bfc3d6da41f013f5b8e4130d3b83ef",
+      "x25519_private_hex": "d8b8a6a8d97828de55026670ce57a627337fc01f2bed30767099aa6d2406c845",
+      "x25519_public_hex": "7439e885c1f5ec0b694ff1e99f488d0180d20c82edccbd8558b11578d4fc8e08",
+      "s0_salt_hex": "2248ad8c576194dacf4d4d2a7eb212a9",
+      "s0_salt_qb64": "0AAiSK2MV2GU2s9NTSp-shKp",
+      "keys": [
+        {
+          "name": "peer 2, code D",
+          "qb64": "DDZzuXaxfPP_kpT1kFfMrV_Mb-V8SD_38CD2GXIN8XVY",
+          "refusal": null,
+          "libsodium": {
+            "converts": true,
+            "agrees": true,
+            "validPoint": true
+          }
+        },
+        {
+          "name": "peer 2, code B",
+          "qb64": "BDZzuXaxfPP_kpT1kFfMrV_Mb-V8SD_38CD2GXIN8XVY",
+          "refusal": null,
+          "libsodium": {
+            "converts": true,
+            "agrees": true,
+            "validPoint": true
+          }
+        },
+        {
+          "name": "peer 2, code C",
+          "qb64": "CHQ56IXB9ewLaU_x6Z9IjQGA0gyC7cy9hVixFXjU_I4I",
+          "refusal": null,
+          "libsodium": {
+            "converts": null,
+            "agrees": true
+          }
+        }
+      ]
+    }
+  ],
+  "refused": [
+    {
+      "name": "small order 1, Ed25519 point 0T, code D",
+      "qb64": "DAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 1, Ed25519 point 0T, code B",
+      "qb64": "BAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 8, Ed25519 point 1T, code D",
+      "qb64": "DMcXanA9TdhPujwLdg0QZw8qIFP6LDnMxk7H_XeSrAN6",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 8, Ed25519 point 1T, code B",
+      "qb64": "BMcXanA9TdhPujwLdg0QZw8qIFP6LDnMxk7H_XeSrAN6",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 4, Ed25519 point 2T, code D",
+      "qb64": "DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 4, Ed25519 point 2T, code B",
+      "qb64": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 8, Ed25519 point 3T, code D",
+      "qb64": "DCbolY_CsiewRcP0ifLvmPDV36wF08YzObE4AohtU_wF",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 8, Ed25519 point 3T, code B",
+      "qb64": "BCbolY_CsiewRcP0ifLvmPDV36wF08YzObE4AohtU_wF",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 2, Ed25519 point 4T, code D",
+      "qb64": "DOz_______________________________________9_",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 2, Ed25519 point 4T, code B",
+      "qb64": "BOz_______________________________________9_",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 8, Ed25519 point 5T, code D",
+      "qb64": "DCbolY_CsiewRcP0ifLvmPDV36wF08YzObE4AohtU_yF",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 8, Ed25519 point 5T, code B",
+      "qb64": "BCbolY_CsiewRcP0ifLvmPDV36wF08YzObE4AohtU_yF",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 4, Ed25519 point 6T, code D",
+      "qb64": "DAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 4, Ed25519 point 6T, code B",
+      "qb64": "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 8, Ed25519 point 7T, code D",
+      "qb64": "DMcXanA9TdhPujwLdg0QZw8qIFP6LDnMxk7H_XeSrAP6",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order 8, Ed25519 point 7T, code B",
+      "qb64": "BMcXanA9TdhPujwLdg0QZw8qIFP6LDnMxk7H_XeSrAP6",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "small order X25519 u=0",
+      "qb64": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": false
+      }
+    },
+    {
+      "name": "small order X25519 u=1",
+      "qb64": "CAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": false
+      }
+    },
+    {
+      "name": "small order X25519 u=57119fd0dd4e22d8868e1c58c45c44045bef839",
+      "qb64": "CF-clbyjUIwksdCxVZyD71sERFzEWByOhtgiTt3QnxFX",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": false
+      }
+    },
+    {
+      "name": "small order X25519 u=b8495f16056286fdb1329ceb8d09da6ac49ff1f",
+      "qb64": "CODrenw7QbiuFlbj-vGfxGraCY3rnDKx_YZiBRZfSbgA",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": false
+      }
+    },
+    {
+      "name": "small order X25519 u = p - 1, on the twist",
+      "qb64": "COz_______________________________________9_",
+      "refusal": "smallOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": false
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 1T (order 8), code D",
+      "qb64": "DAkk0X-M4ynuRUyVpKfSWnt5ZyDHj_5-XKsuMYk8w7nT",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 1T (order 8), code B",
+      "qb64": "BAkk0X-M4ynuRUyVpKfSWnt5ZyDHj_5-XKsuMYk8w7nT",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 1T (order 8), code C",
+      "qb64": "COON0B5qeqfXKl5AxV_r32hCnw_doe4aBTQExPDBsdZV",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": true
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 2T (order 4), code D",
+      "qb64": "DD1jPrhtRaA2mQRrwu2ffSy3TmQNrfX3cE-eAY2y70x6",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 2T (order 4), code B",
+      "qb64": "BD1jPrhtRaA2mQRrwu2ffSy3TmQNrfX3cE-eAY2y70x6",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 2T (order 4), code C",
+      "qb64": "CCokLpYQ0QYAWkn1DNqYr1YgqLZlumrmrsKrSowiJrEQ",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": true
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 4T (order 2), code D",
+      "qb64": "DKiplfuKkC_VlAJOx33ZX1yowmeczE1m0BqtGM_QrCQn",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 4T (order 2), code B",
+      "qb64": "BKiplfuKkC_VlAJOx33ZX1yowmeczE1m0BqtGM_QrCQn",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "mixed order, peer 1 plus 4T (order 2), code C",
+      "qb64": "CCpkGovSeUBjRAtVW3K-6_rddi4jMqXsAG56YLZKUXUs",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": true
+      }
+    },
+    {
+      "name": "mixed order, peer 2 plus 3T (order 8), code D",
+      "qb64": "DH-n79wggggmb9ZJc8ea8N-sqAuZ2dXzs_ixN1GzH91t",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "mixed order, peer 2 plus 3T (order 8), code B",
+      "qb64": "BH-n79wggggmb9ZJc8ea8N-sqAuZ2dXzs_ixN1GzH91t",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "mixed order, peer 2 plus 3T (order 8), code C",
+      "qb64": "CGZby8XmVGHM3aOEC9EZp93qNr__qLRQpNIHyWVF5WpO",
+      "refusal": "mixedOrder",
+      "libsodium": {
+        "converts": null,
+        "agrees": true
+      }
+    },
+    {
+      "name": "X25519 u on the twist",
+      "qb64": "CAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "malformed",
+      "libsodium": {
+        "converts": null,
+        "agrees": true
+      }
+    },
+    {
+      "name": "Ed25519 y without an x, code D",
+      "qb64": "DAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "malformed",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "Ed25519 y without an x, code B",
+      "qb64": "BAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "refusal": "malformed",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    },
+    {
+      "name": "X25519 u with its unused top bit set",
+      "qb64": "CO_uG2OdM0y9HIkGMAbyjcH3_gmVxmDTcHmBVgccjcKy",
+      "refusal": "malformed",
+      "libsodium": {
+        "converts": null,
+        "agrees": true
+      }
+    },
+    {
+      "name": "X25519 u = p + 9, a second spelling of the base point",
+      "qb64": "CPb_______________________________________9_",
+      "refusal": "malformed",
+      "libsodium": {
+        "converts": null,
+        "agrees": true
+      }
+    },
+    {
+      "name": "Ed25519 y = p + 3, a second spelling of y = 3",
+      "qb64": "DPD_______________________________________9_",
+      "refusal": "malformed",
+      "libsodium": {
+        "converts": false,
+        "agrees": null,
+        "validPoint": false
+      }
+    }
+  ]
+}

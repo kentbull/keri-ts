@@ -25,6 +25,7 @@ export * from "./primitives/base/opaque.ts";
 export * from "./primitives/base/primitive.ts";
 export * from "./primitives/base/registry.ts";
 export * from "./primitives/base/streamer.ts";
+export * from "./primitives/crypto/agreement-keys.ts";
 export * from "./primitives/crypto/cigar.ts";
 export * from "./primitives/crypto/cipher.ts";
 export * from "./primitives/crypto/decrypter.ts";
