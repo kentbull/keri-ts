@@ -112,7 +112,8 @@ export type MultisigEventProposal =
     route: typeof MULTISIG_IXN_ROUTE;
     attrs: { gid: string; smids: readonly string[] };
   }
-  | { route: typeof MULTISIG_RPY_ROUTE; attrs: { gid: string } }
+  /** A DH reply brings `salts`; see `dhke-wrappers.ts`. */
+  | { route: typeof MULTISIG_RPY_ROUTE; attrs: { gid: string; salts?: readonly string[] } }
   | { route: typeof MULTISIG_EXN_ROUTE; attrs: { gid: string } }
   | { route: typeof MULTISIG_QRY_ROUTE; attrs: { gid: string } }
   | { route: typeof MULTISIG_IPEX_PROOF_ROUTE; attrs: { gid: string } };

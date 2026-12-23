@@ -1,8 +1,52 @@
 /**
- * The IPEX DHKE exchange of a local group, carried by KERI/CESR v2. An individual identifier's exchange is
- * `dhke-individual.ts`; the messages and the derivation both use are in `dhke-wire.ts`.
+ * The DH round of a local identifier under one blind-share Grant, durable at every step.
  *
- * Consent and ephemeral keys are process-local; only completed Salt128 roots enter the encrypted Keeper.
+ * One signed query and one signed reply are the whole exchange. What a side made is stored before it goes out, so a
+ * process that ends in the middle goes on from the same bytes, and no Grant has to be made again for a restart:
+ *
+ * | step                          | stored                                                          | phase     |
+ * | ----------------------------- | --------------------------------------------------------------- | --------- |
+ * | consent                       | the row                                                         | `agree`   |
+ * | issuer makes its query        | its private key, then the signed query                          | `agree`   |
+ * | issuee answers a query        | its private key and its candidate salts, then the signed reply  | `confirm` |
+ * | issuer takes the reply        | the reply's keys                                                | `commit`  |
+ * | the issuee's keys are current | issuer: the candidate salt; the reply's keys leave the row      | `commit`  |
+ * | issuer makes its update       | the root, which leaves again if nothing is staged               | `commit`  |
+ * | the update is staged          | key and candidate are deleted                                   | `confirm` |
+ * | an accepted update opens      | issuee: the root; key and candidates are deleted                | over      |
+ *
+ * The core rule: the issuer's anchored update is the key confirmation. Until one opens, an issuee holds candidates and no
+ * root; the issuer keeps its root when it stages the update made from it.
+ *
+ * No message names a salt suite. An issuer derives under the one its host set, and an issuee derives under each it knows
+ * from every query it accepted; the suite whose salt opens the update is recorded with the root.
+ *
+ * An issuer derives nothing before the issuee's witnesses confirmed that the reply's signer is current
+ * ({@link PeerKeyState}). A reply under superseded keys is taken back, and the issuee signs the same body again.
+ *
+ * A local group runs the same round with one difference: its message is a body that its members sign first.
+ *
+ * | step of a group's member                 | stored                                              | phase     |
+ * | ---------------------------------------- | --------------------------------------------------- | --------- |
+ * | issuer: consent to the Grant             | the row, with the member that proposed the Grant    | `sign`    |
+ * | the members' threshold signed the Grant  | its deadline                                        | `agree`   |
+ * | custodian: makes the query               | its private key, then the body with its signature   | `agree`   |
+ * | custodian: the threshold signed the body | the signed query, which may now go out              | `agree`   |
+ * | other issuer member: its update arrived  | the root it brought, then the row                   | `confirm` |
+ * | issuee: makes a reply                    | its key and candidates, then the body               | `confirm` |
+ * | issuee: signs another member's reply     | the candidates it brought, then its SAID            | `confirm` |
+ * | issuee: the threshold signed a reply     | the signed reply                                    | `confirm` |
+ *
+ * The custodian of an issuer group is the member that proposed the Grant, and it alone holds the private key. In an issuee
+ * group every member may answer. This owner makes and keeps; finding the other members' signatures is for its caller
+ * (`app/ipex/group-issuance.ts`), which hands them in with {@link Dhke.release}.
+ *
+ * - wire intake never consents: a query that comes before consent is only held
+ * - a registry has one root, so a round on a registry that holds one is refused ({@link RegistryUsedError})
+ * - an unproven query is held beside others and proves nothing: only this side's own stored message says that it spoke
+ *
+ * Rows are in {@link DhkeRounds} and secrets in the `ScopeLedger`. In memory are only the messages not sent yet, the ask
+ * times, and which updates were tried, all of which a new process makes again.
  */
 import {
   bytesEqual,
@@ -10,332 +54,454 @@ import {
   type Cigar,
   concatBytes,
   Counter,
+  type DhkeTranscript,
   type Diger,
   Kinds,
   makeBlindUuid,
   parseAttachmentGroup,
   parseBytes,
   type Salter,
+  type SerderACDC,
   type SerderKERI,
   unblindBlindState,
   Vrsn_2_0,
 } from "cesr-ts";
 import type { Operation } from "effection";
 import type { ExchangeDecision, ExchangeInput, Exchanger } from "../app/exchanges/exchanging.ts";
-import { Hab } from "../app/identity/habbing.ts";
-import {
-  type GroupCoordinator,
-  groupWitnesserSelection,
-  isLocalGroupHab,
-  latestGroupContribution,
-  localGroupMember,
-} from "../app/multisig/group-members.ts";
+import type { Hab } from "../app/identity/habbing.ts";
+import type { Manager } from "../app/identity/keeping.ts";
+import type { CandidateSalt, RoundScope, ScopeLedger } from "../app/identity/scope-ledger.ts";
+import { isLocalGroupHab, localGroupMember } from "../app/multisig/group-members.ts";
 import {
   type AuxiliaryQueryProcessor,
   auxiliaryQueryWire,
-  envelopeFromFrame,
   type MessageDropDecision,
   restoreAuxiliaryQuery,
 } from "../app/protocol/parsering.ts";
 import { AskSchedule } from "../core/ask-schedule.ts";
 import { Deck } from "../core/deck.ts";
-import type { KeriDispatchEnvelope, TransIdxSigGroup } from "../core/dispatch.ts";
+import { KeriDispatchEnvelope, type TransIdxSigGroup } from "../core/dispatch.ts";
+import { timestampDueMs } from "../core/due.ts";
 import { ValidationError } from "../core/errors.ts";
 import { verifyQueryAttachments } from "../core/exchange/exchange-proofing.ts";
-import { Kever } from "../core/kel/kever.ts";
-import type { Outlet } from "../core/packets.ts";
+import { isTimelyQuery } from "../core/mailbox/kram-policy.ts";
+import type { KeyStateNoticeFact, Outlet } from "../core/packets.ts";
 import { query, reply } from "../core/protocol-eventing.ts";
-import { messagize } from "../core/protocol-serialization.ts";
-import { type AskRequest, DISCARD_OUTPUT } from "../core/requests.ts";
-import { fetchStoredTsgs, type ReplyProcessDecision, type Revery, unverifiedReplyDecision } from "../core/routing.ts";
+import type {
+  DhkeOutcome,
+  DhkePhase,
+  DhkeRoundRecord,
+  GroupBodyShape,
+  SaltSuiteName,
+  SpurnCode,
+} from "../core/records.ts";
+import { type AskRequest, DISCARD_OUTPUT, type QueryRequest } from "../core/requests.ts";
+import { type ReplyProcessDecision, type Revery, unverifiedReplyDecision } from "../core/routing.ts";
 import { makeNowIso8601 } from "../time/mod.ts";
-import { DhkeRounds } from "./dhke-rounds.ts";
 import {
-  deriveRoot,
+  blindRegistries,
+  DhkeRounds,
+  grantTransactionId,
+  isRoundOpen,
+  MAX_GROUP_BODIES,
+  type OwnMessage,
+  type PartyRow,
+} from "./dhke-rounds.ts";
+import {
+  deriveSalt,
   DHKE_ROUTE,
   type DhkeOutgoing,
   type DhkeParameters,
   dhkeParameters,
   freshScope,
   generateKeyPair,
-  grantParties,
-  type GrantScope,
   missingKeyState,
-  peerKeys,
+  peerKey,
+  provenByCurrentKeys,
+  publicKeyOf,
   registryUncommitted,
+  sentKeys,
   transactionOf,
+  TRIED_SUITES,
+  unsupportedCode,
+  UnusableKeyError,
 } from "./dhke-wire.ts";
+import { PeerKeyState, type PeerMessage } from "./peer-key-state.ts";
 import { validateUpdate, verifyRegistryAnchor } from "./regeventing.ts";
 import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
 
-/**
- * The scope of a completed exchange that can finish without new key exchange: the Grant is still pending
- * inside its original deadline and `hab` holds a root for the registries it discloses. The scope is those
- * registries; a registry that is still fresh must hold one. No fresh registry is required, because the
- * issuer's update may already be accepted: {@link Dhke.finish} proves the held root against that update, so
- * a root from any other exchange is rejected there. Pure read of stores. Null when nothing can resume.
- */
-export function resumableExchange({ hab, exc }: { hab: Hab; exc: Exchanger }, grant: string): GrantScope | null {
-  const input = exc.retainedInput(grant, { pending: true });
-  const parties = input && grantParties(hab, input);
-  if (!input || !parties) return null;
-  const disclosed = (input.nests ?? []).map((nest) => nest.body.ked?.rd);
-  const held = [...new Set(disclosed)].filter((registry): registry is string =>
-    typeof registry === "string" && hab.mgr.hasRegistryRoot(hab.pre!, registry)
-  );
-  const fresh = exc.pendingGrant(grant, { ...parties, sender: parties.issuer, recipient: parties.issuee });
-  if (!held.length || fresh?.registries.some((registry) => !held.includes(registry))) return null;
-  return { input, ...parties, registries: held };
+/** How many accepted updates of a registry are tried before an issuee gives its candidates up. */
+export const MAX_TRIED_UPDATES = 16;
+
+/** The salt suite an issuer derives under when its host names none. */
+export const DEFAULT_ISSUER_SUITE: SaltSuiteName = "S1";
+
+/** The states a credential's first updates can show; an opening under any of them proves the salt. */
+const PROVING_STATES = ["issued", "revoked"];
+
+/** The registry has a root already, and a registry takes only one: a new credential needs a new registry. */
+export class RegistryUsedError extends ValidationError {
+  override readonly name: string = "RegistryUsedError";
+  /** SAID of the registry. */
+  readonly registry: string;
+  constructor(registry: string) {
+    super(`Registry ${registry} holds a root already: a key exchange needs a registry without one`);
+    this.registry = registry;
+  }
 }
 
-interface DhkeOperation {
-  xid: string;
-  grant: string;
-  raw: Uint8Array;
-  bodies: Uint8Array[];
-  issuer: string;
-  issuee: string;
-  registries: readonly string[];
-  privateKeys: Map<string, Uint8Array>;
-  publicKeys: Record<string, string>;
-  peer: Record<string, string> | null;
-  query: Uint8Array | null;
-  reply: Uint8Array | null;
-  /**
-   * Wire (body and every attachment) of the last peer query this operation accepted. A copy identical to it is a
-   * duplicate: it was authenticated once and is not verified or derived again.
-   */
-  accepted: Uint8Array | null;
-  proposal: Uint8Array | null;
-  contribution: Uint8Array | null;
-  custody: {
-    coordinator: GroupCoordinator;
-    custodian: string;
-    establishment: string;
-    index: number;
-    key: string;
-  } | null;
-  /** Registries whose held root is unused, so this exchange overwrites it on retention. */
-  replaces: Set<string>;
-  completed: boolean;
-  abandoned: boolean;
-}
-
-/** Group consent names its own accepted coordinator and elected member. */
-export interface DhkeApproval {
-  coordinator?: GroupCoordinator;
-  custodian?: string;
-}
+/** What the issuer's accepted updates show about an issuee's candidates. */
+export type RootProof = "proven" | "waiting" | "unopenable";
 
 /**
- * Issuer/issuee DH of a local group for an explicitly approved pending Grant. Wire
- * intake cannot approve work. Inject as ProtocolProcessor.qvy and register on
- * Revery's existing Router at Route. Full proofs remain owned by KRAM/Revery.
- * The group freezes its own accepted coordinator/custodian at approval. Members
- * contribute ordinary signatures; only the custodian generates or retains keys,
- * after own complete query/reply intake through the same threshold owners.
+ * What became of the reply an issuer took.
+ *
+ * - `derived`: the issuer has its salt
+ * - `pending`: the issuee's witnesses have not confirmed its signer yet
+ * - `refused`: newer keys of the issuee superseded its signer, and the round waits for a reply again
  */
+export type ReplyProgress = "derived" | "pending" | "refused";
+
+/** A candidate that opened an accepted update. */
+interface OpeningCandidate {
+  update: string;
+  candidate: CandidateSalt;
+  /** The update's blind, which costs a key stretch to derive. */
+  uuid: string;
+}
+
+/** Collaborators of {@link Dhke}. */
+export interface DhkeDeps {
+  hab: Hab;
+  exc: Exchanger;
+  registryStore: RegistryStore;
+  rvy?: Revery;
+  /** The query sender's input, asked for an issuer's key state once its Grant has consent. */
+  asks?: Outlet<AskRequest>;
+  now?: () => number;
+  /** False when the runtime has KRAM off: its `tmsc`/`msgc` rows never exist, so `approve` refuses. */
+  kram?: boolean;
+  /** The suite this identifier derives under as an issuer; {@link DEFAULT_ISSUER_SUITE} when absent. */
+  issuerSuite?: SaltSuiteName;
+  /** The identifier of the relay every query goes to; absent without one. */
+  relay?: string;
+}
+
+/** A reply as the router hands it on. */
+export interface DhkeReply {
+  serder: SerderKERI;
+  diger: Diger;
+  route: string;
+  cigars?: Cigar[];
+  tsgs?: TransIdxSigGroup[];
+}
+
+/** The public keys one message of the peer carries, by registry. */
+interface PeerKeys {
+  /** SAID of the message. */
+  said: string;
+  keys: Record<string, string>;
+}
+
+/** A registry's head opened as the state `issued` of a disclosed credential. */
+interface IssuedOpening {
+  nest: CesrFrame;
+  opening: NonNullable<ReturnType<typeof unblindBlindState>>;
+}
+
+/** Whose registries the openings of a Grant are for. */
+interface OpeningScope {
+  registries?: string[];
+  /** The issuer. */
+  sender?: string;
+}
+
+/**
+ * Delete what a round that is over leaves in the Keeper: the private keys, the candidate salts, and an issuer's root from
+ * which no update was staged. Repeating it changes nothing.
+ */
+export function dropEndedRound(mgr: Manager, registryStore: RegistryStore, { aid, xid, row }: PartyRow): void {
+  const { scopes } = mgr;
+  scopes.dropSecrets(aid, xid);
+  if (row.role !== "issuer") return;
+  for (const registry of row.registries ?? []) {
+    if (!registryUncommitted(registryStore, registry)) continue;
+    const scope: RoundScope = { aid, xid, registry };
+    if (scopes.isStaged(scope)) scopes.dropStagedRoot(scope);
+    // A member of an issuer group had no root when it consented, so one it holds came with this round's update.
+    const isGroupRound = row.custodian !== undefined;
+    if (isGroupRound) mgr.dropRegistryRoot(aid, registry);
+  }
+}
+
+/** Owner of every DH round of one local identifier. */
 export class Dhke implements AuxiliaryQueryProcessor {
-  static readonly Route = DHKE_ROUTE;
-  readonly resource = Dhke.Route;
+  readonly resource = DHKE_ROUTE;
   readonly outgoing = new Deck<DhkeOutgoing>();
-  private readonly rounds: DhkeRounds;
-  /** When the issuer's key state is asked for again, by the transaction whose held query needs it. */
-  private readonly keyAsks = new AskSchedule();
+  readonly hab: Hab;
+  /** Who signs here: the identifier itself, or the local member of a group. */
+  readonly member: Hab;
+  /** Whether a message of this identifier needs other members' signatures. */
+  readonly isGroup: boolean;
+  private readonly exc: Exchanger;
+  private readonly registryStore: RegistryStore;
+  private readonly rvy: Revery;
   private readonly asks: Outlet<AskRequest>;
   private readonly now: () => number;
-  private readonly operations = new Map<string, DhkeOperation>();
-  readonly hab: Hab;
-  readonly exc: Exchanger;
-  readonly rvy: Revery;
-  readonly registryStore: RegistryStore;
   private readonly kram: boolean;
+  private readonly rounds: DhkeRounds;
+  /** When the issuer's key state is asked for again, by the transaction whose held queries need it. */
+  private readonly keyAsks = new AskSchedule();
+  /** The updates each candidate was tried on, by transaction; one try costs a key stretch. */
+  private readonly tried = new Map<string, Set<string>>();
+  /** The blind of each update that opened, by its SAID, until the round is finished: it is not derived twice. */
+  private readonly blinds = new Map<string, string>();
+  private readonly issuerSuite: SaltSuiteName;
+  private readonly peerState: PeerKeyState;
 
   /** Bind concrete local owners; construction grants no consent and writes nothing. */
-  constructor({ hab, exc, registryStore, rvy = hab.rvy, asks = DISCARD_OUTPUT, now = Date.now, kram = true }: {
-    hab: Hab;
-    exc: Exchanger;
-    registryStore: RegistryStore;
-    rvy?: Revery;
-    /** The query sender's input, asked for an issuer's key state once its Grant has consent. */
-    asks?: Outlet<AskRequest>;
-    now?: () => number;
-    /** False when the runtime has KRAM off: its `tmsc`/`msgc` rows never exist, so `approve` refuses. */
-    kram?: boolean;
-  }) {
-    this.kram = kram;
-    if (
-      !(hab instanceof Hab) || hab.db !== exc.hby.db || rvy.db !== hab.db
-      || exc.hby.habs.get(hab.pre!) !== hab
-    ) throw new ValidationError("DH requires a local signing habitat");
-    this.now = now;
-    this.asks = asks;
-    this.rounds = new DhkeRounds(hab.db);
+  constructor(deps: DhkeDeps) {
+    const { hab, exc, registryStore, rvy = hab.rvy, asks = DISCARD_OUTPUT, now = Date.now, kram = true } = deps;
+    const { issuerSuite = DEFAULT_ISSUER_SUITE, relay } = deps;
+    const isLocal = hab.db === exc.hby.db && rvy.db === hab.db && exc.hby.habs.get(hab.pre!) === hab;
+    if (!isLocal) throw new ValidationError("DH requires a local habitat");
     this.hab = hab;
+    this.isGroup = isLocalGroupHab(exc.hby, hab);
+    this.member = this.isGroup ? localGroupMember(exc.hby, hab.pre!) : hab;
     this.exc = exc;
-    this.rvy = rvy;
     this.registryStore = registryStore;
-    if (!isLocalGroupHab(exc.hby, hab)) throw new ValidationError("An individual's DH has its own owner");
-    if (!(localGroupMember(exc.hby, hab.pre!) instanceof Hab)) {
-      throw new ValidationError("DH requires a local signing member");
-    }
+    this.rvy = rvy;
+    this.asks = asks;
+    this.now = now;
+    this.kram = kram;
+    this.rounds = new DhkeRounds(hab.db);
+    this.issuerSuite = issuerSuite;
+    this.peerState = new PeerKeyState({ hby: exc.hby, signer: this.member.pre!, asks, relay });
+  }
+
+  private get aid(): string {
+    return this.hab.pre!;
   }
 
   /**
-   * Select one live fresh issuance and freeze its exact bodies, parties and registry order.
+   * Consent to the key exchange of one pending Grant. Repeating it changes nothing while the round goes on, also after a
+   * restart. A query that arrived before is answered now.
    *
-   * A registry that already holds a root refuses (`Registry root conflicts with this live DH operation`)
-   * unless it has no committed state ({@link registryUncommitted}): then the held root was never used and
-   * this exchange, whose Grant is from the registry's issuer, overwrites it when it retains its own root,
-   * never at approval, so an interruption before retention leaves the old root. Once any update is staged
-   * or accepted the refusal is unchanged. A KERIpy peer keeps the old rule and refuses such a second
-   * exchange: with a KERIpy holder the issuer needs a fresh registry. One process also refuses a second
-   * live operation on a registry, so two pending Grants cannot clobber each other's root.
-   *
-   * A round has one reply. Once the group made it, a restart loses the key behind it, so the Grant cannot be approved
-   * again; a held root is taken up with {@link resume}.
+   * @returns The transaction id.
+   * @throws RegistryUsedError when a registry of the Grant has a root here, and ValidationError for a Grant that is not
+   * pending for this identifier, whose round is over, or whose registry another round uses.
    */
-  approve(grant: string, { coordinator, custodian }: DhkeApproval = {}): string {
+  approve(grant: string): string {
     if (!this.kram) throw new ValidationError("DH requires KRAM: enable it with the runtime's kram option");
     this.hab.mgr.requireRegistryRootAccess();
-    for (const op of this.operations.values()) {
-      if (op.grant === grant) {
-        if (
-          (coordinator
-            && (coordinator.sn !== op.custody?.coordinator.sn || coordinator.said !== op.custody?.coordinator.said))
-          || (custodian !== undefined && custodian !== op.custody?.custodian)
-        ) {
-          throw new ValidationError("DH coordinator and custodian are already frozen");
-        }
-        this.live(op);
-        return op.xid;
-      }
+    const own = this.rounds.find(grant).find(({ aid }) => aid === this.aid);
+    if (own && isRoundOpen(own.row)) {
+      this.pendingInput(own.row);
+      return own.xid;
     }
     const scope = freshScope(this.hab, this.exc, grant);
     if (typeof scope === "string") throw new ValidationError(scope);
-    // The key and the reply made with it were process memory. Another key would put a second reply in one round.
-    const hasReplied = this.rounds.get(this.hab.pre!, scope.xid)?.replied === true;
-    if (hasReplied) {
-      throw new ValidationError("This group already replied in the key exchange of this Grant: it needs a new Grant");
-    }
-    const op = this.frozen(scope, grant, { coordinator, custodian }, false);
-    for (const other of this.operations.values()) {
-      if (!other.abandoned && other.registries.some((registry) => op.registries.includes(registry))) {
-        throw new ValidationError("Another live DH operation uses this registry");
-      }
-    }
-    for (const registry of op.registries) {
-      if (this.hab.mgr.hasRegistryRoot(this.hab.pre!, registry) && registryUncommitted(this.registryStore, registry)) {
-        op.replaces.add(registry);
-      }
-    }
-    this.roots(op);
-    const { issuer, issuee, xid, registries } = scope, due = this.exc.exchangeDeadline(scope.input.serder)!;
-    this.rounds.agree(this.hab.pre!, {
-      said: grant,
-      issuer,
-      issuee,
-      xid,
-      registries,
-      opened: scope.input.serder.stamp!,
-      due,
-    });
-    this.operations.set(op.xid, op);
-    this.takeHeld(op.xid);
-    return op.xid;
+    const { input, issuer, issuee, xid, registries } = scope;
+    this.requireUnused(registries);
+    this.requireFree(registries, xid);
+    const { stamp } = input.serder, due = this.exc.exchangeDeadline(input.serder)!;
+    this.rounds.agree(this.aid, { said: grant, issuer, issuee, xid, registries, opened: stamp!, due });
+    this.answerHeld(xid);
+    return xid;
   }
 
   /**
-   * Resume a completed exchange after a process restart, without new key exchange: rebuild the operation as
-   * completed from the roots held for the Grant's registries ({@link resumableExchange}). It holds no
-   * ephemeral key, so it cannot start, answer or renew a query; it can only {@link complete} and
-   * {@link finish}, which signs nothing and verifies the issuer's update against the held root. Needs an
-   * unlocked Keeper; wire intake never calls it. Repeating it returns the same transaction.
+   * The local member's consent to a Grant its issuer group signs, whether or not the group has signed it already.
+   * Repeating it changes nothing while the round goes on, also after a restart.
    *
-   * @throws ValidationError unless the Grant is pending and holds a root for each registry in its scope.
+   * @param custodian The member that proposed the Grant, which exchanges the keys.
+   * @returns The transaction id.
+   * @throws RegistryUsedError when a registry of the Grant has a root here, and ValidationError for a Grant that is not
+   * the group's, whose round is over, or whose registry another round uses.
    */
-  resume(grant: string, { coordinator, custodian }: DhkeApproval = {}): string {
+  consent(grant: SerderKERI, nests: readonly CesrFrame[], custodian: string): string {
+    if (!this.kram) throw new ValidationError("DH requires KRAM: enable it with the runtime's kram option");
     this.hab.mgr.requireRegistryRootAccess();
-    for (const op of this.operations.values()) {
-      if (op.grant !== grant) continue;
-      if (!op.completed) throw new ValidationError("DH is still exchanging keys for this Grant; nothing to resume");
-      this.pending(op);
-      return op.xid;
-    }
-    const scope = resumableExchange(this, grant);
-    if (!scope) throw new ValidationError("No root is held for this pending Grant's registries");
-    const op = this.frozen(scope, grant, { coordinator, custodian }, true);
-    this.roots(op);
-    this.operations.set(op.xid, op);
-    this.rounds.release(this.hab.pre!, op.xid);
-    return op.xid;
-  }
-
-  /** Freeze the exact pending Grant, parties and registry order into an operation; registers nothing. */
-  private frozen(
-    scope: GrantScope,
-    grant: string,
-    { coordinator, custodian }: DhkeApproval,
-    completed: boolean,
-  ): DhkeOperation {
-    const { input, issuer, issuee, xid, registries } = scope;
-    if (this.operations.has(xid)) throw new ValidationError("Another Grant is selected for this transaction");
-    const op: DhkeOperation = {
-      xid,
-      grant,
-      issuer,
-      issuee,
-      raw: input.serder.raw.slice(),
-      bodies: (input.nests ?? []).map((nest) => nest.body.raw.slice()),
-      registries,
-      privateKeys: new Map(),
-      publicKeys: {},
-      peer: null,
-      query: null,
-      reply: null,
-      accepted: null,
-      proposal: null,
-      contribution: null,
-      custody: null,
-      replaces: new Set(),
-      completed,
-      abandoned: false,
-    };
-    if (!coordinator || !custodian) {
-      throw new ValidationError("Group DH requires its own accepted coordinator and custodian");
-    }
-    const selected = groupWitnesserSelection(this.hab.db, this.hab.pre!, coordinator);
-    if (!selected) throw new ValidationError("Group coordinator lacks accepted threshold evidence");
-    op.custody = {
-      coordinator: { ...coordinator },
+    if (!this.isGroup || grant.pre !== this.aid) throw new ValidationError("Only the issuing group signs its Grant");
+    const xid = grantTransactionId(grant), registries = blindRegistries(grant, nests);
+    if (registries.length === 0) throw new ValidationError("The Grant leaves no registry to a key exchange");
+    const row = this.rounds.get(this.aid, xid), isRepeated = row?.grant === grant.said && isRoundOpen(row);
+    if (isRepeated) return xid;
+    this.requireUnused(registries);
+    this.requireFree(registries, xid);
+    this.rounds.consent(this.aid, {
+      grant: {
+        said: grant.said!,
+        issuer: grant.pre!,
+        issuee: grant.sad!.ri as string,
+        xid,
+        registries,
+        opened: grant.stamp!,
+      },
       custodian,
-      establishment: selected.establishment.said!,
-      index: selected.index,
-      key: selected.establishment.verfers[selected.index].qb64,
-    };
-    this.custody(op);
-    return op;
+      consentedAt: this.hab.kever!.lastEst.d,
+    });
+    return xid;
   }
 
-  /** Return the stable issuer proposal until own threshold intake supplies the complete query. */
-  start(grant: string): Uint8Array {
-    const op = this.operation(this.approve(grant));
-    if (this.hab.pre !== op.issuer) throw new ValidationError("Only the issuer starts DH");
-    this.custody(op, true);
-    this.roots(op);
-    if (!op.query && !op.proposal) {
-      this.generate(op);
-      const message = query(Dhke.Route, { x: op.xid, pk: op.publicKeys }, {
-        pre: this.hab.pre,
-        replyRoute: Dhke.Route,
-        pvrsn: Vrsn_2_0,
-        kind: Kinds.json,
-        stamp: this.stamp(),
-      });
-      op.proposal = message.raw.slice();
-      op.contribution = this.hab.endorse(message, { gvrsn: Vrsn_2_0 });
+  /** Refuse registries that hold a root, whoever made it. */
+  private requireUnused(registries: readonly string[]): void {
+    const used = registries.find((registry) => this.hab.mgr.hasRegistryRoot(this.aid, registry));
+    if (used !== undefined) throw new RegistryUsedError(used);
+  }
+
+  /** Refuse registries that another round of this identifier exchanges keys for. */
+  private requireFree(registries: readonly string[], xid: string): void {
+    for (const other of this.rounds.entries()) {
+      const isOwnOther = other.aid === this.aid && other.xid !== xid;
+      if (!isOwnOther || !isRoundOpen(other.row) || !this.goesOn(other.row)) continue;
+      const isShared = other.row.registries?.some((registry) => registries.includes(registry));
+      if (isShared) throw new ValidationError("Another live DH operation uses this registry");
     }
-    return (op.query ?? op.contribution!).slice();
+  }
+
+  /** Whether a round without an outcome is still worth waiting for. */
+  private goesOn({ phase, due }: DhkeRoundRecord): boolean {
+    const dueAt = timestampDueMs(due), hasNoDeadline = phase === "sign" || phase === "confirm";
+    return hasNoDeadline || (dueAt !== null && this.now() < dueAt);
+  }
+
+  /** This member's view of the round of a transaction, over or not; null when there is none. */
+  round(xid: string): DhkeRoundRecord | null {
+    return this.rounds.get(this.aid, xid);
+  }
+
+  /** Where a consented round is, or null when there is none or it is over. */
+  phaseOf(xid: string): DhkePhase | null {
+    const row = this.rounds.get(this.aid, xid);
+    return row && isRoundOpen(row) ? row.phase! : null;
+  }
+
+  /**
+   * The issuer's query as it goes out now, made and dated on the first call.
+   *
+   * A round has one query body. Every later call returns the same bytes, because an identical copy is the only repeat a
+   * peer takes, except after this identifier rotated: no peer accepts the old signature, so the same body, with the same
+   * date, is signed under the new keys. A group's query must have been signed by its members ({@link release}).
+   */
+  outstandingQuery(xid: string): Uint8Array {
+    const row = this.consented(xid);
+    if (row.role !== "issuer") throw new ValidationError("Only the issuer has a DH query");
+    const isMade = this.rounds.own(this.aid, xid) !== null;
+    if (!isMade && this.isGroup) throw new ValidationError("The group has not signed its DH query yet");
+    if (!isMade) this.makeQuery(xid, row);
+    return this.ownWire(xid);
+  }
+
+  private queryBody(xid: string, { registries }: DhkeRoundRecord): SerderKERI {
+    return query(DHKE_ROUTE, { x: xid, pk: this.publicKeys(xid, registries!) }, {
+      pre: this.aid,
+      replyRoute: DHKE_ROUTE,
+      pvrsn: Vrsn_2_0,
+      kind: Kinds.json,
+      stamp: this.stamp(),
+    });
+  }
+
+  private makeQuery(xid: string, row: DhkeRoundRecord): void {
+    const body = this.queryBody(xid, row), own = this.signed(body);
+    this.hab.db.transaction(() => {
+      this.rounds.accept(this.aid, xid, body, "first");
+      this.rounds.speak(this.aid, xid, own);
+    });
+  }
+
+  /**
+   * The custodian's query body for its group to sign, dated now. It is made anew, with the same keys, when the members did
+   * not sign the last one in time; nothing of it has been sent then.
+   *
+   * @throws ValidationError when this member is not the custodian, or has made as many bodies as it may.
+   */
+  proposeQuery(xid: string): GroupBodyShape {
+    const row = this.consented(xid), ordinal = (row.proposed?.ordinal ?? 0) + 1;
+    const isCustodian = row.role === "issuer" && row.custodian === this.member.pre;
+    if (!isCustodian) throw new ValidationError("Only the member that proposed the Grant makes its DH query");
+    if (ordinal > MAX_GROUP_BODIES) throw new ValidationError("The DH query of this round was made too often");
+    return this.propose(xid, this.queryBody(xid, row), ordinal);
+  }
+
+  /** The body this member asks its group to sign, signed under the group's present keys, or null when it made none. */
+  proposal(xid: string): GroupBodyShape | null {
+    const proposed = this.consented(xid).proposed;
+    if (!proposed) return null;
+    const isCurrent = proposed.signedAt === this.hab.kever!.lastEst.d;
+    return isCurrent ? proposed : this.propose(xid, parseBody(proposed.wire), proposed.ordinal);
+  }
+
+  /** Store a body with this member's signature before another member can see it. */
+  private propose(xid: string, body: SerderKERI, ordinal: number): GroupBodyShape {
+    const { wire, signedAt } = this.signed(body);
+    const proposed = { said: body.said!, wire: new TextDecoder().decode(wire), signedAt, ordinal };
+    this.rounds.propose(this.aid, xid, proposed);
+    return proposed;
+  }
+
+  /** This member's signature on a body another member made for the group; `null` when it signed too many of that member. */
+  cosign(xid: string, maker: string, body: SerderKERI): Uint8Array | null {
+    const row = this.consented(xid), isAllowed = this.rounds.cosign(this.aid, xid, maker, body.said!);
+    if (!isAllowed) return null;
+    // The reply can go out as soon as this member signed it, so from here the issuer may anchor an update.
+    if (row.role === "issuee") this.rounds.advance(this.aid, xid, "confirm");
+    return this.signed(body).wire;
+  }
+
+  /**
+   * Keep the group's message, signed by its members. An issuer's query may now go out; an issuee's reply goes out.
+   * Another message is not taken in its place, only the same body under the group's newer keys.
+   *
+   * @returns Whether the message was taken.
+   */
+  release(xid: string, wire: Uint8Array): boolean {
+    const row = this.consented(xid), body = parseBody(new TextDecoder().decode(wire));
+    const signedAt = this.hab.kever!.lastEst.d;
+    const isOther = row.own !== undefined && parseBody(row.own).said !== body.said;
+    const isKept = row.own !== undefined && row.signedAt === signedAt;
+    if (isOther || isKept) return false;
+    this.hab.db.transaction(() => {
+      if (row.role === "issuer") this.rounds.accept(this.aid, xid, body, "first");
+      this.rounds.speak(this.aid, xid, { wire, signedAt });
+    });
+    if (row.role === "issuee") this.emitReply(xid, row.sender!);
+    return true;
+  }
+
+  /**
+   * A member that is not the custodian is about to sign its group's update, with the root it read it with kept, or the
+   * group anchored the update without it. From here the round stays whatever happens to the Grant.
+   */
+  joinUpdate(xid: string): void {
+    const { role, registries } = this.consented(xid);
+    const isJoined = registries!.every((registry) => {
+      const isAnchored = this.registryStore.headEvent(registry)?.ilk === "bup";
+      return isAnchored || this.hab.mgr.hasRegistryRoot(this.aid, registry);
+    });
+    if (role !== "issuer" || !isJoined) throw new ValidationError("The update of this round cannot be read here");
+    this.rounds.advance(this.aid, xid, "confirm");
+  }
+
+  /** Whether this identifier rotated since it signed its message, so that it must be signed again. */
+  needsNewSignature(xid: string): boolean {
+    const own = this.rounds.own(this.aid, xid);
+    return own !== null && own.signedAt !== this.hab.kever!.lastEst.d;
+  }
+
+  /** The stored message of this side, signed under its current keys. */
+  private ownWire(xid: string): Uint8Array {
+    const own = this.rounds.own(this.aid, xid)!;
+    // A group's members sign again; until they have, its earlier message is all there is.
+    if (this.isGroup || !this.needsNewSignature(xid)) return own.wire;
+    const renewed = this.signed(parseBody(new TextDecoder().decode(own.wire)));
+    this.rounds.speak(this.aid, xid, renewed);
+    return renewed.wire;
+  }
+
+  private signed(body: SerderKERI): OwnMessage {
+    return { wire: this.hab.endorse(body, { gvrsn: Vrsn_2_0 }), signedAt: this.hab.kever!.lastEst.d };
   }
 
   /** The date of a message made now, by the clock its receiver's lifetimes are judged with here. */
@@ -343,174 +509,251 @@ export class Dhke implements AuxiliaryQueryProcessor {
     return makeNowIso8601(new Date(this.now()));
   }
 
-  /** Explicitly sign one exact custodian proposal; partial proof authorizes review, never DH. */
-  contribute(xid: string, proposal: Uint8Array): Uint8Array {
-    const frames = parseBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), proposal));
-    if (frames.length !== 1) throw new ValidationError("DH proposal must be one signed query or reply");
-    const parsed = envelopeFromFrame(frames[0]), message = parsed.serder;
-    const allowed = ["ControllerIdxSigs", "TransIdxSigGroups", "TransLastIdxSigGroups"];
-    if (
-      !["qry", "rpy"].includes(message.ilk!) || parsed.essrs?.length || parsed.nests.length
-      || parsed.attachmentGroups.some(group => !allowed.includes(group.name.replace(/^Big/, "")))
-    ) {
-      throw new ValidationError("DH proposal must contain only ordinary group signatures");
+  /** This side's public key for each registry of a round; the private keys are made and stored on the first call. */
+  private publicKeys(xid: string, registries: readonly string[]): Record<string, string> {
+    const { scopes } = this.hab.mgr, publics: Record<string, string> = {}, made = new Map<string, Uint8Array>();
+    for (const registry of registries) {
+      const stored = scopes.privateKey(this.scope(xid, registry));
+      const privateKey = stored ?? generateKeyPair().privateKey;
+      publics[registry] = publicKeyOf(privateKey);
+      if (stored) stored.fill(0);
+      else made.set(registry, privateKey);
     }
-    const querying = message.ilk === "qry";
-    const { op, peer: publicKeys } = this.preflight(
-      message,
-      querying ? "q" : "a",
-      querying ? "issuer" : "issuee",
-      true,
-    );
-    if (op.xid !== xid || (querying && message.sad!.rr !== Dhke.Route)) {
-      throw new ValidationError("DH proposal differs from the approved transaction");
-    }
-    if (!querying && !op.peer) throw new ValidationError("Group reply requires its authenticated peer query");
-    if (op.proposal && !bytesEqual(op.proposal, message.raw)) {
-      throw new ValidationError("DH proposal body is already frozen");
-    }
-    const kever = this.hab.kever!;
-    const signatures = [
-      ...parsed.sigers,
-      ...parsed.ssgs.filter(group => group.pre === this.hab.pre).flatMap(group => group.sigers),
-      ...parsed.tsgs.filter(group =>
-        group.pre === this.hab.pre && group.sn === BigInt(kever.lastEst.s)
-        && group.said === kever.lastEst.d
-      ).flatMap(group => group.sigers),
-    ];
-    const { indices } = Kever.verifyIndexedSignatures(message.raw, signatures, kever.verfers);
-    const contribution = latestGroupContribution(this.hab.db, op.custody!.custodian, kever.verfers);
-    if (!contribution || !indices.includes(contribution.index)) {
-      throw new ValidationError("DH proposal lacks the frozen custodian signature");
-    }
-    const signed = this.hab.endorse(message, { gvrsn: Vrsn_2_0 });
-    op.proposal = message.raw.slice();
-    op.publicKeys = { ...publicKeys };
-    op.contribution = signed;
-    return signed.slice();
+    if (made.size > 0) scopes.keepPrivateKeys(this.aid, xid, made);
+    for (const privateKey of made.values()) privateKey.fill(0);
+    return publics;
   }
 
-  /** Independently authenticate the full issuer threshold, even when KRAM is disabled. */
+  private scope(xid: string, registry: string): RoundScope {
+    return { aid: this.aid, xid, registry };
+  }
+
+  /** The salts agreed with the peer's message `said`, one for each registry and suite that takes the peer's key. */
+  private derive(
+    xid: string,
+    row: DhkeRoundRecord,
+    { said, keys }: PeerKeys,
+    suites: readonly SaltSuiteName[],
+  ): CandidateSalt[] {
+    const registries = row.registries!, own = this.publicKeys(xid, registries), isIssuer = row.role === "issuer";
+    const candidates: CandidateSalt[] = [];
+    for (const registry of registries) {
+      const peer = peerKey(keys[registry]);
+      const transcript: DhkeTranscript = {
+        xid,
+        grant: row.grant!,
+        registry,
+        issuer: row.sender!,
+        issuee: row.recipient!,
+        issuerPublicKey: isIssuer ? own[registry] : peer.qb64,
+        issueePublicKey: isIssuer ? peer.qb64 : own[registry],
+      };
+      const privateKey = this.hab.mgr.scopes.privateKey(this.scope(xid, registry))!;
+      for (const suite of suites) {
+        const isTaken = unsupportedCode(suite, { [registry]: peer.qb64 }) === null;
+        if (isTaken) candidates.push({ registry, said, suite, salt: deriveSalt(suite, privateKey, peer, transcript) });
+      }
+      privateKey.fill(0);
+    }
+    return candidates;
+  }
+
+  /** Take the issuer's query: hold it until there is consent and a signer, else answer it. */
   processQuery(envelope: KeriDispatchEnvelope): { kind: "accept" } | MessageDropDecision {
     try {
-      const { serder } = envelope;
-      if (serder.ilk !== "qry" || serder.sad!.rr !== Dhke.Route) throw new ValidationError("Invalid DH query");
-      const own = serder.pre === this.hab.pre;
-      const xid = (serder.sad?.q as { x?: unknown } | undefined)?.x;
-      if (!own && typeof xid === "string" && !this.operations.has(xid)) {
-        this.retainQuery(envelope);
-        return { kind: "accept" };
-      }
-      const { op, peer } = this.preflight(serder, "q", own ? "issuer" : "issuee", own);
-      if (own && (!op.proposal || !bytesEqual(op.proposal, serder.raw))) {
-        throw new ValidationError("Own DH query lacks exact local proposal approval");
-      }
-      // A group re-sends its frozen query unchanged (one member cannot re-date it), and KERIpy resends identical
-      // bytes. The wire, attachments included, is compared against the one already authenticated, so a copy is
-      // never trusted on its body or SAID alone.
-      const wire = auxiliaryQueryWire(envelope);
-      if (!own && op.accepted && bytesEqual(op.accepted, wire)) return this.duplicateQuery(op);
-      if (!verifyQueryAttachments(this.hab.db, envelope)) {
-        return { kind: "drop", reason: "missingAuthentication" };
-      }
-      if (own) {
-        if (!op.query) {
-          // Members sign in one form and KRAM pools them into one establishment-named group: it goes out as it is.
-          op.query = messagize(serder, {
-            tsgs: envelope.tsgs.filter(group => group.pre === this.hab.pre),
-            gvrsn: Vrsn_2_0,
-          });
-        }
-        if (this.custody(op)) this.outgoing.push({ kin: "query", dest: op.issuee, msg: op.query.slice() });
-        return { kind: "accept" };
-      }
-      if (!this.custody(op)) {
-        op.peer = { ...peer };
-        op.accepted = wire;
-        return { kind: "accept" };
-      }
-      const needsSignature = !op.reply && !op.proposal;
-      if (needsSignature && !this.hab.canSign()) {
-        this.retainQuery(envelope);
-        return { kind: "accept" };
-      }
-      if (!op.reply) {
-        if (!op.proposal) {
-          this.generate(op);
-          this.derive(op, peer, "issuee");
-          const message = this.replyBody(op);
-          op.proposal = message.raw.slice();
-          op.contribution = this.hab.endorse(message, { gvrsn: Vrsn_2_0 });
-          op.peer = { ...peer };
-        }
-        this.outgoing.push({ kin: "sign", dest: this.hab.pre!, msg: op.contribution!.slice() });
-        op.accepted = wire;
-        return { kind: "accept" };
-      }
-      this.emitReply(op);
-      op.accepted = wire;
+      const { x: xid } = this.queryParameters(envelope), row = this.rounds.get(this.aid, xid)!;
+      if (!verifyQueryAttachments(this.hab.db, envelope)) return { kind: "drop", reason: "missingAuthentication" };
+      const canAnswer = isRoundOpen(row) && this.member.canSign();
+      if (canAnswer && this.isGroup) this.takeGroupQuery(xid, row, envelope);
+      else if (canAnswer) this.answer(xid, row, envelope.serder);
+      else this.retain(xid, envelope);
       return { kind: "accept" };
     } catch (error) {
+      if (error instanceof UnusableKeyError) return { kind: "drop", reason: "unusableKey" };
       if (error instanceof ValidationError) return { kind: "drop", reason: "invalidQuery" };
       throw error;
     }
   }
 
-  private replyBody(op: DhkeOperation): SerderKERI {
-    return reply(Dhke.Route, { x: op.xid, pk: op.publicKeys }, {
-      pre: this.hab.pre!,
+  /** The parameters of a query for this round: it is from the round's issuer and names exactly its registries. */
+  private queryParameters(envelope: KeriDispatchEnvelope): DhkeParameters {
+    const { serder } = envelope;
+    if (serder.ilk !== "qry" || serder.sad!.rr !== DHKE_ROUTE || envelope.nests.length > 0) {
+      throw new ValidationError("Invalid DH query");
+    }
+    const data = dhkeParameters(serder, "q"), round = this.rounds.open(this.aid, data.x, this.now());
+    const isFromIssuer = round?.role === "issuee" && round.sender === serder.pre;
+    if (!isFromIssuer) throw new ValidationError("DH query has no authenticated pending Grant");
+    sentKeys(data, round.registries!);
+    return data;
+  }
+
+  /** Hold an authenticated query without making a key. KRAM has seen it, so it does not come a second time by itself. */
+  private retain(xid: string, envelope: KeriDispatchEnvelope): void {
+    const { serder } = envelope;
+    const isAcceptedByKram = this.hab.db.msgc.get([serder.pre!, serder.said!]) !== null;
+    if (!isAcceptedByKram) throw new ValidationError("DH query has no accepted KRAM window");
+    const standing = this.rounds.standing(this.aid, xid, serder);
+    this.rounds.accept(this.aid, xid, serder, standing);
+    const isOpen = this.rounds.get(this.aid, xid)?.phase !== "confirm";
+    if (isOpen && standing !== "copy") this.rounds.noteUnsupported(this.aid, xid, this.unsupportedIn(xid, serder));
+    this.rounds.hold(this.aid, xid, "authenticated", auxiliaryQueryWire(envelope));
+  }
+
+  /** The code of a key in the issuer's query that no suite takes, or null. */
+  private unsupportedIn(xid: string, query: SerderKERI): string | null {
+    const { registries } = this.rounds.get(this.aid, xid)!;
+    return unsupportedCode("S0", sentKeys(dhkeParameters(query, "q"), registries!));
+  }
+
+  /** The code of a peer's key that this side derives no salt from; the round cannot go on. Null while there is none. */
+  unsupportedKey(xid: string): string | null {
+    return this.rounds.get(this.aid, xid)?.unsupported ?? null;
+  }
+
+  /**
+   * Answer an authenticated query of a consented round.
+   *
+   * - one whose key no suite takes makes no key and no reply: {@link unsupportedKey} then says that the round cannot go on
+   * - the first one makes this side's key and its one reply
+   * - a copy, also one under newer signatures, means that the issuer may lack the reply: the stored one goes again
+   * - a later-dated one replaces the one before it: an issuer that opened its Grant again made new keys. This side keeps
+   *   its own key, so the reply stays the same, and keeps the candidates of every query it accepted
+   */
+  private answer(xid: string, row: DhkeRoundRecord, query: SerderKERI): void {
+    const standing = this.rounds.standing(this.aid, xid, query), { own } = row;
+    const unsupported = this.unsupportedIn(xid, query);
+    if (unsupported !== null) {
+      // After a reply the round goes on with the earlier queries: this side answered them.
+      if (own === undefined) this.rounds.noteUnsupported(this.aid, xid, unsupported);
+      return;
+    }
+    if (own === undefined || standing !== "copy") {
+      this.keepDerived(xid, row, query);
+      const made = own === undefined ? this.signed(this.replyBody(xid, row)) : null;
+      this.hab.db.transaction(() => {
+        this.rounds.accept(this.aid, xid, query, standing);
+        this.rounds.noteUnsupported(this.aid, xid, null);
+        if (made) this.rounds.speak(this.aid, xid, made);
+        this.rounds.advance(this.aid, xid, "confirm");
+        this.rounds.release(this.aid, xid);
+      });
+    }
+    this.emitReply(xid, row.sender!);
+  }
+
+  /**
+   * Take an authenticated query to a group whose local member consented. It stays held, because it is the caller that knows
+   * whether another member answers it ({@link unansweredQuery}). A copy means that the issuer may lack the reply.
+   */
+  private takeGroupQuery(xid: string, row: DhkeRoundRecord, envelope: KeriDispatchEnvelope): void {
+    const { serder } = envelope, isCopy = this.rounds.standing(this.aid, xid, serder) === "copy";
+    if (isCopy && row.own !== undefined) return this.emitReply(xid, row.sender!);
+    const isAnswered = isCopy && row.phase === "confirm";
+    if (!isAnswered) this.retain(xid, envelope);
+  }
+
+  /** The query of the issuer that this member could answer for its group and that waits for an answer, or null. */
+  unansweredQuery(xid: string): SerderKERI | null {
+    const row = this.consented(xid);
+    const isAnswerable = this.isGroup && row.role === "issuee" && row.unsupported === undefined;
+    const held = isAnswerable ? this.rounds.held(this.aid, xid).find(({ kind }) => kind === "authenticated") : null;
+    return held ? restoreAuxiliaryQuery(held.wire).serder : null;
+  }
+
+  /**
+   * Answer the held query for the group: keep this member's candidates and make the reply its members sign. A later query
+   * leaves the reply as it is, because this member keeps its key, and adds candidates.
+   */
+  proposeReply(xid: string): GroupBodyShape {
+    const row = this.consented(xid), query = this.unansweredQuery(xid);
+    if (!query) throw new ValidationError("No DH query waits for an answer of this group");
+    this.keepDerived(xid, row, query);
+    const proposed = row.proposed ?? this.propose(xid, this.replyBody(xid, row), 1);
+    this.hab.db.transaction(() => {
+      this.rounds.advance(this.aid, xid, "confirm");
+      this.rounds.release(this.aid, xid);
+    });
+    return proposed;
+  }
+
+  /** The candidates this member derived from the newest query of the issuer, which its group needs too. */
+  derivedSalts(xid: string): Salter[] {
+    const { registries, querySaid } = this.consented(xid);
+    const candidates = registries!.flatMap((registry) => this.hab.mgr.scopes.candidates(this.scope(xid, registry)));
+    return candidates.filter(({ said, suite }) => said === querySaid && suite !== null).map(({ salt }) => salt);
+  }
+
+  /** Keep the candidate salts another member sent with its reply, in the message `said`. One that is known is not added. */
+  keepSentSalts(xid: string, said: string, sent: readonly Salter[]): void {
+    const { scopes } = this.hab.mgr, found: CandidateSalt[] = [], registries = this.consented(xid).registries!;
+    // An honest member sends one salt for each registry and suite; trying one costs a key stretch.
+    const salts = sent.slice(0, registries.length * TRIED_SUITES.length);
+    for (const registry of registries) {
+      const known = scopes.candidates(this.scope(xid, registry)).map(({ salt }) => salt.qb64);
+      const fresh = salts.filter(({ qb64 }) => !known.includes(qb64));
+      found.push(...fresh.map((salt) => ({ registry, said, suite: null, salt })));
+    }
+    if (found.length > 0) scopes.keepCandidates(this.aid, xid, found);
+  }
+
+  /** Whether this member holds a salt that the issuer's update may open under. */
+  hasCandidates(xid: string): boolean {
+    const { registries } = this.consented(xid), { scopes } = this.hab.mgr;
+    return registries!.every((registry) => scopes.candidates(this.scope(xid, registry)).length > 0);
+  }
+
+  /** Derive and keep the salts agreed with one query of the issuer. */
+  private keepDerived(xid: string, row: DhkeRoundRecord, query: SerderKERI): void {
+    this.requireUnused(row.registries!);
+    this.requireFresh(xid, row);
+    const keys = sentKeys(dhkeParameters(query, "q"), row.registries!);
+    const candidates = this.derive(xid, row, { said: query.said!, keys }, TRIED_SUITES);
+    this.hab.mgr.scopes.keepCandidates(this.aid, xid, candidates);
+  }
+
+  private replyBody(xid: string, { registries }: DhkeRoundRecord): SerderKERI {
+    return reply(DHKE_ROUTE, { x: xid, pk: this.publicKeys(xid, registries!) }, {
+      pre: this.aid,
       pvrsn: Vrsn_2_0,
       kind: Kinds.json,
       stamp: this.stamp(),
     });
   }
 
-  /**
-   * A copy of the accepted query: nothing is verified, derived or contributed again, so a member round that
-   * already holds its `sign` contribution is not asked for another. The copy means that the issuer may lack the reply,
-   * so the stored one goes again, once for each copy for as long as the Grant lives. A group's custodian sends it.
-   */
-  private duplicateQuery(op: DhkeOperation): { kind: "accept" } {
-    if (op.reply && this.custody(op)) this.emitReply(op);
-    return { kind: "accept" };
-  }
-
   /** Queue the stored reply for the issuer, unless it still waits there for an earlier copy of the query. */
-  private emitReply(op: DhkeOperation): void {
-    const isQueued = [...this.outgoing].some(({ kin, msg }) => kin === "reply" && bytesEqual(msg, op.reply!));
-    if (isQueued) return;
-    this.outgoing.push({ kin: "reply", dest: op.issuer, msg: op.reply!.slice() });
+  private emitReply(xid: string, issuer: string): void {
+    const msg = this.ownWire(xid);
+    const isQueued = [...this.outgoing].some((queued) => bytesEqual(queued.msg, msg));
+    if (!isQueued) this.outgoing.push({ dest: issuer, msg });
   }
 
-  /** Revery decides reply threshold acceptance before any issuer derivation or retention. */
-  processReply({ serder, diger, route, cigars = [], tsgs = [] }: {
-    serder: SerderKERI;
-    diger: Diger;
-    route: string;
-    cigars?: Cigar[];
-    tsgs?: TransIdxSigGroup[];
-  }): ReplyProcessDecision {
+  /** The Grant must still be live and its registries without an update before a new salt is derived for them. */
+  private requireFresh(xid: string, { grant, sender, recipient, registries }: DhkeRoundRecord): void {
+    const live = this.exc.pendingGrant(grant!, { xid, sender: sender!, recipient: recipient! });
+    const isSameScope = live?.registries.length === registries!.length
+      && live.registries.every((registry) => registries!.includes(registry));
+    if (!isSameScope) throw new ValidationError("DH requires authenticated fresh registry scope");
+  }
+
+  /** Take the issuee's reply. The first accepted one fixes the round. */
+  processReply({ serder, diger, route, cigars = [], tsgs = [] }: DhkeReply): ReplyProcessDecision {
     try {
-      if (serder.ilk !== "rpy" || route !== Dhke.Route) throw new ValidationError("Invalid DH reply");
-      const own = serder.pre === this.hab.pre;
-      const { op, peer } = this.preflight(serder, "a", own ? "issuee" : "issuer", own);
-      if (own && (!op.proposal || !bytesEqual(op.proposal, serder.raw) || !op.peer)) {
-        throw new ValidationError("Own DH reply lacks exact local proposal approval");
-      }
-      if (!own && !op.query) throw new ValidationError("DH reply has no outstanding query");
-      const decision = this.rvy.acceptReply({ serder, saider: diger, route, aid: op.issuee, cigars, tsgs });
+      if (serder.ilk !== "rpy" || route !== DHKE_ROUTE) throw new ValidationError("Invalid DH reply");
+      const data = dhkeParameters(serder, "a"), xid = data.x, row = this.consented(xid);
+      const isFromIssuee = row.role === "issuer" && row.recipient === serder.pre;
+      if (!isFromIssuee) throw new ValidationError("Wrong DH sender or local recipient");
+      if (row.own === undefined) throw new ValidationError("DH reply has no outstanding query");
+      if (row.phase !== "agree") throw new ValidationError("The first accepted DH reply fixed this round");
+      const keys = sentKeys(data, row.registries!);
+      this.requireFresh(xid, row);
+      this.requireCurrentSigner(serder, cigars, tsgs);
+      const decision = this.rvy.acceptReply({ serder, saider: diger, route, aid: row.recipient!, cigars, tsgs });
       if (decision.kind !== "accept") return decision;
-      if (own) {
-        if (this.custody(op) && !op.completed) this.retain(op, op.peer!, this.derive(op, op.peer!, "issuee"));
-        if (!op.reply) {
-          op.reply = messagize(serder, {
-            tsgs: fetchStoredTsgs(this.hab.db, diger.qb64).filter(group => group.pre === this.hab.pre),
-            gvrsn: Vrsn_2_0,
-          });
-          this.rounds.markReplied(this.hab.pre!, op.xid);
-        }
-        if (this.custody(op)) this.emitReply(op);
-      } else if (this.custody(op) && !op.completed) this.retain(op, peer, this.derive(op, peer, "issuer"));
+      const { lastEst } = this.hab.db.getKever(row.recipient!, { refresh: true })!;
+      this.rounds.holdReply(this.aid, xid, { said: serder.said!, signedAt: lastEst.d, keys });
+      this.rounds.noteUnsupported(this.aid, xid, unsupportedCode(this.issuerSuite, keys));
+      this.settleReply(xid);
       return decision;
     } catch (error) {
       if (error instanceof ValidationError) return unverifiedReplyDecision(error.message);
@@ -518,137 +761,324 @@ export class Dhke implements AuxiliaryQueryProcessor {
     }
   }
 
-  /** Completion remains inspectable after BUP, while the same original Grant is live. */
+  /** Refuse a reply that the keys known here to be the issuee's current ones did not sign. */
+  private requireCurrentSigner(serder: SerderKERI, cigars: Cigar[], tsgs: TransIdxSigGroup[]): void {
+    const envelope = new KeriDispatchEnvelope({ serder, cigars, tsgs, attachmentGroups: [], local: false });
+    const isCurrent = provenByCurrentKeys(this.hab.db, envelope) !== null;
+    if (!isCurrent) throw new ValidationError("The DH reply is not signed under the issuee's current keys");
+  }
+
+  /**
+   * Go on with the reply the issuer holds: derive the salt once the issuee's witnesses confirmed the reply's signer,
+   * and ask them until then. Repeating it changes nothing.
+   */
+  settleReply(xid: string): ReplyProgress {
+    const row = this.consented(xid), held = row.heldReply;
+    if (!held) return "derived";
+    const isUnsupported = row.unsupported !== undefined;
+    if (isUnsupported) return "pending";
+    const message: PeerMessage = { xid, pre: row.recipient!, signedAt: held.signedAt };
+    const standing = this.peerState.standing(message);
+    if (standing === "pending") {
+      this.peerState.ask(message, this.now());
+      return "pending";
+    }
+    this.peerState.forget(xid);
+    if (standing === "superseded") {
+      this.hab.mgr.scopes.dropCandidates(this.aid, xid, held.said);
+      this.rounds.refuseReply(this.aid, xid);
+      return "refused";
+    }
+    this.hab.mgr.scopes.keepCandidates(this.aid, xid, this.derive(xid, row, held, [this.issuerSuite]));
+    this.rounds.settleReply(this.aid, xid);
+    return "derived";
+  }
+
+  /** Take an accepted key-state notice; it counts when it answers a question about the issuee of this round. */
+  hearNotice(xid: string, notice: KeyStateNoticeFact): void {
+    const row = this.rounds.get(this.aid, xid), held = row?.heldReply;
+    if (held) this.peerState.hear({ xid, pre: row!.recipient!, signedAt: held.signedAt }, notice);
+  }
+
+  /** After a restart, send an issuee's stored reply once more: it may have been queued and never delivered. */
+  resendReply(xid: string): void {
+    const row = this.rounds.open(this.aid, xid, this.now());
+    const hasReplied = row?.role === "issuee" && row.phase === "confirm" && row.own !== undefined;
+    if (hasReplied && this.member.canSign()) this.emitReply(xid, row.sender!);
+  }
+
+  /** Whether the keys are exchanged: the issuee replied, or the issuer has the reply. */
   complete(xid: string): boolean {
-    const op = this.operation(xid);
-    this.pending(op);
-    this.roots(op);
-    return op.completed;
+    const row = this.consented(xid);
+    this.pendingInput(row);
+    return row.phase !== "agree";
   }
 
-  /** Recipient members may defer reply contribution until the issuer query independently authenticates. */
-  hasPeerQuery(xid: string): boolean {
-    const op = this.operation(xid);
-    this.pending(op);
-    if (this.hab.pre !== op.issuee) throw new ValidationError("Peer query readiness requires the selected issuee");
-    return op.peer !== null;
+  /**
+   * Keep the issuer's root, so that its first update can be staged from it. The round is not committed yet: a root from
+   * which nothing was staged leaves again with its round. Repeating it changes nothing.
+   */
+  keepRoots(xid: string): void {
+    const row = this.consented(xid), { scopes } = this.hab.mgr;
+    if (row.role !== "issuer" || row.phase === "agree") throw new ValidationError("The issuer holds no DH reply");
+    if (row.heldReply) throw new ValidationError("The issuee's key state is not confirmed yet");
+    if (row.phase !== "commit") return;
+    for (const registry of row.registries!) {
+      const scope = this.scope(xid, registry), [candidate] = scopes.candidates(scope);
+      if (!candidate) throw new ValidationError("The candidate salt of this DH round is missing");
+      if (!scopes.holds(scope)) this.requireUnused([registry]);
+      scopes.keepRoot(scope, { root: candidate.salt, suite: candidate.suite, state: "staged", from: 1n });
+    }
   }
 
-  /** Verify all current issued openings, then retry the exact Grant; this never authors Admit. */
+  /**
+   * The issuer's update is staged. From here the round and its root stay whatever happens to the Grant, because the
+   * update may be anchored; only then are the key and the candidate deleted. Repeating it changes nothing.
+   *
+   * @throws ValidationError when no update of a registry of the round is staged or accepted.
+   */
+  markStaged(xid: string): void {
+    const { registries } = this.consented(xid);
+    const isMissing = registries!.some((registry) => registryUncommitted(this.registryStore, registry));
+    if (isMissing) throw new ValidationError("No registry update of this DH round is staged");
+    this.rounds.advance(this.aid, xid, "confirm");
+    this.hab.mgr.scopes.dropSecrets(this.aid, xid);
+  }
+
+  /**
+   * Try the issuer's accepted updates against an issuee's candidates, and keep each candidate that one opens under,
+   * with the suite that derived it.
+   *
+   * @returns `waiting` while no update opened and more may come, `unopenable` when enough of them were tried.
+   */
+  prove(xid: string): RootProof {
+    const row = this.consented(xid), { scopes } = this.hab.mgr, nests = this.pendingInput(row).nests ?? [];
+    let isExhausted = false;
+    for (const registry of row.registries!) {
+      if (this.hasRoot(xid, registry)) continue;
+      const scope = this.scope(xid, registry);
+      const found = this.openingCandidate(xid, registry, row.sender!, credentialsOf(nests, registry));
+      if (found) {
+        const { salt: root, suite } = found.candidate;
+        this.blinds.set(found.update, found.uuid);
+        scopes.keepRoot(scope, { root, suite, state: "root", from: 1n });
+      } else if (this.registryStore.seqEvent(registry, MAX_TRIED_UPDATES)) isExhausted = true;
+    }
+    if (row.registries!.every((registry) => this.hasRoot(xid, registry))) return "proven";
+    // Another member of a group may hold the salt that opens it, and will send a copy.
+    return isExhausted && !this.isGroup ? "unopenable" : "waiting";
+  }
+
+  /** Whether an issuee holds the proven root of a registry: from this round, or in a group from another member. */
+  private hasRoot(xid: string, registry: string): boolean {
+    const isProvenHere = this.hab.mgr.scopes.holds(this.scope(xid, registry));
+    return isProvenHere || (this.isGroup && this.hab.mgr.hasRegistryRoot(this.aid, registry));
+  }
+
+  /**
+   * The candidate under which an accepted update of the registry opens, or null. Each pair is tried once and costs one
+   * key stretch, whatever the number of credentials: for each query two of an update, or one when `S0` opens it.
+   */
+  private openingCandidate(
+    xid: string,
+    registry: string,
+    issuer: string,
+    credentials: readonly string[],
+  ): OpeningCandidate | null {
+    const tried = this.tried.get(xid) ?? new Set<string>();
+    this.tried.set(xid, tried);
+    for (let sn = 1; sn <= MAX_TRIED_UPDATES; sn++) {
+      const update = this.registryStore.seqEvent(registry, sn);
+      if (!update) return null;
+      if (update.ilk !== "bup" || !this.isAnchored(update, registry, issuer)) continue;
+      for (const candidate of this.hab.mgr.scopes.candidates(this.scope(xid, registry))) {
+        const pair = [update.said, candidate.said, candidate.label].join("|");
+        if (tried.has(pair)) continue;
+        const uuid = blindOf(update, candidate.salt);
+        const isOpen = credentials.some((credential) => opened(update, credential, uuid, PROVING_STATES) !== null);
+        if (isOpen) return { update: update.said!, candidate, uuid };
+        tried.add(pair);
+      }
+    }
+    return null;
+  }
+
+  private isAnchored(event: SerderACDC, registry: string, issuer: string): boolean {
+    const validated = validateUpdate(event, registry), anchor = this.registryStore.anchor(event.said!);
+    return validated.kind === "valid" && verifyRegistryAnchor(validated.event, {
+      db: this.hab.db,
+      issuer,
+      number: anchor?.[0],
+      diger: anchor?.[1],
+    });
+  }
+
+  /** Verify all current issued openings under the kept roots, then accept the exact Grant; this never authors Admit. */
   *finish(xid: string): Operation<ExchangeDecision> {
-    const op = this.operation(xid), input = this.pending(op);
-    if (!op.completed) throw new ValidationError("Issuance has no completed DH operation");
-    this.roots(op);
-    const openings: { nest: CesrFrame; opening: NonNullable<ReturnType<typeof unblindBlindState>> }[] = [];
-    const found = new Set<string>();
-    for (const nest of input.nests ?? []) {
+    const row = this.consented(xid), input = this.pendingInput(row), grant = row.grant!;
+    const isProven = row.role === "issuer" || this.prove(xid) === "proven";
+    if (!isProven) throw new ValidationError("No registry update of the issuer opens under this round's salts");
+    const openings = this.issuedOpenings(row, input);
+    if (row.role === "issuer") {
+      // An accepted update was staged, whoever anchored it.
+      this.markStaged(xid);
+      this.acceptRoots(xid, row);
+    }
+    // The Grant is already accepted when the other party of this Habery finished first: nothing is left to accept.
+    if (!this.exc.complete(grant)) {
+      const decision = yield* this.acceptOpened(input, openings);
+      if (decision.kind !== "accept") return decision;
+    }
+    if (row.role === "issuee") this.rounds.end(this.aid, xid, "confirmed", this.now());
+    this.hab.mgr.scopes.dropSecrets(this.aid, xid);
+    this.tried.delete(xid);
+    this.blinds.clear();
+    return { kind: "accept", said: grant };
+  }
+
+  /**
+   * Accept a Grant of this group that the local member took no part in, from the roots it holds: another member sent
+   * them. It signs nothing.
+   *
+   * @returns False while a root or the update it opens is missing here.
+   */
+  *follow(grant: string): Operation<boolean> {
+    const input = this.exc.retainedInput(grant, { pending: true });
+    if (!input) return false;
+    const { serder } = input, registries = blindRegistries(serder, input.nests ?? []);
+    const isReadable = registries.length > 0 && registries.every((registry) => {
+      const isUpdated = this.registryStore.headEvent(registry)?.ilk === "bup";
+      return isUpdated && this.hab.mgr.hasRegistryRoot(this.aid, registry);
+    });
+    if (!isReadable) return false;
+    try {
+      const openings = this.issuedOpenings({ registries, sender: serder.pre! }, input);
+      yield* this.acceptOpened(input, openings);
+    } catch (error) {
+      if (error instanceof ValidationError) return false;
+      throw error;
+    }
+    return this.exc.complete(grant);
+  }
+
+  /** Accept a pending Grant with the openings that prove its credentials issued. */
+  private *acceptOpened(input: ExchangeInput, openings: readonly IssuedOpening[]): Operation<ExchangeDecision> {
+    for (const { nest, opening } of openings) {
+      nest.attachments.push(parseAttachmentGroup(publicOpeningAttachment(opening), Vrsn_2_0, "txt").group);
+    }
+    return yield* this.exc.acceptPendingGrantProof(input);
+  }
+
+  /** The issuer's update was anchored: its root is no longer one that an ended round may take back. */
+  private acceptRoots(xid: string, { registries }: DhkeRoundRecord): void {
+    for (const registry of registries!) this.hab.mgr.scopes.acceptRoot(this.scope(xid, registry));
+  }
+
+  private issuedOpenings({ registries, sender }: OpeningScope, { nests = [] }: ExchangeInput): IssuedOpening[] {
+    const openings: IssuedOpening[] = [], found = new Set<string>();
+    for (const nest of nests) {
       const registry = nest.body.ked?.rd;
-      if (typeof registry !== "string" || !op.registries.includes(registry)) continue;
+      if (typeof registry !== "string" || !registries!.includes(registry)) continue;
       const head = this.registryStore.headEvent(registry);
       if (!head) throw new ValidationError("Issued registry head is unavailable");
-      const validated = validateUpdate(head, registry), anchor = this.registryStore.anchor(head.said!);
-      if (
-        validated.kind !== "valid" || !verifyRegistryAnchor(validated.event, {
-          db: this.hab.db,
-          issuer: op.issuer,
-          number: anchor?.[0],
-          diger: anchor?.[1],
-        })
-      ) throw new ValidationError("Issued registry head lacks accepted anchor evidence");
-      const opening = this.confirmedOpening(registry, { blid: String(head.sad!.b), sn: validated.event.sn }, nest);
+      if (!this.isAnchored(head, registry, sender!)) {
+        throw new ValidationError("Issued registry head lacks accepted anchor evidence");
+      }
+      const root = this.hab.mgr.getRegistryRoot(this.aid, registry);
+      if (!root) throw new ValidationError("No root is kept for this registry");
+      const uuid = this.blinds.get(head.said!) ?? blindOf(head, root);
+      this.blinds.set(head.said!, uuid);
+      const opening = opened(head, nest.body.said!, uuid, ["issued"]);
       if (!opening) throw new ValidationError("Current registry head does not open this credential as issued");
       openings.push({ nest, opening });
       found.add(registry);
     }
-    if (found.size !== op.registries.length) throw new ValidationError("Approved registry scope is absent");
-    // The Grant is already accepted when the other party of this Habery finished first: nothing is left to accept.
-    if (this.exc.complete(op.grant)) return this.settled(op, { kind: "accept", said: op.grant });
-    for (const { nest, opening } of openings) {
-      nest.attachments.push(parseAttachmentGroup(publicOpeningAttachment(opening), Vrsn_2_0, "txt").group);
-    }
-    return this.settled(op, yield* this.exc.acceptPendingGrantProof(input));
-  }
-
-  /** An accepted Grant confirmed the round: this side's key and the roots its update did not use are of no more use. */
-  private settled(op: DhkeOperation, decision: ExchangeDecision): ExchangeDecision {
-    if (decision.kind === "accept") this.clearPrivate(op);
-    return decision;
-  }
-
-  /** The opening of a registry's head as `issued` for a credential, from the held root. Null when it does not open. */
-  private confirmedOpening(
-    registry: string,
-    { blid, sn }: { blid: string; sn: bigint },
-    { body }: CesrFrame,
-  ): ReturnType<typeof unblindBlindState> {
-    const root = this.hab.mgr.getRegistryRoot(this.hab.pre!, registry)!;
-    const uuid = makeBlindUuid({ salt: root.qb64, sn });
-    const opening = unblindBlindState({ said: blid, uuid, acdc: body.said!, states: ["issued"] });
-    const isIssued = opening?.ts.label === "issued" && opening.td.nonce === body.said;
-    return isIssued ? opening : null;
+    if (found.size !== registries!.length) throw new ValidationError("Approved registry scope is absent");
+    return openings;
   }
 
   /**
-   * Drop local ephemeral key references and permanently refuse this operation. The members may consent again only while the
-   * group has not replied: {@link approve} refuses a round whose one reply went out.
-   */
-  abandon(xid: string): void {
-    const wasHeld = this.rounds.release(this.hab.pre!, xid);
-    const op = wasHeld ? this.operations.get(xid) : this.operation(xid);
-    this.keyAsks.forget(xid);
-    if (!op) return;
-    this.clearPrivate(op);
-    op.abandoned = true;
-  }
-
-  /**
-   * Whether this local habitat is the party of DH transaction `xid` with `sender`.
+   * End a round: record the outcome, then delete its keys and candidates.
    *
-   * Messages carry no recipient, so a per-identifier registry selects the owner by transaction:
-   * an approved operation here, a stored Grant from `sender` addressed to this habitat, or, for a
-   * group, its own members' contributions, which KRAM must pool before this owner consents.
+   * It is over for good: no later process goes on with it. An update that was staged is not taken back, so its root stays;
+   * where nothing was staged, the root goes too.
    */
+  end(xid: string, outcome: DhkeOutcome, code?: SpurnCode): void {
+    const row = this.rounds.get(this.aid, xid);
+    this.keyAsks.forget(xid);
+    this.peerState.forget(xid);
+    this.tried.delete(xid);
+    this.blinds.clear();
+    if (!row) return;
+    this.rounds.end(this.aid, xid, outcome, this.now(), code);
+    dropEndedRound(this.hab.mgr, this.registryStore, { aid: this.aid, xid, row });
+    this.exc.retireLapsed(row.grant!);
+  }
+
+  /** Give a round up for good: its Grant cannot be consented to again. */
+  abandon(xid: string): void {
+    this.end(xid, "abandoned");
+  }
+
+  /** Whether a message of `sender` in transaction `xid` is for a round of this identifier. */
   inTransaction(sender: string, xid: string): boolean {
-    if (this.operations.has(xid)) return true;
-    return sender === this.hab.pre || this.receivedRound(sender, xid) !== null;
+    return this.rounds.takes(this.aid, xid, sender, this.now());
   }
 
-  /** This habitat's open round under a Grant `sender` addressed to it in transaction `xid`, or null. */
-  private receivedRound(sender: string | null, xid: string) {
-    const round = this.rounds.open(this.hab.pre!, xid, this.now());
-    const isIssuee = round?.role === "issuee" && round.sender === sender;
-    return isIssuee ? round : null;
-  }
-
-  /** Release all process-local approvals and retry bytes; zero owned ephemeral scalar arrays. */
+  /** Forget what a new process makes again. Rows and secrets stay. */
   close(): void {
-    for (const op of this.operations.values()) this.clearPrivate(op);
-    this.operations.clear();
     this.outgoing.clear();
+    this.tried.clear();
+    this.blinds.clear();
+    this.peerState.close();
   }
 
   /**
-   * Hold an authenticated query for a pending Grant, without creating keys or consent, for as long as the Grant is
-   * pending. Of several, the newest is held; KRAM has seen each, so none of them comes a second time by itself.
+   * Keep a query whose sender signed it under key state this store does not have yet. Nothing may be fetched before the
+   * person consents, and the query is gone for good if it is dropped now, so its bytes wait unproven.
+   *
+   * - only a query made inside the life of its Grant is kept
+   * - it waits beside earlier unproven ones, up to a limit, and is dropped where a proven one waits
+   *
+   * @returns False when the query needs nothing fetched or belongs to no round that waits for it; it then takes the
+   * ordinary way.
    */
-  private retainQuery(envelope: KeriDispatchEnvelope): void {
-    const query = envelope.serder, data = this.heldParameters(envelope);
-    if (!verifyQueryAttachments(this.hab.db, envelope)) throw new ValidationError("Unauthenticated DH query");
-    const isAcceptedByKram = this.hab.db.msgc.get([query.pre!, query.said!]) !== null;
-    if (!isAcceptedByKram) throw new ValidationError("DH query has no accepted KRAM window");
-    const standing = this.rounds.standing(this.hab.pre!, data.x, query);
-    this.rounds.accept(this.hab.pre!, data.x, query, standing);
-    this.rounds.hold(this.hab.pre!, data.x, "authenticated", auxiliaryQueryWire(envelope));
+  holdUnread(envelope: KeriDispatchEnvelope): boolean {
+    const { serder } = envelope;
+    if (!missingKeyState(this.hab.db, envelope)) return false;
+    let xid: string;
+    try {
+      xid = this.queryParameters(envelope).x;
+    } catch (error) {
+      if (error instanceof ValidationError) return false;
+      throw error;
+    }
+    const isAnswered = this.rounds.own(this.aid, xid) !== null;
+    if (isAnswered) return false;
+    // The proven one is what consent will answer, so nothing is fetched for this one either.
+    const isProvenHeld = this.rounds.held(this.aid, xid).some(({ kind }) => kind === "authenticated");
+    if (isProvenHeld) return true;
+    const isMultiKey = this.hab.db.getKever(serder.pre!)!.verfers.length > 1;
+    const isTimely = isTimelyQuery(this.hab.db, {
+      route: DHKE_ROUTE,
+      stamp: serder.stamp,
+      isMultiKey,
+      hasOwnWindow: this.isInGrantLife(serder),
+    }, this.now());
+    if (!isTimely) return false;
+    this.rounds.hold(this.aid, xid, "raw", auxiliaryQueryWire(envelope));
+    return true;
   }
 
-  /** The parameters of a query that may be held: it is from this round's issuer and names exactly its registries. */
-  private heldParameters(envelope: KeriDispatchEnvelope): DhkeParameters {
-    const query = envelope.serder, data = dhkeParameters(query, "q");
-    if (query.sad!.rr !== Dhke.Route || envelope.nests.length > 0) throw new ValidationError("Invalid DH query");
-    const round = this.receivedRound(query.pre, data.x);
-    if (!round) throw new ValidationError("DH query has no authenticated pending Grant");
-    peerKeys(data, round.registries ?? []);
-    return data;
+  /**
+   * Whether `message` is a reply that this issuer's round has not stored: KRAM may have accepted it right before the
+   * process ended, and its issuee only ever sends the same one again.
+   */
+  awaitsReply(message: SerderKERI): boolean {
+    const xid = transactionOf(message);
+    const row = typeof xid === "string" ? this.rounds.open(this.aid, xid, this.now()) : null;
+    const isWaiting = row?.role === "issuer" && row.phase === "agree" && row.own !== undefined;
+    return isWaiting && message.ilk === "rpy" && row.recipient === message.pre;
   }
 
   /**
@@ -657,169 +1087,100 @@ export class Dhke implements AuxiliaryQueryProcessor {
    */
   isInGrantLife(message: SerderKERI): boolean {
     const xid = transactionOf(message);
-    return typeof xid === "string" && this.rounds.covers(this.hab.pre!, xid, message, this.now());
+    return typeof xid === "string" && this.rounds.covers(this.aid, xid, message, this.now());
   }
 
-  /** Answer the query held for a consented round, once this identifier can sign and its issuer's key state is here. */
+  /**
+   * Answer what was held for a consented round, once this identifier can sign. Each unproven query is tried when the key
+   * state it names is here; until one is answered, the missing key state is asked for.
+   *
+   * One request about the issuer waits for its answer at a time, however many queries are held: any of them can be forged
+   * to name an event that does not exist. The lowest event they name is asked for, because the answer is the whole KEL.
+   */
   answerHeld(xid: string): void {
-    this.takeHeld(xid);
+    const row = this.rounds.open(this.aid, xid, this.now());
+    const isWaiting = row !== null && isRoundOpen(row) && row.role === "issuee";
+    if (!isWaiting) return this.keyAsks.forget(xid);
+    if (!this.member.canSign()) return;
+    let missing: QueryRequest | null = null;
+    for (const held of this.rounds.held(this.aid, xid)) {
+      // A group's caller answers it, or finds that another member did.
+      const isTaken = this.isGroup && held.kind === "authenticated";
+      if (isTaken) continue;
+      const envelope = restoreAuxiliaryQuery(held.wire), lacks = missingKeyState(this.hab.db, envelope);
+      if (lacks) {
+        missing = missing ? lowerAsk(missing, lacks) : lacks;
+        continue;
+      }
+      this.rounds.releaseOne(this.aid, xid, held);
+      const proven = held.kind === "raw" ? provenByCurrentKeys(this.hab.db, envelope) : envelope;
+      if (proven) this.processQuery(proven);
+    }
+    const isAnswered = this.rounds.own(this.aid, xid) !== null;
+    if (isAnswered || missing === null) return this.keyAsks.forget(xid);
+    const now = this.now(), askAt = this.keyAsks.askAt(xid, null);
+    const isUnanswered = askAt !== null && askAt > now;
+    if (isUnanswered) return;
+    for (const query of this.keyAsks.retried(xid, [missing], now)) this.asks.append({ kind: "ask", query });
   }
 
-  /** When the key state a held query needs is asked for again (epoch ms), or null when nothing is missing. */
+  /** When the peer's key state is asked for again (epoch ms), for a held query or reply; null when nothing is missing. */
   heldAskAt(xid: string): number | null {
-    return this.keyAsks.askAt(xid, null);
+    return this.keyAsks.askAt(xid, null) ?? this.peerState.askAt(xid);
   }
 
-  /** Take the held query for a round this side consented to; one that needs a fetch stays held and is asked for. */
-  private takeHeld(xid: string): void {
-    if (!this.hab.canSign()) return;
-    const [held] = this.operations.has(xid) ? this.rounds.held(this.hab.pre!, xid) : [];
-    if (!held) {
-      this.keyAsks.forget(xid);
-      return;
-    }
-    const envelope = restoreAuxiliaryQuery(held.wire), missing = missingKeyState(this.hab.db, envelope);
-    if (missing) {
-      const due = this.keyAsks.retried(xid, [missing], this.now());
-      for (const query of due) this.asks.append({ kind: "ask", query });
-      return;
-    }
-    this.keyAsks.forget(xid);
-    this.rounds.release(this.hab.pre!, xid);
-    this.processQuery(envelope);
+  private consented(xid: string): DhkeRoundRecord {
+    const row = this.rounds.get(this.aid, xid);
+    if (!row || !isRoundOpen(row)) throw new ValidationError("DH transaction has no local approval");
+    return row;
   }
 
-  private operation(xid: string): DhkeOperation {
-    const op = this.operations.get(xid);
-    if (!op) throw new ValidationError("DH transaction has no local approval");
-    return op;
-  }
-
-  private pending(op: DhkeOperation): ExchangeInput {
+  /** The stored Grant with its disclosure while its round may use it. */
+  private pendingInput({ grant }: DhkeRoundRecord): ExchangeInput {
     this.hab.mgr.requireRegistryRootAccess();
-    this.custody(op);
+    const pending = this.exc.retainedInput(grant!, { pending: true });
     // A Habery that holds both parties may have accepted the Grant through the other party's exchange already.
-    const input = this.exc.retainedInput(op.grant, { pending: true })
-      ?? (this.exc.complete(op.grant) ? this.exc.retainedInput(op.grant) : undefined);
-    if (op.abandoned || !input || !bytesEqual(input.serder.raw, op.raw)) {
-      throw new ValidationError("DH operation is unavailable, terminated or expired");
-    }
-    const nests = input.nests ?? [];
-    if (
-      nests.length !== op.bodies.length || nests.some((nest, index) => !bytesEqual(nest.body.raw, op.bodies[index]))
-    ) {
-      throw new ValidationError("Pending disclosure differs from the approved Grant");
-    }
+    const input = pending ?? (this.exc.complete(grant!) ? this.exc.retainedInput(grant!) : null);
+    if (!input) throw new ValidationError("DH operation is unavailable, terminated or expired");
     return input;
   }
+}
 
-  private live(op: DhkeOperation): void {
-    this.pending(op);
-    const context = this.exc.pendingGrant(op.grant, { xid: op.xid, sender: op.issuer, recipient: op.issuee });
-    if (
-      !context || context.registries.length !== op.registries.length
-      || context.registries.some((registry, index) => registry !== op.registries[index])
-    ) {
-      throw new ValidationError("DH requires authenticated fresh registry scope");
-    }
-  }
+/** The body of a stored message of this side. */
+function parseBody(wire: string): SerderKERI {
+  const [{ body }] = parseBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), new TextEncoder().encode(wire)));
+  return body as SerderKERI;
+}
 
-  private roots(op: DhkeOperation): void {
-    for (const registry of op.registries) {
-      const held = this.hab.mgr.hasRegistryRoot(this.hab.pre!, registry);
-      if (held !== op.completed && !(held && op.replaces.has(registry))) {
-        throw new ValidationError(
-          held
-            ? "Registry root conflicts with this live DH operation: a DH-issued registry must not have a custody root, "
-              + "so do not call createCustody for it before issuance (use a registry without custody)"
-            : "Registry root conflicts with this live DH operation",
-        );
-      }
-    }
-  }
+/** Of two requests for a KEL, the one that names the lower event. */
+function lowerAsk(left: QueryRequest, right: QueryRequest): QueryRequest {
+  return eventAsked(left) <= eventAsked(right) ? left : right;
+}
 
-  private preflight(serder: SerderKERI, field: "q" | "a", role: "issuer" | "issuee", own = false) {
-    const data = dhkeParameters(serder, field);
-    const op = this.operation(data.x);
-    this.live(op);
-    if (this.hab.pre !== op[role] || serder.pre !== op[own ? role : role === "issuer" ? "issuee" : "issuer"]) {
-      throw new ValidationError("Wrong DH sender or local recipient");
-    }
-    const peer = peerKeys(data, op.registries);
-    const isChanged = op.peer !== null && op.registries.some((registry) => op.peer![registry] !== peer[registry]);
-    if (!own && isChanged) throw new ValidationError("Conflicting DH public keys");
-    this.roots(op);
-    return { op, peer };
-  }
+/** The sequence number of the event a request for a KEL names; zero when it names none. */
+function eventAsked(request: QueryRequest): bigint {
+  const sn = request.route === "logs" ? request.q.s : undefined;
+  return BigInt(`0x${sn ?? "0"}`);
+}
 
-  private generate(op: DhkeOperation): void {
-    // A completed operation, including a resumed one, never makes ephemeral keys again.
-    if (op.completed) throw new ValidationError("DH operation has already completed");
-    this.custody(op, true);
-    if (op.privateKeys.size) return;
-    for (const registry of op.registries) {
-      const { privateKey, publicKey } = generateKeyPair();
-      op.privateKeys.set(registry, privateKey);
-      op.publicKeys[registry] = publicKey;
-    }
-  }
+/** The SAIDs of the disclosed credentials of one registry. */
+function credentialsOf(nests: readonly CesrFrame[], registry: string): string[] {
+  return nests.filter(({ body }) => body.ked?.rd === registry).map(({ body }) => body.said!);
+}
 
-  private derive(op: DhkeOperation, peer: Record<string, string>, role: "issuer" | "issuee"): Map<string, Salter> {
-    this.custody(op, true);
-    // Complete the entire scope, including contributory checks, before any Keeper mutation.
-    return new Map(op.registries.map((registry) => [
-      registry,
-      deriveRoot(op.privateKeys.get(registry)!, {
-        role,
-        xid: op.xid,
-        grant: op.grant,
-        registry,
-        issuer: op.issuer,
-        issuee: op.issuee,
-        issuerPublicKey: role === "issuer" ? op.publicKeys[registry] : peer[registry],
-        issueePublicKey: role === "issuee" ? op.publicKeys[registry] : peer[registry],
-      }),
-    ]));
-  }
+/** The blind of an update made from `root`. Costs one key stretch. */
+function blindOf(update: SerderACDC, root: Salter): string {
+  return makeBlindUuid({ salt: root.qb64, sn: BigInt(`0x${update.sad!.n}`) }).qb64;
+}
 
-  private retain(op: DhkeOperation, peer: Record<string, string>, roots: ReadonlyMap<string, Salter>): void {
-    for (const [registry, root] of roots) {
-      const replacing = op.replaces.has(registry);
-      // Recheck at commit time, from stores: the held root must still be unused.
-      if (replacing && !registryUncommitted(this.registryStore, registry)) {
-        throw new ValidationError("Registry root conflicts with this live DH operation");
-      }
-      this.hab.mgr.putRegistryRoot(this.hab.pre!, registry, root, replacing);
-    }
-    op.peer = { ...peer };
-    op.completed = true;
-    this.clearPrivate(op);
-  }
-
-  private clearPrivate(op: DhkeOperation): void {
-    for (const key of op.privateKeys.values()) key.fill(0);
-    op.privateKeys.clear(); // Best effort for owned arrays only; not a process-erasure guarantee.
-  }
-
-  /** Recheck exact frozen election evidence and current membership without choosing a replacement. */
-  private custody(op: DhkeOperation, requireLead = false): boolean {
-    const frozen = op.custody;
-    const selected = frozen && groupWitnesserSelection(this.hab.db, this.hab.pre!, frozen.coordinator);
-    if (
-      !frozen || !selected || selected.establishment.said !== frozen.establishment
-      || !selected.indices.includes(frozen.index)
-    ) throw new ValidationError("Frozen group coordinator evidence is unavailable");
-    const current = this.hab.kever!.verfers, member = localGroupMember(this.exc.hby, this.hab.pre!);
-    const contribution = latestGroupContribution(this.hab.db, frozen.custodian, selected.establishment.verfers);
-    if (
-      !contribution || contribution.index !== frozen.index || contribution.verfer.qb64 !== frozen.key
-      || !latestGroupContribution(this.hab.db, frozen.custodian, current)
-      || !latestGroupContribution(this.hab.db, member.pre!, current)
-    ) {
-      throw new ValidationError("Frozen DH custodian or local member is no longer authorized");
-    }
-    const elected = member.pre === frozen.custodian;
-    if (requireLead && !elected) throw new ValidationError("Only the frozen DH custodian may generate or derive keys");
-    return elected;
-  }
+/** The opening of an update for a credential in one of `states` under the blind `uuid`; else null. */
+function opened(
+  update: SerderACDC,
+  credential: string,
+  uuid: string,
+  states: string[],
+): ReturnType<typeof unblindBlindState> {
+  const opening = unblindBlindState({ said: String(update.sad!.b), uuid, acdc: credential, states });
+  const isOfCredential = opening !== null && opening.td.nonce === credential && states.includes(opening.ts.label);
+  return isOfCredential ? opening : null;
 }

@@ -39,6 +39,7 @@ import { messagize } from "../../core/protocol-serialization.ts";
 import { RegistryRecord } from "../../core/records.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
+import { makeNowIso8601 } from "../../time/mod.ts";
 import { Credentialer, Regery, Registry, serializeCredential } from "../../vdr/credentialing.ts";
 import { envelopeFromFrame } from "../protocol/parsering.ts";
 import { type AgentRuntime } from "../runtime/agent-runtime.ts";
@@ -260,7 +261,9 @@ export function* approveAcdcV2Registry(
   const input = new Reactor(protocol);
   yield* input.processBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), tel), { local: true });
   yield* input.processBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), own), { local: true });
-  const proposal = yield* prepareAcdcV2RegistryExn(member.pre, tel, own, registry.store, isBlinded ? salts : null);
+  // The other members judge the proposal's age by the runtime's clock.
+  const stamp = makeNowIso8601(new Date(protocol.now())), carried = isBlinded ? salts : null;
+  const proposal = yield* prepareAcdcV2RegistryExn(member.pre, tel, own, registry.store, carried, { stamp });
   const signed = signGroupMessage(member, "", proposal);
   yield* input.processBytes(signed.message, { local: true });
   yield* protocol.processEscrowsOnce();
@@ -430,8 +433,10 @@ export function routeForKelEvent(serder: SerderKERI): MultisigKelRoute | null {
   }
 }
 
-/** Collaborators the ACDC v2 registry approval adds to the shared channels. */
-export interface RegistryChannels extends ApprovalChannels {
+/** Collaborators of an ACDC v2 registry approval. */
+export interface RegistryChannels {
+  readonly protocol: ProtocolProcessor;
+  readonly postman: Poster;
   readonly registryStore: RegistryStore | null;
 }
 

@@ -9,17 +9,16 @@
  * Dispatch key: an `/ipex/*` message carries the sender (`pre`) and the transaction id (`q.x` for
  * a query, `a.x` for a reply) but no recipient. The addressed local identifier is, from stored state:
  * the holder of an approved operation for that id; for DH the party `sender` addresses by the open round stored for that
- * transaction ({@link DhkeRounds.takes}), and for Unblind the sender of a Grant addressed to `sender`; and, for a local
- * group, itself when it is `sender` (its own members' contributions, which KRAM must pool). Exactly one
+ * transaction ({@link DhkeRounds.takes}); and for Unblind the sender of a Grant addressed to `sender`, or a local
+ * group itself when it is `sender` (its own members' contributions, which KRAM must pool). Exactly one
  * such identifier owns the message; none or several leave it unowned, which is exactly a runtime without
  * that owner: queries drop as `missingProcessor` before KRAM, and replies fail with the Router's
  * missing-route error. Creating an owner grants no consent.
  */
 import type { SerderKERI } from "cesr-ts";
-import { dropEndedRound, IndividualDhke } from "../../acdc/dhke-individual.ts";
 import { DhkeRounds } from "../../acdc/dhke-rounds.ts";
 import { DHKE_ROUTE, transactionOf } from "../../acdc/dhke-wire.ts";
-import { Dhke } from "../../acdc/dhking.ts";
+import { Dhke, dropEndedRound } from "../../acdc/dhking.ts";
 import type { RegistryObserver } from "../../acdc/observing.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
@@ -33,17 +32,15 @@ import type { Hab } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
 import type { AuxiliaryQueryProcessor, DispatchDecision } from "../protocol/parsering.ts";
 
-/** The DH owner of one local identifier: a group's holds its state in memory, an individual's in the store. */
-export type DhkeOwner = Dhke | IndividualDhke;
-type Owner = DhkeOwner | Unblind;
+type Owner = Dhke | Unblind;
 type Kind = "dhke" | "unblind";
-type ReplyArgs = Parameters<DhkeOwner["processReply"]>[0] & Parameters<Unblind["processReply"]>[0];
+type ReplyArgs = Parameters<Dhke["processReply"]>[0] & Parameters<Unblind["processReply"]>[0];
 
 /** What a host decides about the owners, and what tells the others of their work. */
 export interface IpexAuxiliariesOptions {
   /** Told of every message an owner took, which is what lets the operation on it go on. */
   owners?: Outlet<WorkPacket>;
-  /** The salt suite an individual derives under as an issuer. */
+  /** The salt suite an identifier derives under as an issuer. */
   issuerSuite?: SaltSuiteName;
   /** The identifier of the relay an edge sends every query to. */
   relay?: string;
@@ -53,7 +50,7 @@ export interface IpexAuxiliariesOptions {
 export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   /** Unused: `claims` decides which queries this receiver takes. */
   readonly resource = "/ipex";
-  private readonly dhkes = new Map<string, DhkeOwner>();
+  private readonly dhkes = new Map<string, Dhke>();
   private readonly unblinds = new Map<string, Unblind>();
   private readonly rounds: DhkeRounds;
 
@@ -80,7 +77,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   }
 
   /** Every live DH owner. */
-  dhkeOwners(): IterableIterator<DhkeOwner> {
+  dhkeOwners(): IterableIterator<Dhke> {
     return this.dhkes.values();
   }
 
@@ -111,7 +108,7 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   dropEndedSecrets(aid: string, xid: string): void {
     const { hby } = this.exc, row = this.rounds.get(aid, xid);
     const isOver = row?.outcome !== undefined;
-    if (isOver) dropEndedRound(hby.mgr.scopes, this.registry.store, { aid, xid, row });
+    if (isOver) dropEndedRound(hby.mgr, this.registry.store, { aid, xid, row });
   }
 
   /**
@@ -132,10 +129,10 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   }
 
   /** The DH owner for `hab`, created on first use and recreated when `hab` is no longer the owner's object. */
-  dhke(hab: Hab): DhkeOwner {
+  dhke(hab: Hab): Dhke {
     const current = this.dhkes.get(hab.pre!);
     if (current?.hab === hab) return current;
-    const deps = {
+    const owner = new Dhke({
       hab,
       exc: this.exc,
       registryStore: this.registry.store,
@@ -143,25 +140,11 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       asks: this.asks,
       now: this.now,
       kram: this.kram,
-    };
-    const { issuerSuite, relay } = this.options, isGroup = isLocalGroupHab(this.exc.hby, hab);
-    const owner = isGroup ? new Dhke(deps) : new IndividualDhke({ ...deps, issuerSuite, relay });
+      issuerSuite: this.options.issuerSuite,
+      relay: this.options.relay,
+    });
     current?.close();
     this.dhkes.set(hab.pre!, owner);
-    return owner;
-  }
-
-  /** The DH owner of a local group. */
-  groupDhke(hab: Hab): Dhke {
-    const owner = this.dhke(hab);
-    if (!(owner instanceof Dhke)) throw new ValidationError("This identifier is no local group");
-    return owner;
-  }
-
-  /** The DH owner of an individual identifier. */
-  individualDhke(hab: Hab): IndividualDhke {
-    const owner = this.dhke(hab);
-    if (!(owner instanceof IndividualDhke)) throw new ValidationError("This identifier is a local group");
     return owner;
   }
 
@@ -202,12 +185,12 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     return this.select(serder).length > 0;
   }
 
-  /** A DH query signed under key state this store lacks is kept as it came; see {@link IndividualDhke.holdUnread}. */
+  /** A DH query signed under key state this store lacks is kept as it came; see {@link Dhke.holdUnread}. */
   holdUnread(envelope: KeriDispatchEnvelope): boolean {
     if (envelope.serder.route !== DHKE_ROUTE) return false;
     let isHeld = false;
     for (const owner of this.select(envelope.serder)) {
-      if (owner instanceof IndividualDhke && owner.holdUnread(envelope)) isHeld = true;
+      if (owner instanceof Dhke && owner.holdUnread(envelope)) isHeld = true;
     }
     if (isHeld) this.options.owners?.append({ kind: "answered" });
     return isHeld;
@@ -216,30 +199,28 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
   /**
    * Which copies of an accepted DH message are read again.
    *
-   * - a query: its issuer may lack the reply. A local group's own query is no such copy: each member's delivery of it
-   *   would send it to the peer again
-   * - a reply, as long as the round of an individual issuer has not stored it
+   * - a query: its issuer may lack the reply
+   * - a reply, as long as the round of its issuer has not stored it
    */
   takesRepeat(serder: SerderKERI): boolean {
     if (serder.route !== DHKE_ROUTE) return false;
     if (serder.ilk === "rpy") {
       const owners = this.claimants("dhke", serder.pre, transactionOf(serder));
-      return owners.some((owner) => owner instanceof IndividualDhke && owner.awaitsReply(serder));
+      return owners.some((owner) => owner instanceof Dhke && owner.awaitsReply(serder));
     }
-    const isOwn = serder.pre !== null && this.exc.hby.habs.has(serder.pre);
-    return !isOwn && this.claims(serder);
+    return this.claims(serder);
   }
 
-  /** A DH query or reply is timely for the life of the Grant it names; see {@link IndividualDhke.isInGrantLife}. */
+  /** A DH query or reply is timely for the life of the Grant it names; see {@link Dhke.isInGrantLife}. */
   hasOwnWindow(serder: SerderKERI): boolean {
     if (serder.route !== DHKE_ROUTE) return false;
     const owners = this.claimants("dhke", serder.pre, transactionOf(serder));
-    return owners.some((owner) => !(owner instanceof Unblind) && owner.isInGrantLife(serder));
+    return owners.some((owner) => owner instanceof Dhke && owner.isInGrantLife(serder));
   }
 
   /**
-   * Every local party to the transaction takes the query: a Habery that holds both sides of a Grant has the sender's
-   * owner (its own threshold query) and the recipient's (the query received), and each decides by its own role.
+   * Every local party to the transaction takes the query: for Unblind, a Habery that holds both sides of a Grant has the
+   * sender's owner (its own threshold query) and the recipient's (the query received), and each decides by its own role.
    */
   processQuery(envelope: KeriDispatchEnvelope): DispatchDecision {
     const owners = this.select(envelope.serder);
@@ -297,9 +278,9 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
       for (const pre of habs.keys()) {
         if (Unblind.recipients(this.exc.hby.db, pre, xid).includes(sender)) parties.add(pre);
       }
+      const group = habs.get(sender);
+      if (group && isLocalGroupHab(this.exc.hby, group)) parties.add(sender);
     }
-    const group = habs.get(sender);
-    if (group && isLocalGroupHab(this.exc.hby, group)) parties.add(sender);
     // Two parties are one transaction only when the sender is itself local: its owner and the recipient's.
     if (parties.size < 1 || (parties.size > 1 && !(parties.size === 2 && parties.has(sender)))) {
       return [];

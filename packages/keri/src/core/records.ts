@@ -697,13 +697,14 @@ export type DhkeRole = "issuer" | "issuee";
 /**
  * Where a DH round is.
  *
+ * - `sign`: a member of a local group consented to a Grant of its group that has not its members' threshold yet
  * - `declare`: its Grant is parked and waits for consent
- * - `agree`: the local identifier consented and keys are exchanged. A local group stays here until its Grant is accepted
+ * - `agree`: the local identifier consented and keys are exchanged
  * - `commit`: the issuer has the reply; its registry update is to be staged and anchored
- * - `confirm`: the issuee replied and waits for the update that proves the salt, or the issuer finished and waits for
- *   the Admit
+ * - `confirm`: the issuee replied and waits for the update that proves the salt, or the issuer staged its update, which
+ *   is then anchored, and waits for the Admit
  */
-export type DhkePhase = "declare" | "agree" | "commit" | "confirm";
+export type DhkePhase = "sign" | "declare" | "agree" | "commit" | "confirm";
 /**
  * How a DH round ended.
  *
@@ -713,6 +714,7 @@ export type DhkePhase = "declare" | "agree" | "commit" | "confirm";
  * - `expired`: the Grant ended while the round was in `phase`
  * - `headUnopenable`: no accepted update of the registry opened under what the issuee had agreed
  * - `suiteUnsupported`: the peer sent a public key of a code this side derives no salt from; `unsupported` names it
+ * - `superseded`: a local group's keys changed before its Grant had their threshold, so the Grant can never have it
  * - `abandoned`, `failed`: this side gave the round up, or a step of it could not be done
  */
 export type DhkeOutcome =
@@ -722,6 +724,7 @@ export type DhkeOutcome =
   | "expired"
   | "headUnopenable"
   | "suiteUnsupported"
+  | "superseded"
   | "abandoned"
   | "failed";
 /** Why an issuee's wallet declined a Grant by itself; the fixed set a Spurn may name. */
@@ -747,6 +750,17 @@ export interface HeldReplyShape {
   keys: Record<string, string>;
 }
 
+/** The body a member asks its group to sign, with that member's own signature. A group has no message before that. */
+export interface GroupBodyShape {
+  /** SAID of the body. */
+  said: string;
+  wire: string;
+  /** The group's establishment event the signature names. */
+  signedAt: string;
+  /** How many bodies this member has made in the round, this one included. */
+  ordinal: number;
+}
+
 export interface DhkeRoundRecordShape {
   /** SAID of the Grant that opened the round. */
   grant?: string;
@@ -767,16 +781,22 @@ export interface DhkeRoundRecordShape {
   queryDate?: string;
   /** How many later-dated queries replaced the first one. */
   replaced?: number;
-  /** The one message this side made, signed: an individual issuer's query or issuee's reply. Gone when the round ends. */
+  /** The one message this side made, signed: an issuer's query or an issuee's reply. Gone when the round ends. */
   own?: string;
   /** The establishment event `own` is signed under; after a rotation the same body is signed again. */
   signedAt?: string;
-  /** The reply an individual issuer has and derives nothing from yet. */
+  /** The reply an issuer has and derives nothing from yet. */
   heldReply?: HeldReplyShape;
   /** The CESR code of the peer's public key when this side derives no salt from it. It stays when the round ends. */
   unsupported?: string;
-  /** A local group's custodian released the group's one reply. Its message is in the member's memory only. */
-  replied?: boolean;
+  /** Issuer group: the member that proposed the Grant. It alone exchanges keys for the group. */
+  custodian?: string;
+  /** Issuer group: its establishment event when this member consented to the Grant. */
+  consentedAt?: string;
+  /** The body this member asks its group to sign. */
+  proposed?: GroupBodyShape;
+  /** SAIDs of the bodies this member signed for its group, by the member that made them. */
+  cosigned?: Record<string, string[]>;
   /** Present once the round is over. The message, the queries and the counts then leave the row. */
   outcome?: DhkeOutcome;
   code?: SpurnCode;
@@ -805,7 +825,10 @@ export class DhkeRoundRecord extends RawRecord<DhkeRoundRecordShape> implements 
   declare signedAt?: string;
   declare heldReply?: HeldReplyShape;
   declare unsupported?: string;
-  declare replied?: boolean;
+  declare custodian?: string;
+  declare consentedAt?: string;
+  declare proposed?: GroupBodyShape;
+  declare cosigned?: Record<string, string[]>;
   declare outcome?: DhkeOutcome;
   declare code?: SpurnCode;
   declare at?: string;
@@ -820,7 +843,10 @@ export interface ScopeRecordShape {
   kind?: ScopeKind;
   /** The DH transaction the root was agreed in. */
   x?: string;
-  /** The salt suite that derived the root: for an issuee, the one whose salt opened the issuer's update. */
+  /**
+   * The salt suite that derived the root: for an issuee, the one whose salt opened the issuer's update. Absent when
+   * another member of the group derived it and sent the salt.
+   */
   suite?: SaltSuiteName;
   state?: ScopeState;
   /** The local identifiers that may use the root. Two parties of one Grant can be local, and each earns it by itself. */

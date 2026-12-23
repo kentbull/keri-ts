@@ -16,6 +16,7 @@ import type { Habery } from "../identity/habbing.ts";
 import { isLocalGroupHab } from "../multisig/group-members.ts";
 import { envelopeFromFrame } from "../protocol/parsering.ts";
 import type { Receiptor, WitnessAuthMap } from "../witness/receipting.ts";
+import { AwaitingRootError, awaitsRoot } from "./group-root.ts";
 import { ipexExnBody, isAnchorRequired } from "./ipex-building.ts";
 import { anchorExchange, exchangeWire, IpexDiscloser } from "./ipex-discloser.ts";
 import { walkIpexGraph } from "./ipex-graph.ts";
@@ -96,6 +97,7 @@ export class IpexAdmitter {
     }
     const isGroup = isLocalGroupHab(this.hby, hab);
     if (isGroup && isAnchorRequired(g)) throw new ValidationError(GROUP_ANCHOR_REFUSAL);
+    if (isGroup && awaitsRoot(this.hby, hab, g)) throw new AwaitingRootError(grant);
     if (!this.graphAccepted(grant, this.origin(g))) {
       throw new ValidationError("Current authenticated graph acceptance is required before signing.");
     }

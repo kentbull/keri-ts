@@ -110,25 +110,21 @@ export {
   RegistryCustody,
   type RegistryCustodyOptions,
 } from "../acdc/custody.ts";
-export {
-  DEFAULT_ISSUER_SUITE,
-  type DhkeReply,
-  IndividualDhke,
-  type IndividualDhkeDeps,
-  RegistryUsedError,
-  type ReplyProgress,
-  type RootProof,
-} from "../acdc/dhke-individual.ts";
 export { grantTransactionId } from "../acdc/dhke-rounds.ts";
 export {
-  decodePublicKey,
-  deriveRoot,
-  type DhkeContext,
   type DhkeOutgoing,
   generateKeyPair,
   UnusableKeyError,
 } from "../acdc/dhke-wire.ts";
-export { Dhke, type DhkeApproval } from "../acdc/dhking.ts";
+export {
+  DEFAULT_ISSUER_SUITE,
+  Dhke,
+  type DhkeDeps,
+  type DhkeReply,
+  RegistryUsedError,
+  type ReplyProgress,
+  type RootProof,
+} from "../acdc/dhking.ts";
 export { type MemberKeyReason, MemberKeyUnsupportedError } from "../acdc/salt-sealing.ts";
 export { type RegistryRootWaitOptions, waitForRegistryRoot } from "../acdc/salting.ts";
 export {
@@ -303,6 +299,7 @@ export {
   replaySources,
   type ThreadExchange,
 } from "../app/ipex/disclosure-replaying.ts";
+export { AwaitingRootError } from "../app/ipex/group-root.ts";
 export { IpexAdmitter, type PreparedAdmit } from "../app/ipex/ipex-admitting.ts";
 export { ipexExnBody, type IpexV2BodyOptions, prepareIpexExn } from "../app/ipex/ipex-building.ts";
 export {
@@ -991,23 +988,22 @@ export {
 } from "../app/ipex/group-ipex.ts";
 export { RETRY_BASE_MS, RETRY_MAX_MS, RetryBackoff } from "../app/runtime/retry-backoff.ts";
 
-// Runtime-owned group DH issuance: consent calls for the custodian and the members, election read, proof export.
+// Runtime-owned group DH issuance: the members' consent calls, stored proposals, the public proof as bytes.
 export {
   approveGroupIssuance,
   approveGroupIssuanceExchange,
-  followGroupIssuanceProof,
   type GroupApprovalOptions,
   type GroupConsentOptions,
-  type GroupElection,
-  type GroupFollowOptions,
   type GroupIssuanceDeps,
-  groupIssuanceElection,
   groupIssuanceProof,
   type GroupIssuanceProposal,
   groupIssuanceProposals,
+  type IssuanceNotice,
+  type NoticeReason,
   type PreparedGroupGrant,
   prepareGroupIssuance,
   proposeGroupIssuance,
+  takeGroupIssuanceProof,
 } from "../app/ipex/group-issuance.ts";
 
 // Runtime-owned DH issuance operations, single-signature and group (begin, process, status, wait, abandon).

@@ -3,6 +3,7 @@ import { Diger, Kinds, parseBytes, Vrsn_2_0 } from "cesr-ts";
 import { ensure, run, sleep, spawn } from "effection";
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { DHKE_ROUTE } from "../../../../src/acdc/dhke-wire.ts";
+import type { Dhke } from "../../../../src/acdc/dhking.ts";
 import { Regery } from "../../../../src/acdc/registraring.ts";
 import { Unblind } from "../../../../src/acdc/unblinding.ts";
 import type { Hab, Habery } from "../../../../src/app/identity/habbing.ts";
@@ -13,7 +14,7 @@ import {
   createAgentRuntime,
   runAgentRuntime,
 } from "../../../../src/app/runtime/agent-runtime.ts";
-import type { DhkeOwner, IpexAuxiliaries } from "../../../../src/app/runtime/ipex-auxiliaries.ts";
+import type { IpexAuxiliaries } from "../../../../src/app/runtime/ipex-auxiliaries.ts";
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { ValidationError } from "../../../../src/core/errors.ts";
@@ -63,7 +64,7 @@ const frame = (remote: Hab, route: string, xid: string) =>
   ))[0];
 
 /** Replace an owner's query entry so the test sees exactly which owner a query reached. */
-function spyQueries(owner: DhkeOwner | Unblind, tag: string, seen: string[]) {
+function spyQueries(owner: Dhke | Unblind, tag: string, seen: string[]) {
   owner.processQuery = () => {
     seen.push(tag);
     return { kind: "accept" };

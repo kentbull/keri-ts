@@ -90,10 +90,11 @@ export function saltsFor(hby: Habery, store: RegistryStore, group: string, bup: 
 /**
  * Refuse a group that could not share blinded registry state, before it anchors anything.
  *
+ * @param salts How many salts one proposal of the group has to carry.
  * @throws MemberKeyUnsupportedError naming the first member whose keys take or open no sealed box.
  */
-export function requireSaltSharing(hby: Habery, member: Hab, group: string): void {
-  requireSealingKeys(hby.db, groupSigningMembers(hby, group));
+export function requireSaltSharing(hby: Habery, member: Hab, group: string, salts = 1): void {
+  requireSealingKeys(hby.db, groupSigningMembers(hby, group), salts);
   requireOpeningKey(member);
 }
 

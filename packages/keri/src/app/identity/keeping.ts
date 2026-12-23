@@ -766,6 +766,11 @@ export class Manager {
     return (this.ledger?.has(aid, regid) ?? false) || this.ks.rroots.get([aid, regid]) !== null;
   }
 
+  /** Forget the root `putRegistryRoot` kept for a registry; the caller knows that no update was made from it. */
+  dropRegistryRoot(aid: string, regid: string): void {
+    if (canonicalRegistryRootKeys(aid, regid)) this.ks.rroots.rem([aid, regid]);
+  }
+
   /** The SAIDs of the registries `aid` holds a root for, sorted; from the same two stores as {@link getRegistryRoot}. */
   registriesWithRoot(aid: string): string[] {
     const registries = new Set(this.ledger?.registries(aid) ?? []);

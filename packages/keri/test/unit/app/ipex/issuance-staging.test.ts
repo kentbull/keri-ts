@@ -5,8 +5,8 @@
 import { call, type Operation, run } from "effection";
 import { assert, assertEquals, assertRejects } from "jsr:@std/assert";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
-import { IndividualDhke } from "../../../../src/acdc/dhke-individual.ts";
 import { DhkeRounds } from "../../../../src/acdc/dhke-rounds.ts";
+import { Dhke } from "../../../../src/acdc/dhking.ts";
 import {
   abandonIssuance,
   approveIssuanceExchange,
@@ -59,10 +59,10 @@ function failing(prototype: object, name: string, error: Error = new ValidationE
 
 /** Like {@link stoppedAt}, but the process ends there: nothing after the seam is written. */
 function* diedAt(s: Scenario, seam: Seam) {
-  const end = Object.getOwnPropertyDescriptor(IndividualDhke.prototype, "end")!;
-  Object.defineProperty(IndividualDhke.prototype, "end", { ...end, value: () => {} });
+  const end = Object.getOwnPropertyDescriptor(Dhke.prototype, "end")!;
+  Object.defineProperty(Dhke.prototype, "end", { ...end, value: () => {} });
   const round = yield* stoppedAt(s, seam);
-  Object.defineProperty(IndividualDhke.prototype, "end", end);
+  Object.defineProperty(Dhke.prototype, "end", end);
   s.issuer.runtime.ipex!.release(round.issuer.pre!);
   return round;
 }

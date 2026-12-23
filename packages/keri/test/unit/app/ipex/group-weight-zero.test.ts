@@ -43,7 +43,7 @@ import {
   groupIpexStatus,
   waitForGroupIpex,
 } from "../../../../src/app/ipex/group-ipex.ts";
-import { followGroupIssuanceProof } from "../../../../src/app/ipex/group-issuance.ts";
+import { groupIssuanceProof, takeGroupIssuanceProof } from "../../../../src/app/ipex/group-issuance.ts";
 import { IssuanceOperations, issuanceStatus } from "../../../../src/app/ipex/issuance.ts";
 import { proposeGroupNegotiation } from "../../../../src/app/ipex/presenting.ts";
 import { groupSigningMembers } from "../../../../src/app/multisig/group-members.ts";
@@ -102,9 +102,8 @@ Deno.test("a member that is expected to contribute is not followed automatically
     const { edge, custodian } = g;
     yield* grantToGroup(g, {
       *beforeConsent(grant) {
-        // Every owner looks at the pending Grant when it is stored. The edge member is the elected
-        // custodian, whose keys and signature the exchange needs, and no member holds a proof or a root copy yet, so
-        // neither is followed: each still reads that its consent is wanted.
+        // Every owner looks at the pending Grant when it is stored. No member holds a proof or
+        // a root copy yet, so neither is followed: each still reads that its consent is wanted.
         yield* sleep(500);
         for (const side of [edge, custodian]) {
           const ops = side.runtime.operations!.issuance;
@@ -132,7 +131,7 @@ Deno.test("an automatic follow resumes after a reload", async () => {
         // A reload keeps only the stores: an owner with an empty table over the same stores reads the pending Grant
         // as followed, and its first pass begins the follow from the stored proof and accepts the Grant.
         const reloaded = new IssuanceOperations(custodian.runtime.operations!.issuance.deps);
-        assertEquals(shape(issuanceStatus(reloaded, grant)), ["active", "awaitingAnchor", undefined]);
+        assertEquals(shape(issuanceStatus(reloaded, grant)), ["active", "proving", undefined]);
         const end = Date.now() + BUDGET_MS;
         while (!custodian.runtime.exc.complete(grant)) {
           if (Date.now() > end) throw new Error("timed out waiting for the reloaded owner to follow the proof");
@@ -160,6 +159,10 @@ Deno.test("a pending group Grant is looked at again only for what it waits for, 
         const [proof] = db.meids.get([grant]);
         assertExists(proof, "the custodian indexed the proof");
         db.meids.rem([grant]);
+        // The root copy it got would do as well as the proof.
+        custodian.runtime.ipex!.dhke(custodian.hab).follow = function*() {
+          return false;
+        };
         const reloaded = new IssuanceOperations(custodian.runtime.operations!.issuance.deps);
         const considered = counted(reloaded, "consider");
         /** How many times a pass over one packet looks at the Grant. */
@@ -191,17 +194,14 @@ Deno.test("a pending group Grant is looked at again only for what it waits for, 
   });
 });
 
-Deno.test("an explicit follow after the automatic one changes nothing", async () => {
+Deno.test("a proof handed over as a file after the member accepted the Grant changes nothing", async () => {
   await run(function*() {
     const g = yield* weightZeroGroup(false);
-    const { custodian, coordinator } = g;
+    const { custodian, edge } = g;
     const { grant } = yield* grantToGroup(g);
     const ops = custodian.runtime.operations!.issuance, before = issuanceStatus(ops, grant);
-    assertEquals(
-      yield* followGroupIssuanceProof(ops, grant, { coordinator: coordinator.said! }),
-      { grant, xid: grant },
-      "the explicit call returns the Grant the automatic follow already accepted",
-    );
+    yield* takeGroupIssuanceProof(ops, yield* groupIssuanceProof(edge.runtime.operations!.issuance, grant));
+    yield* ops.processOnce();
     assertEquals(ops.liveOf(grant), undefined, "it begins nothing");
     assertEquals(issuanceStatus(ops, grant), before);
     for (const task of g.hosts) yield* task.halt();

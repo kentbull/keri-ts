@@ -1,24 +1,19 @@
 /**
- * What a local group's DH owner (`dhking.ts`) and an individual's (`dhke-individual.ts`) share: the messages and their
- * checks, the derivation, and which Grant a round may run under.
+ * The messages of a DH round and their checks, the derivation, and which Grant a round may run under.
  *
- * cesr-ts owns the derivations as salt suites; this module validates the wire material and derives. A group derives with
- * the HKDF suite `S1` alone, which is a local profile and not a KERI standard, from X25519 keys. An individual derives
- * with either suite and also takes Ed25519 keys. Nothing here keeps state or writes a store.
+ * cesr-ts owns the derivations as salt suites; this module validates the wire material and derives. Nothing here keeps
+ * state or writes a store.
  */
 import {
   type AgreementKey,
   agreementKeyFromEd25519,
   agreementKeyFromX25519,
   type AgreementKeyRefusal,
-  bytesEqual,
   DhkeKeyPair,
   type DhkeTranscript,
   Matter,
   MtrDex,
   ParserError,
-  Prefixer,
-  Saider,
   SALT_SUITE_S0,
   SALT_SUITE_S1,
   Salter,
@@ -73,11 +68,6 @@ export interface PeerKey {
   publicKey: Uint8Array;
 }
 
-/** Exact context bound by the HKDF suite, and which side of it the local key is on. */
-export interface DhkeContext extends DhkeTranscript {
-  role: "issuer" | "issuee";
-}
-
 /** Parse exactly one qualified primitive; decoder failures are caller-input refusals here. */
 function canonical<T extends Matter>(value: unknown, ctor: new(args: { qb64: string }) => T): T {
   if (typeof value !== "string" || !value) throw new ValidationError("Expected canonical CESR material");
@@ -93,13 +83,6 @@ function canonical<T extends Matter>(value: unknown, ctor: new(args: { qb64: str
   }
 }
 
-/** Decode canonical CESR C public material; the agreement primitive checks contribution. */
-export function decodePublicKey(value: unknown): Uint8Array {
-  const key = canonical(value, Matter);
-  if (key.code !== MtrDex.X25519 || key.raw.length !== 32) throw new ValidationError("Expected X25519 public key");
-  return key.raw;
-}
-
 /** Generate a fresh agreement scalar, independent of every signing key. */
 export function generateKeyPair(): { privateKey: Uint8Array; publicKey: string } {
   const privateKey = crypto.getRandomValues(new Uint8Array(32));
@@ -109,23 +92,6 @@ export function generateKeyPair(): { privateKey: Uint8Array; publicKey: string }
 /** The qualified public key of an agreement scalar. */
 export function publicKeyOf(privateKey: Uint8Array): string {
   return new Matter({ raw: x25519PublicKey(privateKey), code: MtrDex.X25519 }).qb64;
-}
-
-/** Derive one Salt128; malformed context, wrong local keys and low-order peers refuse. */
-export function deriveRoot(privateKey: Uint8Array, context: DhkeContext): Salter {
-  const { role, xid, grant, registry, issuer, issuee, issuerPublicKey, issueePublicKey } = context;
-  if (!(privateKey instanceof Uint8Array) || privateKey.length !== 32 || !["issuer", "issuee"].includes(role)) {
-    throw new ValidationError("Expected role and 32-byte ephemeral private key");
-  }
-  for (const value of [xid, grant, registry]) canonical(value, Saider);
-  for (const value of [issuer, issuee]) canonical(value, Prefixer);
-  const issuerKey = decodePublicKey(issuerPublicKey), issueeKey = decodePublicKey(issueePublicKey);
-  const own = role === "issuer" ? issuerKey : issueeKey, peer = role === "issuer" ? issueeKey : issuerKey;
-  const pair = new DhkeKeyPair(privateKey);
-  if (!bytesEqual(pair.publicKey, own)) throw new ValidationError("Local ephemeral key mismatch");
-  const secret = SALT_SUITE_S1.agree(pair, peer, context);
-  if (secret === null) throw new ValidationError("Noncontributory X25519 public key");
-  return new Salter({ raw: secret, code: MtrDex.Salt_128 });
 }
 
 /** The Grant `hab` takes part in, with its parties, transaction and registry scope. */
@@ -187,9 +153,8 @@ export interface DhkeParameters {
 /** Where a message carries its DH parameters: a query's `q`, or a reply's `a`. */
 export type DhkeField = "q" | "a";
 
-/** Delivery of signed wire; sign asks members to review/contribute, never authorizes them. */
+/** A signed message for the peer. */
 export interface DhkeOutgoing {
-  kin: "query" | "reply" | "sign";
   dest: string;
   msg: Uint8Array;
 }
@@ -225,28 +190,13 @@ function requireScope({ pk }: DhkeParameters, registries: readonly string[]): vo
 }
 
 /**
- * The sender's X25519 key for each registry, when the message names exactly `registries`. The form a group takes; an
- * individual uses {@link individualKeys}.
- */
-export function peerKeys(data: DhkeParameters, registries: readonly string[]): Record<string, string> {
-  requireScope(data, registries);
-  const entries = Object.entries(data.pk);
-  const keys: Record<string, string> = {};
-  for (const [registry, key] of entries) {
-    decodePublicKey(key);
-    keys[registry] = key as string;
-  }
-  return keys;
-}
-
-/**
- * The sender's public key for each registry of an individual's round, when the message names exactly `registries`.
+ * The sender's public key for each registry of a round, when the message names exactly `registries`.
  *
  * A key of a code no suite takes is let through, because it is no fault of the message: {@link unsupportedCode} finds it.
  *
  * @throws UnusableKeyError for a key of a known code that no agreement may use, before anything is derived.
  */
-export function individualKeys(data: DhkeParameters, registries: readonly string[]): Record<string, string> {
+export function sentKeys(data: DhkeParameters, registries: readonly string[]): Record<string, string> {
   requireScope(data, registries);
   const keys: Record<string, string> = {};
   for (const [registry, value] of Object.entries(data.pk)) {

@@ -523,9 +523,10 @@ class TypeScriptPeer implements DerivedIpexPeer {
       if (!selected || !this.operation) return;
       while (selected.owner.outgoing.length) {
         const cue = selected.owner.outgoing.pull()!;
-        if (cue.kin === "sign") throw new Error("Individual reciprocal fixture received a group contribution cue");
+        const kind = "kin" in cue ? cue.kin : null;
+        if (kind === "sign") throw new Error("Individual reciprocal fixture received a group contribution cue");
         for (const frame of parseBytes(cue.msg)) await this.post(frame, cue.dest);
-        if (cue.kin === "reply" && this.operation) this.operation.replySent = true;
+        if (kind === "reply" && this.operation) this.operation.replySent = true;
       }
     })();
     try {
@@ -577,7 +578,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
     const selected = this.selected;
     assertEquals(selected?.kind, "dhke");
     if (selected?.kind !== "dhke") throw new Error("Select DH runtime");
-    const owner = this.runtime.ipex!.individualDhke(this.hab), xid = owner.approve(grant);
+    const owner = this.runtime.ipex!.dhke(this.hab), xid = owner.approve(grant);
     this.operation = { grant, xid };
     const body = this.runtime.exc.retainedInput(grant)!.serder;
     if (body.pre === this.hab.pre) {
@@ -591,7 +592,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
    * peer drives the round itself and has no issuance operation.
    */
   private async confirmIssuee(xid: string, issuee: string): Promise<void> {
-    const owner = this.runtime.ipex!.individualDhke(this.hab), { db } = this.hby;
+    const owner = this.runtime.ipex!.dhke(this.hab), { db } = this.hby;
     const isDerived = () => {
       for (const [, body] of db.rpys.getTopItemIter()) {
         const state = body.sad!.a as MapperMap, [, route, aid] = body.route!.split("/");
@@ -611,7 +612,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
     const body = this.runtime.exc.retainedInput(grant)!.serder;
     await this.confirmIssuee(this.operation.xid, body.sad!.ri as string);
     // The root is kept right before the update is staged from it.
-    this.runtime.ipex!.individualDhke(this.hab).keepRoots(this.operation.xid);
+    this.runtime.ipex!.dhke(this.hab).keepRoots(this.operation.xid);
     return await run(function*(this: TypeScriptPeer) {
       const author = this.author(), reg = author.registry("derived", this.hab.pre);
       const issued = yield* author.issue(reg, this.graph.nodes[0]);
@@ -1001,18 +1002,13 @@ class TypeScriptGroupHolder extends TypeScriptPeer implements GroupHolderPeer {
   override approveDh(grant: string): Promise<void> {
     const selected = this.selected;
     if (selected?.kind !== "dhke") throw new Error("Select group DH runtime");
-    const coordinator = this.hab.kever!.said, custodian = this.members[0].pre;
-    const xid = selected.owner.approve(grant, {
-      coordinator: { sn: this.hab.kever!.sn, said: coordinator },
-      custodian,
-    });
+    const xid = selected.owner.approve(grant);
     this.operation = { grant, xid };
     this.start("dh", () =>
       runGroupDerivedIssuance(this.runtime, this.wallet!, {
         hab: this.hab,
         role: "recipient",
         grant,
-        coordinator,
       }, { timeoutMs: 120000 }));
     return Promise.resolve();
   }

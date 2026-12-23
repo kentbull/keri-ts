@@ -99,7 +99,7 @@ Deno.test("a forged query removes no genuine unread one, and four unread ones ar
     for (let i = 0; i < 6; i++) yield* s.holder.runtime.reactor.processBytes(forgedQuery(s, issuer, shape));
     assertEquals(kindsOf(s, holder, grant), ["raw", "raw", "raw", "raw"]);
     yield* s.holder.runtime.reactor.processBytes(rotation);
-    const dh = s.holder.runtime.ipex!.individualDhke(holder);
+    const dh = s.holder.runtime.ipex!.dhke(holder);
     dh.approve(grant);
     assertEquals([dh.outgoing.length, dh.heldAskAt(grant)], [1, null], "the genuine one is answered");
     assertEquals(heldOf(s, holder, grant), []);
@@ -113,33 +113,10 @@ Deno.test("five hundred copies of a query leave one unsent reply", async () => {
       if (isDh(sent, "qry")) queries.push(sent);
       return false;
     });
-    const dh = s.holder.runtime.ipex!.individualDhke(holder);
+    const dh = s.holder.runtime.ipex!.dhke(holder);
     dh.approve(grant);
     for (let i = 0; i < 500; i++) yield* s.holder.runtime.reactor.processBytes(queries[0].msg);
     assertEquals(dh.outgoing.length, 1);
-  });
-});
-
-Deno.test("a group holder that replied and restarted does not make a second reply in the round", async () => {
-  await run(function*() {
-    const s = yield* scenario(), group = yield* groupHolder(s), queries: Sent[] = [];
-    const { grant } = yield* opened(s, (sent) => {
-      if (isDh(sent, "qry")) queries.push(sent);
-      return isDh(sent, "qry");
-    });
-    const { runtime } = s.holder, dh = runtime.ipex!.groupDhke(group);
-    const party = { coordinator: { sn: group.kever!.sn, said: group.kever!.said }, custodian: s.holder.habs[1].pre! };
-    dh.approve(grant, party);
-    yield* runtime.reactor.processBytes(queries[0].msg);
-    const proposal = dh.outgoing.pull()!;
-    yield* runtime.reactor.processBytes(proposal.msg, { local: true });
-    assertEquals([...dh.outgoing].filter(({ kin }) => kin === "reply").length, 1);
-    runtime.ipex!.release(group.pre!);
-    s.clock.skew += 120_000;
-    const reopened = runtime.ipex!.groupDhke(group);
-    assertThrows(() => reopened.approve(grant, party), ValidationError, "already replied");
-    yield* runtime.reactor.processBytes(queries[0].msg);
-    assertEquals(reopened.outgoing.length, 0);
   });
 });
 
@@ -200,7 +177,7 @@ Deno.test("of several Grants that answer one Apply the first has the round, and 
 Deno.test("a round given up is not opened again by another Grant of its transaction", async () => {
   await run(function*() {
     const s = yield* scenario(), { x, grants, holder } = yield* siblingGrants(s, 1);
-    const dh = s.holder.runtime.ipex!.individualDhke(holder);
+    const dh = s.holder.runtime.ipex!.dhke(holder);
     dh.approve(grants[0]);
     dh.abandon(x);
     const sibling = yield* rawGrant(s, (yield* s.registry(0)).credential(), holder.pre!, x);

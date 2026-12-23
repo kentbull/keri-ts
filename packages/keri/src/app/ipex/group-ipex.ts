@@ -50,6 +50,7 @@ import { RetryBackoff } from "../runtime/retry-backoff.ts";
 import type { RuntimeClock } from "../runtime/runtime-clock.ts";
 import type { WatchRule } from "../runtime/watch-rule.ts";
 import type { ChangeSink, WaitResult } from "../runtime/workflow-contract.ts";
+import { AwaitingRootError, awaitsRoot } from "./group-root.ts";
 import { IpexAdmitter } from "./ipex-admitting.ts";
 import { attachPresentationProof, type PreparedGrantBody } from "./ipex-discloser.ts";
 import {
@@ -686,9 +687,18 @@ export function* approveGroupIpex(
   if (ops.live.has(said)) throw new ValidationError("A group IPEX message was already begun for this SAID");
   const wrapper = findStoredMultisigIpex(hby.db, said);
   if (!wrapper || wrapper.pvrsn.major !== 2) throw new ValidationError("No stored group IPEX proposal for this SAID");
+  requireReadable(hby, wrapper);
   const { groupHab, genus, approved } = yield* approveMultisigIpexLocally(hby, protocol, null, wrapper);
   if (!approved) throw new ValidationError("This member lacks the evidence to approve the proposal yet");
   return ops.begin(said, groupHab, genus, { kind: "proposal", wire: approved }, deliver);
+}
+
+/** Refuse by name the approval of an Admit whose Grant this member cannot open yet. */
+function requireReadable(hby: Habery, wrapper: SerderKERI): void {
+  const message = storedMultisigIpexBody(hby.db, wrapper), prior = message?.sad?.p;
+  const isAdmit = message?.route === "/ipex/admit" && typeof prior === "string";
+  const grant = isAdmit ? hby.db.exns.get([prior]) : null, group = message?.pre ? hby.habs.get(message.pre) : undefined;
+  if (grant && group && awaitsRoot(hby, group, grant)) throw new AwaitingRootError(grant.said!);
 }
 
 /** Local abandon: stop publishing and collecting. Does not undo a recorded contribution or message the peers. */

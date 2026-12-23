@@ -1,6 +1,7 @@
 import { type Versionage, WireParseError } from "cesr-ts";
 import { call, ensure, type Operation, resource, spawn, suspend, type Task } from "npm:effection@^3.6.0";
 import type { AcdcWalkPolicy } from "../../acdc/chaining.ts";
+import { DHKE_ROUTE } from "../../acdc/dhke-wire.ts";
 import { RegistryObserver } from "../../acdc/observing.ts";
 import { createRegery as createAcdcRegery, type Regery as AcdcRegery } from "../../acdc/registraring.ts";
 import { RegistryRoot } from "../../acdc/salting.ts";
@@ -52,6 +53,7 @@ import {
 import { mailboxerOptionsForHabery } from "../mailbox/mailboxing.ts";
 import { mailboxTopicForRoute } from "../mailbox/topic-routing.ts";
 import { Counselor } from "../multisig/counseling.ts";
+import { DHKE_WRAPPER_ROUTES, DhkeWrapperHandler } from "../multisig/dhke-wrappers.ts";
 import { groupEventForwarding } from "../multisig/event-forwarding.ts";
 import { loadMultisigHandlers, type Multiplexor } from "../multisig/grouping.ts";
 import { noterOptionsForHabery, Notifier } from "../notifications/notifying.ts";
@@ -479,6 +481,8 @@ export function* createAgentRuntime(
   loadDelegationHandlers(hby, exc, notifier);
   loadOobiHandlers(hby, exc, notifier, options.relaying === true);
   const mux = loadMultisigHandlers(hby, exc, { notifier, registry: protocol.registry, messageKevery: protocol.kvy });
+  // The members sign their group's DH messages in the issuance owner; intake only checks and indexes the wrappers.
+  for (const route of DHKE_WRAPPER_ROUTES) mux.addChildHandler(route, DHKE_ROUTE, new DhkeWrapperHandler(hby, route));
   loadIpexHandlers(hby, exc, {
     notifier,
     registry: acdc?.store ?? null,

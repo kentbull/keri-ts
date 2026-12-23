@@ -849,29 +849,25 @@ Deno.test("joinGroupHab replaces a local member that left the accepted key state
 
     // Live operations: one bound to the old member (as party member or as frozen custodian), one of another group.
     const held = new Set(["old-member", "old-custodian", "other-group", "unblind-old", "unblind-other"]);
-    const party = (group: string, member: string, custodian: string) => ({
-      group: { pre: group },
-      member: { pre: member },
-      custodian,
-    });
     const issuance = Object.create(IssuanceOperations.prototype) as IssuanceOperations;
     const live = new Map<string, unknown>();
     for (
-      const [grant, row, who] of [
-        ["Gmember", "old-member", party(gid, a.hab.pre!, b.hab.pre!)],
-        ["Gcustodian", "old-custodian", party(gid, fresh.pre!, a.hab.pre!)],
-        ["Gother", "other-group", party("Eother", a.hab.pre!, a.hab.pre!)],
+      const [grant, row, [group, member, custodian]] of [
+        ["Gmember", "old-member", [gid, a.hab.pre!, b.hab.pre!]],
+        ["Gcustodian", "old-custodian", [gid, fresh.pre!, a.hab.pre!]],
+        ["Gother", "other-group", ["Eother", a.hab.pre!, a.hab.pre!]],
       ] as const
     ) {
       live.set(partyKey(grant, "holder"), {
         grant,
         role: "holder",
-        group: { party: who },
+        hab: { pre: group },
+        group: {},
+        dh: { member: { pre: member }, round: () => ({ custodian }), end: (xid: string) => held.delete(xid) },
         xid: row,
       });
     }
-    const dhkes = { groupDhke: () => ({ abandon: (xid: string) => held.delete(xid) }) };
-    Object.assign(issuance, { live, ended: new Map(), deps: { hby: a.hby, dhkes } });
+    Object.assign(issuance, { live, ended: new Map(), deps: { hby: a.hby } });
     const unblinding = Object.create(UnblindingOperations.prototype) as UnblindingOperations;
     const unblinds = new Map<string, unknown>();
     for (

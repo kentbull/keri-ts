@@ -64,16 +64,17 @@ export function sealingKeys(db: Baser, aid: string): Verfer[] {
 /**
  * The current keys a salt is sealed to for `members`, in member order.
  *
+ * @param salts How many salts one message has to seal to them.
  * @throws MemberKeyUnsupportedError for the first member that cannot be sealed to, or when there are too many keys.
  */
-export function requireSealingKeys(db: Baser, members: readonly string[]): Verfer[] {
+export function requireSealingKeys(db: Baser, members: readonly string[], salts = 1): Verfer[] {
   const keys: Verfer[] = [];
   for (const member of members) {
     const kever = db.getKever(member, { refresh: true });
     if (!kever) throw new MemberKeyUnsupportedError(member, "keyStateUnknown");
     if (!kever.verfers.every(takesSealedBox)) throw new MemberKeyUnsupportedError(member, "notEd25519");
     keys.push(...kever.verfers);
-    if (keys.length > MAX_SALT_CIPHERS) throw new MemberKeyUnsupportedError(member, "tooManyKeys");
+    if (keys.length * salts > MAX_SALT_CIPHERS) throw new MemberKeyUnsupportedError(member, "tooManyKeys");
   }
   return keys;
 }
@@ -93,10 +94,7 @@ export function requireOpeningKey(member: Hab): void {
  * is a `X25519_Cipher_Salt` primitive, as KERIpy's `Encrypter` makes it.
  */
 export function sealSalts(db: Baser, members: readonly string[], salts: readonly Salter[]): string[] {
-  const keys = requireSealingKeys(db, members);
-  if (keys.length * salts.length > MAX_SALT_CIPHERS) {
-    throw new MemberKeyUnsupportedError(members[members.length - 1], "tooManyKeys");
-  }
+  const keys = requireSealingKeys(db, members, salts.length);
   return salts.flatMap((salt) => keys.map(({ qb64 }) => new Encrypter({ verkey: qb64 }).encrypt({ prim: salt }).qb64));
 }
 
