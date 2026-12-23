@@ -41,8 +41,6 @@ export function* ipexPresentationFileCommand(args: Record<string, unknown>): Ope
     "issue",
     "credential",
     "artifact",
-    "coordinator",
-    "custodian",
     "proofOutput",
     "proposalOutput",
     "refresh",
