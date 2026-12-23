@@ -555,8 +555,8 @@
         ],
         "packageJson": {
           "dependencies": [
-            "npm:cesr-ts@2.2.1",
-            "npm:keri-ts@2.2.11"
+            "npm:cesr-ts@2.3.0",
+            "npm:keri-ts@2.3.0"
           ]
         }
       },
@@ -571,7 +571,7 @@
         ],
         "packageJson": {
           "dependencies": [
-            "npm:cesr-ts@2.2.1"
+            "npm:cesr-ts@2.3.0"
           ]
         }
       },
@@ -583,10 +583,10 @@
         ],
         "packageJson": {
           "dependencies": [
-            "npm:@keri-ts/hosting@2.2.11",
-            "npm:@keri-ts/registrar@2.2.9",
-            "npm:cesr-ts@2.2.1",
-            "npm:keri-ts@2.2.11"
+            "npm:@keri-ts/hosting@2.3.0",
+            "npm:@keri-ts/registrar@2.2.10",
+            "npm:cesr-ts@2.3.0",
+            "npm:keri-ts@2.3.0"
           ]
         }
       },
@@ -598,9 +598,9 @@
         ],
         "packageJson": {
           "dependencies": [
-            "npm:@keri-ts/hosting@2.2.11",
-            "npm:cesr-ts@2.2.1",
-            "npm:keri-ts@2.2.11"
+            "npm:@keri-ts/hosting@2.3.0",
+            "npm:cesr-ts@2.3.0",
+            "npm:keri-ts@2.3.0"
           ]
         }
       },
@@ -611,13 +611,13 @@
         ],
         "packageJson": {
           "dependencies": [
-            "npm:@keri-ts/hosting@2.2.11",
-            "npm:@keri-ts/observer@2.2.9",
-            "npm:@keri-ts/registrar@2.2.9",
-            "npm:@keri-ts/verifier@2.2.9",
-            "npm:@keri-ts/wallet@2.2.11",
-            "npm:cesr-ts@2.2.1",
-            "npm:keri-ts@2.2.11"
+            "npm:@keri-ts/hosting@2.3.0",
+            "npm:@keri-ts/observer@2.2.10",
+            "npm:@keri-ts/registrar@2.2.10",
+            "npm:@keri-ts/verifier@2.3.0",
+            "npm:@keri-ts/wallet@2.3.0",
+            "npm:cesr-ts@2.3.0",
+            "npm:keri-ts@2.3.0"
           ]
         }
       },
@@ -628,9 +628,9 @@
         ],
         "packageJson": {
           "dependencies": [
-            "npm:@keri-ts/registrar@2.2.9",
-            "npm:cesr-ts@2.2.1",
-            "npm:keri-ts@2.2.11"
+            "npm:@keri-ts/registrar@2.2.10",
+            "npm:cesr-ts@2.3.0",
+            "npm:keri-ts@2.3.0"
           ]
         }
       },
@@ -642,8 +642,8 @@
         ],
         "packageJson": {
           "dependencies": [
-            "npm:cesr-ts@2.2.1",
-            "npm:keri-ts@2.2.11"
+            "npm:cesr-ts@2.3.0",
+            "npm:keri-ts@2.3.0"
           ]
         }
       }

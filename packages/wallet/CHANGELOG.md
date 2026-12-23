@@ -1,5 +1,135 @@
 # @keri-ts/wallet
 
+## 2.3.0
+
+### Minor Changes
+
+- 9e68e7b: A group issuer and a group holder share a blinded registry the way an individual does, and each member ends with the registry
+  root.
+
+  - The member that proposes the group's Grant runs the key exchange. There is no election, and no `coordinator` or `custodian`
+    option any more, neither in the API nor in `tufa ipex`.
+  - One approval of the Grant also signs the key exchange and the registry update that follow from it. A member signs the update
+    only after it read in it what the group approved.
+  - The registry salt travels sealed to every current key of every member, in the field `salts` of `/multisig/bup` and
+    `/multisig/rpy`. Members that sign without reading and writing `salts` cannot take part in such a group.
+  - A member whose key is not Ed25519, or is held where no sealed box can be opened, is refused by name before the group anchors a
+    registry (`MemberKeyUnsupportedError`).
+  - A group's round survives a restart of any member, with the same message and the same keys.
+  - A member of a holder group that does not hold the root reads `awaitingRoot` and cannot approve the group's Admit yet.
+  - `/registry/root` copies are sealed to every current key of the receiver, and kept only when they explain every anchored update
+    of the registry.
+  - `runtime.ipex.dhke(hab)` gives the owner for an individual and for a group. `individualDhke`, `groupDhke`,
+    `followGroupIssuanceProof` and `groupIssuanceElection` are removed.
+
+  Fixes:
+
+  - One group member that cannot be reached no longer holds up the messages for the others.
+  - A partly signed group Grant is not dropped after ten seconds while its members still sign.
+- 680e8aa: An IPEX exchange now lasts seven days by default instead of five minutes, or 24 hours in the web wallet, because a
+  person has to consent on the receiving side. `DEFAULT_KRAM_CACHES` and `WALLET_KRAM_CACHES` have a row with seven-day
+  exchange windows (`xl`, `pxl`) for each Apply, Offer, Agree, Grant, Admit and Spurn. How late a message may arrive after
+  its own date is unchanged, and so are the KRAM rows of the DH and Unblind queries and replies. A DH query or reply is
+  taken during the life of its Grant, so it gains the seven days with the Grant.
+
+  - Each side judges by its own windows, so both need the longer ones.
+  - `runtime.kram.caches` still replaces all rows. The new export `withIpexExchangeWindows(windows)` adds the IPEX rows to
+    a host's own catchall.
+  - A store that was opened before with KRAM on and no configured caches keeps its stored five minutes. Pass
+    `DEFAULT_KRAM_CACHES` as `caches` once to change it.
+- 64fcbc4: `tufa ipex issue` stores the derivation coordinates of a blinded registry update in the wallet before it anchors the
+  update. A command that timed out or was interrupted after the anchor left them out of the wallet, and the issued
+  credential could not be disclosed from it. The wallet package exports `WalletDerivedUpdates`, the store a host passes to
+  its runtime as `operationStores.derived`.
+- 8905e95: No background loop rests on the clock. A worker runs when something it waits for arrives or comes due, takes its next
+  packet as soon as it is done with the last, and never runs otherwise.
+
+  - `DoerPacing`, `OWNER_PACING`, `OWNER_TOCK_MS`, `KEL_PUBLISHER_PACING` and `KEL_PUBLISHER_TOCK_MS` are removed.
+  - The runtime options and properties `ownerPacing`, `publisherPacing`, `protocolPacing` and `pollerPacing` are removed,
+    also from the `runtime` option of `openWebWallet`. Nothing replaces them: an idle runtime runs nothing that could be
+    slowed down.
+  - `workerDo(input, clock, pass)` and `kelPublisherDo(publisher, clock)` take no `tockMs`, and neither do the `...Do` methods
+    of the runtime's components.
+- 9549b3f: A wait on stored state sleeps until the fact it depends on is committed, or until its deadline. Nothing polls for a result.
+
+  - `runtime.results` is the one worker that answers such waits. `results.wait(watch, timeoutMs)` takes a typed watch.
+  - Every `waitFor...` function takes `results` first and `timeoutMs` instead of `deadline`, `pollMs`, `pollDelayMs` or a
+    `clock`. `resolveOobi`, `receiveIssuance`, `importCredentialStream` and the query operations take it too.
+  - A wait says what it wants by name: `waitForIssuance` takes `want: "ended" | "admit" | "contributed"`,
+    `waitForPresentation` takes `"delivered" | "answered"`, `waitForGroupIpex` takes `"ended" | "published"`. The `until`
+    and `settled` predicates and the `settle` hooks are removed.
+  - A wait no longer pushes a change to the `ChangeSink`; the owner that makes the change does.
+  - `runAgentRuntimeUntil`, `observeUntil` and the `runtimeTurn` re-export are removed. Run the workers and wait for the
+    state you need.
+  - `runtime.applicationWork` gives a host's own component the `exn`, `registry` and `credential` facts.
+  - `MailboxDirector.streamMailbox(pre, topics)` takes no options. A stream sleeps until mail is stored for one of its
+    topics and closes after 60 seconds without any.
+  - `KeyStateNoticer` drops notices about other identifiers, because its Deck has no other reader.
+  - `VerifierAgent` no longer takes a cue Deck and finds revocations in the store. A refused webhook is tried again after
+    1 second, doubling to 5 minutes; the time of the next try is stored. The evidence of a Grant that did not verify yet is
+    taken in again in the same way. `tufa verifier run` runs the runtime's workers and polls its mailbox;
+    `--interval-ms` is the time between two looks at an ACDC v2 observer.
+  - The boot service sleeps until its next stored due time. A teardown that failed is tried again after 5 seconds,
+    doubling to 300 seconds. `--cleanup-interval` and `KF_BOOT_CLEANUP_INTERVAL_SECONDS` are removed, and the service does
+    not start when one is given, because `0` used to turn the cleanup off. Set `KF_BOOT_CLEANUP_RUNNER_ENABLED=false` or
+    `--cleanup-runner false` for a process that must not delete backend resources.
+  - A wait for a delegated event ends at once when nobody approved it in time: `eventStatus` reports `expired`.
+  - `tufa delegate confirm --timeout` also limits the wait for the delegate's event, which was always 30 seconds.
+  - The `ChangeSink` hears of a delegation request when it arrives, without a wait on it.
+  - `results.missedPackets` counts waits that slept to their deadline although their condition was true. It is 0 unless a
+    fact is not sent.
+  - `importCredentialStream` in a host without workers advances what it holds by itself and ends as soon as nothing more can
+    be accepted, instead of at its deadline.
+  - `MailboxDirector.close()` is an Operation, and `MailboxDirector.mailDo()` serves the streams. The runtime runs it.
+
+### Patch Changes
+
+- 3fe8233: Waiting work has a deadline and an end, listed in `docs/design-docs/runtime/WAITING_WORK_POLICY.md`.
+
+  - A receipt from an unknown receiptor no longer replaces the first-seen time of an accepted event.
+  - A network attempt ends after 30 seconds without progress. Before, a peer that never answered held its worker forever.
+    A slow transfer that goes on is not ended.
+  - `Poster.send`, `sendStream` and `sendExchange` take the caller's own `Deck<PosterOutcome>` instead of
+    `{ notify: true }`, and `Poster.wait(outcomes, timeoutMs)` requires a time and can return `timed-out`.
+    `Poster.cues` is removed. Work that repeats a message whose outcome is not known yet waits for the first one.
+  - A delegation request at the delegator is dropped after 7 days, with its notice and a `delegation` change.
+  - A delegation request or group event that is still waiting 7 days after it began ends, once the open wallet has asked
+    again. It can be begun again. `eventStatus` reads `expired` for such a delegation.
+  - A group issuance whose members do not sign the Grant ends after 7 days.
+  - A well-known authentication that waits for an unknown key state fails after 1 hour.
+  - Polling a witness after a 202 answer lasts 30 seconds instead of 2.
+  - These take the runtime clock: `Oobiery` (before `cues`), `Authenticator`, `registerWithWitness`, `resolveDidWebs`,
+    `postMailboxAdminCesr`, `postMailboxAdminMultipart`, `MailboxAdminDeps`, `postWebhook`, the receipt client functions,
+    `deliverRegistryRoots` (a time limit) and `VerifierAgent` (`clock` instead of `now`). `oobiDo` and `authDo` take
+    nothing. `OobiRelaying` has no clock.
+- Updated dependencies [7d70e4e]
+- Updated dependencies [d0df01a]
+- Updated dependencies [243235e]
+- Updated dependencies [8d62f57]
+- Updated dependencies [184f88c]
+- Updated dependencies [a1d87da]
+- Updated dependencies [3fe8233]
+- Updated dependencies [9e68e7b]
+- Updated dependencies [1574991]
+- Updated dependencies [c1afc7f]
+- Updated dependencies [c6aef3a]
+- Updated dependencies [680e8aa]
+- Updated dependencies [282afc5]
+- Updated dependencies [06442b7]
+- Updated dependencies [8905e95]
+- Updated dependencies [43698f4]
+- Updated dependencies [64fcbc4]
+- Updated dependencies [ff36070]
+- Updated dependencies [9549b3f]
+- Updated dependencies [2c89750]
+- Updated dependencies [ee938c0]
+- Updated dependencies [2ec2bf7]
+- Updated dependencies [a4922f2]
+- Updated dependencies [5ada5c5]
+- Updated dependencies [a2d0d72]
+  - keri-ts@2.3.0
+  - cesr-ts@2.3.0
+
 ## 2.2.11
 
 ### Patch Changes

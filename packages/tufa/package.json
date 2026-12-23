@@ -1,16 +1,16 @@
 {
   "name": "@keri-ts/tufa",
-  "version": "2.2.11",
+  "version": "2.3.0",
   "description": "Trust Utilities for Agents CLI application package",
   "license": "Apache-2.0",
   "dependencies": {
-    "cesr-ts": "2.2.1",
-    "keri-ts": "2.2.11",
-    "@keri-ts/wallet": "2.2.11",
-    "@keri-ts/hosting": "2.2.11",
-    "@keri-ts/observer": "2.2.9",
-    "@keri-ts/verifier": "2.2.9",
-    "@keri-ts/registrar": "2.2.9"
+    "cesr-ts": "2.3.0",
+    "keri-ts": "2.3.0",
+    "@keri-ts/wallet": "2.3.0",
+    "@keri-ts/hosting": "2.3.0",
+    "@keri-ts/observer": "2.2.10",
+    "@keri-ts/verifier": "2.3.0",
+    "@keri-ts/registrar": "2.2.10"
   },
   "repository": {
     "type": "git",

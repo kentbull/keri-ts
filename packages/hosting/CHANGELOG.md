@@ -1,5 +1,121 @@
 # @keri-ts/hosting
 
+## 2.3.0
+
+### Minor Changes
+
+- 243235e: There are no cues. What changed in stored state is a typed fact; work that a message asks for is a typed request with one
+  reader.
+
+  - `runtime.cues`, the `Cue` types, `processCuesOnce`, `Hab.processCuesIter` and the cue worker are removed.
+  - Processors take one `requests` output, required, and append a `ProtocolRequest`: `acknowledge`, `answer`, `stream` or
+    `ask`. A request made before the workers start is held and done when they start. An event owes at most one
+    `acknowledge`, which carries its receipt and its witness signature together.
+  - A refused KRAM message and a delegation request are reported straight to the host's change sink. A sink that throws loses
+    its own report and no longer ends the workers.
+  - A `QueryRequest` states how long its asker waits for the answer over TCP in the required `answerWithinMs`.
+    `QUERY_ANSWER_LIMIT_MS`, 5 seconds, is the usual value; the query sender has none of its own.
+  - When a TCP connection takes the answer to a query, a copy of that same signed query that came another way is not answered
+    a second time.
+- ff36070: A request that returns its own answer now carries a reply Deck, and no other reader can take that answer.
+
+  - `QueryReplies.claim(key, reply)` replaces `reserve`, `reserveEvent` and `QueryReply`.
+    `ProtocolProcessor.requestKey(frame)` and `eventKey` make the keys, and `new QueryReplies()` takes no arguments. A claimant hands an answer it does not use to
+    `Respondant.oweUnused(reply)`.
+  - `Respondant` is a worker with its own input Deck: `owe`, `answer` and `respondDo` replace `enqueueCue`, `enqueueMsgs`
+    and `CueOutcome`. It takes a `RuntimeClock` as third argument.
+  - `drainWitnessCues`, `settleWitnessFrame`, `processWitnessIngress`, `processWitnessIngressSource`, `processCuesOnce` and
+    `runtime.parkedCues` are removed. Dispatch witness input with `runtime.protocol.dispatch(frame, { local, escrows: true })`.
+  - `MailboxDirector.streamQueryResponse`, `retainQueryCue`, `takeQueryCue`, `hasQueryCue` and `queryCues` are removed.
+    `streamMailbox` always starts with its retry header.
+  - An event is witnessed by the local habitat it lists as witness, not only by the host's own. A replay that cannot be
+    built no longer ends the cue worker. A mailbox query with an invalid cursor is refused with 400.
+  - A witness TCP connection ends after 30 seconds without input, or when the state its query needs does not arrive
+    within 30 seconds, or when its peer takes nothing of an answer for 30 seconds. `writeCesrTcpSocket` takes
+    `stallTimeoutMs` for that and throws `TcpStallError`.
+  - A peer that leaves while its answer is written no longer ends the witness TCP listener.
+  - An answer that several requesters of one query wait for reaches each of them.
+  - `ProtocolHostPolicy.readOnly` refuses every POST and PUT with 405. `tufa dws` sets it.
+- 9549b3f: A wait on stored state sleeps until the fact it depends on is committed, or until its deadline. Nothing polls for a result.
+
+  - `runtime.results` is the one worker that answers such waits. `results.wait(watch, timeoutMs)` takes a typed watch.
+  - Every `waitFor...` function takes `results` first and `timeoutMs` instead of `deadline`, `pollMs`, `pollDelayMs` or a
+    `clock`. `resolveOobi`, `receiveIssuance`, `importCredentialStream` and the query operations take it too.
+  - A wait says what it wants by name: `waitForIssuance` takes `want: "ended" | "admit" | "contributed"`,
+    `waitForPresentation` takes `"delivered" | "answered"`, `waitForGroupIpex` takes `"ended" | "published"`. The `until`
+    and `settled` predicates and the `settle` hooks are removed.
+  - A wait no longer pushes a change to the `ChangeSink`; the owner that makes the change does.
+  - `runAgentRuntimeUntil`, `observeUntil` and the `runtimeTurn` re-export are removed. Run the workers and wait for the
+    state you need.
+  - `runtime.applicationWork` gives a host's own component the `exn`, `registry` and `credential` facts.
+  - `MailboxDirector.streamMailbox(pre, topics)` takes no options. A stream sleeps until mail is stored for one of its
+    topics and closes after 60 seconds without any.
+  - `KeyStateNoticer` drops notices about other identifiers, because its Deck has no other reader.
+  - `VerifierAgent` no longer takes a cue Deck and finds revocations in the store. A refused webhook is tried again after
+    1 second, doubling to 5 minutes; the time of the next try is stored. The evidence of a Grant that did not verify yet is
+    taken in again in the same way. `tufa verifier run` runs the runtime's workers and polls its mailbox;
+    `--interval-ms` is the time between two looks at an ACDC v2 observer.
+  - The boot service sleeps until its next stored due time. A teardown that failed is tried again after 5 seconds,
+    doubling to 300 seconds. `--cleanup-interval` and `KF_BOOT_CLEANUP_INTERVAL_SECONDS` are removed, and the service does
+    not start when one is given, because `0` used to turn the cleanup off. Set `KF_BOOT_CLEANUP_RUNNER_ENABLED=false` or
+    `--cleanup-runner false` for a process that must not delete backend resources.
+  - A wait for a delegated event ends at once when nobody approved it in time: `eventStatus` reports `expired`.
+  - `tufa delegate confirm --timeout` also limits the wait for the delegate's event, which was always 30 seconds.
+  - The `ChangeSink` hears of a delegation request when it arrives, without a wait on it.
+  - `results.missedPackets` counts waits that slept to their deadline although their condition was true. It is 0 unless a
+    fact is not sent.
+  - `importCredentialStream` in a host without workers advances what it holds by itself and ends as soon as nothing more can
+    be accepted, instead of at its deadline.
+  - `MailboxDirector.close()` is an Operation, and `MailboxDirector.mailDo()` serves the streams. The runtime runs it.
+
+### Patch Changes
+
+- 3fe8233: Waiting work has a deadline and an end, listed in `docs/design-docs/runtime/WAITING_WORK_POLICY.md`.
+
+  - A receipt from an unknown receiptor no longer replaces the first-seen time of an accepted event.
+  - A network attempt ends after 30 seconds without progress. Before, a peer that never answered held its worker forever.
+    A slow transfer that goes on is not ended.
+  - `Poster.send`, `sendStream` and `sendExchange` take the caller's own `Deck<PosterOutcome>` instead of
+    `{ notify: true }`, and `Poster.wait(outcomes, timeoutMs)` requires a time and can return `timed-out`.
+    `Poster.cues` is removed. Work that repeats a message whose outcome is not known yet waits for the first one.
+  - A delegation request at the delegator is dropped after 7 days, with its notice and a `delegation` change.
+  - A delegation request or group event that is still waiting 7 days after it began ends, once the open wallet has asked
+    again. It can be begun again. `eventStatus` reads `expired` for such a delegation.
+  - A group issuance whose members do not sign the Grant ends after 7 days.
+  - A well-known authentication that waits for an unknown key state fails after 1 hour.
+  - Polling a witness after a 202 answer lasts 30 seconds instead of 2.
+  - These take the runtime clock: `Oobiery` (before `cues`), `Authenticator`, `registerWithWitness`, `resolveDidWebs`,
+    `postMailboxAdminCesr`, `postMailboxAdminMultipart`, `MailboxAdminDeps`, `postWebhook`, the receipt client functions,
+    `deliverRegistryRoots` (a time limit) and `VerifierAgent` (`clock` instead of `now`). `oobiDo` and `authDo` take
+    nothing. `OobiRelaying` has no clock.
+- Updated dependencies [7d70e4e]
+- Updated dependencies [d0df01a]
+- Updated dependencies [243235e]
+- Updated dependencies [8d62f57]
+- Updated dependencies [184f88c]
+- Updated dependencies [a1d87da]
+- Updated dependencies [3fe8233]
+- Updated dependencies [9e68e7b]
+- Updated dependencies [1574991]
+- Updated dependencies [c1afc7f]
+- Updated dependencies [c6aef3a]
+- Updated dependencies [680e8aa]
+- Updated dependencies [282afc5]
+- Updated dependencies [06442b7]
+- Updated dependencies [8905e95]
+- Updated dependencies [43698f4]
+- Updated dependencies [64fcbc4]
+- Updated dependencies [ff36070]
+- Updated dependencies [9549b3f]
+- Updated dependencies [2c89750]
+- Updated dependencies [ee938c0]
+- Updated dependencies [2ec2bf7]
+- Updated dependencies [a4922f2]
+- Updated dependencies [5ada5c5]
+- Updated dependencies [a2d0d72]
+  - keri-ts@2.3.0
+  - cesr-ts@2.3.0
+
 ## 2.2.11
 
 ### Patch Changes

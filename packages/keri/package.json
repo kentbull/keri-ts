@@ -1,10 +1,10 @@
 {
   "name": "keri-ts",
-  "version": "2.2.11",
+  "version": "2.3.0",
   "description": "KERI TypeScript protocol and runtime library",
   "license": "Apache-2.0",
   "dependencies": {
-    "cesr-ts": "2.2.1"
+    "cesr-ts": "2.3.0"
   },
   "repository": {
     "type": "git",
