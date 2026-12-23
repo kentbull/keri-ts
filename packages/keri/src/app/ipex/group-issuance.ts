@@ -101,7 +101,7 @@ import {
   type RegistryProposal,
 } from "../multisig/grouping.ts";
 import { remoteGroupMembers } from "../multisig/multisig-messaging.ts";
-import { approveRegistryV2Proposal } from "../multisig/multisig-workflows.ts";
+import { approveRegistryV2Proposal, signedInstead } from "../multisig/multisig-workflows.ts";
 import { proposeRegistryEvent, type RegistryProposeDeps } from "../multisig/proposing.ts";
 import { storedWrappers, type WrapperLook } from "../multisig/stored-wrappers.ts";
 import { envelopeFromFrame } from "../protocol/parsering.ts";
@@ -173,9 +173,11 @@ export interface IssuanceNotice {
  * Why a member signed no registry update of its group.
  *
  * - `anchorMismatch`: the anchoring event does more than seal the update, or changes the group's keys
+ * - `anchorConflict`: the member accepted or signed another group event at the anchor's sequence number. The custodian
+ *   anchors the same update again at the next one, once it has that event
  * - the others: {@link BlindUpdateReason}
  */
-export type NoticeReason = BlindUpdateReason | "anchorMismatch";
+export type NoticeReason = BlindUpdateReason | "anchorMismatch" | "anchorConflict";
 
 /** What one live operation of a group's member remembers; a new process reads all of it again from the stores. */
 export class GroupPart {
@@ -247,7 +249,8 @@ function stampOf({ clock }: IssuanceDeps): string {
  * It is filed here; nothing is sent and no exchange of keys is agreed to. The group is the one that owns the credential's
  * registry, and this member becomes the one that exchanges the keys for it.
  *
- * @throws MemberKeyUnsupportedError when a member's keys could not take the registry's salt, and ValidationError for a
+ * @throws GroupRoundOpenError while this member has an open round of the group with another custodian,
+ * MemberKeyUnsupportedError when a member's keys could not take the registry's salt, and ValidationError for a
  * credential or registry no fresh Grant can be made for.
  */
 export function* prepareGroupIssuance(ops: IssuanceOperations, draft: GrantDraft): Operation<PreparedGroupGrant> {
@@ -256,6 +259,7 @@ export function* prepareGroupIssuance(ops: IssuanceOperations, draft: GrantDraft
   if (!owner) throw new ValidationError("Fresh issuance requires the issuing group's managed local registry");
   const group = localGroup(deps, owner.pre), member = localGroupMember(deps.hby, group.pre!);
   if (options.anchor) throw new ValidationError("A group issues only Grants without an anchor");
+  deps.dhkes.dhke(group).requireNoOtherCustodian(member.pre!);
   requireSaltSharing(deps.hby, member, group.pre!);
   const prepared = yield* discloser.prepareIssuanceGrantBody(group.pre!, credential, options);
   const [child] = parseBytes(exchangeWire(group, prepared.exn, prepared.nests));
@@ -384,7 +388,8 @@ function grantCopies(hby: Habery, grant: string): GrantWrapper[] {
  * issues exactly this credential. It checks that the Grant is the fresh issuance it claims to be, signs it, files it and
  * returns; `processOnce` sends the signature to the members and does the rest.
  *
- * @throws MemberKeyUnsupportedError when a member's keys could not take the registry's salt, and ValidationError for a
+ * @throws GroupRoundOpenError while this member has an open round of the group with another custodian,
+ * MemberKeyUnsupportedError when a member's keys could not take the registry's salt, and ValidationError for a
  * proposal the stores do not prove, an operation already begun, or a Grant that differs from its fresh issuance inputs.
  */
 export function* approveGroupIssuance(
@@ -530,11 +535,11 @@ interface GroupStep {
   row: DhkeRoundRecord;
 }
 
-/** Send one message to every other member. */
+/** Send one message to every other member, behind this member's key state: one of them may not know its latest keys. */
 function broadcast({ ops, op, dh }: GroupStep, msg: Uint8Array): void {
-  const { hby } = ops.deps, members = groupSigningMembers(hby, op.hab.pre!);
+  const { hby } = ops.deps, members = groupSigningMembers(hby, op.hab.pre!), src = dh.member.pre!;
   for (const dest of remoteGroupMembers(hby, dh.member, members)) {
-    op.group!.outboxes.enqueue({ src: dh.member.pre!, dest, msg, topic: "multisig" }, ops.deps.retry);
+    op.group!.outboxes.enqueue({ src, dest, msg, topic: "multisig", sender: src }, ops.deps.retry);
   }
 }
 
@@ -754,7 +759,8 @@ function newestUpdate({ ops, op, part, row }: GroupStep): SerderKERI | null {
  * 1. the anchoring event seals this update and does nothing else
  * 2. the salt opens here and reproduces the update, for this Grant's credential in the state `issued`
  *
- * It keeps the root before it signs. An update that fails is not signed, and the status names the reason
+ * It keeps the root before it signs, and signs nothing while another group event has the anchor's place
+ * ({@link isPlaceTaken}). An update that fails is not signed, and the status names the reason
  * ({@link IssuanceNotice}). A person may still approve it as any other proposal.
  */
 function* signUpdate(step: GroupStep): Operation<void> {
@@ -771,10 +777,21 @@ function* signUpdate(step: GroupStep): Operation<void> {
   if (!op.hab.mgr.hasRegistryRoot(group, op.registry)) op.hab.mgr.putRegistryRoot(group, op.registry, root);
   dh.joinUpdate(op.xid);
   ops.setPhase(op, "awaitingAnchor");
+  if (isPlaceTaken(hby, anchor)) {
+    part.updates.clear();
+    return ops.notice(op, { reason: "anchorConflict", registry: op.registry });
+  }
   yield* approveRegistryV2Proposal(hby, registry, wrapper, MULTISIG_BUP_ROUTE, { resume: true });
   registry.counselor.start({ pre: group, sn: anchor.sn!, said: anchor.said! }, part.anchor);
   part.updates.clear();
   ops.notice(op, null);
+}
+
+/** Whether this member accepted or signed another group event at the sequence number of `anchor`. */
+function isPlaceTaken(hby: Habery, anchor: SerderKERI): boolean {
+  const accepted = hby.db.kels.getLast(anchor.pre!, anchor.sn!);
+  const isOtherAccepted = accepted !== null && accepted !== anchor.said;
+  return isOtherAccepted || signedInstead(hby, anchor) !== null;
 }
 
 /** Why the member does not sign a proposed update by itself, or null. */

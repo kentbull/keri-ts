@@ -191,6 +191,22 @@ test("a member that rotates while its update waits gets the salt under its new k
 });
 
 for (const side of ["issuers", "holders"] as const) {
+  test(`a member of the ${side} that rotated and told nobody takes part under its new key`, function*() {
+    const one = { members: ["one"] },
+      world = yield* openWorld(
+        side === "issuers" ? ISSUERS : one,
+        side === "holders" ? HOLDERS : one,
+      );
+    const grant = yield* propose(world), [, rotated] = world[side];
+    rotated.member.rotate();
+    for (const issuer of world.issuers.slice(1)) yield* approveGrant(issuer, grant);
+    for (const holder of world.holders) yield* approveExchange(holder, grant);
+    yield* completed(world, grant);
+    yield* settled(world);
+  });
+}
+
+for (const side of ["issuers", "holders"] as const) {
   test(`the ${side}' group rotates after the Grant is signed, and the round goes on with the same bodies`, function*() {
     const world = yield* openWorld(ISSUERS, HOLDERS), grant = yield* propose(world);
     yield* approveGrant(world.issuers[1], grant);

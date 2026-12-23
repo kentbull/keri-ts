@@ -143,6 +143,19 @@ export class RegistryUsedError extends ValidationError {
 }
 
 /**
+ * The member has an open round of its issuer group with another custodian. Both custodians would anchor their update at
+ * the group's next sequence number, so the member takes part in one at a time. Issue or consent again once the update of
+ * that round is accepted, or once the round is given up.
+ */
+export class GroupRoundOpenError extends ValidationError {
+  override readonly name: string = "GroupRoundOpenError";
+  /** @param grant SAID of the Grant whose round is open. */
+  constructor(readonly group: string, readonly grant: string, readonly custodian: string) {
+    super(`Group ${group} has an open issuance under Grant ${grant}, whose custodian is ${custodian}`);
+  }
+}
+
+/**
  * What the issuer's accepted updates show about an issuee's candidates.
  *
  * - `proven`: an update shows the credential's state under one of them
@@ -312,8 +325,9 @@ export class Dhke implements AuxiliaryQueryProcessor {
    *
    * @param custodian The member that proposed the Grant, which exchanges the keys.
    * @returns The transaction id.
-   * @throws RegistryUsedError when a registry of the Grant has a root here, and ValidationError for a Grant that is not
-   * the group's, whose round is over, or whose registry another round uses.
+   * @throws GroupRoundOpenError while this member has an open round of the group with another custodian,
+   * RegistryUsedError when a registry of the Grant has a root here, and ValidationError for a Grant that is not the
+   * group's, whose round is over, or whose registry another round uses.
    */
   consent(grant: SerderKERI, nests: readonly CesrFrame[], custodian: string): string {
     if (!this.kram) throw new ValidationError("DH requires KRAM: enable it with the runtime's kram option");
@@ -323,6 +337,7 @@ export class Dhke implements AuxiliaryQueryProcessor {
     if (registries.length === 0) throw new ValidationError("The Grant leaves no registry to a key exchange");
     const row = this.rounds.get(this.aid, xid), isRepeated = row?.grant === grant.said && isRoundOpen(row);
     if (isRepeated) return xid;
+    this.requireNoOtherCustodian(custodian);
     this.requireUnused(registries);
     this.requireFree(registries, xid);
     this.rounds.consent(this.aid, {
@@ -338,6 +353,22 @@ export class Dhke implements AuxiliaryQueryProcessor {
       consentedAt: this.hab.kever!.lastEst.d,
     });
     return xid;
+  }
+
+  /**
+   * Refuse a custodian while an issuer round of this group with another one may still anchor its update. Rounds of one
+   * custodian are no danger to each other: it signs one anchor after the other.
+   *
+   * @throws GroupRoundOpenError
+   */
+  requireNoOtherCustodian(custodian: string): void {
+    for (const { aid, row } of this.rounds.entries()) {
+      const isOtherCustodian = row.custodian !== undefined && row.custodian !== custodian;
+      const isOpen = aid === this.aid && row.role === "issuer" && isRoundOpen(row) && this.goesOn(row);
+      if (!isOpen || !isOtherCustodian) continue;
+      const isAnchored = row.registries!.every((registry) => this.registryStore.headEvent(registry)?.ilk === "bup");
+      if (!isAnchored) throw new GroupRoundOpenError(this.aid, row.grant!, row.custodian!);
+    }
   }
 
   /** Refuse registries that hold a root, whoever made it. */

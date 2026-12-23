@@ -120,6 +120,7 @@ export {
   Dhke,
   type DhkeDeps,
   type DhkeReply,
+  GroupRoundOpenError,
   RegistryUsedError,
   type ReplyProgress,
   type RootProof,
@@ -472,7 +473,11 @@ export type {
   GroupSendResult,
 } from "../app/multisig/multisig-messaging.ts";
 export { signGroupMessage, unreachableGroupMembers } from "../app/multisig/multisig-messaging.ts";
-export { approveAcdcV2Registry, publishAcdcV2Registry } from "../app/multisig/multisig-workflows.ts";
+export {
+  approveAcdcV2Registry,
+  GroupEventSignedError,
+  publishAcdcV2Registry,
+} from "../app/multisig/multisig-workflows.ts";
 export {
   approveGroupProposal,
   dismissGroupProposal,

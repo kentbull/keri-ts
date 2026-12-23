@@ -263,7 +263,19 @@ custodians.
 3. A member signs the update after three checks: the anchor seals exactly this update; registry, group and Grant agree;
    and a salt it opened gives the update's blinded state for the credential and state it approved. It keeps the root
    first. So the members that sign can all read what they sign. A member that refuses says why in the status field
-   `notice`: `saltMissing`, `saltUnopenable`, `anchorMismatch` or `updateMismatch`.
+   `notice`: `saltMissing`, `saltUnopenable`, `anchorMismatch`, `updateMismatch` or `anchorConflict`.
+
+**One group event at each sequence number.** Two custodians that anchor at once would fork the group's KEL, because each
+member could accept another event first. Two rules prevent it.
+
+- A member consents to or proposes no Grant of its group while it has an open round with another custodian whose update is
+  not accepted yet (`GroupRoundOpenError`). When two proposals cross, one proposer abandons its own.
+- A member that signed a group event signs no other one at that sequence number (`GroupEventSignedError`, or the notice
+  `anchorConflict`). It reads the stored signatures, so a restart or an escrow timeout changes nothing. A custodian whose
+  anchor lost its place to an accepted event anchors the same update again at the next one.
+
+This holds for groups in which any two quorums share a member. A threshold that disjoint members can reach, such as one of
+two, lets each of them extend the KEL alone.
 
 **Holder group.** Any member that consented and saw no reply answers the query over `/multisig/rpy`, with the salts it
 derived in `salts`: one for each registry. An issuer that derived in another way made an update that no

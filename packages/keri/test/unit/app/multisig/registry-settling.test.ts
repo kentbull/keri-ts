@@ -1,7 +1,7 @@
 /** Registry event status, settle and wait over a real group anchor and v2 registry store. */
 import { concatBytes } from "cesr-ts";
-import { run } from "effection";
-import { assertEquals } from "jsr:@std/assert";
+import { call, run } from "effection";
+import { assertEquals, assertRejects } from "jsr:@std/assert";
 import { regcept as acdcV2Regcept } from "../../../../src/acdc/messaging.ts";
 import {
   registryEventRef,
@@ -9,7 +9,7 @@ import {
   settleRegistryEvent,
   waitForRegistryEvent,
 } from "../../../../src/app/credentials/registry-settling.ts";
-import { approveAcdcV2Registry } from "../../../../src/app/multisig/multisig-workflows.ts";
+import { approveAcdcV2Registry, GroupEventSignedError } from "../../../../src/app/multisig/multisig-workflows.ts";
 import { proposeRegistryEvent } from "../../../../src/app/multisig/proposing.ts";
 import { exchangesThroughStream } from "../../../support/poster-substitution.ts";
 import { depsFor, pair } from "./registry-fixture.ts";
@@ -59,6 +59,36 @@ Deno.test("a registry event moves from awaiting-anchor to accepted as the anchor
       assertEquals(yield* settleRegistryEvent(deps, ref), { state: "accepted" });
       const after = yield* waitForRegistryEvent(p.receiver.results, deps, ref, { timeoutMs: 1000 });
       assertEquals(after.outcome, "settled");
+    });
+  });
+});
+
+Deno.test("a member that signed a group event signs no other one at that sequence number, also after its escrow ended", async () => {
+  await run(function*() {
+    yield* pair("2", function*(p) {
+      const { protocol } = p.receiver, { db } = p.left, group = p.group.pre, theirs = p.right.habs.get(group)!;
+      const [own, other] = [acdcV2Regcept(group), acdcV2Regcept(group)];
+      const anchorOf = (hab: typeof theirs, sn: number) => hab.db.getEvtSerder(group, hab.db.pses.getLast(group, sn)!)!;
+      yield* approveAcdcV2Registry(p.left, protocol, p.group, own);
+      yield* approveAcdcV2Registry(p.right, p.sender.protocol, theirs, other);
+      const signed = anchorOf(p.group, 1), proposed = anchorOf(theirs, 1);
+      const refused = (anchor?: typeof signed) =>
+        call(() =>
+          assertRejects(
+            () => run(() => approveAcdcV2Registry(p.left, protocol, p.group, other, { anchor })),
+            GroupEventSignedError,
+            signed.said!,
+          )
+        );
+      yield* refused(proposed);
+      db.pses.remOn(group, 1);
+      // Neither the event another member proposes there, nor one of its own.
+      yield* refused(proposed);
+      yield* refused();
+      assertEquals(db.getEvtSerder(group, proposed.said!), null, "the other event was not even stored");
+      // The event it signed is signed again.
+      const [again] = yield* approveAcdcV2Registry(p.left, protocol, p.group, own);
+      assertEquals((again.sad!.a as { anc: string }).anc, signed.said);
     });
   });
 });

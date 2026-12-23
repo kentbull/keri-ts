@@ -192,6 +192,9 @@ ESSR syntax failures reject; unexpected evidence read/hash failures propagate
 before retry can remove pending proofs or fragments.
 A missing schema asks nobody and does not complete IPEX schema gates.
 
+A member signs one group event at each sequence number (`signedInstead`, read from `evts.` and `sigs.` because escrows
+time out), and takes part in one custodian's round at a time (`GroupRoundOpenError`), or the group's KEL forks.
+
 ## Route ownership
 
 Generic XIP dispatch and Exchanger admission/retry use the same independent sender

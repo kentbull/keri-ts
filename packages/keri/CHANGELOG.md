@@ -305,6 +305,11 @@
 - Updated dependencies [a4922f2]
 - Updated dependencies [a2d0d72]
   - cesr-ts@2.3.0
+- Two issuances of one group under different members no longer fork the group's KEL. A member signs one group event at each
+  sequence number (`GroupEventSignedError`, notice `anchorConflict`), and takes part in the round of one custodian at a time
+  (`GroupRoundOpenError`).
+- A group member that rotated its own keys sends its key state before each message to the other members, so they no longer
+  refuse what it signs.
 
 ## 2.2.11
 
