@@ -1,11 +1,11 @@
 /**
  * Lane 15c, "group wallet": a 2-of-3 group whose members are the browser wallet and two Tufa CLI members on one
  * keri-ts mailbox host and one witness. The group issues a v2 DH credential to a single-signature Tufa holder with a
- * Tufa member as custodian; the browser consents through `proposals`, and the tab is reloaded between its consent and
+ * Tufa member that proposes; the browser consents through `proposals`, and the tab is reloaded between its consent and
  * the issuance's completion. Written, not yet run: its first run is the qualification phase.
  *
  * Steps are named in the style of `scenario.ts`; the page side is `group-steps.ts`. The group's signing order is
- * [Tufa A, browser, Tufa B], so Tufa A holds signing index 0 and is the elected DH custodian.
+ * [Tufa A, browser, Tufa B], so Tufa A holds signing index 0.
  */
 
 import {
@@ -59,7 +59,7 @@ export const INCEPTION =
   "3 group inception proposed by Tufa, approved from proposals.list, Counselor completes on all three";
 const MAILBOX = "4 group mailbox role: propose, approve, complete";
 const REGISTRY = "5 group registry proposed by Tufa, approved by the browser";
-const CONSENT = "6a group issuance: Tufa custodian begins, browser consents";
+const CONSENT = "6a group issuance: Tufa A proposes, browser consents";
 const RELOAD = "6b reload the tab, reopen the wallet on the same store";
 const COMPLETE = "6c after the reload: registry update approved, issuance completes";
 export const RECORDED = "6d holder admits; the browser holds the registry root and the inventory records it";
@@ -275,15 +275,15 @@ export function issuanceSteps(lane: IssuanceLane): Step[] {
           ...["--registry-name", "issuer-fresh", "--recipient", holder.pre, "--data", "{\"role\":\"group reader\"}"],
           ...["--out", body],
         ]);
-        const custodian = start(
-          "tufa ipex grant --issue (A, custodian)",
+        const proposer = start(
+          "tufa ipex grant --issue (A, proposer)",
           ctx.peer([
             ...["ipex", "grant", "--issue", ...a.store, "--alias", "group", "--credential", body],
-            ...["--recipient", holder.pre, "--coordinator", group.inception, "--custodian", a.pre],
+            ...["--recipient", holder.pre],
             ...["--proposal-output", `/work/peer/proposal-${crypto.randomUUID()}.cesr`, "--timeout", "240"],
           ], 260_000),
         );
-        ctx.facts.custodian = custodian;
+        ctx.facts.proposer = proposer;
         const proposal = await ctx.page("awaitProposal", { family: "issuance", type: "grant" });
         assert(proposal.group === group.pre, `Grant proposal is for ${proposal.group}, not the group ${group.pre}`);
         const consent = await ctx.page("consentIssuance", { grant: proposal.id, timeoutMs: 8_000 });
@@ -311,22 +311,19 @@ export function issuanceSteps(lane: IssuanceLane): Step[] {
       needs: [lane.reload ? RELOAD : CONSENT],
       run: async (ctx) => {
         const { grant } = facts(ctx);
-        // An issuance is live in memory only: after a reload the member consents again with the same call.
-        const again = await ctx.page("consentIssuance", { grant, timeoutMs: 8_000 });
-        const proposal = await ctx.page("awaitProposal", { family: "registry", type: "bup" });
-        const update = await ctx.page("approveProposal", { id: proposal.id, expect: ["complete"] });
-        const [issued] = await finish<any>(ctx.facts.custodian as never, ctx.facts.holding as never);
+        // The browser's one consent also signs the key exchange and the update, after a reload too.
+        const [issued] = await finish<any>(ctx.facts.proposer as never, ctx.facts.holding as never);
         const lines = jsonLines(issued.stdout);
         const outcome = lines.find((line) => line.registryIssued === true);
-        assert(outcome, `the custodian did not report the registry update issued:\n${issued.stdout}`);
-        assert(outcome.grant === grant, `custodian issued ${outcome.grant}, browser consented to ${grant}`);
+        assert(outcome, `the proposer did not report the registry update issued:\n${issued.stdout}`);
+        assert(outcome.grant === grant, `the group issued ${outcome.grant}, browser consented to ${grant}`);
         ctx.facts.registry = String(outcome.registry);
         const copies = lines.filter((line) => line.phase === "root_copy");
         assert(
-          copies.some((copy) => copy.recipient === facts(ctx).member && copy.transmitted === true),
-          `no root copy was sent to the browser member: ${JSON.stringify(copies)}`,
+          copies.every((copy) => copy.recipient !== facts(ctx).member),
+          `the browser member read the root in the update and needs no copy: ${JSON.stringify(copies)}`,
         );
-        return { again, update, registry: outcome.registry, rootCopies: copies.length };
+        return { registry: outcome.registry, rootCopies: copies.length };
       },
     },
     {
@@ -387,7 +384,7 @@ export const steps: Step[] = [
       const rotating = start("browser proposes the group rotation", ctx.page("rotateGroup", who(ctx)));
       const [rotated, ...joined] = await finish<any>(rotating, ...joining);
       for (const result of joined) {
-        // A custodian goes on to print its root copy deliveries after the join result, so the last line is not it.
+        // A member goes on to print its root copy deliveries after the join result, so the last line is not it.
         assert(jsonLines(result.stdout).some((line) => line.accepted === true), `join: ${result.stdout}`);
       }
       const seen = await keyStateOf(ctx, a, group.pre);

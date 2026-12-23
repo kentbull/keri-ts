@@ -210,6 +210,7 @@ export const suites: Record<string, TestSuite> = {
     processes: 2,
     files: [
       "test/integration/app/interop-ipex-disclosure.test.ts",
+      "test/integration/app/interop-group-dhke.test.ts",
       "test/integration/app/interop-ipex-progressive.test.ts",
       "test/integration/app/interop-ipex-edge-refusals.test.ts",
       "test/integration/app/interop-ipex-conversation-refusals.test.ts",
