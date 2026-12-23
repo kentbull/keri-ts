@@ -54,6 +54,13 @@ function test(name: string, body: () => Operation<void>): void {
 const headOf = ({ registry }: World, { runtime }: Agent) => runtime.acdc!.store.headEvent(registry)?.ilk;
 const phaseOf = (agent: Agent, grant: string) => (statusOf(agent, grant) as { phase?: string }).phase;
 
+/** The SAIDs of the DH messages of one kind in a request. */
+function dhSaids(bytes: Uint8Array, ilk: "qry" | "rpy"): string[] {
+  if (bytes.length === 0) return [];
+  const bodies = parseBytes(bytes).map(({ body }) => body);
+  return bodies.filter((body) => body.ilk === ilk && body.ked?.r === DHKE_ROUTE).map(({ said }) => said!);
+}
+
 /** Wait until an agent's status shows `wanted`, as {@link shown} writes it. */
 function* reads(agent: Agent, grant: string, wanted: string): Operation<void> {
   yield* until(() => shown(agent, grant).startsWith(wanted), () => `${wanted}, not ${shown(agent, grant)}`);
@@ -349,6 +356,29 @@ test("two members that answer at once both have their reply signed, and one root
   world.clock.skew += 61_000;
   yield* completed(world, grant);
   yield* settled(world);
+});
+
+test("a holder group takes a query it first reads minutes after its date, and repeats its one reply", function*() {
+  const world = yield* openWorld({ members: ["ia"] }, HOLDERS), { loses } = world, replies: string[] = [];
+  let isLosingQueries = true, isLosingReplies = true;
+  loses.to = (_agent, body) => {
+    const [query] = dhSaids(body, "qry"), [reply] = dhSaids(body, "rpy");
+    if (reply) replies.push(reply);
+    return (!!query && isLosingQueries) || (!!reply && isLosingReplies);
+  };
+  const grant = yield* propose(world);
+  for (const holder of world.holders) yield* approveExchange(holder, grant);
+  const isAsked = () => world.holders.some((agent) => rowOf(agent, grant)?.querySaid !== undefined);
+  yield* until(() => rowOf(world.issuers[0], grant)?.phase === "agree", "the query to be made");
+  world.clock.skew += 120_000;
+  assertEquals(isAsked(), false);
+  isLosingQueries = false;
+  yield* until(() => replies.length > 0, "a reply to the late query");
+  isLosingReplies = false;
+  world.clock.skew += 61_000;
+  yield* completed(world, grant);
+  yield* settled(world);
+  assert(replies.length > 1 && new Set(replies).size === 1, `one body, sent again: ${replies.join()}`);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
