@@ -97,7 +97,7 @@ class IpexPeer:
             assert self.hab.mgr.aeid and self.hab.mgr.encrypter and self.hab.mgr.decrypter
             self.dh = Dhke(self.hab, self.exc)
             self.unblind = Unblind(self.hab, self.exc, self.rgy, states=("issued", "revoked", ""))
-            hby.rtr.addRoute(Dhke.Route, self.dh)
+            hby.rtr.addRoute(Dhke.Route, self.dh, attachments=True)
             hby.rtr.addRoute(Unblind.Route, self.unblind, blinders=True, attachments=True)
             self.kvy.qvy = self.dh
         self.received = []

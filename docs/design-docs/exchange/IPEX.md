@@ -210,6 +210,17 @@ roots. Consent, private keys and stable retry bytes are process-local; restartin
 does not restore authorization or unfinished ephemeral keys. `abandon` drops
 private-key references and refuses further operation use without deleting roots.
 
+Every `/ipex/dhke` and `/ipex/unblind` query is signed with a transferable indexed
+signature group naming the sender's prefix and its latest establishment event
+(sequence number and SAID). An individual and each group member sign alike, so a
+group's contributions combine into one group with nothing re-wrapped. Upstream
+KERIpy authenticates only that form on these queries. `Hab.endorse` chooses it by
+route: the key-state, mailbox and registry query routes (`logs`, `ksn`, `mbx`,
+`tels`, `tsn`, `tels/publish`, `tels/bulk`, `tels/head` and `regs`) keep the
+last-establishment group that KERIpy uses for them, and its `last` option
+overrides the choice. Receivers accept both forms, because KERIpy's
+v2-spec branch still sends the last-establishment one here.
+
 Query verification independently requires the sender threshold even without
 KRAM. Named sender TSGs take precedence over raw/last factors; the latter resolve
 only against current accepted establishment state. Revery owns reply threshold
