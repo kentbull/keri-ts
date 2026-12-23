@@ -5,8 +5,9 @@ import { assertEquals } from "jsr:@std/assert";
 import { createHabery } from "../../../../src/app/identity/lmdb-habery.ts";
 import { Deck } from "../../../../src/core/deck.ts";
 import { KeriDispatchEnvelope } from "../../../../src/core/dispatch.ts";
+import { HUMAN_WAIT_MS } from "../../../../src/core/due.ts";
 import { Kramer } from "../../../../src/core/mailbox/kraming.ts";
-import { exchange } from "../../../../src/core/protocol-eventing.ts";
+import { exchange, exchept } from "../../../../src/core/protocol-eventing.ts";
 import type { KramRefused, ProtocolOutput, RefusedReport } from "../../../../src/core/requests.ts";
 import { encodeDateTimeToDater, makeNowIso8601 } from "../../../../src/time/mod.ts";
 
@@ -140,5 +141,83 @@ Deno.test("an exchange message with a stamp Dater cannot encode or a malformed e
       kramer.prune();
       assertEquals(output.length, 0, "both are reachable without authentication and keep only the log line");
     });
+  });
+});
+
+/**
+ * A receiver with the default windows that took an opener on `route` and now reads one answer to it.
+ *
+ * @param reply Route of the answer, dated and received `elapsedMs` after the opener.
+ * @param isPruned Whether the pruner has run since: it works on its own schedule, so an answer may come before it.
+ */
+function* answerAfter(route: string, reply: string, elapsedMs: number, isPruned = true) {
+  const hby = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+  try {
+    let now = clock;
+    const opener = hby.makeHab("opener"), answerer = hby.makeHab("answerer");
+    const kramer = new Kramer(hby.db, {
+      config: { enabled: true },
+      requests: new Deck<ProtocolOutput>(),
+      now: () => now,
+    });
+    const intake = (hab: typeof opener, body: SerderKERI) =>
+      kramer.intake(
+        new KeriDispatchEnvelope({
+          serder: body,
+          sigers: hab.sign(body.raw, true),
+          attachmentGroups: [],
+          local: false,
+        }),
+      );
+    const opening = exchept(route, { sender: opener.pre, receiver: answerer.pre, stamp: at(0) });
+    assertEquals(intake(opener, opening).kind, "ready");
+    now = clock + elapsedMs;
+    while (isPruned && !kramer.prune().passComplete);
+    const answer = exchange(reply, {
+      sender: answerer.pre,
+      receiver: opener.pre,
+      xid: opening.said!,
+      prior: opening.said!,
+      stamp: at(elapsedMs),
+    });
+    return intake(answerer, answer);
+  } finally {
+    yield* hby.close(true);
+  }
+}
+
+const MINUTE = 60_000;
+
+Deno.test("a late Admit, or any other IPEX answer, is taken for seven days after the opener", async () => {
+  await run(function*() {
+    const answers = [
+      ["/ipex/apply", "/ipex/offer"],
+      ["/ipex/apply", "/ipex/grant"],
+      ["/ipex/offer", "/ipex/agree"],
+      ["/ipex/grant", "/ipex/admit"],
+      ["/ipex/grant", "/ipex/spurn"],
+    ];
+    for (const [route, reply] of answers) {
+      assertEquals((yield* answerAfter(route, reply, 6 * MINUTE)).kind, "ready", `${reply} after six minutes`);
+      assertEquals((yield* answerAfter(route, reply, HUMAN_WAIT_MS)).kind, "ready", `${reply} at seven days`);
+    }
+  });
+});
+
+Deno.test("an IPEX answer dated after seven days is dropped for its lifetime", async () => {
+  await run(function*() {
+    const late = HUMAN_WAIT_MS + 1;
+    const refused = yield* answerAfter("/ipex/grant", "/ipex/admit", late, false);
+    assertEquals(refused, { kind: "drop", reason: "lifetime", deadline: at(HUMAN_WAIT_MS) });
+    // Once the opener is pruned there is no thread to join, so the same answer is dropped under another name.
+    const orphaned = yield* answerAfter("/ipex/grant", "/ipex/admit", late);
+    assertEquals(orphaned, { kind: "drop", reason: "unknownThread" });
+  });
+});
+
+Deno.test("an exchange on another route still ends after five minutes", async () => {
+  await run(function*() {
+    assertEquals((yield* answerAfter("/other/ask", "/other/answer", 5 * MINUTE)).kind, "ready");
+    assertEquals((yield* answerAfter("/other/ask", "/other/answer", 5 * MINUTE + 1)).kind, "drop");
   });
 });

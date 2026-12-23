@@ -1,6 +1,7 @@
 /** KRAM cache selection and safe, receiver-clocked configuration transitions. */
 import { intToB64, SerderKERI } from "cesr-ts";
 import type { Baser } from "../../db/basing.ts";
+import { HUMAN_WAIT_MS } from "../due.ts";
 import { CacheTypeRecord, type CacheTypeRecordShape } from "../records.ts";
 
 /** Millisecond drift, acceptance and pruning windows in frozen-reference order. */
@@ -13,16 +14,40 @@ export interface KramConfig {
   denials?: readonly KramExemption[];
   caches?: Readonly<Record<string, KramWindows>>;
 }
+/** The routes on which an IPEX exchange may be opened, by an `xip`. */
+const IPEX_OPENERS = ["/ipex/apply", "/ipex/offer", "/ipex/grant"];
+/** The routes on which an IPEX exchange may be answered, by an `exn`. */
+const IPEX_ANSWERS = ["/ipex/offer", "/ipex/agree", "/ipex/grant", "/ipex/admit", "/ipex/spurn"];
+
 /**
- * Windows an enabled policy uses when no caches are configured: one catchall row, in milliseconds
- * `[d, sl, ll, xl, psl, pll, pxl]` (1 s drift, 5 s single-key, 60 s multi-key and 5 min exchange acceptance,
- * pruned no earlier than they expire). KERIpy defines no built-in windows and requires `kram.caches` in
- * configuration; these are the values its own tests and the keri-ts interop suites use, so an unconfigured
- * runtime behaves like a configured KERIpy peer.
+ * A cache configuration of `catchall` plus one row for each IPEX message, whose exchange may last seven days.
+ *
+ * A person decides on each of these messages, so the exchange gets the time every other wait for a person gets
+ * ({@link HUMAN_WAIT_MS}). Only the exchange windows `xl` and `pxl` differ from `catchall`, and a longer one there is
+ * kept. Each message must still arrive within `sl` or `ll` of its own date, so replay protection is unchanged. The DH
+ * and Unblind queries and replies belong to no KRAM exchange and stay under `catchall`.
  */
-export const DEFAULT_KRAM_CACHES: NonNullable<KramConfig["caches"]> = Object.freeze({
-  "~": Object.freeze([1000, 5000, 60000, 300000, 5000, 60000, 300000] as const),
-});
+export function withIpexExchangeWindows(catchall: KramWindows): NonNullable<KramConfig["caches"]> {
+  const [d, sl, ll, xl, psl, pll, pxl] = catchall;
+  const ipex: KramWindows = Object.freeze(
+    [d, sl, ll, Math.max(xl, HUMAN_WAIT_MS), psl, pll, Math.max(pxl, HUMAN_WAIT_MS)] as const,
+  );
+  const caches: Record<string, KramWindows> = { "~": catchall };
+  for (const route of IPEX_OPENERS) caches[`xip.R.${route}`] = ipex;
+  for (const route of IPEX_ANSWERS) caches[`exn.R.${route}`] = ipex;
+  return Object.freeze(caches);
+}
+
+/**
+ * Windows an enabled policy uses when no caches are configured, in milliseconds `[d, sl, ll, xl, psl, pll, pxl]`: a
+ * catchall row (1 s drift, 5 s single-key, 60 s multi-key and 5 min exchange acceptance, pruned no earlier than they
+ * expire) and the seven-day IPEX rows of {@link withIpexExchangeWindows}. KERIpy defines no built-in windows and
+ * requires `kram.caches` in configuration; the catchall values are the ones its own tests and the keri-ts interop
+ * suites use. Caches a host configures replace all of these rows.
+ */
+export const DEFAULT_KRAM_CACHES: NonNullable<KramConfig["caches"]> = withIpexExchangeWindows(
+  Object.freeze([1000, 5000, 60000, 300000, 5000, 60000, 300000] as const),
+);
 /** Checked cache values; transitional acceptance windows may temporarily be zero. */
 export type KramCacheType = Required<CacheTypeRecordShape>;
 /** Receiver-clocked acceptance expansion that survives a database reopen. */

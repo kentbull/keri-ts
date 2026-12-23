@@ -359,13 +359,17 @@ Deno.test("a failed write latches; close reports it and reopen sees exactly the 
   }
 });
 
-Deno.test("a new web wallet installs the loose mailbox KRAM windows: 5 minute drift, 24 hour lags and pruning", async () => {
+Deno.test("a new web wallet installs the loose mailbox KRAM windows: 5 minute drift, 24 hour lags and pruning, 7 day IPEX exchanges", async () => {
   const wallet = await page().open();
   try {
     const day = 86_400_000;
     assertEquals(WALLET_KRAM_CACHES["~"], [300_000, day, day, day, day, day, day]);
     const row = wallet.hby.db.ctyp.get("~")!;
     assertEquals([row.d, row.sl, row.ll, row.xl, row.psl, row.pll, row.pxl], [300_000, day, day, day, day, day, day]);
+    for (const key of ["xip.R./ipex/grant", "exn.R./ipex/admit"]) {
+      const { d, sl, ll, xl, pxl } = wallet.hby.db.ctyp.get(key)!;
+      assertEquals([d, sl, ll, xl, pxl], [300_000, day, day, 7 * day, 7 * day], key);
+    }
   } finally {
     await wallet.close();
   }

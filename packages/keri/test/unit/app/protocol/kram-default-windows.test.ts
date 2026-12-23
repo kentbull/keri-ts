@@ -7,8 +7,14 @@ import { createAgentRuntime } from "../../../../src/app/runtime/agent-runtime.ts
 import { systemClock } from "../../../../src/app/runtime/runtime-clock.ts";
 import { FetchHttpClient } from "../../../../src/app/transport/http-client.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
+import { HUMAN_WAIT_MS } from "../../../../src/core/due.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
-import { DEFAULT_KRAM_CACHES, KramPolicy } from "../../../../src/core/mailbox/kram-policy.ts";
+import {
+  DEFAULT_KRAM_CACHES,
+  KramPolicy,
+  type KramWindows,
+  withIpexExchangeWindows,
+} from "../../../../src/core/mailbox/kram-policy.ts";
 import { serializeMessage } from "../../../../src/core/protocol-serialization.ts";
 import { createBaser } from "../../../../src/db/lmdb-stores.ts";
 import { makeNowIso8601 } from "../../../../src/time/mod.ts";
@@ -53,18 +59,59 @@ Deno.test("enabled policy without caches installs the defaults, including over a
   await run(function*() {
     const db = yield* createBaser({ name: crypto.randomUUID(), temp: true });
     try {
-      assertEquals(Object.keys(DEFAULT_KRAM_CACHES), ["~"]);
       new KramPolicy(db, {});
       assertEquals(db.ctyp.get("~"), null, "disabled policy installs no windows");
       const policy = new KramPolicy(db, { enabled: true });
       const [d, sl, ll, xl, psl, pll, pxl] = DEFAULT_KRAM_CACHES["~"];
-      assertEquals(policy.cacheType("exn", "/ipex/grant"), { d, sl, ll, xl, psl, pll, pxl });
+      assertEquals(policy.cacheType("exn", "/multisig/icp"), { d, sl, ll, xl, psl, pll, pxl });
       const configured = new KramPolicy(db, {
         enabled: true,
         caches: { "~": [1000, 5000, 60000, 300000, 5000, 60000, 300000] },
       });
       assertEquals(configured.cacheType("qry", null).sl, 5000);
       assertEquals(new KramPolicy(db, { enabled: true }).cacheType("qry", null).sl, 5000, "stored windows are kept");
+    } finally {
+      yield* db.close(true);
+    }
+  });
+});
+
+Deno.test("by default an IPEX exchange may last seven days and everything else keeps the catchall windows", async () => {
+  await run(function*() {
+    const db = yield* createBaser({ name: crypto.randomUUID(), temp: true });
+    try {
+      const policy = new KramPolicy(db, { enabled: true });
+      const catchall = policy.cacheType("qry", null);
+      const ipex = { ...catchall, xl: HUMAN_WAIT_MS, pxl: HUMAN_WAIT_MS };
+      for (const verb of ["apply", "offer", "grant"]) {
+        assertEquals(policy.cacheType("xip", `/ipex/${verb}`), ipex, `opening ${verb}`);
+      }
+      for (const verb of ["offer", "agree", "grant", "admit", "spurn"]) {
+        assertEquals(policy.cacheType("exn", `/ipex/${verb}`), ipex, `answering ${verb}`);
+      }
+      for (const route of ["/ipex/dhke", "/ipex/unblind"]) {
+        assertEquals(policy.cacheType("qry", route), catchall, `query ${route}`);
+        assertEquals(policy.cacheType("rpy", route), catchall, `reply ${route}`);
+      }
+      assertEquals(policy.cacheType("xip", "/multisig/exn"), catchall);
+    } finally {
+      yield* db.close(true);
+    }
+  });
+});
+
+Deno.test("a host's own caches replace the IPEX defaults, and may add them to its own catchall", async () => {
+  await run(function*() {
+    const db = yield* createBaser({ name: crypto.randomUUID(), temp: true });
+    try {
+      const hourly: KramWindows = [1000, 5000, 60000, 3_600_000, 5000, 60000, 3_600_000];
+      const replaced = new KramPolicy(db, { enabled: true, caches: { "~": hourly } });
+      assertEquals(replaced.cacheType("xip", "/ipex/grant").xl, 3_600_000, "the host's catchall is the whole policy");
+
+      const fortnight = 2 * HUMAN_WAIT_MS;
+      const longer: KramWindows = [1000, 5000, 60000, fortnight, 5000, 60000, fortnight];
+      assertEquals(withIpexExchangeWindows(hourly)["xip.R./ipex/grant"][3], HUMAN_WAIT_MS);
+      assertEquals(withIpexExchangeWindows(longer)["xip.R./ipex/grant"], longer, "a longer window is not shortened");
     } finally {
       yield* db.close(true);
     }

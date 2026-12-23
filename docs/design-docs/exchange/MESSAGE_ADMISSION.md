@@ -120,6 +120,8 @@ retain their meanings; an absent decision is not evidence of acceptance.
 Infrastructure failures and cancellation propagate unchanged.
 
 Internal `KramPolicy` selects exact ilk/route, ilk, then catchall cache records.
+The defaults are one catchall and a seven-day exchange window for each
+[IPEX message](../runtime/WAITING_WORK_POLICY.md#what-an-ipex-exchange-waits-for).
 Exemptions retain frozen compact-prefix semantics, including V2 OOBI replies;
 they bypass only KRAM, leaving sender policy and downstream verification intact.
 Invalid configuration and coverage holes fail before publication. Acceptance
