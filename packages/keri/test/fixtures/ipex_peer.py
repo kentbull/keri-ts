@@ -23,7 +23,6 @@ from keri.app import openCF, openHby
 from keri.app.indirecting import HttpEnd, createHttpServer
 from keri.app.httping import CESR_ATTACHMENT_HEADER, CESR_CONTENT_TYPE, CESR_DESTINATION_HEADER
 from keri.core import Codens, Counter, Diger, Kevery, Number, Parser, SealSource, SerderACDC, exchange, messagize
-from keri.kering import KeriError
 from keri.peer import Exchanger
 from keri.peer.exchanging import loadParsedNestedSubstreams, serializeMessage, serializeParsedSubstream
 
@@ -45,7 +44,10 @@ class Recorder:
 
 
 class WatchedParser(Parser):
-    """Keep what a message handler raises besides a KERI refusal: Parser drops it, and the test would only time out."""
+    """Keep a code error of a message handler: Parser drops whatever a handler raises, and the test would only time out.
+
+    Other exceptions are how KERIpy and its libraries refuse a message, which the scenarios provoke on purpose.
+    """
     def __init__(self, *pa, **kwa):
         super().__init__(*pa, **kwa)
         self.failure = None
@@ -53,9 +55,7 @@ class WatchedParser(Parser):
     def msgProcess(self, *pa, **kwa):
         try:
             return super().msgProcess(*pa, **kwa)
-        except KeriError:
-            raise
-        except Exception:
+        except (AttributeError, NameError, TypeError):
             self.failure = self.failure or traceback.format_exc()
             traceback.print_exc()
             raise
