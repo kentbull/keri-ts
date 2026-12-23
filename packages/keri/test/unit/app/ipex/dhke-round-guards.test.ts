@@ -175,3 +175,45 @@ function* siblingGrants(s: Scenario, count: number) {
 }
 
 const isParked = (s: Scenario, grant: string) => s.holder.hby.db.epse.get([grant]) !== null;
+
+Deno.test("of several Grants that answer one Apply the first has the round, and the others are refused by name", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { x, grants, regids, issuer, holder } = yield* siblingGrants(s, 12);
+    assertEquals(grants.filter((grant) => isParked(s, grant)), [grants[0]]);
+    assertEquals(rowOf(s, holder, x)!.grant, grants[0]);
+    yield* sendQuery(s, issuer, { xid: x, regid: regids[0], offset: 10 });
+    const before = [rowOf(s, holder, x)!.querySaid, kindsOf(s, holder, x)];
+    assertEquals(before[1], ["authenticated"]);
+    for (let i = 0; i < 3; i++) yield* s.holder.runtime.protocol.processEscrowsOnce();
+    assertEquals([rowOf(s, holder, x)!.querySaid, kindsOf(s, holder, x)], before, "escrow passes leave it alone");
+  });
+});
+
+Deno.test("a round given up is not opened again by another Grant of its transaction", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { x, grants, holder } = yield* siblingGrants(s, 1);
+    const dh = s.holder.runtime.ipex!.individualDhke(holder);
+    dh.approve(grants[0]);
+    dh.abandon(x);
+    const sibling = yield* rawGrant(s, (yield* s.registry(0)).credential(), holder.pre!, x);
+    yield* s.holder.runtime.reactor.processBytes(sibling.wire);
+    for (let i = 0; i < 2; i++) yield* s.holder.runtime.protocol.processEscrowsOnce();
+    assertEquals([rowOf(s, holder, x)!.grant, rowOf(s, holder, x)!.outcome], [grants[0], "abandoned"]);
+    for (const grant of [grants[0], sibling.grant]) assertThrows(() => dh.approve(grant), ValidationError);
+  });
+});
+
+Deno.test("a blind-share Grant that no local identifier is a party of is not stored", async () => {
+  await run(function*() {
+    const s = yield* scenario(2), [issuer, stranger] = s.issuer.habs, name = "for-a-stranger";
+    yield* s.author.incept(name, issuer.pre!);
+    const credential = s.author.create(s.author.registry(name, issuer.pre!), {
+      issuee: stranger.pre!,
+      attribute: { name },
+    });
+    const { grant, wire } = yield* rawGrant(s, credential, stranger.pre!);
+    yield* s.holder.runtime.reactor.processBytes(wire);
+    assertEquals([isParked(s, grant), s.holder.runtime.exc.complete(grant)], [false, false]);
+    assert(s.holder.hby.db.getKever(issuer.pre!), "its public evidence is taken as from anybody");
+  });
+});

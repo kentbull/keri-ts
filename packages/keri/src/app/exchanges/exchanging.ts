@@ -335,6 +335,14 @@ function refusal(serder: SerderKERI, limit: ParkedLimitKind, reason: string): Ex
   return { kind: "refuse", serder, admission: { ...rejection(said, reason), refusal } };
 }
 
+/** Why a blind-share Grant can have no DH round here. */
+type UnfitRound = "transactionTaken" | "noLocalParty";
+
+const UNFIT_ROUNDS: Record<UnfitRound, string> = {
+  transactionTaken: "Another Grant already has the DH round of this transaction.",
+  noLocalParty: "No local identifier is a party of this blind-share Grant.",
+};
+
 /** Diagnostic fact emitted only after committed escrow removal. */
 interface EscrowEjection {
   family: "epse" | "emse";
@@ -853,6 +861,12 @@ export class Exchanger {
         : answered(admission);
     }
     const isRemote = !this.hby.habs.has(args.serder.pre!);
+    const unfit = approved && pending && !retained ? this.unfitRound(args.serder, nests) : null;
+    if (unfit) {
+      const isRepeat = this.isStored(args.serder);
+      if (isRepeat) return answered(rejection(said, UNFIT_ROUNDS[unfit]));
+      return refusal(args.serder, unfit, UNFIT_ROUNDS[unfit]);
+    }
     const mustPark = isRemote && approved && !retained;
     const parking = mustPark ? this.parking(args.serder, nests, pending !== undefined) : null;
     if (parking?.kind === "refuse") {
@@ -902,6 +916,20 @@ export class Exchanger {
 
   private isStored({ said }: SerderKERI): boolean {
     return this.complete(said!) || this.hby.db.epse.get([said!]) !== null || this.hby.db.hasSchemaEscrow(said!);
+  }
+
+  /**
+   * Why an authenticated blind-share Grant cannot have a DH round here, or null when it can or needs none.
+   *
+   * It holds for the Grants of this store's own identifiers too: an issuer that answers one Apply or Agree twice would
+   * make two queries in one transaction.
+   */
+  private unfitRound(serder: SerderKERI, nests: readonly CesrFrame[]): UnfitRound | null {
+    if (!this.isV2Grant(serder) || blindRegistries(serder, nests).length === 0) return null;
+    const parties = [serder.pre, serder.sad!.ri].filter((aid): aid is string => typeof aid === "string");
+    const local = parties.filter((aid) => this.hby.habs.has(aid));
+    if (local.length === 0) return "noLocalParty";
+    return local.some((aid) => this.rounds.isTaken(aid, serder)) ? "transactionTaken" : null;
   }
 
   /** The DH rounds an authenticated pending Grant opens for its local parties, without those already recorded. */
