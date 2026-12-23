@@ -5,9 +5,9 @@
 import { Diger, Kinds, parseBytes, type Siger, Vrsn_2_0 } from "cesr-ts";
 import { run } from "effection";
 import { assert, assertEquals, assertExists, assertThrows } from "jsr:@std/assert";
-import { IndividualDhke } from "../../../../src/acdc/dhke-individual.ts";
 import { DhkeRounds } from "../../../../src/acdc/dhke-rounds.ts";
 import { DHKE_ROUTE, generateKeyPair } from "../../../../src/acdc/dhke-wire.ts";
+import { Dhke } from "../../../../src/acdc/dhking.ts";
 import {
   DEFAULT_PARKED_LIMITS,
   parkGrant,
@@ -122,39 +122,6 @@ Deno.test("a query first read minutes after its date is taken, held and answered
   });
 });
 
-Deno.test("a group holder takes a query it first reads minutes after its date, and repeats its one reply", async () => {
-  await run(function*() {
-    const s = yield* scenario(), group = yield* groupHolder(s), queries: Sent[] = [];
-    const { grant } = yield* opened(s, (sent) => {
-      if (isDh(sent, "qry")) queries.push(sent);
-      return isDh(sent, "qry");
-    });
-    const { runtime } = s.holder, dh = runtime.ipex!.groupDhke(group);
-    assertEquals(rowOf(s, group, grant)!.querySaid, undefined);
-    s.clock.skew += 120_000;
-    yield* runtime.reactor.processBytes(queries[0].msg);
-    assertExists(rowOf(s, group, grant)!.querySaid, "taken two minutes after its date");
-    const coordinator = { sn: group.kever!.sn, said: group.kever!.said };
-    dh.approve(grant, { coordinator, custodian: s.holder.habs[1].pre! });
-    const replies = () => {
-      const sent: string[] = [];
-      while (dh.outgoing.length) {
-        const { msg } = dh.outgoing.pull()!;
-        if (isDh({ src: "", dest: "", msg }, "rpy")) sent.push(text(msg));
-      }
-      return sent;
-    };
-    // The group's reply is its member's proposal until the group's own threshold intake accepts it.
-    const [proposal] = replies();
-    yield* runtime.reactor.processBytes(new TextEncoder().encode(proposal), { local: true });
-    const first = replies();
-    assertEquals(first.length, 1);
-    s.clock.skew += 60_000;
-    yield* runtime.reactor.processBytes(queries[0].msg);
-    assertEquals(replies(), first);
-  });
-});
-
 Deno.test("a late query is refused when its date is outside the life of its Grant", async () => {
   await run(function*() {
     const s = yield* scenario();
@@ -225,7 +192,7 @@ for (const isConsented of [false, true]) {
     await run(function*() {
       const s = yield* scenario(2);
       const { reg, grant, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
-      const other = s.issuer.habs[1], dh = s.holder.runtime.ipex!.individualDhke(holder);
+      const other = s.issuer.habs[1], dh = s.holder.runtime.ipex!.dhke(holder);
       if (isConsented) dh.approve(grant);
       yield* sendQuery(s, other, { xid: grant, regid: reg.regid });
       s.clock.skew += 60_000;
@@ -253,7 +220,7 @@ Deno.test("an identical query replayed minutes after the reply brings the same r
       if (isDh(sent, "qry")) queries.push(sent);
       return false;
     });
-    const dh = s.holder.runtime.ipex!.individualDhke(holder);
+    const dh = s.holder.runtime.ipex!.dhke(holder);
     dh.approve(grant);
     const first = dh.outgoing.pull()!;
     const state = () => [
@@ -298,7 +265,7 @@ Deno.test("an issuer that first reads the reply minutes after its date completes
     s.clock.skew += 120_000;
     assertEquals(replies.length, 1);
     yield* s.issuer.runtime.reactor.processBytes(replies[0].msg);
-    assert(s.issuer.runtime.ipex!.individualDhke(issuer).complete(grant));
+    assert(s.issuer.runtime.ipex!.dhke(issuer).complete(grant));
     yield* complete(s, issuerOps, holderOps, grant);
   });
 });
@@ -447,7 +414,7 @@ Deno.test("the first accepted reply fixes the round", async () => {
     });
     yield* s.issuer.runtime.reactor.processBytes(holder.endorse(other, { gvrsn: Vrsn_2_0 }));
     // The holder made no key for that second reply, so only the salt of the first one lets it open the update.
-    assert(s.issuer.runtime.ipex!.individualDhke(issuer).complete(grant));
+    assert(s.issuer.runtime.ipex!.dhke(issuer).complete(grant));
     yield* complete(s, issuerOps, holderOps, grant);
   });
 });
@@ -456,7 +423,7 @@ Deno.test("after consent a later-dated query gets the same reply, and the holder
   await run(function*() {
     const s = yield* scenario(), { issuerOps, holderOps, reg, grant, issuer, holder } = yield* opened(s);
     approveIssuanceExchange(holderOps, grant);
-    const dh = s.holder.runtime.ipex!.individualDhke(holder), first = dh.outgoing.pull()!;
+    const dh = s.holder.runtime.ipex!.dhke(holder), first = dh.outgoing.pull()!;
     const { ks } = holder.mgr, salts = () => ks.scand.cnt() - 1;
     for (const offset of [100, 200, 300]) {
       yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset });
@@ -480,7 +447,7 @@ for (const kind of [Kinds.cbor, Kinds.mgpk]) {
       const s = yield* scenario(), { reg, grant, issuer, holder } = yield* opened(s);
       const { said } = yield* sendQuery(s, issuer, { xid: grant, regid: reg.regid, offset: 100, kind });
       assertEquals(rowOf(s, holder, grant)!.querySaid, said);
-      const dh = s.holder.runtime.ipex!.individualDhke(holder);
+      const dh = s.holder.runtime.ipex!.dhke(holder);
       dh.approve(grant);
       assertEquals(dh.outgoing.length, 1);
       const body = reply(DHKE_ROUTE, { x: grant, pk: { [reg.regid]: generateKeyPair().publicKey } }, {
@@ -490,7 +457,7 @@ for (const kind of [Kinds.cbor, Kinds.mgpk]) {
         stamp: makeNowIso8601(new Date(s.clock.now())),
       });
       yield* s.issuer.runtime.reactor.processBytes(holder.endorse(body, { gvrsn: Vrsn_2_0 }));
-      assert(s.issuer.runtime.ipex!.individualDhke(issuer).complete(grant));
+      assert(s.issuer.runtime.ipex!.dhke(issuer).complete(grant));
     });
   });
 }
@@ -519,7 +486,7 @@ Deno.test("a query under unknown keys is held unread, fetches nothing before con
   await run(function*() {
     const s = yield* scenario(), { reg, grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
     const asked: string[] = [];
-    const dh = new IndividualDhke({
+    const dh = new Dhke({
       hab: holder,
       exc: s.holder.runtime.exc,
       registryStore: s.holder.rgy.store,
@@ -559,7 +526,7 @@ Deno.test("an unread query that is older than its Grant or whose signature prove
     yield* s.holder.runtime.reactor.processBytes(forged);
     assertEquals(kindsOf(s, holder, grant), ["raw"], "nothing is proven yet");
     yield* s.holder.runtime.reactor.processBytes(rotation);
-    const dh = s.holder.runtime.ipex!.individualDhke(holder);
+    const dh = s.holder.runtime.ipex!.dhke(holder);
     dh.approve(grant);
     assertEquals([dh.outgoing.length, heldOf(s, holder, grant)], [0, []]);
   });

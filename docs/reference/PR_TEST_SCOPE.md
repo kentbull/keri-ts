@@ -172,7 +172,7 @@ the store-contract lane.
 
 `deno task test:browser:wallet:group [engine ...]` (lane 15c) makes the browser wallet one member of a 2-of-3 group with
 two Tufa CLI members on the shared mailbox and witness: group inception proposed by Tufa and approved through
-`proposals`, the group's mailbox role, a group registry, a v2 DH issuance to a Tufa holder with a Tufa custodian and the
+`proposals`, the group's mailbox role, a group registry, a v2 DH issuance to a Tufa holder that a Tufa member proposes and the
 browser consenting, a tab reload between the browser's consent and the issuance's completion, and a group rotation the
 browser proposes. `deno task test:browser:wallet:keripy-member [engine ...]` (lane 15d) starts from a browser plus Tufa
 group with one issued credential; its KERIpy half is a scaffold whose steps fail with the list of missing harness. Both

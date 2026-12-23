@@ -41,7 +41,10 @@ import {
 import { call, ensure, type Operation, run, scoped, suspend, type Task, useScope } from "effection";
 import { assertEquals, assertExists, assertInstanceOf } from "jsr:@std/assert";
 import { fromFileUrl } from "jsr:@std/path/from-file-url";
-import { runGroupDerivedIssuance } from "../../../../../tufa/src/cli/commands/ipex-group-issuance.ts";
+import {
+  prepareGroupDerivedIssuance,
+  runGroupDerivedIssuance,
+} from "../../../../../tufa/src/cli/commands/ipex-group-issuance.ts";
 import { prepareDerivedIssuance } from "../../../../../tufa/src/cli/commands/ipex-issuance.ts";
 import { runUnblind } from "../../../../../tufa/src/cli/commands/ipex-unblinding.ts";
 import type { AcdcWalkPolicy } from "../../../../src/acdc/chaining.ts";
@@ -58,7 +61,7 @@ import { requestFrame } from "../../../../src/app/transport/cesr-egress.ts";
 import { readCesrRequestBytes } from "../../../../src/app/transport/cesr-http.ts";
 import { TransIdxSigGroup } from "../../../../src/core/dispatch.ts";
 import { exchange } from "../../../../src/core/exchange/protocol-exchanging.ts";
-import { reply } from "../../../../src/core/protocol-eventing.ts";
+import { interact, reply } from "../../../../src/core/protocol-eventing.ts";
 import { messageAttachmentGroups, messagize } from "../../../../src/core/protocol-serialization.ts";
 import { Schemer } from "../../../../src/core/scheming.ts";
 import { dgKey } from "../../../../src/db/core/keys.ts";
@@ -219,7 +222,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
   readonly implementation = "TypeScript";
   readonly server: Deno.HttpServer<Deno.NetAddr>;
   readonly info: PeerInfo;
-  private readonly graph: DisclosureGraph;
+  protected readonly graph: DisclosureGraph;
   protected hab: Hab;
   private readonly received: { said: string; decision: string | undefined; reason?: string }[] = [];
   protected remote?: PeerInfo;
@@ -233,7 +236,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
   private pumping?: Promise<void>;
   /** Which auxiliary owner of this peer's identifier the current phase drives. */
   protected phaseKind: "dhke" | "unblind" = "dhke";
-  private derivedSchema?: MapperMap;
+  protected derivedSchema?: MapperMap;
 
   /** The owner of the current phase, from the runtime's per-identifier registry. */
   protected get selected() {
@@ -523,9 +526,10 @@ class TypeScriptPeer implements DerivedIpexPeer {
       if (!selected || !this.operation) return;
       while (selected.owner.outgoing.length) {
         const cue = selected.owner.outgoing.pull()!;
-        if (cue.kin === "sign") throw new Error("Individual reciprocal fixture received a group contribution cue");
+        const kind = "kin" in cue ? cue.kin : null;
+        if (kind === "sign") throw new Error("Individual reciprocal fixture received a group contribution cue");
         for (const frame of parseBytes(cue.msg)) await this.post(frame, cue.dest);
-        if (cue.kin === "reply" && this.operation) this.operation.replySent = true;
+        if (kind === "reply" && this.operation) this.operation.replySent = true;
       }
     })();
     try {
@@ -577,7 +581,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
     const selected = this.selected;
     assertEquals(selected?.kind, "dhke");
     if (selected?.kind !== "dhke") throw new Error("Select DH runtime");
-    const owner = this.runtime.ipex!.individualDhke(this.hab), xid = owner.approve(grant);
+    const owner = this.runtime.ipex!.dhke(this.hab), xid = owner.approve(grant);
     this.operation = { grant, xid };
     const body = this.runtime.exc.retainedInput(grant)!.serder;
     if (body.pre === this.hab.pre) {
@@ -591,7 +595,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
    * peer drives the round itself and has no issuance operation.
    */
   private async confirmIssuee(xid: string, issuee: string): Promise<void> {
-    const owner = this.runtime.ipex!.individualDhke(this.hab), { db } = this.hby;
+    const owner = this.runtime.ipex!.dhke(this.hab), { db } = this.hby;
     const isDerived = () => {
       for (const [, body] of db.rpys.getTopItemIter()) {
         const state = body.sad!.a as MapperMap, [, route, aid] = body.route!.split("/");
@@ -611,7 +615,7 @@ class TypeScriptPeer implements DerivedIpexPeer {
     const body = this.runtime.exc.retainedInput(grant)!.serder;
     await this.confirmIssuee(this.operation.xid, body.sad!.ri as string);
     // The root is kept right before the update is staged from it.
-    this.runtime.ipex!.individualDhke(this.hab).keepRoots(this.operation.xid);
+    this.runtime.ipex!.dhke(this.hab).keepRoots(this.operation.xid);
     return await run(function*(this: TypeScriptPeer) {
       const author = this.author(), reg = author.registry("derived", this.hab.pre);
       const issued = yield* author.issue(reg, this.graph.nodes[0]);
@@ -869,7 +873,7 @@ class GroupHttpClient extends FetchHttpClient {
 }
 
 /** Two holder invocations borrow the same maintained finite coordinators as Tufa. */
-class TypeScriptGroupHolder extends TypeScriptPeer implements GroupHolderPeer {
+export class TypeScriptGroupPeer extends TypeScriptPeer implements GroupHolderPeer {
   readonly memberHab = this.hab;
   members: PeerInfo[] = [];
   private work?: Promise<void>;
@@ -980,6 +984,61 @@ class TypeScriptGroupHolder extends TypeScriptPeer implements GroupHolderPeer {
     assertEquals(this.hby.db.getHab(this.hab.pre)?.smids, order);
   }
 
+  /** Name a registry for this group, and the seal that anchors it. */
+  makeGroupRegistry(): { rip: Uint8Array; seal: Record<string, string> } {
+    const { store, regk } = this.runtime.acdc!.makeRegistry("derived", this.hab.pre);
+    const rip = store.event(regk!)!;
+    return { rip: rip.raw, seal: { i: rip.said!, s: rip.sad!.n as string, d: rip.said! } };
+  }
+  /** This member's signature on the group's next interaction event, which anchors `seal`. */
+  signSeal(seal: Record<string, string>): Uint8Array {
+    const { said, sn } = this.hab.kever!;
+    const event = interact(this.hab.pre, said, sn + 1, [seal], { version: Vrsn_2_0 });
+    const wire = messagize(event, { sigers: this.hab.sign(event.raw, true), gvrsn: Vrsn_2_0 });
+    return concatBytes(Counter.makeGVC(Vrsn_2_0), wire);
+  }
+  /** Take the members' signatures on an event of the group they control. */
+  async takeOwn(wire: Uint8Array): Promise<void> {
+    await run(() => this.runtime.reactor.processBytes(wire, { local: true }));
+    await run(() => this.runtime.protocol.processEscrowsOnce());
+  }
+  /** Take the anchored registry, under the name its other members gave it. */
+  async knowGroupRegistry(rip: Uint8Array): Promise<void> {
+    await run(() => this.runtime.reactor.processBytes(rip));
+    await run(() => this.runtime.protocol.processEscrowsOnce());
+    const { acdc } = this.runtime, registryKey = new SerderACDC({ raw: rip }).said!;
+    acdc!.store.initializeRecords().pin("derived", { registryKey });
+    acdc!.loadRegistries();
+    assertEquals(acdc!.store.headEvent(registryKey)?.said, registryKey, "the anchored registry is accepted here");
+  }
+  /** Propose the group's Grant and begin this member's part in the issuance. */
+  async proposeGroupGrant(registry: string, recipient: string): Promise<{ grant: string; proposal: Uint8Array }> {
+    const old = this.graph.fullNodes[0];
+    const full = acdcmap(this.hab.pre, {
+      regid: registry,
+      schema: this.derivedSchema!,
+      uuid: old.sad!.u as string,
+      attribute: { ...old.attrib as MapperMap, i: recipient },
+    });
+    const selected = partialDisclosure(full, ["a/i", "a/status/"]);
+    this.graph.fullNodes = [full];
+    this.graph.nodes = [selected];
+    const prepared = await run(() =>
+      prepareGroupDerivedIssuance(this.runtime, selected, { recipient, message: "derived issuance", plan: this.plan })
+    );
+    this.approveGroupGrant(prepared.grant);
+    return prepared;
+  }
+  /** Begin this issuer member's part; with `proposal` it is also its consent to the Grant another member proposed. */
+  approveGroupGrant(grant: string, proposal?: Uint8Array): void {
+    this.start(
+      "issue",
+      () =>
+        runGroupDerivedIssuance(this.runtime, this.wallet!, { hab: this.hab, role: "issuer", grant, proposal }, {
+          timeoutMs: 120_000,
+        }),
+    );
+  }
   private start(phase: string, operation: () => Operation<unknown>): void {
     if (this.work) throw new Error("Finish the previous finite group invocation first");
     this.phase = phase;
@@ -1001,18 +1060,13 @@ class TypeScriptGroupHolder extends TypeScriptPeer implements GroupHolderPeer {
   override approveDh(grant: string): Promise<void> {
     const selected = this.selected;
     if (selected?.kind !== "dhke") throw new Error("Select group DH runtime");
-    const coordinator = this.hab.kever!.said, custodian = this.members[0].pre;
-    const xid = selected.owner.approve(grant, {
-      coordinator: { sn: this.hab.kever!.sn, said: coordinator },
-      custodian,
-    });
+    const xid = selected.owner.approve(grant);
     this.operation = { grant, xid };
     this.start("dh", () =>
       runGroupDerivedIssuance(this.runtime, this.wallet!, {
         hab: this.hab,
         role: "recipient",
         grant,
-        coordinator,
       }, { timeoutMs: 120000 }));
     return Promise.resolve();
   }
@@ -1063,7 +1117,7 @@ class TypeScriptGroupHolder extends TypeScriptPeer implements GroupHolderPeer {
       for (const peer of this.members) {
         if (peer.pre === this.memberHab.pre) continue;
         await run(() =>
-          scoped(function*(this: TypeScriptGroupHolder) {
+          scoped(function*(this: TypeScriptGroupPeer) {
             const response = yield* requestFrame(peer.url, frame, this.runtime.http, { destination: this.hab.pre });
             yield* call(() => collectBytes(response.body()));
             assertEquals(response.status, 204);
@@ -1177,7 +1231,7 @@ class PythonPeer implements DerivedIpexPeer {
 }
 
 /** Public commands run the Python command owners in their own encrypted member stores. */
-class PythonGroupPeer extends PythonPeer implements GroupIssuerPeer {
+export class PythonGroupPeer extends PythonPeer implements GroupIssuerPeer {
   async groupEndpoints(): Promise<string[]> {
     return (await this.command<{ wires: string[] }>("group_endpoints", {})).wires;
   }
@@ -1186,6 +1240,10 @@ class PythonGroupPeer extends PythonPeer implements GroupIssuerPeer {
   }
   async createGroup(members: PeerInfo[], witnesses: readonly KeriPyWitnessNode[]): Promise<void> {
     Object.assign(this.info, await this.command("create_group", { members, witnesses }));
+  }
+  /** Begin this member's part in its group's key exchange and Admit, with KERIpy's own command. */
+  async admitGroupDerived(grant: string): Promise<void> {
+    await this.command("admit_group_derived", { grant });
   }
   prepareGroupRegistry(): Promise<{ registry: string; proposal: string }> {
     return this.command("prepare_group_registry", {});
@@ -1403,12 +1461,12 @@ async function withDerivedTypeScriptPeer(body: (peer: DerivedIpexPeer) => Promis
     };
     const runtime = yield* call(() => select("dhke"));
     const peer = group
-      ? new TypeScriptGroupHolder(hby, runtime, undefined, hab, select)
+      ? new TypeScriptGroupPeer(hby, runtime, undefined, hab, select)
       : new TypeScriptPeer(hby, runtime, undefined, hab, select);
     try {
       yield* call(() => body(peer));
     } finally {
-      if (peer instanceof TypeScriptGroupHolder) yield* call(() => peer.closeGroup());
+      if (peer instanceof TypeScriptGroupPeer) yield* call(() => peer.closeGroup());
       yield* call(() => peer.server.shutdown());
       if (phase) yield* phase.halt();
       yield* call(() => peer.closeWallet());
@@ -1466,6 +1524,51 @@ export async function withDerivedIpexPeers(
   }
 }
 
+/** Introduce every peer to every other one of another identifier. */
+async function introduce(peers: DerivedIpexPeer[], plan: DisclosurePlan): Promise<void> {
+  for (const source of peers) {
+    for (const target of peers) {
+      if (source.info.pre !== target.info.pre) await source.connect(target.info, plan);
+    }
+  }
+}
+
+/** Make two KERIpy members one group with authenticated controller endpoints. */
+async function formPythonGroup(peers: PythonGroupPeer[], witnesses: readonly KeriPyWitnessNode[]): Promise<void> {
+  const members = peers.map(peer => structuredClone(peer.info));
+  for (const peer of peers) await peer.createGroup(members, witnesses);
+  for (const peer of peers) {
+    await observed("Python group accepted", async () => (await peer.snapshot()).groupReady || undefined);
+  }
+  await peers[1].approveGroupEndpoints(await peers[0].groupEndpoints());
+  for (const peer of peers) {
+    await observed(
+      "Python group controller endpoints authenticated",
+      async () => (await peer.snapshot()).groupEndpoints || undefined,
+    );
+  }
+}
+
+/** Make two keri-ts members one group with authenticated controller endpoints. */
+async function formTypeScriptGroup(
+  peers: TypeScriptGroupPeer[],
+  witnesses: readonly KeriPyWitnessNode[],
+): Promise<void> {
+  const members = peers.map(peer => structuredClone(peer.info)), evidence = peers.map(peer => peer.memberEvidence());
+  for (const peer of peers) for (const wire of evidence) await peer.intake(wire);
+  const inceptions = [];
+  for (const peer of peers) inceptions.push(await peer.form(members, witnesses));
+  for (const peer of peers) for (const wire of inceptions) await peer.intake(wire);
+  await peers[0].witnessGroup();
+  await peers[1].intake(peers[0].groupKel());
+  const endpoints = [...evidence];
+  for (const member of members) {
+    const body = peers[0].endpointBody(member.pre);
+    endpoints.push(...peers.map(peer => peer.endorseEndpoint(body)));
+  }
+  for (const peer of peers) await peer.rememberEndpoints(endpoints);
+}
+
 export interface DerivedGroupIpexPeers {
   issuers: [GroupIssuerPeer, GroupIssuerPeer];
   holders: [GroupHolderPeer, GroupHolderPeer];
@@ -1497,57 +1600,20 @@ export async function withDerivedGroupIpexPeers(
             withDerivedTypeScriptPeer(left =>
               withDerivedTypeScriptPeer(right =>
                 python("verifier", false, async verifier => {
-                  const issuers = [first, second] as [GroupIssuerPeer, GroupIssuerPeer];
-                  const holders = [left, right] as [TypeScriptGroupHolder, TypeScriptGroupHolder];
+                  const issuers = [first, second] as [PythonGroupPeer, PythonGroupPeer];
+                  const holders = [left, right] as [TypeScriptGroupPeer, TypeScriptGroupPeer];
                   const all = [...issuers, ...holders, verifier];
                   for (const peer of all) {
                     await peer.enableWitnessedEvidence(witnesses.nodes);
                   }
                   const plan: DisclosurePlan = [[first.info.schemas[0], "/", []]];
                   // Introduce actual member KELs before group construction, preserving each member's coordinates.
-                  for (const source of all) {
-                    for (const target of all) {
-                      if (source !== target) await source.connect(target.info, plan);
-                    }
-                  }
-                  const issuerMembers = issuers.map(peer => structuredClone(peer.info));
-                  const holderMembers = holders.map(peer => structuredClone(peer.info));
-                  await issuers[0].createGroup(issuerMembers, witnesses.nodes);
-                  await issuers[1].createGroup(issuerMembers, witnesses.nodes);
-                  for (const peer of issuers) {
-                    await observed(
-                      "Python group accepted",
-                      async () => (await peer.snapshot()).groupReady || undefined,
-                    );
-                  }
-                  await issuers[1].approveGroupEndpoints(await issuers[0].groupEndpoints());
-                  for (const peer of issuers) {
-                    await observed("Python group controller endpoints authenticated", async () =>
-                      (await peer.snapshot()).groupEndpoints || undefined);
-                  }
-                  const memberWires = holders.map(peer =>
-                    peer.memberEvidence()
-                  );
-                  for (const peer of holders) for (const wire of memberWires) await peer.intake(wire);
-                  const inceptions = [];
-                  for (const peer of holders) inceptions.push(await peer.form(holderMembers, witnesses.nodes));
-                  for (const peer of holders) for (const wire of inceptions) await peer.intake(wire);
-                  await holders[0].witnessGroup();
-                  await holders[1].intake(holders[0].groupKel());
-                  const endpoints = [...memberWires];
-                  for (const member of holderMembers) {
-                    const body = holders[0].endpointBody(member.pre);
-                    endpoints.push(...holders.map(peer => peer.endorseEndpoint(body)));
-                  }
-                  for (const peer of holders) await peer.rememberEndpoints(endpoints);
+                  await introduce(all, plan);
+                  const holderMembers = holders.map(peer => peer.info.pre);
+                  await formPythonGroup(issuers, witnesses.nodes);
+                  await formTypeScriptGroup(holders, witnesses.nodes);
                   // Current endpoints carry both member URLs, while each process retains only its own private keys.
-                  for (const source of all) {
-                    for (const target of all) {
-                      if (source !== target && source.info.pre !== target.info.pre) {
-                        await source.connect(target.info, plan);
-                      }
-                    }
-                  }
+                  await introduce(all, plan);
                   for (const peer of issuers) {
                     await peer.connect(holders[0].info, plan);
                   }
@@ -1561,7 +1627,7 @@ export async function withDerivedGroupIpexPeers(
                     async rotateHolders() {
                       const memberRotations = await Promise.all(holders.map(peer => peer.rotateMember()));
                       for (const peer of holders) for (const wire of memberRotations) await peer.intake(wire);
-                      const order = holderMembers.map(peer => peer.pre).reverse();
+                      const order = [...holderMembers].reverse();
                       const rotations = holders.map(peer => peer.rotateGroup(order));
                       for (const peer of holders) for (const wire of rotations) await peer.intake(wire);
                       await holders[1].witnessGroup();
@@ -1575,6 +1641,67 @@ export async function withDerivedGroupIpexPeers(
                 }), true), true),
         ),
     );
+  } finally {
+    await witnesses.close();
+    await Deno.remove(context.home, { recursive: true });
+  }
+}
+
+/**
+ * Whether the pinned KERIpy derives salt suite `S0`, the only one a keri-ts group uses. The key exchange of a keri-ts group
+ * with KERIpy waits for it. Set this when the pin in `scripts/ci/keripy-reference.json` moves to a commit that does.
+ */
+const KERIPY_DERIVES_S0: boolean = false;
+
+/** Register a test of a keri-ts group's key exchange with KERIpy; it is skipped until the pinned KERIpy derives `S0`. */
+export function groupKeyTest(name: string, fn: () => Promise<void>): void {
+  Deno.test({ name, ignore: !KERIPY_DERIVES_S0, fn });
+}
+
+/** A party of the key exchange: one KERIpy identifier, or a group of two members of one implementation. */
+export type PartyKind = "KERIpy" | "KERIpy group" | "TypeScript group";
+
+/** The two parties of a group's key exchange, each member with stores and a process or runtime of its own. */
+export interface DerivedGroupPair {
+  issuers: DerivedIpexPeer[];
+  holders: DerivedIpexPeer[];
+}
+
+/** Open both parties, form their groups and introduce everybody. */
+export async function withDerivedGroupPair(
+  issuer: PartyKind,
+  holder: PartyKind,
+  scenario: (pair: DerivedGroupPair) => Promise<void>,
+): Promise<void> {
+  const context = await createInteropContext();
+  const witnesses = await startKeriPyWitnessHarness(context, { aliases: ["wan", "wil", "wes"], protocolVersion: 2 });
+  const open = async (kind: PartyKind, role: string, body: (peer: DerivedIpexPeer) => Promise<void>) => {
+    if (kind === "TypeScript group") return await withDerivedTypeScriptPeer(body, true);
+    const home = `${context.home}/${role}`;
+    await Deno.mkdir(home);
+    return await withPythonPeer({ ...context, home }, undefined, body, "derived", kind === "KERIpy group");
+  };
+  const openParty = async (kind: PartyKind, role: string, body: (peers: DerivedIpexPeer[]) => Promise<void>) =>
+    await open(kind, `${role}-0`, async first => {
+      if (kind === "KERIpy") return await body([first]);
+      await open(kind, `${role}-1`, second => body([first, second]));
+    });
+  const form = async (kind: PartyKind, peers: DerivedIpexPeer[]) => {
+    if (kind === "KERIpy group") await formPythonGroup(peers as PythonGroupPeer[], witnesses.nodes);
+    if (kind === "TypeScript group") await formTypeScriptGroup(peers as TypeScriptGroupPeer[], witnesses.nodes);
+  };
+  try {
+    await openParty(issuer, "issuer", issuers =>
+      openParty(holder, "holder", async holders => {
+        const all = [...issuers, ...holders];
+        for (const peer of all) await peer.enableWitnessedEvidence(witnesses.nodes);
+        const plan: DisclosurePlan = [[all[0].info.schemas[0], "/", ["a/i", "a/status/"]]];
+        await introduce(all, plan);
+        await form(issuer, issuers);
+        await form(holder, holders);
+        await introduce(all, plan);
+        await scenario({ issuers, holders });
+      }));
   } finally {
     await witnesses.close();
     await Deno.remove(context.home, { recursive: true });

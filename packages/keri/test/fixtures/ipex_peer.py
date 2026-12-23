@@ -665,7 +665,7 @@ class PeerControl:
                              "publish_update", "approve_unblind", "finish_unblind", "create_group",
                              "prepare_group_registry", "pending_group_event", "approve_group_event",
                              "group_endpoints", "approve_group_endpoints",
-                             "prepare_group_derived", "approve_group_derived", "final_group_proof", "accept_group_proof"):
+                             "prepare_group_derived", "approve_group_derived", "admit_group_derived", "final_group_proof", "accept_group_proof"):
                 rep.media = getattr(self.peer, action)(**command)
             elif action == "present":
                 rep.media = self.peer.present(**command)

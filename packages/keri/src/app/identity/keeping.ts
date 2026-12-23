@@ -766,6 +766,11 @@ export class Manager {
     return (this.ledger?.has(aid, regid) ?? false) || this.ks.rroots.get([aid, regid]) !== null;
   }
 
+  /** Forget the root `putRegistryRoot` kept for a registry; the caller knows that no update was made from it. */
+  dropRegistryRoot(aid: string, regid: string): void {
+    if (canonicalRegistryRootKeys(aid, regid)) this.ks.rroots.rem([aid, regid]);
+  }
+
   /** The SAIDs of the registries `aid` holds a root for, sorted; from the same two stores as {@link getRegistryRoot}. */
   registriesWithRoot(aid: string): string[] {
     const registries = new Set(this.ledger?.registries(aid) ?? []);
@@ -831,6 +836,11 @@ export class Manager {
   hasSigner(pub: string): boolean {
     if (this.held.has(pub)) return true;
     return this.ks.pris.has(pub);
+  }
+
+  /** Whether this Manager can open a box sealed to `pub` now: its private key is here and is an Ed25519 seed. */
+  canOpen(pub: string): boolean {
+    return this.hasSigner(pub) && this.getSignerByPub(pub).code === MtrDex.Ed25519_Seed;
   }
 
   /** Resolve one signer by qualified public key: held first, then the Keeper's `pris.`. */

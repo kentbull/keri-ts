@@ -113,6 +113,11 @@ export class DeliveryOutbox {
     this.queue.push(message);
   }
 
+  /** Drop the messages that wait. The retry delay stays: it says how the destination answered. */
+  clear(): void {
+    this.queue.length = 0;
+  }
+
   /**
    * Deliver the queued messages in order. A failure keeps the message and schedules a retry; it throws only when
    * `boundMs` is given and failures have lasted that long.
@@ -137,5 +142,57 @@ export class DeliveryOutbox {
       }
     }
     return true;
+  }
+}
+
+/**
+ * What a group's member owes the other members: one {@link DeliveryOutbox} for each, so that one who is away holds up
+ * neither the others nor the operation. A threshold of members can then go on without the rest.
+ */
+export class MemberOutboxes {
+  private readonly boxes = new Map<string, DeliveryOutbox>();
+  /** Messages the transport took so far. */
+  sent = 0;
+
+  /** Queue a message behind the others for the same member. */
+  enqueue(message: Outbound, policy?: Readonly<RetryPolicy>): void {
+    const box = this.boxes.get(message.dest) ?? new DeliveryOutbox(policy);
+    this.boxes.set(message.dest, box);
+    box.enqueue(message);
+  }
+
+  /** Send each member what is due for it. The failure of one is kept in its outbox. */
+  *drain(transport: OutboxDelivery, clock: RuntimeClock): Operation<void> {
+    for (const box of this.boxes.values()) {
+      const waiting = box.length;
+      yield* box.drain(transport, clock);
+      this.sent += waiting - box.length;
+    }
+  }
+
+  /** Whether a message was not tried yet. One that waits for a member who is away does not count. */
+  get hasUntried(): boolean {
+    return [...this.boxes.values()].some((box) => box.length > 0 && box.attempts === 0);
+  }
+
+  /** Why a member is not reached, or null while every one is. */
+  get failure(): DeliveryFailure | null {
+    for (const { failure, length } of this.boxes.values()) if (length > 0 && failure) return failure;
+    return null;
+  }
+
+  /** When messages may be tried again (epoch ms). */
+  *retryTimes(): Iterable<number> {
+    for (const { retryAt } of this.boxes.values()) if (retryAt !== null) yield retryAt;
+  }
+
+  /** Drop what waits: the caller is about to queue it again. A member who is away is still tried no sooner. */
+  clear(): void {
+    for (const box of this.boxes.values()) box.clear();
+  }
+
+  /** The outboxes that still hold something, for an owner that goes on sending without the operation. */
+  *unsent(): Iterable<DeliveryOutbox> {
+    for (const box of this.boxes.values()) if (box.length > 0) yield box;
   }
 }

@@ -16,7 +16,6 @@ import {
   type AgentRuntime,
   approveIssuanceExchange,
   beginIssuance,
-  groupIssuanceElection,
   type Hab,
   isLocalGroupHab,
   type IssuanceOperations,
@@ -178,11 +177,9 @@ function* issuanceCommand(args: Record<string, unknown>, role: "issuer" | "recip
       if (listen !== undefined && (!group || args.out || args.proof)) {
         throw new ValidationError("--listen requires a live group issuance phase, without --out or --proof");
       }
-      const coordinator = parseStringOption(args.coordinator, "coordinator"),
-        custodian = parseStringOption(args.custodian, "custodian");
       if (
         !group
-        && [args.coordinator, args.custodian, args.proposal, args.proposalOutput, args.proof, args.proofOutput].some(
+        && [args.proposal, args.proposalOutput, args.proof, args.proofOutput].some(
           Boolean,
         )
       ) {
@@ -193,13 +190,6 @@ function* issuanceCommand(args: Record<string, unknown>, role: "issuer" | "recip
           kram: hby.cf?.get<{ kram?: KramConfig }>().kram,
           witnessGvrsn: parseGvrsn(args.witnessGvrsn ?? "1"),
         });
-        // The runtime derives the custodian from the coordinator; --custodian only asserts what was expected.
-        const election = group
-          ? groupIssuanceElection(runtime.operations!.issuance, hab.pre!, coordinator)
-          : undefined;
-        if (custodian && election && custodian !== election.custodian) {
-          throw new ValidationError("--custodian differs from the custodian the coordinator elects");
-        }
         const input = parseStringOption(args.input, "input");
         if (input) {
           yield* runtime.reactor.processBytes(yield* call(() => Deno.readFile(input)));
@@ -207,21 +197,15 @@ function* issuanceCommand(args: Record<string, unknown>, role: "issuer" | "recip
         }
         const proofFile = parseStringOption(args.proof, "proof");
         const setupGrant = role === "recipient" ? parseStringOption(args.said, "said") : undefined;
-        // An issuer member's setup of its own group's Grant is the post-BUP proof phase.
+        // An issuer member's setup of its own group's Grant takes the proof of an issuance it had no part in.
         const issuerProof = group && !!setupGrant
           && runtime.exc.retainedInput(setupGrant, { pending: true })?.serder.pre === hab.pre;
         if (proofFile || issuerProof) {
           const grant = parseStringOption(args.said, "said");
           if (!group || !grant) throw new ValidationError("Final group proof requires --said and a group habitat");
           // Mailbox delivery on `multisig` is the default; --proof FILE is the fallback.
-          const verified = yield* acceptGroupDerivedProof(
-            runtime,
-            hab,
-            grant,
-            { coordinator, proof: proofFile ? yield* call(() => Deno.readFile(proofFile)) : undefined },
-            timeout * 1000,
-          );
-          if (!verified) throw new ValidationError("Final group proof requires its accepted current issued BUP");
+          const proof = proofFile ? yield* call(() => Deno.readFile(proofFile)) : undefined;
+          yield* acceptGroupDerivedProof(runtime, hab, grant, proof, timeout * 1000);
           return { grant, registryIssued: true, admitted: false };
         }
         const proofOutput = parseStringOption(args.proofOutput, "proof-output");
@@ -258,7 +242,7 @@ function* issuanceCommand(args: Record<string, unknown>, role: "issuer" | "recip
             artifacts: yield* call(() => Promise.all(artifacts.map(path => Deno.readFile(path)))),
           };
           const prepared = group
-            ? yield* prepareGroupDerivedIssuance(runtime, credential, options, coordinator)
+            ? yield* prepareGroupDerivedIssuance(runtime, credential, options)
             : yield* prepareDerivedIssuance(runtime, wallet, hab, credential, options);
           if ("proposal" in prepared) proposal = prepared.proposal;
           selected = prepared.grant;
@@ -288,7 +272,7 @@ function* issuanceCommand(args: Record<string, unknown>, role: "issuer" | "recip
           }
           const output = parseStringOption(args.proposalOutput, "proposal-output");
           if (output) yield* call(() => Deno.writeFile(output, proposal!, { createNew: true, mode: 0o600 }));
-          if (election!.lead && !proposalFile && !output) {
+          if (!proposalFile && !output) {
             throw new ValidationError(
               "New group issuance requires --proposal-output for the other members' exact selection",
             );
@@ -312,7 +296,6 @@ function* issuanceCommand(args: Record<string, unknown>, role: "issuer" | "recip
             role,
             grant: selected,
             proposal,
-            coordinator,
           }, { timeoutMs: timeout * 1000, auths, listen });
           const { proof, ...facts } = completed;
           if (proof && proofOutput) {

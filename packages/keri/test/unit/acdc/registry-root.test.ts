@@ -15,6 +15,7 @@ import {
   essrChunks,
   Kinds,
   LabelDex,
+  makeBlindState,
   MtrDex,
   parseBytes,
   Salter,
@@ -32,7 +33,15 @@ import {
   assertThrows,
 } from "jsr:@std/assert";
 import { registryRoot } from "../../../../tufa/src/cli/commands/registry-root.ts";
-import { RegistryRoot, RootDeferred, rootExn, RootRefused, RootUnverified } from "../../../src/acdc/salting.ts";
+import { acdcmap, blindate } from "../../../src/acdc/messaging.ts";
+import {
+  RegistryRoot,
+  ROOT_COPY_WAIT_MS,
+  RootDeferred,
+  rootExn,
+  RootRefused,
+  RootUnverified,
+} from "../../../src/acdc/salting.ts";
 import { envelopeFromFrame } from "../../../src/app/protocol/parsering.ts";
 import { createProtocolProcessor } from "../../../src/app/protocol/protocol-processing.ts";
 import { Reactor } from "../../../src/app/protocol/reactor.ts";
@@ -57,6 +66,7 @@ import {
   seed,
   type Side,
   stored,
+  storeGrant,
   type World,
   world,
 } from "../../support/registry-root-world.ts";
@@ -317,7 +327,7 @@ Deno.test("registry root: KRAM exempts a copy delivered long after its window", 
 for (const missing of ["tel", "rotation"] as const) {
   Deno.test(`registry root: offline newcomer copy is retained by escrow once ${missing} state arrives`, async () => {
     await run(function*() {
-      const w = yield* world({ newcomer: true, late: missing === "tel" ? ["outsider"] : [] });
+      const w = yield* world({ newcomer: missing === "tel", late: missing === "tel" ? ["outsider"] : [] });
       yield* seed(w);
       yield* copy(w, w.alice, w.bob);
       assertEquals(held(w, w.bob)?.qb64, w.root.qb64);
@@ -356,7 +366,7 @@ Deno.test("registry root: a member removed before escrow retry is refused and dr
     assertEquals(held(w, w.bob), null);
     assertEquals(stored(w.bob), []);
     assertEquals(notes(w.bob), []);
-    const error = assertThrows(() => w.bob.root.receive(pending), ValidationError, "current signing member");
+    const error = assertThrows(() => w.bob.root.receive(pending), ValidationError, "current member");
     assert(!(error instanceof RootUnverified));
   });
 });
@@ -515,17 +525,15 @@ Deno.test("registry root: a copy with a root other than the retained one is refu
   });
 });
 
-Deno.test("registry root: newcomer catches up after a real rotation; next-key members are never recipients", async () => {
+Deno.test("registry root: a member that only rotates is a recipient, and a newcomer catches up after a real rotation", async () => {
   await run(function*() {
     const w = yield* world({ newcomer: true });
     yield* seed(w);
     yield* copy(w, w.alice, w.bob);
     assertEquals(held(w, w.bob)?.qb64, w.root.qb64);
-    assertThrows(
-      () => w.alice.root.prepare(w.alice.hab, w.outsider.hab.pre!, w.gid, w.registry),
-      ValidationError,
-      "current signing member",
-    );
+    const everyone = [w.alice, w.bob, w.outsider].map(({ hab }) => hab.pre);
+    assertEquals(w.alice.root.members(w.gid), everyone, "the outsider holds a next key only");
+    w.alice.root.prepare(w.alice.hab, w.outsider.hab.pre!, w.gid, w.registry);
     const current = [w.alice, w.bob, w.outsider];
     const rotation = yield* rotate(w, current, current, "2");
     assertEquals(w.alice.root.newcomers(w.alice.group!, rotation), [w.outsider.hab.pre]);
@@ -552,7 +560,7 @@ Deno.test("registry root: full roster replacement catches up from a removed hist
     assertThrows(
       () => w.alice.root.prepare(w.alice.hab, w.bob.hab.pre!, w.gid, w.registry),
       ValidationError,
-      "current signing member",
+      "current member",
     );
     yield* copy(w, w.bob, w.outsider);
     assertEquals(held(w, w.outsider)?.qb64, w.root.qb64);
@@ -640,5 +648,70 @@ Deno.test("registry root: Tufa send --out and receive --message use the same exc
     });
     assertEquals(held(w, w.bob)?.qb64, w.root.qb64);
     assertEquals(w.bob.root.pending(), []);
+  });
+});
+
+/** A second credential of the registry, whose update `alice`'s root (or `root`) blinds as `sn` 2. */
+function* secondUpdate(w: World, root: Salter): Operation<string> {
+  const acdc = acdcmap(w.issuer.hab.pre!, { regid: w.registry, attribute: { d: "", i: w.gid, role: "second" } });
+  const opening = makeBlindState({ salt: root.qb64, sn: 2, acdc: acdc.said!, state: "issued" });
+  const bup = blindate(w.registry, w.event.said!, opening.d.nonce, { sn: 2 });
+  const kel = w.issuer.hab.interact({ data: [{ i: w.registry, s: "2", d: bup.said! }] });
+  for (const side of w.sides) {
+    if (side !== w.issuer) yield* receive(side, kel);
+    yield* receive(side, bup.raw);
+    assertEquals(side.rgy.store.headEvent(w.registry)?.said, bup.said);
+  }
+  return acdc.said!;
+}
+
+Deno.test("registry root: a copy that leaves one anchored update unexplained is not retained", async () => {
+  await run(function*() {
+    const w = yield* world();
+    yield* seed(w);
+    yield* secondUpdate(w, w.root);
+    // The copy names the first update and its credential; nothing tells Bob of the second one.
+    const wire = w.alice.root.prepare(w.alice.hab, w.bob.hab.pre!, w.gid, w.registry, {
+      event: w.event.said!,
+      td: w.acdc,
+    });
+    const pending = said(wire);
+    yield* receive(w.bob, wire);
+    assertEquals([held(w, w.bob), stored(w.bob)], [null, [pending]]);
+    yield* storeGrant(w.bob, [w.credential]);
+    yield* escrows(w.bob);
+    assertEquals([held(w, w.bob), stored(w.bob)], [null, [pending]]);
+  });
+});
+
+Deno.test("registry root: a copy waits seven days for what judges it, also over a restart, and is then dropped", async () => {
+  await run(function*() {
+    const w = yield* world();
+    yield* seed(w);
+    const pending = yield* copy(w, w.alice, w.bob, { td: "" });
+    let now = Date.now() + ROOT_COPY_WAIT_MS - 60_000;
+    const later = () => new RegistryRoot(w.bob.hby, w.bob.rgy, null, undefined, () => now);
+    const root = later();
+    root.processEscrows();
+    assertEquals(stored(w.bob), [pending]);
+    now += 120_000;
+    root.processEscrows();
+    assertEquals(stored(w.bob), []);
+    later();
+    assertEquals(stored(w.bob), [], "a start judges it once more and does not keep it again");
+  });
+});
+
+Deno.test("registry root: a member with several keys gets a box for each and opens with any of them", async () => {
+  await run(function*() {
+    const w = yield* world(), hby = w.alice.hby;
+    const many = hby.makeHab("many", undefined, { icount: 3, isith: "1", ncount: 1, nsith: "1" });
+    const wire = rootExn(w.alice.hab, many.pre!, w.gid, w.registry, w.root, { event: w.event.said! });
+    const essrs = envelopeFromFrame(parseBytes(wire)[0]).essrs!;
+    assertEquals(essrs.length, 3);
+    for (const [index, { raw }] of essrs.entries()) {
+      const plain = JSON.parse(new TextDecoder().decode(many.mgr.open(raw, many.kever!.verfers[index])!));
+      assertEquals([plain.s, plain.ri], [w.root.qb64, many.pre]);
+    }
   });
 });

@@ -18,11 +18,9 @@ import { runtimeTurn } from "../../../src/app/runtime/runtime-turn.ts";
 import { CREDENTIAL_MAILBOX_TOPIC } from "../../../src/core/mailbox/mailbox-topics.ts";
 import { Roles } from "../../../src/core/roles.ts";
 import {
-  copy,
   held,
   notes,
   receive,
-  rotate,
   said,
   seed,
   type Side,
@@ -87,30 +85,29 @@ Deno.test("registry root runtime: a mailbox-polling runtime retains a copy witho
   });
 });
 
-Deno.test("registry root runtime: a polling newcomer retains its copy once the rotation adding it arrives", async () => {
+Deno.test("registry root runtime: a polling member retains its copy once the registry's update arrives", async () => {
   await run(function*() {
     const http = new FakeRuntimeHttpClient();
-    const w = yield* world({ newcomer: true, http });
+    const w = yield* world({ late: ["bob"], http });
     yield* seed(w);
-    yield* copy(w, w.alice, w.bob);
-    const current = [w.alice, w.bob, w.outsider];
-    // The newcomer is offline: the rotation that adds it is not yet local.
-    yield* rotate(w, current, current, "2", [w.outsider]);
-    const wire = prepared(w, w.alice, w.outsider);
-    const eid = mailbox(http, w.outsider.hby, w.outsider, wire);
-    const host = yield* spawn(() => runAgentRuntime(w.outsider.runtime, { hab: w.outsider.hab, pollMailbox: true }));
+    const wire = prepared(w, w.alice, w.bob);
+    const eid = mailbox(http, w.bob.hby, w.bob, wire);
+    const host = yield* spawn(() => runAgentRuntime(w.bob.runtime, { hab: w.bob.hab, pollMailbox: true }));
     try {
-      yield* until(() => drained(w.outsider.hby, w.outsider, eid), "the newcomer did not drain its mailbox");
-      assertEquals(stored(w.outsider), [said(wire)]);
-      assertEquals(held(w, w.outsider), null);
-      // The group rotation arrives; the running escrow loop retains the copy with no command.
-      for (const rotation of w.held) yield* receive(w.outsider, rotation, true);
-      yield* until(() => held(w, w.outsider) !== null, "the escrowed copy was not retained");
+      yield* until(() => drained(w.bob.hby, w.bob, eid), "the member did not drain its mailbox");
+      assertEquals(stored(w.bob), [said(wire)]);
+      assertEquals(held(w, w.bob), null);
+      // The registry's events arrive; the running escrow loop retains the copy with no command.
+      for (const [, kel, tel] of w.late) {
+        yield* receive(w.bob, kel);
+        yield* receive(w.bob, tel);
+      }
+      yield* until(() => held(w, w.bob) !== null, "the escrowed copy was not retained");
     } finally {
       yield* host.halt();
     }
-    assertEquals(held(w, w.outsider)?.qb64, w.root.qb64);
-    assertEquals(stored(w.outsider), []);
+    assertEquals(held(w, w.bob)?.qb64, w.root.qb64);
+    assertEquals(stored(w.bob), []);
   });
 });
 

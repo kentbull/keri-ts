@@ -88,6 +88,8 @@ Deno.test("a group holder admits through the library: propose, list, approve, ac
       const runtime = yield* createAgentRuntime(hby, new FetchHttpClient(), systemClock, {
         acdc: new Regery(hby, baser),
         kram: KRAM,
+        // The one salt suite a group derives under; the issuer is an individual.
+        issuerSaltSuite: "S0",
       });
       const member = hby.makeHab(name);
       sides.push({ name, hby, baser, member, hab: member, runtime } as Side);
@@ -131,8 +133,7 @@ Deno.test("a group holder admits through the library: propose, list, approve, ac
         new Diger({ qb64: h1.hab.kever!.lastEst.d }),
         holders.flatMap((side) => side.hab.sign(body.raw, true)),
       );
-    // The holder group's presentation registry, its inception sealed by the group; the same event is the
-    // coordinator, an accepted group event that elects its custodian.
+    // The holder group's presentation registry, its inception sealed by the group; every party accepts it.
     const presentation = h1.runtime.acdc!.makeRegistry("presented", h1.hab.pre!);
     const presentationRip = presentation.store.event(presentation.regk!)!;
     const state = h1.hab.kever!;
@@ -204,9 +205,9 @@ Deno.test("a group holder admits through the library: propose, list, approve, ac
         side.hab.pre,
         issuer.hab.pre,
       ]]);
-      const begun = approveGroupIssuanceExchange(side.runtime.operations!.issuance, grant, coordinator.said!);
+      const begun = approveGroupIssuanceExchange(side.runtime.operations!.issuance, grant);
       assertEquals(
-        side.runtime.operations!.issuance.liveOf(grant)!.group!.xid,
+        side.runtime.operations!.issuance.liveOf(grant)!.xid,
         begun.xid,
         "the derived transaction id is the one DH approved",
       );

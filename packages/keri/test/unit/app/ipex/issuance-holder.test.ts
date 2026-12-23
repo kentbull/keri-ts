@@ -8,7 +8,7 @@ import { assert, assertEquals, assertThrows } from "jsr:@std/assert";
 import { type Operation } from "npm:effection@^3.6.0";
 import { RegistryAuthor } from "../../../../src/acdc/authoring.ts";
 import { BaserDerivedUpdateStore, RegistryCustody } from "../../../../src/acdc/custody.ts";
-import { RegistryUsedError } from "../../../../src/acdc/dhke-individual.ts";
+import { RegistryUsedError } from "../../../../src/acdc/dhking.ts";
 import { RootDeferred } from "../../../../src/acdc/salting.ts";
 import type { Hab } from "../../../../src/app/identity/habbing.ts";
 import {
@@ -391,7 +391,7 @@ Deno.test("an issuer that crashed after anchoring completes by itself without a 
   await run(function*() {
     const s = yield* scenario(), { holderOps, grant, issuerHab, reg } = yield* bothReplied(s);
     const credential = s.issuer.runtime.exc.retainedInput(grant)!.nests![0].body as SerderACDC;
-    s.issuer.runtime.ipex!.individualDhke(issuerHab).keepRoots(grant);
+    s.issuer.runtime.ipex!.dhke(issuerHab).keepRoots(grant);
     s.issuer.runtime.ipex!.release(issuerHab.pre!);
     // The crash window: the update is staged, anchored and accepted, but the Grant is not finished or proved.
     const custody = new RegistryCustody({
@@ -445,7 +445,7 @@ Deno.test("two live Grants on one registry cannot both take its root", async () 
 
 /** Stage the credential's update from the round's root, as the issuer's step does. */
 function stage(s: Scenario, issuer: Hab, regid: string, grant: string) {
-  const dh = s.issuer.runtime.ipex!.individualDhke(issuer);
+  const dh = s.issuer.runtime.ipex!.dhke(issuer);
   dh.keepRoots(grant);
   const custody = new RegistryCustody({
     hby: s.issuer.hby,
@@ -491,7 +491,7 @@ Deno.test("a registry whose root was kept takes no second exchange, also after t
     abandonIssuance(issuerOps, grant, "starting over");
     yield* refuses(() => beginIssuance(issuerOps, pending.grant), "holds a root already");
     const refused = assertThrows(
-      () => s.issuer.runtime.ipex!.individualDhke(issuerHab).approve(pending.grant),
+      () => s.issuer.runtime.ipex!.dhke(issuerHab).approve(pending.grant),
       RegistryUsedError,
     );
     assertEquals(refused.registry, reg.regid);
@@ -525,7 +525,7 @@ Deno.test("once the update is accepted a new exchange on that registry is refuse
 Deno.test("a root that no accepted update commits is never offered for copying to other members", async () => {
   await run(function*() {
     const s = yield* scenario(), { issuerOps, issuerHab, reg, grant } = yield* bothReplied(s);
-    s.issuer.runtime.ipex!.individualDhke(issuerHab).keepRoots(grant);
+    s.issuer.runtime.ipex!.dhke(issuerHab).keepRoots(grant);
     const copies = s.issuer.runtime.registryRoot!;
     assertEquals(copies.held(issuerHab.pre!), [reg.regid], "the issuer holds the uncommitted root");
     // Every copy is authorized through `registry()`, which needs the accepted, anchored update.

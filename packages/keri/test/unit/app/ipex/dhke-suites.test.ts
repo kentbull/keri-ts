@@ -128,7 +128,7 @@ Deno.test("a reply key under D, B or C gives an S0 issuer the holder's salt", as
     for (const { qb64, name } of peer.keys) {
       const s = yield* on({ issuerSuite: "S0" }), { reg, grant, issuer } = yield* opened(s);
       yield* replyWith(s, grant, reg.regid, qb64);
-      const [{ body }] = parseBytes(s.issuer.runtime.ipex!.individualDhke(issuer).outstandingQuery(grant));
+      const [{ body }] = parseBytes(s.issuer.runtime.ipex!.dhke(issuer).outstandingQuery(grant));
       const { pk } = (body as SerderKERI).sad!.q as { pk: Record<string, string> };
       const raw = SALT_SUITE_S0.agree(pair, new Matter({ qb64: pk[reg.regid] }).raw, transcript)!;
       const salt = new Salter({ raw, code: MtrDex.Salt_128 }).qb64;
@@ -139,9 +139,9 @@ Deno.test("a reply key under D, B or C gives an S0 issuer the holder's salt", as
 
 Deno.test("a holder derives S0 alone from an Ed25519 query key, and both suites from an X25519 one", async () => {
   await run(function*() {
-    for (const [index, suites] of [[0, ["S0"]], [1, ["S0"]], [2, ["S0", "S1"]]] as [number, string[]][]) {
+    for (const [index, suites] of [[0, ["S0"]], [1, ["S0"]], [2, ["S0", "S1"]]] as [number, SaltSuiteName[]][]) {
       const s = yield* scenario(), { reg, grant, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
-      s.holder.runtime.ipex!.individualDhke(holder).approve(grant);
+      s.holder.runtime.ipex!.dhke(holder).approve(grant);
       yield* queryWith(s, grant, reg.regid, vectors.usable[0].keys[index].qb64);
       const candidates = holder.mgr.scopes.candidates({ aid: holder.pre!, xid: grant, registry: reg.regid });
       assertEquals(candidates.map(({ suite }) => suite), suites);
@@ -245,7 +245,7 @@ function phaseOf(s: Scenario, grant: string): string {
 Deno.test("an issuer derives once a witness of the holder confirmed the reply's signer, and asks until then", async () => {
   await run(function*() {
     const { s, issuerOps, reg, grant, issuer, holder, witness, stranger, notice } = yield* refreshing();
-    const dh = s.issuer.runtime.ipex!.individualDhke(issuer), first = dh.heldAskAt(grant)!;
+    const dh = s.issuer.runtime.ipex!.dhke(issuer), first = dh.heldAskAt(grant)!;
     assert(first > s.clock.now() && first <= s.clock.now() + AskSchedule.FirstAskMs);
     assertEquals([phaseOf(s, grant), issuerSalts(s, grant, reg.regid)], ["peerKeyStatePending", []]);
     yield* notice(stranger);

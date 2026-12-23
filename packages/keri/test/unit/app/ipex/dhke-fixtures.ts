@@ -51,7 +51,7 @@ export function* groupHolder(s: Scenario<RuntimeClock>): Operation<Hab> {
   yield* runtime.reactor.processBytes(inception, { local: true });
   yield* s.issuer.runtime.reactor.processBytes(inception);
   habs.unshift(hab);
-  runtime.ipex!.groupDhke(hab);
+  runtime.ipex!.dhke(hab);
   return hab;
 }
 

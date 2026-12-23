@@ -939,7 +939,7 @@ export class Exchanger {
     // Without a KRAM lifetime no DH round can run under the Grant.
     if (!issuer || typeof issuee !== "string" || !due) return [];
     const local = [issuer, issuee].filter((aid) => this.hby.habs.has(aid));
-    const missing = local.filter((aid) => this.rounds.ofGrant(aid, serder) === null);
+    const missing = local.filter((aid) => this.rounds.awaits(aid, serder));
     if (missing.length === 0) return [];
     const registries = blindRegistries(serder, nests);
     if (registries.length === 0) return [];
@@ -2006,7 +2006,7 @@ export class Exchanger {
     if (now > first) {
       const serder = partial ? this.hby.db.epse.get([said]) : null;
       // Its DH round ends the Grant then, and this escrow has no time of its own for it.
-      const isHeldByRound = serder !== null && this.rounds.isCommitted(serder);
+      const isHeldByRound = serder !== null && this.rounds.isHeld(serder);
       return isHeldByRound ? { kind: "pending", family, expiresAt: null } : { kind: "expired", family, expiresAt };
     }
     return { kind: "pending", family, expiresAt };

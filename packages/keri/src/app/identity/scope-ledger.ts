@@ -1,5 +1,5 @@
 /**
- * The secrets of DH rounds and the registry roots they agreed, for the individual identifiers of one Keeper.
+ * The secrets of DH rounds and the registry roots they agreed, for the local identifiers of one Keeper.
  *
  * A scope is what one agreed salt covers: today one registry in one DH transaction, named `<transaction>/<registry>`.
  *
@@ -31,17 +31,24 @@ export interface RoundScope {
 /** A salt agreed in an open round that no update has proven yet. */
 export interface CandidateSalt {
   registry: string;
-  /** SAID of the peer's message it was derived from. */
+  /** SAID of the message it came from: the peer's, or that of the group member that derived it. */
   said: string;
-  suite: SaltSuiteName;
+  /** The salt suite that derived it; null for one that another member of the group derived. */
+  suite: SaltSuiteName | null;
   salt: Salter;
+}
+
+/** A candidate as it is stored. */
+export interface StoredCandidate extends CandidateSalt {
+  /** Tells apart the candidates of one message: the suite, or the place among the salts another member sent. */
+  label: string;
 }
 
 /** What a kept root is recorded with. */
 export interface KeptRoot {
   root: Salter;
-  /** The salt suite that derived it. */
-  suite: SaltSuiteName;
+  /** The salt suite that derived it, when that is known here. */
+  suite: SaltSuiteName | null;
   state: ScopeState;
   /** Ordinal of the first registry update made from the root. */
   from: bigint;
@@ -61,6 +68,8 @@ export interface ScopeLedgerOwner {
   /** The keys of its Keeper; throws while that is locked or not encrypted. */
   rootCrypto(): RootCrypto;
 }
+
+const SUITE_NAMES: readonly SaltSuiteName[] = ["S0", "S1"];
 
 /** The name of the scope a registry has in a DH transaction. */
 export function scopeId(xid: string, registry: string): string {
@@ -98,25 +107,26 @@ export class ScopeLedger {
   }
 
   /**
-   * Keep the salts one identifier derived in a round, one for each registry, message of the peer and suite. All of them
-   * stay: only the issuer's update shows which one it used.
+   * Keep the salts one identifier derived in a round, one for each registry, message of the peer and suite, or all those
+   * one message of another member brought. All of them stay: only the issuer's update shows which one it used.
    */
   keepCandidates(aid: string, xid: string, candidates: readonly CandidateSalt[]): void {
     const { aeid, encrypter } = this.owner.rootCrypto();
-    const rows = candidates.map(({ registry, said, suite, salt }): SealedRow => ({
-      keys: [aid, xid, registry, said, suite],
+    const rows = candidates.map(({ registry, said, suite, salt }, index): SealedRow => ({
+      keys: [aid, xid, registry, said, suite ?? `salt${index}`],
       cipher: encrypter.encrypt({ prim: salt }),
     }));
     this.ks.pinSealed(this.ks.scand, aeid, rows);
   }
 
   /** The candidate salts of one registry in an open round. Those of one message are together, `S0` before `S1`. */
-  candidates({ aid, xid, registry }: RoundScope): CandidateSalt[] {
-    const found: CandidateSalt[] = [];
+  candidates({ aid, xid, registry }: RoundScope): StoredCandidate[] {
+    const found: StoredCandidate[] = [];
     for (const [keys, cipher] of this.ks.scand.getTopItemIter([aid, xid, registry, ""])) {
-      const [, , , said, suite] = keys;
+      const [, , , said, label] = keys;
       if (said === DHKE_KEY_NAME) continue;
-      found.push({ registry, said, suite: suite as SaltSuiteName, salt: this.salt(cipher) });
+      const suite = SUITE_NAMES.find((name) => name === label) ?? null;
+      found.push({ registry, said, suite, label, salt: this.salt(cipher) });
     }
     return found;
   }
@@ -143,7 +153,13 @@ export class ScopeLedger {
     this.db.transaction(() => {
       this.db.scope.pin(
         [sid],
-        new ScopeRecord({ kind: "registry", x: scope.xid, suite, state: isAccepted ? "root" : "staged", holders }),
+        new ScopeRecord({
+          kind: "registry",
+          x: scope.xid,
+          suite: suite ?? undefined,
+          state: isAccepted ? "root" : "staged",
+          holders,
+        }),
       );
       this.db.rscope.pin([scope.registry, ordinalKey(from)], sid);
     });

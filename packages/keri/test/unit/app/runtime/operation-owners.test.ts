@@ -101,13 +101,13 @@ Deno.test("runtime loop: an accepted rotation that adds a member re-seals the he
     reachable(w.alice, w.bob);
     reachable(w.alice, w.outsider);
     yield* running(w.alice);
-    yield* until(() => posted.length >= 1);
-    assertEquals(posted.length, 1, "the loop's first pass sends the inception member its copy");
+    yield* until(() => posted.length >= 2);
+    assertEquals(posted.length, 2, "the first pass sends a copy to the other member and to the one that only rotates");
     const current = [w.alice, w.bob, w.outsider];
     yield* rotate(w, current, current, "2");
-    yield* until(() => posted.length >= 3);
+    yield* until(() => posted.length >= 4);
     yield* settle();
-    assertEquals(posted.length, 3, "one copy for the newcomer and one for the rekeyed member, once");
+    assertEquals(posted.length, 4, "one more for each, sealed to its new key, once");
   });
 });
 

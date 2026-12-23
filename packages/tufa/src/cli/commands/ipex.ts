@@ -159,7 +159,7 @@ export function* ipexGrantCommand(args: Record<string, unknown>): Operation<void
     return yield* ipexIssueCommand(args);
   }
   if (
-    args.credential || args.resume || args.artifact || args.coordinator || args.custodian || args.proposal
+    args.credential || args.resume || args.artifact || args.proposal
     || args.proposalOutput || args.proofOutput
   ) {
     throw new ValidationError("Fresh issuance options require --issue");

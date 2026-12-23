@@ -105,8 +105,6 @@ export function registerIpexCmds(program: Command, dispatch: CommandDispatch): v
             .option("--prepare", "Freeze an exact presentation Grant for group sender-threshold collection")
             .option("--issue", "Explicitly derive a fresh registry root with the recipient before issuing")
             .option("--listen <port>", "Loopback direct intake during a live group --issue phase")
-            .option("--coordinator <said>", "Exact accepted group coordinator event")
-            .option("--custodian <aid>", "Elected member frozen by the selected coordinator")
             .option(
               "--proposal <file>",
               "Exact group Grant proposal: issuance with --issue --resume; presentation with --prepare",
@@ -161,11 +159,9 @@ export function registerIpexCmds(program: Command, dispatch: CommandDispatch): v
         .description("Explicitly approve DH for one pending issuance Grant; does not Admit")
         .requiredOption("--said <said>", "Exact pending ACDC v2 issuance Grant")
         .option("--listen <port>", "Loopback direct intake during live group setup")
-        .option("--coordinator <said>", "Exact accepted group coordinator event")
-        .option("--custodian <aid>", "Elected member frozen by the selected coordinator")
         .option(
           "--proof <file>",
-          "Verify final group issuance proof from a file instead of the mailbox after separate BUP approval",
+          "Take the public proof of an issuance this member had no part in from a file instead of the mailbox",
         )
         .option("--input <file>", "Ingest signed Grant/public evidence before explicit setup")
         .option("--timeout <seconds>", "Elapsed setup limit (default: 60)"),

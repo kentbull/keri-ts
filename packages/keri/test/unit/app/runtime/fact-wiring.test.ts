@@ -934,7 +934,7 @@ const cells: Cell[] = [
         credential,
         options: { recipient: holder.pre, message: "Issue", date: now() },
       });
-      runtime.ipex!.individualDhke(issuer).outstandingQuery(grant);
+      runtime.ipex!.dhke(issuer).outstandingQuery(grant);
       const body = reply(DHKE_ROUTE, { x: grant, pk: { [registry.regk!]: generateKeyPair().publicKey } }, {
         pre: holder.pre,
         pvrsn: Vrsn_2_0,

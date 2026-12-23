@@ -48,7 +48,7 @@ function* settle(s: Scenario, ops: ReturnType<Scenario["owner"]>, grants: string
 
 /** The holder's explicit consent, which in these tests is the raw DH owner. */
 function holderApproves(s: Scenario, grant: string, index = 0) {
-  return s.holder.runtime.ipex!.individualDhke(s.holder.habs[index]).approve(grant);
+  return s.holder.runtime.ipex!.dhke(s.holder.habs[index]).approve(grant);
 }
 
 Deno.test("issuance completes: Grant, query, reply, anchored BUP, finish, proof support, done", async () => {
@@ -86,7 +86,7 @@ Deno.test("issuance completes: Grant, query, reply, anchored BUP, finish, proof 
     assertEquals(last.dest, s.holder.habs[0].pre);
     assert(!text(last.msg).includes("/ipex/grant"), "final message is proof support only");
     // The independent holder can finish the original Grant from what crossed the wire.
-    assertEquals((yield* s.holder.runtime.ipex!.individualDhke(s.holder.habs[0]).finish(grant)).kind, "accept");
+    assertEquals((yield* s.holder.runtime.ipex!.dhke(s.holder.habs[0]).finish(grant)).kind, "accept");
     const root = hab.mgr.getRegistryRoot(hab.pre!, credential.regid!)!;
     assertEquals(s.holder.habs[0].mgr.getRegistryRoot(s.holder.habs[0].pre!, credential.regid!)!.qb64, root.qb64);
     assertEquals(new Set(s.changes.map((c) => c.id)), new Set([grant]));
@@ -156,7 +156,7 @@ Deno.test("a holder whose Grant support leaves out issuer KEL events asks once, 
     holderApproves(s, grant);
     yield* settle(s, ops, [grant]);
     assertEquals(issuanceStatus(ops, grant), { state: "done", role: "issuer", phase: "issued" });
-    assertEquals((yield* holder.runtime.ipex!.individualDhke(holder.habs[0]).finish(grant)).kind, "accept");
+    assertEquals((yield* holder.runtime.ipex!.dhke(holder.habs[0]).finish(grant)).kind, "accept");
     assert(holder.runtime.exc.complete(grant));
   });
 });
@@ -184,7 +184,7 @@ Deno.test("the proof support sent after proving carries only the anchoring event
       [`ixn:${sn + 1}`, "bup"],
       "later: exactly the anchoring interaction event and the registry update",
     );
-    assertEquals((yield* s.holder.runtime.ipex!.individualDhke(s.holder.habs[0]).finish(begun.grant)).kind, "accept");
+    assertEquals((yield* s.holder.runtime.ipex!.dhke(s.holder.habs[0]).finish(begun.grant)).kind, "accept");
   });
 });
 
@@ -232,7 +232,7 @@ Deno.test("issuing.py: a Grant past its original exchange deadline reads expired
     yield* ops.processOnce();
     assertEquals(issuanceStatus(ops, grant).state, "expired");
     assertEquals([s.log.length, hab.kever!.sn], [sent, sn]);
-    assertThrows(() => s.issuer.runtime.ipex!.individualDhke(hab).complete(grant), ValidationError);
+    assertThrows(() => s.issuer.runtime.ipex!.dhke(hab).complete(grant), ValidationError);
     yield* ops.processOnce();
     assertEquals(s.log.length, sent);
   });
@@ -253,7 +253,7 @@ Deno.test("a holder that never replies leaves the wait timed-out; abandon is loc
     assertEquals((yield* waitForIssuance(s.issuer.runtime.results, ops, grant, { timeoutMs: 150 })).outcome, "settled");
     yield* ops.processOnce();
     assertEquals(s.log.length, sent);
-    assertThrows(() => s.issuer.runtime.ipex!.individualDhke(hab).complete(grant), ValidationError);
+    assertThrows(() => s.issuer.runtime.ipex!.dhke(hab).complete(grant), ValidationError);
     abandonIssuance(ops, grant);
     assertEquals(
       issuanceStatus(ops, grant),
@@ -315,7 +315,7 @@ Deno.test("an issuer restarted before the reply repeats its Grant and the same q
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     yield* ops.processOnce();
     approveIssuanceExchange(holderOps, grant);
-    const lateReply = s.holder.runtime.ipex!.individualDhke(holderHab).outgoing.pull()!;
+    const lateReply = s.holder.runtime.ipex!.dhke(holderHab).outgoing.pull()!;
 
     s.issuer.runtime.ipex!.release(hab.pre!);
     const sent = s.log.length, sn = hab.kever!.sn, reloaded = s.owner();
@@ -459,7 +459,7 @@ Deno.test("two identifiers issue concurrently on one owner without crossing", as
       const [issuerHab, holderHab] = [s.issuer.habs[i], s.holder.habs[i]], other = s.issuer.habs[1 - i];
       assert(issuerHab.mgr.getRegistryRoot(issuerHab.pre!, regs[i].regid));
       assertEquals(other.mgr.getRegistryRoot(other.pre!, regs[i].regid), null, "the other identifier holds no root");
-      yield* s.holder.runtime.ipex!.individualDhke(holderHab).finish(grant);
+      yield* s.holder.runtime.ipex!.dhke(holderHab).finish(grant);
       assertEquals(
         issuerHab.mgr.getRegistryRoot(issuerHab.pre!, regs[i].regid)!.qb64,
         holderHab.mgr.getRegistryRoot(holderHab.pre!, regs[i].regid)!.qb64,
@@ -504,7 +504,7 @@ Deno.test("a peer that took the query and lost it before consenting still answer
     const s = yield* scenario(), ops = s.owner(), reg = yield* s.registry(0);
     const { grant } = yield* proposeIssuance(ops, { credential: reg.credential(), options: grantOptions(s) });
     yield* ops.processOnce(); // Grant and query reach the holder, which retains the query for its consent
-    const holderDh = s.holder.runtime.ipex!.individualDhke(s.holder.habs[0]);
+    const holderDh = s.holder.runtime.ipex!.dhke(s.holder.habs[0]);
     holderDh.close(); // the process that held it ends: KRAM keeps the replay record, the persisted query stays
     holderApproves(s, grant);
     assertEquals(holderDh.outgoing.length, 1, "consent replays the persisted query without a resend");

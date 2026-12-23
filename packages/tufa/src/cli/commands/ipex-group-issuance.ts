@@ -2,7 +2,7 @@
  * Finite group issuance commands: a caller of the runtime's `operations.issuance`.
  *
  * The runtime owns the group protocol (`keri-ts/runtime`: `prepareGroupIssuance`, `approveGroupIssuance`,
- * `approveGroupIssuanceExchange`, `followGroupIssuanceProof`, the per-operation steps and the proof broadcast).
+ * `approveGroupIssuanceExchange`, `takeGroupIssuanceProof`, the per-operation steps and the proof broadcast).
  * This file only hosts what a one-shot command needs around it: the workers, an optional direct listener, an elapsed
  * limit, the wallet inventory reaction and the `root_copy` read-back.
  */
@@ -18,10 +18,8 @@ import {
   approveGroupIssuance,
   approveGroupIssuanceExchange,
   consoleLogger,
-  followGroupIssuanceProof,
-  type GroupFollowOptions,
-  groupIssuanceElection,
   groupIssuanceProof,
+  groupIssuanceProposals,
   type Hab,
   type IssuanceGrantOptions,
   type IssuanceOperations,
@@ -30,6 +28,7 @@ import {
   type PreparedGroupGrant,
   prepareGroupIssuance,
   RegistryCustody,
+  takeGroupIssuanceProof,
   ValidationError,
   waitForIssuance,
   type WitnessAuthMap,
@@ -43,23 +42,20 @@ export interface GroupIssuanceRequest {
   role: "issuer" | "recipient";
   grant: string;
   proposal?: Uint8Array;
-  /** SAID of the accepted group event that elects the custodian; default the group's latest establishment. */
-  coordinator?: string;
 }
-/** Contribution completion is distinct from verified issuance; neither result implies Admit. */
+/** An issued credential; the holder's Admit is a separate consent. */
 export interface GroupIssuanceResult {
   grant: string;
   xid: string;
   registry: string;
-  contributed: true;
-  registryIssued: boolean;
+  registryIssued: true;
   admitted: false;
   /**
-   * Exact public proof for the issuer members who left before the separate BUP join.
-   * The custodian also sends it to them by mailbox on `multisig`; this copy is the file fallback.
+   * Exact public proof for the members that took no part. The member that proposed the Grant also sends it to them by
+   * mailbox on `multisig`; this copy is the file fallback.
    */
   proof?: Uint8Array;
-  /** The custodian's root copies to the other members, sent by the runtime's replicator after issuance completes. */
+  /** Copies of the root to the members that did not read it in the registry update, sent by the runtime's replicator after issuance completes. */
   rootCopies?: RootCopyLine[];
 }
 
@@ -79,42 +75,47 @@ function owner(runtime: AgentRuntime): IssuanceOperations {
   return ops;
 }
 
-/** Prepare only the elected issuer's first partial Grant. */
+/** Prepare the Grant of a group with this member's signature; this member then exchanges the keys for the group. */
 export function* prepareGroupDerivedIssuance(
   runtime: AgentRuntime,
   credential: SerderACDC,
   options: IssuanceGrantOptions,
-  coordinator?: string,
 ): Operation<PreparedGroupGrant> {
-  return yield* prepareGroupIssuance(owner(runtime), { credential, options }, coordinator);
+  return yield* prepareGroupIssuance(owner(runtime), { credential, options });
 }
 
 /**
- * Follow a contributed group issuance only to accept the custodian's final proof, from `proof` bytes or the
- * mailbox, until the elapsed limit. Signs nothing.
+ * Accept a group issuance this member took no part in, by another member's public proof: `proof` bytes, or what the
+ * mailbox brings until the elapsed limit. Signs nothing.
  */
 export function* acceptGroupDerivedProof(
   runtime: AgentRuntime,
   hab: Hab,
   grant: string,
-  options: GroupFollowOptions,
+  proof: Uint8Array | undefined,
   timeoutMs: number,
-): Operation<boolean> {
+): Operation<void> {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new ValidationError("Proof timeout must be positive");
-  const ops = owner(runtime);
-  yield* followGroupIssuanceProof(ops, grant, options);
-  const member = localGroupMember(runtime.hby, hab.pre!);
+  const ops = owner(runtime), member = localGroupMember(runtime.hby, hab.pre!);
+  if (proof) yield* takeGroupIssuanceProof(ops, proof);
   const { status } = yield* withRuntimeWorkers(
     runtime,
     { hab: member, pollMailbox: true },
-    () => waitForIssuance(runtime.results, ops, grant, { timeoutMs }),
+    () => waitForIssuance(runtime.results, ops, grant, { timeoutMs, want: "admit" }),
   );
-  if (status.state === "done") return true;
-  if (status.state === "active") {
-    abandonIssuance(ops, grant, ELAPSED);
-    throw new ValidationError("Final group proof did not arrive and verify before the timeout");
-  }
-  throw new ValidationError(status.reason);
+  if (isIssued(status)) return;
+  throw new ValidationError(
+    status.state === "active" ? "Final group proof did not arrive and verify before the timeout" : reasonOf(status),
+  );
+}
+
+/** Whether the registry update is accepted here; a holder may still have to admit. */
+function isIssued(status: IssuanceStatus): boolean {
+  return status.state === "done" || (status.state === "active" && status.needs === "admit");
+}
+
+function reasonOf(status: IssuanceStatus): string {
+  return "reason" in status && status.reason !== undefined ? status.reason : ELAPSED;
 }
 
 /** Own an optional direct listener before releasing the selected group's setup consent. */
@@ -152,64 +153,47 @@ export function* runGroupDerivedIssuance(
   });
 }
 
-/** Consent, wait to the elapsed limit, and report. Issuer members return once they have contributed. */
+/**
+ * Consent, wait to the elapsed limit, and report. Every member stays until the update is accepted: it signs the key
+ * exchange and the update without being asked again. A holder stops where it needs its separate Admit consent.
+ */
 function* runGroupIssuance(
   runtime: AgentRuntime,
   wallet: Wallet,
   request: GroupIssuanceRequest,
   { timeoutMs, auths }: GroupIssuanceOptions,
 ): Operation<GroupIssuanceResult> {
-  const ops = owner(runtime), { hab, coordinator, grant: selected } = request;
-  const member = localGroupMember(runtime.hby, hab.pre!), lead = groupIssuanceElection(ops, hab.pre!, coordinator).lead;
-  const started = runtime.clock.now();
-  const { grant, xid } = request.role === "issuer"
+  const ops = owner(runtime), { hab, grant: selected } = request, isIssuer = request.role === "issuer";
+  const member = localGroupMember(runtime.hby, hab.pre!), started = runtime.clock.now();
+  const { grant, xid } = isIssuer
     ? yield* approveGroupIssuance(ops, selected, {
       proposal: request.proposal,
-      coordinator,
       anchor: { auths, fallbackAfterMs: 0 },
     })
-    : approveGroupIssuanceExchange(ops, selected, coordinator);
-  // An issuer member is done once it has contributed; a holder stops where it needs its separate Admit consent.
-  const contributed = (status: IssuanceStatus) =>
-    status.state === "active" && request.role === "issuer" && !lead && status.phase === "awaitingAnchor";
-  const completed = (status: IssuanceStatus) =>
-    status.state === "done" || (status.state === "active" && status.needs === "admit");
+    : approveGroupIssuanceExchange(ops, selected);
   const { status } = yield* withRuntimeWorkers(
     runtime,
     { hab: member, pollMailbox: true },
-    () =>
-      waitForIssuance(runtime.results, ops, grant, {
-        timeoutMs,
-        want: request.role === "issuer" && !lead ? "contributed" : "admit",
-      }),
+    () => waitForIssuance(runtime.results, ops, grant, { timeoutMs, want: "admit" }),
   );
-  if (!completed(status) && !contributed(status)) {
+  if (!isIssued(status)) {
     if (status.state === "active") abandonIssuance(ops, grant, ELAPSED);
-    const elapsed = status.state === "active" || status.state === "expired" || status.state === "done";
-    throw new ValidationError(elapsed ? ELAPSED : status.reason);
+    const hasElapsed = status.state === "active" || status.state === "expired";
+    throw new ValidationError(hasElapsed ? ELAPSED : reasonOf(status));
   }
   const origin = runtime.exc.retainedInput(grant, { pending: true })?.nests?.[0].body
     ?? runtime.exc.retainedInput(grant)!.nests![0].body;
   const registry = (origin as SerderACDC).regid!;
-  const issued = completed(status);
-  const result: GroupIssuanceResult = {
-    grant,
-    xid,
-    registry,
-    contributed: true,
-    registryIssued: issued,
-    admitted: false,
-  };
-  if (!issued) return result;
-  if (request.role === "issuer" && lead) {
+  const result: GroupIssuanceResult = { grant, xid, registry, registryIssued: true, admitted: false };
+  if (isIssuer) {
     const head = runtime.acdc!.store.headEvent(registry)!;
     const custody = new RegistryCustody({ hby: runtime.hby, hab, registry: wallet.registry, store: ops.deps.derived });
-    wallet.recordIssued(origin as SerderACDC, head.said!, { blinder: custody.derivedOpening(head) });
-    result.proof = yield* groupIssuanceProof(ops, grant);
+    // A member that signed the update did not author it, so it derives the opening from the root.
+    wallet.recordIssued(origin as SerderACDC, head.said!, { blinder: custody.issuedOpening(head, origin.said!) });
+    const proposal = groupIssuanceProposals(ops, hab).find((item) => item.grant === grant);
+    if (proposal?.proposer === member.pre) result.proof = yield* groupIssuanceProof(ops, grant);
   }
-  if (!lead) return result;
-  // The DH custodian retained the root and an accepted, issuer-anchored BUP exists. The issuance succeeded; the
-  // runtime's replicator sends the copies, and this reads their outcome under the remaining --timeout.
+  // The issuance succeeded; the runtime's replicator sends the copies, and this reads their outcome in the time left.
   const rootCopies = yield* sendRootCopies(runtime, hab, [registry], {
     timeoutMs: started + timeoutMs - runtime.clock.now(),
   });

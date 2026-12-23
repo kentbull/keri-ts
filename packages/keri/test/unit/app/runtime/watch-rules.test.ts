@@ -66,6 +66,7 @@ import {
   type World,
 } from "../../../support/wiring-world.ts";
 import { carry, type GroupPartyWorld, openGroup } from "../ipex/group-ipex-fixtures.ts";
+import { completed, consentAll, openWorld, ops as issuanceOf, settled } from "../ipex/group-share-world.ts";
 import { deadlineOf, type Party, type Scenario, scenarioOn } from "../ipex/issuance-fixtures.ts";
 import { presentationOn, STATES } from "../ipex/unblinding-fixtures.ts";
 import {
@@ -617,6 +618,26 @@ const scenes: Readonly<Record<WatchKind, readonly FactScene[]>> = {
     },
   }],
   issuance: [{
+    fact: "registryRoot",
+    *arrange() {
+      const shared = yield* openWorld({ members: ["ia"] }, { members: ["ha", "hb"] }), [, hb] = shared.holders;
+      const grant = yield* consentAll(shared);
+      yield* completed(shared, grant);
+      yield* settled(shared);
+      yield* hb.host!.halt();
+      // As at a member that accepted the Grant by another member's proof, before its copy of the root came.
+      const { mgr } = hb.hab, holds = mgr.hasRegistryRoot.bind(mgr);
+      mgr.hasRegistryRoot = () => false;
+      return {
+        watch: { kind: "issuance", ops: issuanceOf(hb), grant, want: "admit" },
+        act() {
+          mgr.hasRegistryRoot = holds;
+          mgr.facts.send({ kind: "registryRoot", aid: hb.hab.pre! });
+        },
+        runtime: hb.runtime,
+      };
+    },
+  }, {
     fact: "issuance",
     *arrange(world) {
       const { s, issuer: ops, grant } = yield* granted(world);

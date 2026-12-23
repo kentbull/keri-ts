@@ -39,6 +39,7 @@ import { messagize } from "../../core/protocol-serialization.ts";
 import { RegistryRecord } from "../../core/records.ts";
 import { dgKey } from "../../db/core/keys.ts";
 import { loadNests } from "../../db/exchange/exchange-nests.ts";
+import { makeNowIso8601 } from "../../time/mod.ts";
 import { Credentialer, Regery, Registry, serializeCredential } from "../../vdr/credentialing.ts";
 import { envelopeFromFrame } from "../protocol/parsering.ts";
 import { type AgentRuntime } from "../runtime/agent-runtime.ts";
@@ -69,6 +70,7 @@ import type { ProtocolProcessor } from "../protocol/protocol-processing.ts";
 import { Reactor } from "../protocol/reactor.ts";
 import { abortable } from "../runtime/abortable.ts";
 import { collectBytes } from "../transport/byte-source.ts";
+import { isBlindedByRoot, readBlindUpdate, requireSaltSharing } from "./blind-approval.ts";
 import { findLocalGroupMember as findLocalMember, groupMemberHasKey, uniqueMembers } from "./group-members.ts";
 import {
   acdcV2RegistryProposal,
@@ -108,7 +110,10 @@ import {
 /** What an ACDC v2 registry approval reuses or discloses. */
 export interface AcdcV2ApprovalOptions {
   anchor?: SerderKERI;
+  /** The opening of an update whose state is public. A blinded update comes without one. */
   opening?: RegistryDisclosure;
+  /** The sealed salts of the proposal of a blinded update; they go on in this member's own wrapper. */
+  salts?: readonly string[] | null;
   resume?: boolean;
 }
 
@@ -132,6 +137,8 @@ interface RpyAttrs {
 
 /** Approve one exact ACDC v2 TEL/anchor through existing member signing and ordinary processors.
  * A returned wrapper records consent, not quorum/witness/TEL completion; retry the accepted-state owners.
+ * An update without a public opening is blinded: this member signs it only when it can read it, and keeps the root it
+ * read it with first (`readBlindUpdate`).
  * `resume` reuses this member's recorded anchor signatures after a crash instead of signing again.
  */
 export function* approveAcdcV2Registry(
@@ -139,7 +146,7 @@ export function* approveAcdcV2Registry(
   protocol: ProtocolProcessor,
   group: Hab,
   event: SerderACDC,
-  { anchor, opening, resume }: AcdcV2ApprovalOptions = {},
+  { anchor, opening, salts = null, resume }: AcdcV2ApprovalOptions = {},
 ): Operation<MultisigMessage> {
   const registry = protocol.registry, member = localGroupMember(hby, group.pre);
   if (!registry || group.db !== hby.db || registry.db !== hby.db) {
@@ -154,6 +161,14 @@ export function* approveAcdcV2Registry(
   }
   if (opening && (event.ilk !== "bup" || !vetBlind(opening, event.sad!.b as string))) {
     throw new ValidationError("Invalid proposed event opening.");
+  }
+  if (event.ilk === "rip") requireSaltSharing(hby, member, group.pre);
+  const isBlinded = event.ilk === "bup" && !opening;
+  if (isBlinded) {
+    const { root } = readBlindUpdate(hby, member, { group: group.pre, bup: event, salts });
+    if (!hby.mgr.hasRegistryRoot(group.pre, checked.regid)) {
+      hby.mgr.putRegistryRoot(group.pre, checked.regid, root);
+    }
   }
   const seal = { i: checked.regid, s: event.sad!.n, d: event.said! };
   const retained = registry.store.anchor(event.said!);
@@ -246,7 +261,9 @@ export function* approveAcdcV2Registry(
   const input = new Reactor(protocol);
   yield* input.processBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), tel), { local: true });
   yield* input.processBytes(concatBytes(Counter.makeGVC(Vrsn_2_0), own), { local: true });
-  const proposal = yield* prepareAcdcV2RegistryExn(member.pre, tel, own, registry.store);
+  // The other members judge the proposal's age by the runtime's clock.
+  const stamp = makeNowIso8601(new Date(protocol.now())), carried = isBlinded ? salts : null;
+  const proposal = yield* prepareAcdcV2RegistryExn(member.pre, tel, own, registry.store, carried, { stamp });
   const signed = signGroupMessage(member, "", proposal);
   yield* input.processBytes(signed.message, { local: true });
   yield* protocol.processEscrowsOnce();
@@ -416,8 +433,10 @@ export function routeForKelEvent(serder: SerderKERI): MultisigKelRoute | null {
   }
 }
 
-/** Collaborators the ACDC v2 registry approval adds to the shared channels. */
-export interface RegistryChannels extends ApprovalChannels {
+/** Collaborators of an ACDC v2 registry approval. */
+export interface RegistryChannels {
+  readonly protocol: ProtocolProcessor;
+  readonly postman: Poster;
   readonly registryStore: RegistryStore | null;
 }
 
@@ -443,9 +462,12 @@ export function* approveRegistryV2Proposal(
   }
   const envelope = envelopeFromFrame(nests[0]), opening = [...envelope.bsqs, ...envelope.bsss];
   if (opening.length > 1) throw new ValidationError("Registry proposal carries multiple openings.");
+  const isBlinded = proposal.salts !== null
+    || (opening.length > 0 && isBlindedByRoot(hby, group.pre, proposal.tel, opening[0]));
   const approval = yield* approveAcdcV2Registry(hby, runtime.protocol, group, proposal.tel, {
     anchor: proposal.anchor,
-    opening: opening[0],
+    opening: isBlinded ? undefined : opening[0],
+    salts: proposal.salts,
     resume: options.resume,
   });
   const published = yield* publishAcdcV2Registry(hby, runtime.postman, group, approval);
