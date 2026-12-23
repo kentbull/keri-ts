@@ -146,7 +146,7 @@ function candidate(
 /**
  * A copy of a query KRAM accepted before and still remembers, authenticated again; null when it is not one, and then
  * {@link stageKram} decides. Nothing is written: the copy renews no window. Once the cache row is pruned a copy is a new
- * message, which its own date makes untimely.
+ * message, judged by its own date; its receiver recognizes it then.
  */
 export function repeatedQuery(
   db: Baser,

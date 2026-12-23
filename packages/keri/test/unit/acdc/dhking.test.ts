@@ -1205,8 +1205,8 @@ for (const keys of [1, 2]) {
 }
 
 // A sender repeats identical bytes when it has no reply. The first copy is authenticated and answered; each later one
-// is answered with the stored reply, a limited number of times.
-Deno.test("identical copies of an accepted DH query are each answered with the one stored reply, at most eight times", async () => {
+// is answered with the stored reply.
+Deno.test("identical copies of an accepted DH query are each answered with the one stored reply", async () => {
   await run(function*() {
     let skew = 0;
     const hbys = [];
@@ -1267,9 +1267,9 @@ Deno.test("identical copies of an accepted DH query are each answered with the o
     const answer = right.dh.outgoing.pull()!;
     assertEquals(answer.kin, "reply");
 
-    // Each identical copy says that the issuer may lack the reply, up to a limit.
-    for (let i = 0; i < 9; i++) assertEquals(right.dh.processQuery(copy()), { kind: "accept" });
-    assertEquals(right.dh.outgoing.length, 8, "eight copies are answered");
+    // Each identical copy says that the issuer may lack the reply.
+    for (let i = 0; i < 20; i++) assertEquals(right.dh.processQuery(copy()), { kind: "accept" });
+    assertEquals(right.dh.outgoing.length, 20);
     while (right.dh.outgoing.length) {
       assertEquals(right.dh.outgoing.pull()!.msg, answer.msg, "the stored reply, unchanged");
     }

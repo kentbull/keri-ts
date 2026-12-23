@@ -22,9 +22,6 @@ export const QUERY_RESEND_CAP_MS = 8000;
 /** The longest gap between two copies of a DH query, in milliseconds. */
 export const QUERY_REPEAT_CAP_MS = 300_000;
 
-/** How many copies of a query an individual issuee answers with its stored reply; anyone can replay a genuine query. */
-export const MAX_REPLY_REPEATS = 8;
-
 /** When a DH query is due: at once, then after gaps that double. Its owner stops asking when the round needs no query. */
 export class QueryRepeats {
   private sends = 0;

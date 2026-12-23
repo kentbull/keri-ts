@@ -64,7 +64,6 @@ import { type AskRequest, DISCARD_OUTPUT, QUERY_ANSWER_LIMIT_MS, type QueryReque
 import { fetchStoredTsgs, type ReplyProcessDecision, type Revery, unverifiedReplyDecision } from "../core/routing.ts";
 import { makeNowIso8601 } from "../time/mod.ts";
 import { DhkeRounds, grantTransactionId } from "./dhke-rounds.ts";
-import { MAX_REPLY_REPEATS, QUERY_RESEND_MS } from "./query-resend.ts";
 import { validateUpdate, verifyRegistryAnchor } from "./regeventing.ts";
 import { publicOpeningAttachment, type RegistryStore } from "./registering.ts";
 
@@ -214,10 +213,6 @@ interface DhkeOperation {
   accepted: Uint8Array | null;
   /** Body of the last peer query this operation accepted; a copy may carry the same body under newer signatures. */
   acceptedBody: Uint8Array | null;
-  /** When a group's reply was last queued for the issuer (epoch ms); copies re-emit it at most once per base interval. */
-  repliedAt: number;
-  /** How many copies of the query an individual issuee has answered with its stored reply. */
-  repliesRepeated: number;
   /**
    * An individual issuee's roots by registry, one from each query it accepted, newest last. The issuer's update shows
    * which of them the issuer used. Process memory only: after a restart the newest, which the Keeper holds, is left.
@@ -428,8 +423,6 @@ export class Dhke implements AuxiliaryQueryProcessor {
       reply: null,
       accepted: null,
       acceptedBody: null,
-      repliedAt: 0,
-      repliesRepeated: 0,
       candidates: [],
       signedAt: null,
       proposal: null,
@@ -680,26 +673,17 @@ export class Dhke implements AuxiliaryQueryProcessor {
   /**
    * A copy of the accepted query: nothing is verified, derived or contributed again, so a member round that
    * already holds its `sign` contribution is not asked for another. The copy means that the issuer may lack the reply,
-   * so the stored one goes again: an individual's once for each copy, at most {@link MAX_REPLY_REPEATS} times, and a
-   * group's at most once per {@link QUERY_RESEND_MS}.
+   * so the stored one goes again, once for each copy for as long as the Grant lives. A group's custodian sends it.
    */
   private duplicateQuery(op: DhkeOperation): { kind: "accept" } {
-    if (!op.reply) return { kind: "accept" };
-    if (this.group) {
-      const isDue = this.now() - op.repliedAt >= QUERY_RESEND_MS;
-      if (this.custody(op) && isDue) this.emitReply(op);
-      return { kind: "accept" };
-    }
-    if (op.repliesRepeated >= MAX_REPLY_REPEATS) return { kind: "accept" };
-    op.repliesRepeated++;
-    this.emitReply(op);
+    const isSender = !this.group || this.custody(op);
+    if (op.reply && isSender) this.emitReply(op);
     return { kind: "accept" };
   }
 
-  /** Queue the stored reply for the issuer and note when. */
+  /** Queue the stored reply for the issuer. */
   private emitReply(op: DhkeOperation): void {
     this.outgoing.push({ kin: "reply", dest: op.issuer, msg: op.reply!.slice() });
-    op.repliedAt = this.now();
   }
 
   /** Revery decides reply threshold acceptance before any issuer derivation or retention. */

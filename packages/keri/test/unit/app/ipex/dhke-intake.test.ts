@@ -63,6 +63,18 @@ function* opened(s: Scenario, loses: (sent: Sent) => boolean = () => false) {
   return { issuerOps, holderOps, reg, grant, issuer, holder };
 }
 
+/** A group of the holder's identifier alone, in place of that identifier, which the issuer knows too. */
+function* groupHolder(s: Scenario): Operation<Hab> {
+  const { hby, runtime, habs } = s.holder, mids = [habs[0].pre!];
+  const { hab, serder, sigers } = hby.makeGroupHab("group", habs[0], mids, mids, undefined, { isith: "1", nsith: "1" });
+  const inception = messagize(serder, { sigers, gvrsn: Vrsn_2_0 });
+  yield* runtime.reactor.processBytes(inception, { local: true });
+  yield* s.issuer.runtime.reactor.processBytes(inception);
+  habs.unshift(hab);
+  runtime.ipex!.dhke(hab);
+  return hab;
+}
+
 /** Step both owners until the holder holds the credential. */
 function* complete(s: Scenario, issuerOps: IssuanceOperations, holderOps: IssuanceOperations, grant: string) {
   const isHeld = () => s.holder.runtime.exc.complete(grant);
@@ -186,6 +198,39 @@ Deno.test("a query first read minutes after its date is taken, held and answered
   });
 });
 
+Deno.test("a group holder takes a query it first reads minutes after its date, and repeats its one reply", async () => {
+  await run(function*() {
+    const s = yield* scenario(), group = yield* groupHolder(s), queries: Sent[] = [];
+    const { grant } = yield* opened(s, (sent) => {
+      if (isDh(sent, "qry")) queries.push(sent);
+      return isDh(sent, "qry");
+    });
+    const { runtime } = s.holder, dh = runtime.ipex!.dhke(group);
+    assertEquals([dh.group, rowOf(s, group, grant)!.querySaid], [true, undefined]);
+    s.clock.skew += 120_000;
+    yield* runtime.reactor.processBytes(queries[0].msg);
+    assertExists(rowOf(s, group, grant)!.querySaid, "taken two minutes after its date");
+    const coordinator = { sn: group.kever!.sn, said: group.kever!.said };
+    dh.approve(grant, { coordinator, custodian: s.holder.habs[1].pre! });
+    const replies = () => {
+      const sent: string[] = [];
+      while (dh.outgoing.length) {
+        const { msg } = dh.outgoing.pull()!;
+        if (isDh({ src: "", dest: "", msg }, "rpy")) sent.push(text(msg));
+      }
+      return sent;
+    };
+    // The group's reply is its member's proposal until the group's own threshold intake accepts it.
+    const [proposal] = replies();
+    yield* runtime.reactor.processBytes(new TextEncoder().encode(proposal), { local: true });
+    const first = replies();
+    assertEquals(first.length, 1);
+    s.clock.skew += 60_000;
+    yield* runtime.reactor.processBytes(queries[0].msg);
+    assertEquals(replies(), first);
+  });
+});
+
 Deno.test("a late query is refused when its date is outside the life of its Grant", async () => {
   await run(function*() {
     const s = yield* scenario();
@@ -301,6 +346,9 @@ Deno.test("an identical query replayed minutes after the reply brings the same r
       assertEquals(dh.outgoing.pull()!.msg, first.msg);
       assertEquals(state(), before);
     }
+    s.clock.skew = pastDeadline(s.holder, grant);
+    yield* s.holder.runtime.reactor.processBytes(queries[0].msg);
+    assertEquals(dh.outgoing.length, 0, "a copy that arrives after the Grant's end is not answered");
   });
 });
 

@@ -161,7 +161,7 @@ Operations on IPEX exchanges end as follows. The Grant's own deadline is the pro
   the first one later would lose them all. What the lag does against replays the round does: an identical copy changes
   nothing, and a different one has to be later-dated. A KERIpy holder still has the lag.
 - The holder makes one reply. An identical copy of a query says the reply may be lost, so the same bytes go again, once for
-  each copy and eight times at most. The first reply the issuer accepts fixes the round.
+  each copy, until the Grant ends. For a group the custodian sends them. The first reply the issuer accepts fixes the round.
 - The issuer takes a reply by the same rule: dated inside the life of the live Grant, and sent by its recipient. The reply is
   never dated again either, so an issuer that reads it late would otherwise lose it and every copy.
 - A round that ended leaves its outcome (`confirmed`, `abandoned`) in `dhrd.` for as long as its Grant is stored.
