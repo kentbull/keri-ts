@@ -706,6 +706,8 @@ export interface DhkeRoundRecordShape {
   grant?: string;
   /** The Grant's sender, the issuer. */
   sender?: string;
+  /** The Grant's recipient, the issuee. */
+  recipient?: string;
   role?: DhkeRole;
   phase?: DhkePhase;
   /** Registries the round agrees salts for. */
@@ -735,6 +737,7 @@ export interface DhkeRoundRecordShape {
 export class DhkeRoundRecord extends RawRecord<DhkeRoundRecordShape> implements DhkeRoundRecordShape {
   declare grant?: string;
   declare sender?: string;
+  declare recipient?: string;
   declare role?: DhkeRole;
   declare phase?: DhkePhase;
   declare registries?: string[];

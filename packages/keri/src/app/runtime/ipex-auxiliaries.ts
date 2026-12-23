@@ -17,7 +17,7 @@
  */
 import type { SerderKERI } from "cesr-ts";
 import { DhkeRounds } from "../../acdc/dhke-rounds.ts";
-import { Dhke } from "../../acdc/dhking.ts";
+import { Dhke, transactionOf } from "../../acdc/dhking.ts";
 import type { RegistryObserver } from "../../acdc/observing.ts";
 import { Unblind } from "../../acdc/unblinding.ts";
 import type { KeriDispatchEnvelope } from "../../core/dispatch.ts";
@@ -174,10 +174,10 @@ export class IpexAuxiliaries implements AuxiliaryQueryProcessor {
     return !isOwn && this.claims(serder);
   }
 
-  /** A DH query is timely for the life of the Grant it names; see {@link Dhke.isInGrantLife}. */
+  /** A DH query or reply is timely for the life of the Grant it names; see {@link Dhke.isInGrantLife}. */
   hasOwnWindow(serder: SerderKERI): boolean {
     if (serder.route !== Dhke.Route) return false;
-    const owners = this.select(serder);
+    const owners = this.claimants("dhke", serder.pre, transactionOf(serder));
     return owners.some((owner) => owner instanceof Dhke && owner.isInGrantLife(serder));
   }
 

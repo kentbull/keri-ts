@@ -165,7 +165,7 @@ export interface AuxiliaryQueryProcessor {
   /** Whether an identical copy of a query that was accepted before reaches {@link processQuery} instead of being a replay. */
   takesRepeat?(serder: SerderKERI): boolean;
   /**
-   * Whether a query's date is inside a window its receiver keeps itself, such as the life of the exchange it names. KRAM
+   * Whether the date of a query or reply is inside a window its receiver keeps itself, such as the life of the exchange it names. KRAM
    * then does not refuse it for its age.
    */
   hasOwnWindow?(serder: SerderKERI): boolean;
@@ -358,7 +358,7 @@ function* dispatchMessage(
   if (isAuxiliary && qvy?.holdUnread?.(envelope)) return { envelope, decision: { kind: "accept" } };
   const allowance = {
     takesRepeat: isAuxiliary && qvy?.takesRepeat?.(serder) === true,
-    hasOwnWindow: isAuxiliary && qvy?.hasOwnWindow?.(serder) === true,
+    hasOwnWindow: (isAuxiliary || serder.ilk === "rpy") && qvy?.hasOwnWindow?.(serder) === true,
   };
   // Retained history was KRAM-admitted where it was first received; its window here has passed by design. Queries
   // and replies are never retained history and always pass KRAM.

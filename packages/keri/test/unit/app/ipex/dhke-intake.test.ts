@@ -304,6 +304,91 @@ Deno.test("an identical query replayed minutes after the reply brings the same r
   });
 });
 
+/** A DH reply of `hab` with a key of its own, delivered to the issuer. */
+function* sendReply(s: Scenario, hab: Hab, { xid, regid, offset = 0 }: QueryShape) {
+  const body = reply(Dhke.Route, { x: xid, pk: { [regid]: generateKeyPair().publicKey } }, {
+    pre: hab.pre!,
+    pvrsn: Vrsn_2_0,
+    stamp: makeNowIso8601(new Date(s.clock.now() + offset)),
+  });
+  yield* s.issuer.runtime.reactor.processBytes(hab.endorse(body, { gvrsn: Vrsn_2_0 }));
+}
+
+/** The root the issuer holds for a registry, or null. */
+const issuerRoot = (s: Scenario, regid: string) => {
+  const [issuer] = s.issuer.habs;
+  return issuer.mgr.getRegistryRoot(issuer.pre!, regid)?.qb64 ?? null;
+};
+
+Deno.test("an issuer that first reads the reply minutes after its date completes the exchange", async () => {
+  await run(function*() {
+    const s = yield* scenario(), replies: Sent[] = [];
+    const { issuerOps, holderOps, reg, grant } = yield* opened(s, (sent) => {
+      if (isDh(sent, "rpy")) replies.push(sent);
+      return isDh(sent, "rpy");
+    });
+    approveIssuanceExchange(holderOps, grant);
+    yield* holderOps.processOnce();
+    s.clock.skew += 120_000;
+    assertEquals(replies.length, 1);
+    yield* s.issuer.runtime.reactor.processBytes(replies[0].msg);
+    assertExists(issuerRoot(s, reg.regid));
+    yield* complete(s, issuerOps, holderOps, grant);
+  });
+});
+
+Deno.test("a late reply is refused outside the life of its Grant, and from anyone but its recipient", async () => {
+  await run(function*() {
+    const s = yield* scenario(2), [holder, other] = s.holder.habs;
+    const { reg, grant } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    const shape = { xid: grant, regid: reg.regid };
+    s.clock.skew += 60_000;
+    yield* sendReply(s, holder, { ...shape, offset: -70_000 });
+    yield* sendReply(s, holder, { ...shape, offset: 2_000 });
+    yield* sendReply(s, other, { ...shape, offset: -30_000 });
+    yield* sendReply(s, other, shape);
+    assertEquals(issuerRoot(s, reg.regid), null);
+    s.clock.skew = pastDeadline(s.issuer, grant);
+    for (const offset of [-60_000, 0]) yield* sendReply(s, holder, { ...shape, offset });
+    assertEquals(issuerRoot(s, reg.regid), null, "the Grant has ended");
+  });
+});
+
+Deno.test("a reply dated after its Grant's end is outside its life, though inside KRAM's drift", async () => {
+  await run(function*() {
+    const s = yield* scenario(), { grant, issuer, holder } = yield* opened(s, (sent) => isDh(sent, "qry"));
+    s.clock.skew = pastDeadline(s.issuer, grant) - 500;
+    const rounds = new DhkeRounds(s.issuer.hby.db);
+    const covers = (offset: number) => {
+      const stamp = makeNowIso8601(new Date(s.clock.now() + offset));
+      const body = reply(Dhke.Route, {}, { pre: holder.pre!, pvrsn: Vrsn_2_0, stamp });
+      return rounds.covers(issuer.pre!, grant, body, s.clock.now());
+    };
+    assertEquals([covers(-900), covers(900)], [true, false]);
+  });
+});
+
+Deno.test("a reply replayed after the round is fixed changes nothing", async () => {
+  await run(function*() {
+    const s = yield* scenario(), replies: Sent[] = [];
+    const { holderOps, reg, grant, holder } = yield* opened(s, (sent) => {
+      if (isDh(sent, "rpy")) replies.push(sent);
+      return false;
+    });
+    approveIssuanceExchange(holderOps, grant);
+    yield* holderOps.processOnce();
+    const root = issuerRoot(s, reg.regid),
+      row = JSON.stringify(s.issuer.hby.db.dhrd.get([s.issuer.habs[0].pre!, grant]));
+    assertExists(root);
+    s.clock.skew += 120_000;
+    yield* s.issuer.runtime.protocol.processEscrowsOnce();
+    yield* s.issuer.runtime.reactor.processBytes(replies[0].msg);
+    yield* sendReply(s, holder, { xid: grant, regid: reg.regid, offset: -60_000 });
+    assertEquals(issuerRoot(s, reg.regid), root);
+    assertEquals(JSON.stringify(s.issuer.hby.db.dhrd.get([s.issuer.habs[0].pre!, grant])), row);
+  });
+});
+
 Deno.test("lost replies: each repeat of the query brings the same reply again, and one round has one body each way", async () => {
   await run(function*() {
     let lost = 0;

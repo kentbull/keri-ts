@@ -10,11 +10,11 @@ import { KramPruner, type KramPruneResult } from "./kram-pruning.ts";
 import { type KramStageRefusal, repeatedQuery, stageKram } from "./kram-staging.ts";
 import { isKramLateReason, kramExchangeId } from "./kram-time.ts";
 
-/** What the receiver of one query answers although KRAM alone would refuse it. */
+/** What the receiver of one query or reply takes although KRAM alone would refuse it. */
 export interface KramAllowance {
   /** An identical copy of a query it accepted, which is otherwise a replay. */
   takesRepeat?: boolean;
-  /** A query older than its lag, because the receiver has judged its date against a window of its own. */
+  /** A message older than its lag, because the receiver has judged its date against a window of its own. */
   hasOwnWindow?: boolean;
 }
 

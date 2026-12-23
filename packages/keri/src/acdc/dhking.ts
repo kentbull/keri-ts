@@ -253,6 +253,12 @@ export interface DhkeOutgoing {
   msg: Uint8Array;
 }
 
+/** The unvalidated transaction id a DH query or reply names. */
+export function transactionOf({ ilk, sad }: SerderKERI): unknown {
+  const data = (ilk === "rpy" ? sad?.a : sad?.q) as { x?: unknown } | undefined;
+  return data?.x;
+}
+
 /**
  * Issuer/issuee DH for an explicitly approved pending Grant. Wire
  * intake cannot approve work. Inject as ProtocolProcessor.qvy and register on
@@ -918,12 +924,12 @@ export class Dhke implements AuxiliaryQueryProcessor {
   }
 
   /**
-   * Whether a query was made inside the life of the live Grant it names. Such a query is taken however late it is read:
-   * its issuer never dates it again, and the round, not the date, refuses what is not new.
+   * Whether a query or reply was made inside the life of the live Grant it names. Such a message is taken however late it
+   * is read: its sender never dates it again, and the round, not the date, refuses what is not new.
    */
-  isInGrantLife(query: SerderKERI): boolean {
-    const xid = (query.sad?.q as { x?: unknown } | undefined)?.x;
-    return typeof xid === "string" && this.rounds.covers(this.hab.pre!, xid, query, this.now());
+  isInGrantLife(message: SerderKERI): boolean {
+    const xid = transactionOf(message);
+    return typeof xid === "string" && this.rounds.covers(this.hab.pre!, xid, message, this.now());
   }
 
   /** The query for the key state a sender signed under and this store lacks, or null when it has all it needs. */

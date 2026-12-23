@@ -80,16 +80,19 @@ export class DhkeRounds {
   }
 
   /**
-   * Whether `query`, naming transaction `xid`, was made inside the life of a live Grant its sender addressed to `aid`,
-   * at `now` (epoch ms). The row exists only while the Grant is stored and its sender's signatures were verified.
+   * Whether `message`, a query or reply naming transaction `xid`, was made inside the life of the live Grant between its
+   * sender and `aid`, at `now` (epoch ms). A query comes from the Grant's sender and a reply from its recipient. The row
+   * exists only while the Grant is stored and its sender's signatures were verified.
    *
-   * The Grant and the query are dated by one issuer's clock, so their order needs no allowance for drift.
+   * A reply dated by a clock that runs behind the issuer's can seem older than its Grant; KRAM's own lag still takes it.
    */
-  covers(aid: string, xid: string, query: SerderKERI, now: number): boolean {
+  covers(aid: string, xid: string, message: SerderKERI, now: number): boolean {
     const row = this.open(aid, xid, now);
-    const isAddressedHere = row?.role === "issuee" && row.sender === query.pre;
-    if (!isAddressedHere) return false;
-    const date = timestampMicros(query.stamp), opened = timestampMicros(row.opened), due = timestampMicros(row.due);
+    if (!row) return false;
+    const isQueryToHere = message.ilk === "qry" && row.role === "issuee" && row.sender === message.pre;
+    const isReplyToHere = message.ilk === "rpy" && row.role === "issuer" && row.recipient === message.pre;
+    if (!isQueryToHere && !isReplyToHere) return false;
+    const date = timestampMicros(message.stamp), opened = timestampMicros(row.opened), due = timestampMicros(row.due);
     if (date === null || opened === null || due === null) return false;
     return opened <= date && date < due;
   }
@@ -137,6 +140,7 @@ export class DhkeRounds {
     return {
       grant: grant.said,
       sender: grant.issuer,
+      recipient: grant.issuee,
       role: aid === grant.issuer ? "issuer" : "issuee",
       phase,
       registries: [...grant.registries],
