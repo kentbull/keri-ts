@@ -343,23 +343,13 @@ process, and a local group's members that are not held there are delivered to. P
 the sender's alone, so they need no party. Unblind keeps one live operation per Grant and does not yet support a Habery
 that holds both the requester and the responder of one Grant; that is the same re-keying.
 
-### Pacing
+### When background work runs
 
-Every background loop is a worker with one input Deck of packets (`app/runtime/doing.ts`). It wakes when its Deck holds
-a packet or at the earliest retry or expiry time it holds, runs one pass, then waits at least one tock on the runtime
-clock. There is no sweep. A `DoerPacing` is `{ tockMs }`: the rest after each pass, so packets that keep arriving cost
-at most one pass per tock.
-
-| Loop                                                                              | Rest after a pass       | Runtime option    |
-| --------------------------------------------------------------------------------- | ----------------------- | ----------------- |
-| Responses, escrows, OOBI, authentication, delegation, counseling, TEL publication | 31.25 ms                | `protocolPacing`  |
-| Delivery workers (`Poster.deliverDo`, the query sender) and KRAM pruning          | 31.25 ms                | `protocolPacing`  |
-| Operation owners (and the root replicator)                                        | 50 ms (`OWNER_TOCK_MS`) | `ownerPacing`     |
-| `KelPublisher`                                                                    | 250 ms                  | `publisherPacing` |
-| Mailbox poller worker selection                                                   | 31.25 ms                | `pollerPacing`    |
-
-A host that must be gentler (a browser wallet in a background tab, a mobile wallet on battery) passes longer
-`DoerPacing` values; a test passes small ones.
+Every background loop is a worker with one input Deck of packets (`app/runtime/doing.ts`). It runs a pass when its Deck
+holds a packet or at the earliest retry or expiry time it holds, and at no other time. There is no sweep, no rest between
+passes and no pacing option: an idle wallet runs nothing, so there is nothing to slow down in a background tab or on
+battery. What a host can set is how often the network is used: `mailboxPolling`, `operationRetry`, `kelPublishRetry`,
+`counselorReceiptRetry` and `issuanceQueryResendMs`.
 
 A worker with nothing waiting reads no store and arms no timer. `runAgentRuntime` connects the fact ports of the
 store objects (`Baser.facts`, `Manager.facts`, `Reger.facts`, the registry store's `facts`) to one fact router and
@@ -376,7 +366,7 @@ query repeats every 8 s. A signal expires at its own time (`Signaler.SignalTimeo
 holds its retry, resend and Grant expiry times; a mailbox publication holds its next attempt.
 
 `openWebWallet` and `runAgentRuntime` run all of these. A host that composes an owner itself gives it a `WorkPort` and
-runs `workerDo(work, clock, tockMs, (packets) => owner.processOnce(packets))`. Calling `processOnce()` without packets
+runs `workerDo(work, clock, (packets) => owner.processOnce(packets))`. Calling `processOnce()` without packets
 is one full look, for a command that runs passes by hand.
 
 ### Failures, retries and what is durable

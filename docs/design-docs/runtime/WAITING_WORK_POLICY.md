@@ -5,7 +5,9 @@ document is the list. [ADR-0013](../../adr/adr-0013-simple-component-flows.md) s
 
 ## Rules
 
-- A worker sleeps on its input Deck and on the earliest due time of the work it holds. It never polls or sweeps.
+- A worker sleeps on its input Deck and on the earliest due time of the work it holds. It never polls or sweeps, and
+  does not rest between passes. Only a remote party that pushes nothing is
+  [asked again at an interval](#asking-somebody-who-pushes-nothing).
 - A limit is a time and never a number of passes. It is stored with the work and is true **at** the due time (`>=`).
 - A pass tries the work first and judges its age afterwards, so what arrives by the due time still counts.
 - KERIpy's value is used where it has one that applies. A limit KERIpy does not have is marked **none** below; it is
@@ -155,6 +157,20 @@ Waits for a result, and work outside the runtime's own workers:
 | Verifier webhook                                                | a 2xx answer                                                                                                               | 24 hours after its first failure (`webhookWindowMs`, [below](#the-end-of-a-verifier-webhook)); at once when the Grant it reports is not held any more                             | dead letter: stored as failed and never retried         |
 | Evidence of a Grant a verifier holds                            | the credential to be verified, or a current observation for ACDC v2                                                        | 1 hour after the first failed take-in (`evidenceWindowMs`, [below](#the-end-of-a-grants-evidence)); at once when an ACDC v2 Grant is [refused](#a-refused-acdc-v2-grant) for good | the Grant is stored as failed and never looked at again |
 | Boot-service teardown of a closed session                       | each backend's answer to the delete                                                                                        | **no deadline**                                                                                                                                                                   | none; retried 5 s doubling to 300 s                     |
+
+### Asking somebody who pushes nothing
+
+These remote parties say nothing by themselves, so the time of the next question is the work. None of them looks at local
+state.
+
+| Work                                                 | Asked again after                              | Ends                                      |
+| ---------------------------------------------------- | ---------------------------------------------- | ----------------------------------------- |
+| Mailbox long poll                                    | at once after a served poll; refusals as above | with the runtime                          |
+| Hosted watcher's look at each witness                | 30 s (`pollIntervalMs`)                        | with the watcher                          |
+| Observer's pull from its registrars                  | 5 s (`intervalMs`)                             | with the observer                         |
+| Verifier's look at an ACDC v2 observer               | 1 s (`observeIntervalMs`)                      | as [below](#the-end-of-a-grants-evidence) |
+| Witness receipt after a 202 answer                   | 100 ms doubling to 1 s                         | 30 s in all                               |
+| `tufa kfboot` onboarding: operations of the provider | 500 ms                                         | the command's `timeoutMs`                 |
 
 ### The end of a verifier webhook
 

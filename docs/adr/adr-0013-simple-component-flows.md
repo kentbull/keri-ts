@@ -48,6 +48,31 @@ client object identity never chooses failure semantics.
 A shared Deck is not broadcast. Define its consumer and routing; fan out only when
 actual consumers require it. Preserve demonstrated ordering without global ordering.
 
+### How a worker runs
+
+Every background worker is a component with one input Deck, wired at composition. Its loop is the same everywhere:
+
+1. sleep until the Deck holds a packet, or until the earliest time the worker holds: a retry or an expiry of one item;
+2. take the packets and run one pass, which reads the store again;
+3. give the host one turn, so that a worker with more to do does not keep timers, sockets and requests from running;
+4. go on at once when a packet came meanwhile, or when the pass says it can continue.
+
+Nothing runs on a fixed interval. There is no rest between passes, no sweep and no option that sets a pace, because a
+worker with nothing to do does not run and holds no timer. KERIpy re-runs each Doer on every cycle of a Doist, which
+cannot suspend a Doer until something happens. Effection can, so keri-ts keeps the components, Decks and pass bodies and
+drops only the empty cycles.
+
+- The clock appears in a loop only as a stored due time of an item. The
+  [waiting-work policy](../design-docs/runtime/WAITING_WORK_POLICY.md) lists each one.
+- A due time that has passed must be acted on, moved or forgotten by the pass it starts. One that is left behind starts
+  pass after pass.
+- A pass takes everything off the Decks its worker sleeps on, also what it cannot use yet, which it keeps itself. A Deck
+  that is left with something in it starts pass after pass too.
+- A remote party that pushes nothing has to be asked again at a time. That is a
+  [pull](../design-docs/runtime/WAITING_WORK_POLICY.md#asking-somebody-who-pushes-nothing), with its interval in the
+  policy, and never a way to notice local state.
+- A test holds the clock still while workers run. It advances the clock only to a time it is about.
+
 ### Facts, the fact router and its wiring table
 
 Background workers learn of committed state from typed facts. An owner of state sends a fact after its commit, the fact
@@ -64,6 +89,18 @@ input Decks of the workers that depend on it.
   it looks at on every packet: an index from packet to held item is a second place to forget an input.
 - What a pass cannot do now is parked with the reason it waits for: a packet kind, or its own retry or expiry time. An
   expiry is applied before the check that parks the item, so an item waiting for a signer still ends in time.
+
+### Adding a fact
+
+1. Add the kind to `Fact` (`core/packets.ts`). It names one change of state and carries what identifies the item.
+2. Send it where the state is committed: the owner of the store calls `facts.send` after its commit, on a change only.
+3. Add its row to `factWiring` with the workers whose pass reads that state, and one comment line with the reason for each.
+4. Give each new cell its case in `fact-wiring.test.ts`: the waiting work moves when the fact is routed, and stays where it
+   is when it is not.
+5. When a wait reads the state, name the fact in that watch's rule and add a scene to `watch-rules.test.ts`.
+
+A request is not added this way. It has exactly one consumer, which composition names in `RequestOutlets`, and it never
+goes through the fact table.
 
 ### Work requests are not facts
 
