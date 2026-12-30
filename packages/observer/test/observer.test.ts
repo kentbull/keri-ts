@@ -212,3 +212,71 @@ Deno.test("observer isolates source scopes and serves only exact recent cached h
     }
   });
 });
+
+Deno.test("observer renews an unchanged answer without ingest and ingests again when it must", async () => {
+  await run(function*() {
+    const issuer = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const observed = yield* createHabery({ name: crypto.randomUUID(), temp: true, skipConfig: true });
+    const issuerHab = issuer.makeHab("issuer"), observerHab = observed.makeHab("observer");
+    const cached = yield* createAgentRuntime(observed, new FetchHttpClient(), systemClock);
+    const records = yield* createObservationBaser({ name: crypto.randomUUID(), temp: true });
+    const evidence = author(issuerHab, "A");
+    const pem = yield* call(() => Deno.readTextFile(certificate));
+    let answer = evidence.raw;
+    const source = yield* call(() =>
+      serveTls(pem, async req => {
+        await req.arrayBuffer();
+        return new Response(new Uint8Array(answer).buffer, { headers: { "Content-Type": "application/cesr" } });
+      })
+    );
+    const url = `https://127.0.0.1:${source.addr.port}/`;
+    let now = Date.now();
+    const store = cached.acdc!.store;
+    const service = new Observer(cached.protocol, store, records, {
+      sources: [{ url, caFile: certificate, certName: "localhost" }],
+      readers: [],
+      now: () => now,
+    });
+    const ingest = Registrar.prototype.ingest;
+    let ingests = 0;
+    Registrar.prototype.ingest = function(...args) {
+      ingests++;
+      return ingest.apply(this, args);
+    };
+    function* pull() {
+      now += 10;
+      return yield* service.pullOnce(observerHab, { timeoutMs: 1000 });
+    }
+    const renewed = () => ({
+      completed: new Date(now).toISOString(),
+      heads: { [evidence.rip.said!]: evidence.update.said! },
+    });
+    try {
+      assertEquals(yield* pull(), 1);
+      assertEquals(ingests, 1);
+
+      assertEquals(yield* pull(), 1);
+      assertEquals(ingests, 1, "an unchanged answer is not ingested");
+      assertEquals({ ...records.observations.get([url])! }, renewed());
+
+      answer = concatBytes(evidence.raw, framed(evidence.update, evidence.opening));
+      assertEquals(yield* pull(), 1);
+      assertEquals(ingests, 2, "a changed answer is ingested");
+
+      // Roll the registry back to its inception, so the store no longer holds the recorded head.
+      store.baser.tels.remOn(evidence.rip.said!, 1);
+      store.baser.heads.pin(evidence.rip.said!, store.seqSaider(evidence.rip.said!, 0)!);
+      assertEquals(yield* pull(), 1);
+      assertEquals(ingests, 3, "a lost head forces a full ingest of the unchanged answer");
+      assertEquals(store.head(evidence.rip.said!)?.qb64, evidence.update.said);
+      assertEquals({ ...records.observations.get([url])! }, renewed());
+    } finally {
+      Registrar.prototype.ingest = ingest;
+      yield* call(() => source.shutdown());
+      yield* records.close(true);
+      yield* cached.close();
+      yield* observed.close(true);
+      yield* issuer.close(true);
+    }
+  });
+});

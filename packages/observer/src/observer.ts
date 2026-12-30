@@ -1,7 +1,7 @@
 /** Configured-source freshness over ordinary v2 acceptance; queries never acquire evidence. */
 import { type ProtocolHandler, type SourceConfig, sourceRequest, SourceTrust } from "@keri-ts/hosting";
 import { Registrar } from "@keri-ts/registrar";
-import { concatBytes, Counter, parseBytes, ParserError, SerderKERI, Vrsn_2_0 } from "cesr-ts";
+import { concatBytes, Counter, DigDex, Diger, parseBytes, ParserError, SerderKERI, Vrsn_2_0 } from "cesr-ts";
 import { call, type Operation } from "effection";
 import type { RegistryStore } from "keri-ts/db";
 import {
@@ -54,6 +54,11 @@ export class Observer {
   private readonly maximumAgeMs: number;
   private readonly now: () => number;
   private readonly evidence: Registrar;
+  /**
+   * SHA-256 of the last answer body accepted from each source URL. Process memory only, so a restarted observer
+   * ingests each source in full once.
+   */
+  private readonly accepted = new Map<string, Uint8Array>();
 
   constructor(
     readonly processor: ProtocolProcessor,
@@ -110,6 +115,32 @@ export class Observer {
     return false;
   }
 
+  /**
+   * Credit an answer identical to the last accepted one without ingesting it again. The recorded heads are what that
+   * answer established, so they are renewed only while no recorded registry is pending and the store still holds
+   * every recorded head. A refusal leaves the record as it was, and the caller ingests the answer.
+   */
+  private renewUnchanged(source: SourceTrust, raw: Uint8Array): boolean {
+    const digest = this.accepted.get(source.url);
+    if (!digest || !Diger.compare(raw, DigDex.SHA2_256, digest)) return false;
+    const previous = this.observations.observations.get([source.url]);
+    if (!previous || this.pendingInScope(Object.keys(previous.heads))) return false;
+    if (!Object.entries(previous.heads).every(([regid, said]) => this.store.head(regid)?.qb64 === said)) return false;
+    this.observations.observations.pin([source.url], {
+      completed: new Date(this.now()).toISOString(),
+      heads: previous.heads,
+    });
+    return true;
+  }
+
+  /** Ingest one answer and remember its digest only when it renewed this source's observation. */
+  private async observeAnswer(source: SourceTrust, raw: Uint8Array): Promise<boolean> {
+    const observed = await this.observe(source, raw);
+    if (observed) this.accepted.set(source.url, Diger.digest(raw, DigDex.SHA2_256));
+    else this.accepted.delete(source.url);
+    return observed;
+  }
+
   /** Pull each fixed URL in sequence; only HTTPS success can reach observation publication. */
   *pullOnce(hab: Hab, { timeoutMs = 5000 }: { timeoutMs?: number } = {}): Operation<number> {
     duration(timeoutMs);
@@ -122,7 +153,8 @@ export class Observer {
       try {
         const response = yield* sourceRequest(source, body, timeoutMs);
         if (response.status !== 200 || !isCesrContentType(response.headers.get("content-type"))) continue;
-        if (yield* call(() => this.observe(source, response.body))) completed++;
+        if (this.renewUnchanged(source, response.body)) completed++;
+        else if (yield* call(() => this.observeAnswer(source, response.body))) completed++;
       } catch (error) {
         if (!(error instanceof TransportError)) throw error;
         // A failed source cannot renew its record or stop independently configured peers.
