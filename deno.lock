@@ -612,7 +612,7 @@
         "packageJson": {
           "dependencies": [
             "npm:@keri-ts/hosting@2.3.0",
-            "npm:@keri-ts/observer@2.2.10",
+            "npm:@keri-ts/observer@2.2.11",
             "npm:@keri-ts/registrar@2.2.10",
             "npm:@keri-ts/verifier@2.3.0",
             "npm:@keri-ts/wallet@2.3.0",

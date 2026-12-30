@@ -1,5 +1,12 @@
 # @keri-ts/tufa
 
+## 2.3.1
+
+### Patch Changes
+
+- Updated dependencies [f464e4e]
+  - @keri-ts/observer@2.2.11
+
 ## 2.3.0
 
 ### Minor Changes
